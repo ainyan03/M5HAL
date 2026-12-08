@@ -200,6 +200,7 @@ inline void i2c_ll_read_rxfifo(i2c_dev_t* hw, uint8_t* dst, uint32_t len)
 // now").
 inline void i2c_ll_get_txfifo_len(i2c_dev_t* hw, uint32_t* out)
 {
+    ++hw->txfifo_sample_count;
     *out = static_cast<uint32_t>(i2c_dev_t::kFifoLen - std::min(hw->txfifo_count, i2c_dev_t::kFifoLen));
 }
 inline void i2c_ll_write_txfifo(i2c_dev_t* hw, const uint8_t* src, uint32_t len)
@@ -224,5 +225,6 @@ inline void i2c_ll_slave_get_stretch_cause(i2c_dev_t* hw, i2c_slave_stretch_caus
 }
 inline void i2c_ll_slave_clear_stretch(i2c_dev_t* hw)
 {
+    ++hw->stretch_clear_count;
     hw->stretch_active = false;
 }

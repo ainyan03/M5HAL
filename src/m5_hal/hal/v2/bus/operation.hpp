@@ -54,16 +54,17 @@ struct OperationRuntime {
     // first remote queue admission. Keep it separate from wire/peer timing.
     uint64_t queue_started_us = 0;
     Wait queue_wait{WaitForever{}};
-    bool request_enqueued       = false;
-    EndState ending             = EndState::Unknown;
-    error::error_t ending_error = error::error_t::OK;
-    TransferStage stage         = TransferStage::Unknown;
-    uint32_t generation         = 0;
-    size_t transfer_progress    = 0;
-    EndResult peer_end          = EndResult::notRun();
-    OperationStateFlags state   = OperationStateFlags::None;
-    OperationMode mode          = OperationMode::Control;
-    uint8_t backend_slot        = 0xFF;
+    bool stop_on_rx_backpressure = false;
+    bool request_enqueued        = false;
+    EndState ending              = EndState::Unknown;
+    error::error_t ending_error  = error::error_t::OK;
+    TransferStage stage          = TransferStage::Unknown;
+    uint32_t generation          = 0;
+    size_t transfer_progress     = 0;
+    EndResult peer_end           = EndResult::notRun();
+    OperationStateFlags state    = OperationStateFlags::None;
+    OperationMode mode           = OperationMode::Control;
+    uint8_t backend_slot         = 0xFF;
 
     void begin(uint64_t now_us, Wait wait, OperationMode operation_mode)
     {
@@ -279,6 +280,49 @@ enum class CompletionLevel : uint8_t {
     Complete,
     Aborted,
 };
+
+/*! @brief Return a stable string name for a CompletionLevel enumerator. */
+constexpr const char* toString(CompletionLevel level) noexcept
+{
+    switch (level) {
+        case CompletionLevel::None:
+            return "None";
+        case CompletionLevel::Accepted:
+            return "Accepted";
+        case CompletionLevel::Partial:
+            return "Partial";
+        case CompletionLevel::Complete:
+            return "Complete";
+        case CompletionLevel::Aborted:
+            return "Aborted";
+        default:
+            return "Unknown";
+    }
+}
+
+/*! @brief Return a stable string name for a TransferStage enumerator. */
+constexpr const char* toString(TransferStage stage) noexcept
+{
+    switch (stage) {
+        case TransferStage::Lock:
+            return "Lock";
+        case TransferStage::Begin:
+            return "Begin";
+        case TransferStage::Address:
+            return "Address";
+        case TransferStage::Data:
+            return "Data";
+        case TransferStage::Terminate:
+            return "Terminate";
+        case TransferStage::Recover:
+            return "Recover";
+        case TransferStage::End:
+            return "End";
+        case TransferStage::Unknown:
+        default:
+            return "Unknown";
+    }
+}
 
 struct TransferStatus {
     TransferTotals totals{};

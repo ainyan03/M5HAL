@@ -78,13 +78,6 @@ TransferPlan makePlan(const spi::MasterAccessConfig& cfg, bool has_mosi, bool ha
     return plan;
 }
 
-bool isSingleLaneHalfDuplexMode(spi::spi_data_mode_t mode)
-{
-    using spi::spi_data_mode_t;
-    return mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
-           mode == spi_data_mode_t::HalfDuplexWithDcBit;
-}
-
 result_t<void> resolveOptionalPin(gpio::GPIOGroup& gpio_group, types::gpio_number_t gpio_num, gpio::Pin& out)
 {
     out = {};
@@ -872,8 +865,9 @@ service::ServicePoll Bus_software::serviceTransfer(const service::ServiceContext
 
 result_t<void> Bus_software::init(const IBusConfig& config)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     const auto& resources = localResources();
     if (!resources.valid()) {
@@ -964,21 +958,13 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
     }
 
     // This variant bit-bangs a single-lane MOSI/MISO pair. Multi-lane
-    // modes (dual/quad/octal) are physically unimplemented. Single-lane
-    // half duplex runs TX and RX as sequential phases; with no MISO pin,
-    // the MOSI pin changes to input for the RX phase.
-    bool half_duplex = false;
-    {
-        using spi::spi_data_mode_t;
-        const auto mode       = cfg.spi_data_mode;
-        const bool multi_lane = mode == spi_data_mode_t::DualOutput || mode == spi_data_mode_t::DualIo ||
-                                mode == spi_data_mode_t::QuadOutput || mode == spi_data_mode_t::QuadIo ||
-                                mode == spi_data_mode_t::OctalOutput || mode == spi_data_mode_t::OctalIo;
-        half_duplex = impl_software::isSingleLaneHalfDuplexMode(mode);
-        if (multi_lane) {
-            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-        }
+    // phases and the in-band D/C bit are not implemented. Half duplex runs
+    // TX and RX as sequential phases; HalfDuplexSharedMosi switches the MOSI
+    // pin to input for the RX phase, even when the bus also wires MISO.
+    if (spi::detail::unimplementedTransferShape(cfg, desc)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
+    const bool half_duplex = cfg.data_path != spi::DataPath::FullDuplex;
     if (!_pin_clk.isValid()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -989,20 +975,26 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
     if (desc.command_bytes > 4 || desc.address_bytes > 4) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    const bool has_mosi        = _pin_mosi.isValid();
-    const bool has_miso        = _pin_miso.isValid();
-    const bool shared_data_pin = rx_len > 0 && !has_miso && half_duplex && has_mosi;
-    if ((tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0) && !has_mosi) {
+    const bool has_mosi    = _pin_mosi.isValid();
+    const bool has_miso    = _pin_miso.isValid();
+    const bool shared_mosi = cfg.data_path == spi::DataPath::HalfDuplexSharedMosi;
+    if ((tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0 || shared_mosi) && !has_mosi) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (rx_len > 0 && !has_miso && !shared_data_pin) {
+    if (rx_len > 0 && !has_miso && !shared_mosi) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
+    const bool shared_data_pin = rx_len > 0 && shared_mosi;
 
-    // Per-device D/C override: a non-negative accessor pin_dc beats the
-    // bus-level default. The override pin is resolved/configured once
-    // and cached (resolution walks the GPIOGroup; too slow per call).
-    if (cfg.pin_dc >= 0 && cfg.pin_dc != _acc_dc_num) {
+    // D/C is driven only under DcMode::Pin. A non-negative accessor pin_dc
+    // beats the bus-level default; the override pin is resolved/configured
+    // once and cached (resolution walks the GPIOGroup; too slow per call).
+    const bool pin_dc_mode = cfg.dc_mode == spi::DcMode::Pin;
+    const bool uses_bus_dc = pin_dc_mode && cfg.pin_dc < 0;
+    if (uses_bus_dc && !_pin_dc.isValid()) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    if (pin_dc_mode && cfg.pin_dc >= 0 && cfg.pin_dc != _acc_dc_num) {
         auto acc_dc = localResources().gpio->tryGetPin(cfg.pin_dc);
         if (!acc_dc.has_value()) {
             return m5::stl::make_unexpected(acc_dc.error());
@@ -1015,16 +1007,16 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
         _pin_dc_acc.writeHigh();
         _acc_dc_num = cfg.pin_dc;
     }
-    gpio::Pin& dc_pin = cfg.pin_dc >= 0 ? _pin_dc_acc : _pin_dc;
+    gpio::Pin& dc_pin = !pin_dc_mode ? _pin_dc_none : (uses_bus_dc ? _pin_dc : _pin_dc_acc);
 
     const bool has_phase_dc = desc.command_dc_level >= 0 || desc.address_dc_level >= 0 || desc.data_dc_level >= 0;
     if (!has_phase_dc && dc_pin.isValid() && desc.dc_level_valid) {
         dc_pin.write(desc.dc_level);
-        if (cfg.pin_dc < 0) {
+        if (uses_bus_dc) {
             _dc_level_high = desc.dc_level;
         }
     }
-    if (cfg.pin_dc < 0 && has_phase_dc) {
+    if (uses_bus_dc && has_phase_dc) {
         if (desc.data_dc_level >= 0) {
             _dc_level_high = desc.data_dc_level != 0;
         } else if (desc.command_dc_level >= 0 || desc.address_dc_level >= 0) {
@@ -1170,11 +1162,16 @@ result_t<void> Bus_software::beginOperationBackend(bus::OperationContext<spi::Ma
         }
         _transaction_cs.writeLow();
     }
-    if (_pin_dc.isValid() && !_dc_level_high) {
+    if (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc < 0 && _pin_dc.isValid() && !_dc_level_high) {
         _pin_dc.writeHigh();
         _dc_level_high = true;
     }
     return {};
+}
+
+result_t<void> Bus_software::recoverAccessBackend(const bus::OperationRuntime&)
+{
+    return clearTransferService();
 }
 
 result_t<void> Bus_software::endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
@@ -1194,8 +1191,11 @@ result_t<void> Bus_software::endOperationBackend(bus::OperationContext<spi::Mast
     }();
     if (result.has_value()) {
         context.runtime.ending = bus::EndState::Released;
+    } else if (_transfer_registered) {
+        context.runtime.ending       = bus::EndState::Stuck;
+        context.runtime.ending_error = result.error();
     } else {
-        context.runtime.ending = bus::EndState::Unknown;
+        context.runtime.ending = bus::EndState::Released;
     }
     return result;
 }

@@ -6,9 +6,7 @@
 #include "m5_hal/hal/v2/console.inl"
 #include "m5_hal/hal/v2/log.inl"
 #include "m5_hal/hal/v2/diag.inl"
-#include "m5_hal/hal/v2/data/ring.inl"
 #include "m5_hal/hal/v2/data/stream.inl"
-#include "m5_hal/hal/v2/data/mux.inl"
 #include "m5_hal/hal/v2/bus/bus.inl"
 #include "m5_hal/hal/v2/bus/end_result.inl"
 #include "m5_hal/hal/v2/bus/transfer_result.inl"
@@ -16,75 +14,8 @@
 #include "m5_hal/hal/v2/bus/local_backend.inl"
 #include "m5_hal/hal/v2/service/service.inl"
 #include "m5_hal/hal/v2/gpio/group.inl"
-#include "m5_hal/hal/v2/bytecode/bytecode.inl"
-#include "m5_hal/hal/v2/frame/frame.inl"
-#include "m5_hal/hal/v2/remote/server.inl"
-#include "m5_hal/hal/v2/remote/server_bus_pool.inl"
-#include "m5_hal/hal/v2/remote/server_adapter.inl"
-#include "m5_hal/hal/v2/remote/server_handler.inl"
-#include "m5_hal/hal/v2/remote/server_connection_wiring.inl"
-#include "m5_hal/hal/v2/remote/remote_connection.inl"
-#include "m5_hal/variants/frameworks/remote/session.inl"
-#include "m5_hal/variants/frameworks/remote/backend.inl"
-#include "m5_hal/variants/frameworks/remote/remote_transfer.inl"
-#if M5HAL_FRAMEWORK_HAS_BSD_SOCKET
-#include "m5_hal/variants/frameworks/bsd/hal/remote/tcp_server.inl"
-#endif
-#include "m5_hal/variants/frameworks/remote/hal/i2c/i2c.inl"
-#include "m5_hal/variants/frameworks/remote/hal/i2s/i2s.inl"
-#include "m5_hal/variants/frameworks/remote/hal/pdm/pdm.inl"
-#include "m5_hal/variants/frameworks/remote/hal/spi/spi.inl"
-#include "m5_hal/variants/frameworks/remote/hal/uart/uart.inl"
-#include "m5_hal/variants/frameworks/remote/hal/gpio/gpio.inl"
-#include "m5_hal/hal/v2/i2c/i2c.inl"
-#include "m5_hal/hal/v2/i2c/slave.inl"
 #include "m5_hal/hal/v2/memory/pool.inl"
 #include "m5_hal/hal/v2/memory/allocator.inl"
-#include "m5_hal/hal/v2/spi/spi.inl"
-#include "m5_hal/hal/v2/uart/bus_streaming.inl"
-#include "m5_hal/hal/v2/uart/bus_console.inl"
-#include "m5_hal/hal/v2/uart/uart.inl"
-#include "m5_hal/hal/v2/i2s/i2s.inl"
-#include "m5_hal/hal/v2/pdm/pdm.inl"
-
-#define M5HAL_STATIC_MACRO_PATH_IMPL M5HAL_STATIC_MACRO_CONCAT(M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH, hal.inl)
-
-#if M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID != M5HAL_V2_VARIANT_ID_NONE
-#include M5HAL_STATIC_MACRO_PATH_IMPL
-#endif
-
-// Pull in the Arduino-backed implementation only when Arduino is available.
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
-#include "./m5_hal/variants/frameworks/arduino/hal.inl"
-#endif
-
-// ESP-IDF framework variant impl hub. Arduino-on-IDF may compile this
-// alongside the arduino framework variant; scan order controls defaults.
-#if M5HAL_FRAMEWORK_HAS_ESPIDF
-#include "./m5_hal/variants/frameworks/espidf/hal.inl"
-#endif
-
-// POSIX host framework variant impl hub (termios serial). Compiled only on a
-// plain POSIX host build (see frameworks/_checker.hpp).
-#if M5HAL_FRAMEWORK_HAS_POSIX
-#include "./m5_hal/variants/frameworks/posix/hal.inl"
-#endif
-
-// software variant: always compiled in (provides bit-bang fallback)
-#include "./m5_hal/variants/frameworks/software/hal.inl"
-
-// ----- M5HALCore ctor + M5_Hal definition -----
-//
-// The includes above leave this TU in a "winner-binding complete"
-// context, so `m5::hal::v2::gpio::getGPIO()` (the variant-supplied
-// MCU GPIO `IGPIO*`) is resolvable here. Closing the
-// `M5HALCore::ctor` body and the `M5_Hal` reference definition in
-// this single spot keeps the file-stem exception confined to
-// `m5_hal.hpp` (no separate `src/m5_hal/hal/v2/m5_hal.cpp`).
-//
-// An `addGPIO` failure inside the ctor is an invariant break — a
-// correctly bound variant must succeed — so we assert /
-// fail fast.
 
 #include <algorithm>
 #include <cassert>
@@ -146,27 +77,10 @@ void m5halEspidfFree(void* ptr)
 }  // namespace
 #endif
 
-// ---- remote connection header (needed by Hal::~Hal / session / capabilities) ----
-#include "m5_hal/hal/v2/remote/remote_connection.hpp"
-
 namespace m5 {
 namespace hal {
 M5HAL_INLINE_V2 namespace v2
 {
-    namespace remote {
-    uint64_t nextRemoteSessionGeneration(void)
-    {
-        static runtime::Mutex mutex;
-        static uint64_t next = 0;
-        if (!mutex.lock(types::TIMEOUT_FOREVER)) {
-            return 0;
-        }
-        const uint64_t result = next == std::numeric_limits<uint64_t>::max() ? 0 : ++next;
-        (void)mutex.unlock();
-        return result;
-    }
-    }  // namespace remote
-
     namespace memory {
     Allocator& defaultAllocator()
     {
@@ -180,6 +94,7 @@ M5HAL_INLINE_V2 namespace v2
         static const LocalResourceContext resources = getM5_Hal().resourceDomain().localResources();
         return resources;
     }
+
     }  // namespace bus
 
     namespace detail {
@@ -203,346 +118,345 @@ M5HAL_INLINE_V2 namespace v2
     };
     }  // namespace detail
 
-    // ---- Pull registration: one registrar per kind ----
-    //
-    // Each registrar builds the same adapter/provider set the old eager
-    // LocalConnectionState members did, but only when its kind is first used.
-    // Construction failure returns OUT_OF_RESOURCE without publishing
-    // anything, so the ensure latch stays unset and a later use retries.
-
-    namespace i2c {
-    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
-    {
-        bus::LocalKindAdapter<BusTraits>::Topology topology{};
-#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
-        topology = controllerTopologyForI2C();
-#endif
-        topology.complete_logical = [](LogicalBusConfig& config) -> result_t<void> {
-#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_) && M5HAL_ESPIDF_I2C_LP_POOL
-            auto completed = completeLogicalForI2C(config);
-            if (!completed.has_value()) {
-                return completed;
-            }
-#endif
-            // Validate after fixed-pin controllers have resolved omitted pins.
-            if (config.pin_scl < 0 || config.pin_sda < 0) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
-            return {};
-        };
-        // The ctor resources must NOT carry the connection lifetime: the
-        // adapter is owned by the backend, and a strong lifetime inside its
-        // `_resources` would make the connection state own itself (the
-        // adapter re-locks its weak lifetime binding on every use instead).
-        std::unique_ptr<bus::LocalKindAdapter<BusTraits>> adapter{
-#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
-            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{
-                backend.busRegistry(), &makeSoftwareBackendForI2C, &makeHardwareBackendForI2C,
-                hardwareControllerCountForI2C(), topology, backend.resourceDomain().localResources()}
-#else
-            new (std::nothrow)
-                bus::LocalKindAdapter<BusTraits>{backend.busRegistry(), &makeSoftwareBackendForI2C, nullptr, 0,
-                                                 topology, backend.resourceDomain().localResources()}
-#endif
-        };
-        if (!adapter) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-#if M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE
-        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
-            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
-        if (!portable) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        backend.adoptKind(std::move(adapter));
-        backend.adoptPortableProvider(std::move(portable));
-#else
-        backend.adoptKind(std::move(adapter));
-#endif
-        return {};
-    }
-    }  // namespace i2c
-
-    namespace spi {
-    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
-    {
-        bus::LocalKindAdapter<BusTraits>::Topology topology{};
-        topology.complete_logical = [](LogicalBusConfig& config) -> result_t<void> {
-            if (config.pin_clk < 0) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
-            return {};
-        };
-        std::unique_ptr<bus::LocalKindAdapter<BusTraits>> adapter{
-#if defined(M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_)
-            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{
-                backend.busRegistry(), &makeSoftwareBackendForSPI, &makeHardwareBackendForSPI,
-                hardwareControllerCountForSPI(), topology, backend.resourceDomain().localResources()}
-#else
-            new (std::nothrow)
-                bus::LocalKindAdapter<BusTraits>{backend.busRegistry(), &makeSoftwareBackendForSPI, nullptr, 0,
-                                                 topology, backend.resourceDomain().localResources()}
-#endif
-        };
-        if (!adapter) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-#if M5HAL_V2_SELECTED_VARIANT_SPI != M5HAL_V2_VARIANT_ID_NONE
-        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
-            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
-        if (!portable) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        backend.adoptKind(std::move(adapter));
-        backend.adoptPortableProvider(std::move(portable));
-#else
-        backend.adoptKind(std::move(adapter));
-#endif
-        return {};
-    }
-    }  // namespace spi
-
-    namespace uart {
-    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
-    {
-#if M5HAL_V2_SELECTED_VARIANT_UART != M5HAL_V2_VARIANT_ID_NONE
-        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
-            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
-        if (!portable) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        backend.adoptPortableProvider(std::move(portable));
-#else
-        (void)backend;
-#endif
-        return {};
-    }
-    }  // namespace uart
-
-    namespace i2s {
-    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
-    {
-#if M5HAL_V2_SELECTED_VARIANT_I2S != M5HAL_V2_VARIANT_ID_NONE
-        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
-            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
-        if (!portable) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        backend.adoptPortableProvider(std::move(portable));
-#else
-        (void)backend;
-#endif
-        return {};
-    }
-    }  // namespace i2s
-
-    namespace pdm {
-    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
-    {
-#if M5HAL_V2_SELECTED_VARIANT_PDM != M5HAL_V2_VARIANT_ID_NONE
-        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
-            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
-        if (!portable) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        backend.adoptPortableProvider(std::move(portable));
-#else
-        (void)backend;
-#endif
-        return {};
-    }
-    }  // namespace pdm
-
-    namespace {
-
-    bool isLocalEndpoint(const char* endpoint)
-    {
-        return endpoint == nullptr || endpoint[0] == '\0' || ::strcmp(endpoint, "local") == 0;
-    }
-    }  // namespace
-
-    // ---- Hal dtor + session/capabilities accessors (always defined) ----
+    // ---- Hal dtor + begin / end (local & type-erased external binding) ----
 
     Hal::~Hal()
     {
+        // Destruction cannot report anything and does not wait: buses the
+        // registry still holds stay there (they co-own the domain state) and
+        // are not closed here.
         setBackendAll(nullptr);
-        if (_connection != nullptr && _connection->service() != nullptr) {
-            // Destruction cannot report teardown status. Normal connection
-            // replacement propagates the exact remove() result before it
-            // releases the service owner.
-            (void)Services.remove(*_connection->service());
+        auto& state = *_domain._state;
+        if (_external_binding != nullptr) {
+            if (_external_service_added && _external_binding->service() != nullptr) {
+                (void)Services.remove(*_external_binding->service());
+                _external_service_added = false;
+            }
+            if (_external_gpio_attached) {
+                // The device's ports die with the binding: nothing in the
+                // group may refer to them afterwards.
+                Gpio.clearWatchers();
+                (void)Gpio.detachDevice();
+                _external_gpio_attached = false;
+            }
+            _external_binding.reset();
+            runtime::MutexGuard guard{state.binding_mutex};
+            state.binding = DomainBinding::Unbound;
+            Gpio.holdExpanders(false);
+        } else if (_local_connection) {
+            runtime::MutexGuard guard{state.binding_mutex};
+            if (state.local_binders != 0) {
+                --state.local_binders;
+            }
+            if (_ending) {
+                // Nobody is left to finish this end(). The device's GPIO is
+                // still in slot 0 and the unclosed buses are still in the
+                // registry, which is a local binding with quarantined buses:
+                // a Hal that shares the domain can join it and end it.
+                state.binding = DomainBinding::Local;
+                Gpio.holdExpanders(false);
+            }
         }
-        if (_has_remote_gpio) {
-            (void)Gpio.removeGPIO(_remote_gpio_slot);
-            _has_remote_gpio = false;
-        }
-        delete _connection;
-        _connection = nullptr;
         _local_connection.reset();
-        // Avoid recursive destruction through RemoteGpioOwner::next after a
+        // Avoid recursive destruction through IRetiredStorage::next after a
         // long-running process has reconnected many times.
-        while (_retired_remote_gpios != nullptr) {
-            auto next             = std::move(_retired_remote_gpios->next);
-            _retired_remote_gpios = std::move(next);
+        while (_retired_storage != nullptr) {
+            auto next        = std::move(_retired_storage->next);
+            _retired_storage = std::move(next);
         }
     }
 
-    remote::RemoteSession* Hal::session(void)
+    // ---- Binding: begin / end ----
+
+    result_t<void> Hal::begin(void)
     {
-        return _connection != nullptr ? &_connection->session() : nullptr;
+        return beginInternal(true);
     }
 
-    const remote::Capabilities* Hal::capabilities(void) const
+    result_t<void> Hal::beginLocalOnce(void)
     {
-        return _connection != nullptr ? &_connection->capabilities() : nullptr;
+        return beginInternal(false);
     }
 
-    result_t<bool> Hal::pumpRemote(const remote::PumpConfig& cfg)
+    result_t<void> Hal::beginInternal(bool idempotent)
     {
-        if (_connection == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
-        }
-        auto keepalive = _connection->keepalive(cfg);
-        if (!keepalive.has_value()) {
-            return m5::stl::make_unexpected(keepalive.error());
-        }
-        return Services.runOnce();
-    }
-
-    result_t<void> Hal::connect(const char* endpoint, const remote::DeviceConfig& cfg)
-    {
-        if (isLocalEndpoint(endpoint)) {
-            auto ensure_local_gpio = [&]() -> result_t<void> {
-                if (Gpio.hasGPIO(0)) {
-                    return {};
-                }
-                auto added = Gpio.addGPIO(gpio::getGPIO(), 0);
-                if (!added.has_value()) {
-                    return m5::stl::make_unexpected(added.error());
+        auto& state = *_domain._state;
+        {
+            runtime::MutexGuard guard{state.binding_mutex};
+            if (state.transition != detail::DomainTransition::None || state.binding == DomainBinding::Ending) {
+                return m5::stl::make_unexpected(error::error_t::BUSY);
+            }
+            if (_backend != nullptr) {
+                if (!idempotent || _external_binding != nullptr) {
+                    return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
                 }
                 return {};
-            };
-            if (!_local_connection) {
-                auto& state = *_domain._state;
-                auto locked = state.local_connection_mutex.lock(types::TIMEOUT_FOREVER);
-                if (!locked.has_value()) {
-                    return m5::stl::make_unexpected(locked.error());
-                }
-                auto shared = std::static_pointer_cast<detail::LocalConnectionState>(state.local_connection.lock());
-                if (!shared) {
-                    shared = std::shared_ptr<detail::LocalConnectionState>{new (std::nothrow)
-                                                                               detail::LocalConnectionState(_domain)};
-                    if (shared) {
-                        shared->bindLifetime(shared);
-                        state.local_connection = shared;
-                    }
-                }
-                auto unlocked = state.local_connection_mutex.unlock();
-                if (!unlocked.has_value()) {
-                    return m5::stl::make_unexpected(unlocked.error());
-                }
-                if (!shared) {
-                    return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-                }
-                _local_connection = std::move(shared);
             }
-            auto* local = &_local_connection->backend;
-            if (_connection == nullptr && _backend == local) {
-                return ensure_local_gpio();
+            if (state.binding == DomainBinding::Remote) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
-
-            const bool restore_remote_gpio = _has_remote_gpio;
-            const auto remote_gpio_slot    = _remote_gpio_slot;
-            const bool had_local_gpio      = Gpio.hasGPIO(0);
-            const auto* remote_gpio = restore_remote_gpio && _connection != nullptr ? _connection->gpio() : nullptr;
-            if (_has_remote_gpio) {
-                (void)Gpio.removeGPIO(_remote_gpio_slot);
-                _has_remote_gpio = false;
+            if (state.local_binders == std::numeric_limits<uint16_t>::max()) {
+                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            auto local_gpio = ensure_local_gpio();
-            if (!local_gpio.has_value()) {
-                if (restore_remote_gpio) {
-                    auto restored = Gpio.addGPIO(remote_gpio, remote_gpio_slot);
-                    if (restored.has_value()) {
-                        _remote_gpio_slot = remote_gpio_slot;
-                        _has_remote_gpio  = true;
-                    }
-                }
-                return m5::stl::make_unexpected(local_gpio.error());
-            }
-            if (_connection != nullptr && _connection->service() != nullptr) {
-                auto removed = Services.remove(*_connection->service());
-                if (!removed.has_value()) {
-                    if (!had_local_gpio) {
-                        auto removed_local = Gpio.removeGPIO(0);
-                        if (!removed_local.has_value()) {
-                            return m5::stl::make_unexpected(removed_local.error());
-                        }
-                    }
-                    if (restore_remote_gpio) {
-                        auto restored = Gpio.addGPIO(remote_gpio, remote_gpio_slot);
-                        if (!restored.has_value()) {
-                            return m5::stl::make_unexpected(restored.error());
-                        }
-                        _remote_gpio_slot = remote_gpio_slot;
-                        _has_remote_gpio  = true;
-                    }
-                    return m5::stl::make_unexpected(removed.error());
-                }
-            }
-            auto* old_connection = _connection;
-            if (old_connection != nullptr) {
-                auto old_handle = old_connection->sessionHandle();
-                if (old_handle) {
-                    (void)old_handle->close();
-                }
-                retireRemoteGPIO();
-            }
-            _connection = nullptr;
-            setBackendAll(local);
-            delete old_connection;
-            return {};
+            state.transition = detail::DomainTransition::Beginning;
         }
 
-        if (::strncmp(endpoint, "uart:", 5) == 0) {
-            return initUart(endpoint + 5, cfg);
-        }
-        if (::strncmp(endpoint, "tcp:", 4) == 0) {
-            return initTcp(endpoint + 4, cfg);
-        }
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        struct Settle {
+            detail::DomainState& state;
+            Hal& hal;
+            bool bound;
+            ~Settle()
+            {
+                runtime::MutexGuard guard{state.binding_mutex};
+                if (bound) {
+                    state.binding = DomainBinding::Local;
+                    ++state.local_binders;
+                    hal._binding_generation.fetch_add(1, std::memory_order_acq_rel);
+                }
+                state.transition = detail::DomainTransition::None;
+            }
+        } settle{state, *this, false};
+
+        auto bound   = bindLocal();
+        settle.bound = bound.has_value();
+        return bound;
     }
 
-    result_t<void> Hal::init(void)
+    result_t<void> Hal::bindLocal(void)
     {
-        if (_backend != nullptr) {
-            return {};
+        auto& state = *_domain._state;
+        std::shared_ptr<detail::LocalConnectionState> shared;
+        {
+            runtime::MutexGuard guard{state.binding_mutex};
+            shared = std::static_pointer_cast<detail::LocalConnectionState>(state.local_connection.lock());
+            if (!shared) {
+                shared = std::shared_ptr<detail::LocalConnectionState>{new (std::nothrow)
+                                                                           detail::LocalConnectionState(_domain)};
+                if (shared) {
+                    shared->bindLifetime(shared);
+                    state.local_connection = shared;
+                }
+            }
         }
-        return connect(nullptr);
+        if (!shared) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        if (!Gpio.hasGPIO(0)) {
+            auto attached = Gpio.attachDevice(gpio::getGPIO());
+            if (!attached.has_value()) {
+                return m5::stl::make_unexpected(attached.error());
+            }
+        }
+        _local_connection = std::move(shared);
+        setBackendAll(&_local_connection->backend);
+        return {};
     }
 
-    // ---- initUart / initTcp fallback (when no platform provides them) ----
-#if !defined(M5HAL_DETAIL_REMOTE_UART_DEFINED_)
-    result_t<void> Hal::initUart(const char*, const remote::DeviceConfig&)
+    uint8_t Hal::boundDomainId(void) const
     {
-        return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
+        if (_external_binding != nullptr) {
+            return _external_binding->halBackend().ownerDomainId();
+        }
+        return _domain.ownerDomainId();
     }
-#endif
-#if !defined(M5HAL_DETAIL_REMOTE_TCP_DEFINED_)
-    result_t<void> Hal::initTcp(const char*, const remote::DeviceConfig&)
-    {
-        return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
-    }
-#endif
 
+    result_t<void> Hal::endBinding(uint64_t expected_generation)
+    {
+        return endInternal(true, expected_generation);
+    }
+
+    result_t<void> Hal::end(void)
+    {
+        return endInternal(false, 0);
+    }
+
+    result_t<void> Hal::endInternal(bool check_generation, uint64_t expected_generation)
+    {
+        if (Gpio.dispatchingOnThisTask()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        auto& state = *_domain._state;
+        {
+            runtime::MutexGuard guard{state.binding_mutex};
+            // First, as in begin(): nothing of this Hal is read while a
+            // transition (its own, from another task, included) is running.
+            if (state.transition != detail::DomainTransition::None) {
+                return m5::stl::make_unexpected(error::error_t::BUSY);
+            }
+            if (check_generation && _binding_generation.load(std::memory_order_acquire) != expected_generation) {
+                return {};
+            }
+            if (!_ending) {
+                if (_external_binding == nullptr && !_local_connection) {
+                    // Not bound (or bound through the test seam): nothing to end.
+                    return {};
+                }
+                if (_external_binding == nullptr && state.local_binders > 1) {
+                    // Others still use the local binding: only this Hal leaves.
+                    --state.local_binders;
+                    setBackendAll(nullptr);
+                    _local_connection.reset();
+                    return {};
+                }
+            }
+            state.transition = detail::DomainTransition::Ending;
+        }
+
+        // Publishes what this attempt reached and gives the transition back
+        // on every way out. An exception leaves through here too: thrown
+        // after the buses started to close, the registry has quarantined
+        // what was not closed, which is the Ending state and can be retried.
+        struct Settle {
+            Hal& hal;
+            detail::DomainState& state;
+            EndProgress progress;
+            bool closing;
+            bool returned;
+            ~Settle()
+            {
+                if (!returned && closing && progress == EndProgress::Unchanged) {
+                    progress = EndProgress::Partial;
+                }
+                runtime::MutexGuard guard{state.binding_mutex};
+                if (progress == EndProgress::Done) {
+                    state.binding       = DomainBinding::Unbound;
+                    state.local_binders = 0;
+                    hal._ending         = false;
+                } else if (progress == EndProgress::Partial) {
+                    state.binding = DomainBinding::Ending;
+                    hal._ending   = true;
+                }
+                // No expander may join a domain whose end() is unfinished;
+                // an attempt that changed nothing leaves this as it found it.
+                hal.Gpio.holdExpanders(hal._ending);
+                state.transition = detail::DomainTransition::None;
+            }
+        } settle{*this, state, EndProgress::Unchanged, false, false};
+
+        // From here until this attempt is settled an expander cannot be
+        // added, so the check in disconnect() cannot be overtaken.
+        Gpio.holdExpanders(true);
+        auto ended      = disconnect(settle.progress, settle.closing);
+        settle.returned = true;
+        return ended;
+    }
+
+    result_t<void> Hal::disconnect(EndProgress & progress, bool& closing)
+    {
+        auto& registry       = bus::GlobalBusRegistry::instance();
+        const uint8_t domain = boundDomainId();
+
+        // Checked on every attempt, a retry of an unfinished end() included:
+        // unbinding would leave the expander behind in an unbound domain.
+        if (Gpio.hasExpander()) {
+            M5HAL_LOGW("hal", "end: a GPIO expander is still registered (remove slots 1 and above first)");
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
+        if (!_ending) {
+            // Checked before anything changes: what the application still
+            // holds is not taken away from it.
+            const auto usage = registry.domainUsage(domain);
+            if (domain != 0 && usage.busy()) {
+                M5HAL_LOGW("hal", "end: buses in use: %u in an Access, %u being opened or closed, %u with remote IDs",
+                           static_cast<unsigned>(usage.in_access), static_cast<unsigned>(usage.in_transition),
+                           static_cast<unsigned>(usage.wire_referenced));
+                return m5::stl::make_unexpected(error::error_t::BUSY);
+            }
+        }
+
+        // No new bus from here on; the registry refuses the rest while it closes.
+        auto* const backend = _backend;
+        setBackendAll(nullptr);
+        closing = true;
+
+        if (domain != 0) {
+            // Whether this attempt changed anything is taken from what the
+            // close reports about itself, not from counting the domain's
+            // buses before and after: another task may close one meanwhile.
+            auto closed  = registry.closeDomainDetailed(domain);
+            bool changed = closed.mutated;
+            if (!closed.ok() && closed.peer_unconfirmed && _external_binding != nullptr) {
+                M5HAL_LOGW("hal", "end: the peer did not confirm a bus release (%s); dropping the session",
+                           error::toString(closed.error));
+                if (_external_binding->onPeerUnconfirmedClose()) {
+                    // The binding cannot go back to what it was.
+                    changed = true;
+                    closed  = registry.closeDomainDetailed(domain);
+                }
+            }
+            if (!closed.ok()) {
+                if (!_ending && !changed) {
+                    // Nothing was closed (an Access began after the check, or
+                    // every teardown reported no change): still bound as before.
+                    setBackendAll(backend);
+                    closing = false;
+                    M5HAL_LOGW("hal", "end: no bus could be closed (%s)", error::toString(closed.error));
+                    return m5::stl::make_unexpected(closed.error);
+                }
+                const auto left = registry.domainUsage(domain);
+                M5HAL_LOGW("hal", "end: %u bus(es) could not be closed (%s); call end() again to retry",
+                           static_cast<unsigned>(left.live + left.quarantined), error::toString(closed.error));
+                progress = EndProgress::Partial;
+                return m5::stl::make_unexpected(closed.error);
+            }
+        }
+
+        auto released = releaseBinding();
+        if (!released.has_value()) {
+            progress = EndProgress::Partial;
+            return released;
+        }
+        progress = EndProgress::Done;
+        return {};
+    }
+
+    // Every bus is closed: take the device out of the domain.
+    result_t<void> Hal::releaseBinding(void)
+    {
+        if (_external_service_added && _external_binding != nullptr && _external_binding->service() != nullptr) {
+            auto removed = Services.remove(*_external_binding->service());
+            if (!removed.has_value()) {
+                return m5::stl::make_unexpected(removed.error());
+            }
+            _external_service_added = false;
+        }
+        // The sink goes first, and waits for a callback in flight: after
+        // this nothing reads the ports that leave below.
+        auto unwatched = Gpio.setWatchSink(nullptr, nullptr);
+        if (!unwatched.has_value()) {
+            return m5::stl::make_unexpected(unwatched.error());
+        }
+        if (_external_binding != nullptr) {
+            if (_external_gpio_attached) {
+                auto detached = Gpio.detachDevice();
+                if (!detached.has_value()) {
+                    return m5::stl::make_unexpected(detached.error());
+                }
+                _external_gpio_attached = false;
+            }
+            (void)_external_binding->closeSession();
+            // Pins handed out earlier keep their port storage until this Hal dies.
+            retainRetiredStorage(_external_binding.get());
+            _external_binding.reset();
+        } else {
+            if (Gpio.hasGPIO(0)) {
+                auto detached = Gpio.detachDevice();
+                if (!detached.has_value()) {
+                    return m5::stl::make_unexpected(detached.error());
+                }
+            }
+            _local_connection.reset();
+        }
+        return {};
+    }
+
+    // The default Hal is only constructed here. It is bound by the
+    // application's M5_Hal.begin(), like every other Hal.
     M5HALCore::M5HALCore()
 #if defined(ESP_PLATFORM)
         : _hal{ResourceDomain{memory::FallbackOps{&m5halEspidfMalloc, &m5halEspidfRealloc, &m5halEspidfFree}}}
 #endif
     {
-        auto initialized = _hal.init();
-        assert(initialized.has_value() && "M5HALCore::ctor: default local domain initialization failed");
-        (void)initialized;
     }
 
     Hal& M5_Hal = getM5_Hal();

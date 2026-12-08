@@ -20,23 +20,13 @@ namespace impl_arduino {
 
 constexpr uint16_t kNativeProvider = 0x0201;
 
-struct PendingNativeToken {
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* interner = nullptr;
-    bus::NativeToken token{};
-
-    ~PendingNativeToken()
-    {
-        if (interner != nullptr && token.valid()) {
-            (void)interner->release(token);
-        }
-    }
-
-    void dismiss()
-    {
-        interner = nullptr;
-        token    = {};
-    }
-};
+// The identity of an SPIClass object in a domain: the portable path (the
+// default SPI) and the borrowed path must name one object the same way.
+bus::NativeIdentity spiIdentity(::SPIClass& spi)
+{
+    return bus::NativeIdentity::single(bus::NativeIdentityKind::ObjectAddress,
+                                       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&spi)));
+}
 
 bus::BindingDescriptor makeNativeBinding(const IBusConfig& cfg, bus::NativeToken token)
 {
@@ -209,13 +199,10 @@ result_t<void> transferChunk(::SPIClass& spi, data::ConstDataSpan tx_span, data:
 }  // namespace impl_arduino
 }  // namespace
 
-result_t<void> Bus_arduino::adoptBorrowedNative(
-    ::SPIClass& spi, const IBusConfig& config,
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token)
+result_t<void> Bus_arduino::adoptBorrowedNative(::SPIClass& spi, const IBusConfig& config)
 {
-    if (!token.valid()) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
+    // The borrowed object was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -231,9 +218,18 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
         _spi = nullptr;
         return initialized;
     }
-    _native_interner = &interner;
-    _native_token    = token;
     return {};
+}
+
+bus::NativeIdentity Bus_arduino::portableNativeIdentity(const IBusConfig& config)
+{
+    (void)config;
+#if (defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)) && (defined(NO_GLOBAL_INSTANCES) || defined(NO_GLOBAL_SPI))
+    return {};
+#else
+    // init(config) below always begins the default SPI.
+    return impl_arduino::spiIdentity(SPI);
+#endif
 }
 
 result_t<void> Bus_arduino::init(const IBusConfig& config)
@@ -254,8 +250,9 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 #endif
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     auto reset = teardown();
     if (!reset.has_value()) {
@@ -298,6 +295,8 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::SPIClass> policy)
 {
+    // The borrowed object was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -313,14 +312,6 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::SP
 
 result_t<void> Bus_arduino::teardown(void)
 {
-    if (_native_interner != nullptr && _native_token.valid()) {
-        auto released = _native_interner->release(_native_token);
-        if (!released.has_value()) {
-            return released;
-        }
-    }
-    _native_interner = nullptr;
-    _native_token    = {};
     if (_spi && _owns_spi) {
         _spi->end();
     }
@@ -338,67 +329,47 @@ bus::CloseOutcome Bus_arduino::closeBackend(void)
     return bus::CloseOutcome::success();
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::SPIClass>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::SPIClass> policy)
+result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::SPIClass>>::acquire(bus::IHalBackend& backend,
+                                                                                    const IBusConfig& cfg,
+                                                                                    native::Borrowed<::SPIClass> policy)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-
-    const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&policy.resource()));
-    auto identity          = bus::NativeIdentity::make(bus::NativeIdentityKind::ObjectAddress, {address});
-    if (!identity.has_value()) {
-        return m5::stl::make_unexpected(identity.error());
+    // One pin of a required pair (or a similar partial wiring) is a caller
+    // error; reject it before looking at the native object.
+    if (BusTraits::nativeWiring(cfg) == bus::NativeWiring::Invalid) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    auto& interner = domain->nativeInterner();
-    auto token     = interner.intern(identity.value());
-    if (!token.has_value()) {
-        return m5::stl::make_unexpected(token.error());
+    auto claimed = domain->claimNative(impl_arduino::spiIdentity(policy.resource()));
+    if (!claimed.has_value()) {
+        return m5::stl::make_unexpected(claimed.error());
     }
-    impl_arduino::PendingNativeToken pending{&interner, token.value()};
-    auto key = bus::ResourceKey::makeToken(types::bus_kind_t::SPI, bus::ResourceTag::Native, token.value(),
-                                           static_cast<uint32_t>(bus::NativeIdentityKind::ObjectAddress));
+    // Returned at scope exit unless the registry takes it for a new bus.
+    bus::NativeClaim claim = std::move(claimed.value());
+    auto key = bus::detail::nativePrimaryKey<BusTraits>(cfg, claim.token(), bus::NativeIdentityKind::ObjectAddress);
     if (!key.has_value()) {
         return m5::stl::make_unexpected(key.error());
     }
-    const auto binding = impl_arduino::makeNativeBinding(cfg, token.value());
-    auto acquired      = backend.busRegistry().acquireOrFind(
-        key.value(), binding,
-        [&cfg](const std::shared_ptr<bus::IBus>& existing) -> result_t<void> {
-            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing->getConfig()), cfg)) {
+    const auto binding = impl_arduino::makeNativeBinding(cfg, claim.token());
+    auto acquired      = bus::detail::acquireInBackendDomain(
+        backend, key.value(), binding, claim,
+        [&cfg](bus::IBus& existing) -> result_t<void> {
+            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing.getConfig()), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::shared_ptr<bus::IBus>> {
-            std::unique_ptr<Bus_arduino> concrete{new (std::nothrow) Bus_arduino()};
-            if (!concrete) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            concrete->bindLocalResources(backend.localResources());
-            auto adopted = concrete->adoptBorrowedNative(policy.resource(), cfg, interner, token.value());
-            if (!adopted.has_value()) {
-                return m5::stl::make_unexpected(adopted.error());
-            }
-            pending.dismiss();
-
-            std::shared_ptr<Bus> facade{new (std::nothrow) Bus()};
-            if (!facade) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            facade->bindLocalResources(backend.localResources());
-            std::unique_ptr<IBus> selected{concrete.release()};
-            auto installed = facade->adoptPortableBackend(std::move(selected), cfg);
-            if (!installed.has_value()) {
-                return m5::stl::make_unexpected(installed.error());
-            }
-            return std::shared_ptr<bus::IBus>{std::move(facade)};
+        [&]() {
+            return bus::makeNativeFacade<Bus, Bus_arduino, IBus, IBusConfig>(
+                backend.localResources(), cfg,
+                [&](Bus_arduino& concrete) { return concrete.adoptBorrowedNative(policy.resource(), cfg); });
         });
     if (!acquired.has_value()) {
         return m5::stl::make_unexpected(acquired.error());
     }
-    return std::static_pointer_cast<IBus>(acquired.value());
+    return acquired.value();
 }
 
 result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
@@ -410,8 +381,7 @@ result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<spi::Mas
     _spi->beginTransaction(
         ::SPISettings(cfg.freq, impl_arduino::spiBitOrder(cfg.bit_order), impl_arduino::spiDataMode(cfg.spi_mode)));
     impl_arduino::setPinOutput(cfg.pin_cs, false);
-    const auto dc_pin = cfg.pin_dc >= 0 ? cfg.pin_dc : _config.pin_dc;
-    impl_arduino::setDC(dc_pin, 1);
+    impl_arduino::setDC(spi::detail::resolveDcPin(cfg, _config.pin_dc), 1);
     return {};
 }
 
@@ -432,25 +402,18 @@ result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::Mast
     const auto& cfg = context.config;
     // Pre-flight rejections stay ahead of any wire contact (the sync-error
     // duty of the seam). This variant drives a single-lane MOSI/MISO pair
-    // through SPIClass. Multi-lane modes (dual/quad/octal) are physically
-    // unimplemented: always reject. Half-duplex modes share the full-duplex
+    // through SPIClass. Multi-lane phases and the in-band D/C bit are not
+    // implemented, and SPIClass cannot turn MOSI around for a shared-MOSI
+    // receive: always reject those. Half duplex shares the full-duplex
     // wire shape as long as a transfer carries data in only ONE direction
     // (the command/address meta phase is already sent sequentially — the DC
     // demos rely on that); what cannot be honored is half-duplex with data
     // DECLARED in both directions, which full-duplex clocking would corrupt
     // (the declared totals gate here, so a both-ways declaration is rejected
     // even when the Source turns out to be empty).
-    {
-        using spi::spi_data_mode_t;
-        const auto mode       = cfg.spi_data_mode;
-        const bool multi_lane = mode == spi_data_mode_t::DualOutput || mode == spi_data_mode_t::DualIo ||
-                                mode == spi_data_mode_t::QuadOutput || mode == spi_data_mode_t::QuadIo ||
-                                mode == spi_data_mode_t::OctalOutput || mode == spi_data_mode_t::OctalIo;
-        const bool half_duplex = mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
-                                 mode == spi_data_mode_t::HalfDuplexWithDcBit;
-        if (multi_lane || (half_duplex && tx_total > 0 && rx_total > 0)) {
-            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-        }
+    if (spi::detail::unimplementedTransferShape(cfg, desc) || cfg.data_path == spi::DataPath::HalfDuplexSharedMosi ||
+        (cfg.data_path == spi::DataPath::HalfDuplex && tx_total > 0 && rx_total > 0)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
     if (_spi == nullptr || desc.command_bytes > 4 || desc.address_bytes > 4) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -462,11 +425,14 @@ result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::Mast
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
-    // Per-device D/C override: a non-negative accessor pin_dc beats the
-    // bus-level default. The override pin is switched to output once and
-    // cached (the bus-level pin was set up in init()).
-    const types::gpio_number_t dc_pin = cfg.pin_dc >= 0 ? cfg.pin_dc : _config.pin_dc;
-    if (cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
+    // D/C is driven only under DcMode::Pin. A non-negative accessor pin_dc
+    // beats the bus-level default. The override pin is switched to output
+    // once and cached (the bus-level pin was set up in init()).
+    const types::gpio_number_t dc_pin = spi::detail::resolveDcPin(cfg, _config.pin_dc);
+    if (cfg.dc_mode == spi::DcMode::Pin && dc_pin < 0) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    if (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
         impl_arduino::setPinOutput(cfg.pin_dc, true);
         _last_acc_dc = cfg.pin_dc;
     }

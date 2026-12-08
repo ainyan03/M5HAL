@@ -111,7 +111,7 @@
 // compile-only Arduino fence into a claim that the NuttX socket semantics work.
 #if defined(ARDUINO_ARCH_SPRESENSE)
 #define M5HAL_FRAMEWORK_HAS_BSD_SOCKET 0
-#elif __has_include(<sys/socket.h>) && __has_include(<netinet/tcp.h>)
+#elif __has_include(<sys/socket.h>) && __has_include(<netinet/tcp.h>) && __has_include(<netdb.h>)
 #define M5HAL_FRAMEWORK_HAS_BSD_SOCKET 1
 #else
 #define M5HAL_FRAMEWORK_HAS_BSD_SOCKET 0

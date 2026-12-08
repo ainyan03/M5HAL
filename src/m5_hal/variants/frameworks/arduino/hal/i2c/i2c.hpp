@@ -17,9 +17,6 @@
 
 namespace m5::hal::v2::i2c {
 
-template <class Policy>
-struct NativeProvider_arduino;
-
 namespace arduino_i2c_capability_detail {
 
 template <class Wire, class = void>
@@ -82,10 +79,17 @@ public:
 
     result_t<void> init(const IBusConfig& config);
     result_t<void> init(const IBusConfig& config, native::Borrowed<::TwoWire> policy);
+    /*! @brief The object `init(config)` begins: the framework's default instance, or none when the
+               core was built without it (see `bus::portableNativeIdentity`). */
+    static bus::NativeIdentity portableNativeIdentity(const IBusConfig& config);
 
     types::backend_kind_t backendKind(void) const override
     {
         return types::backend_kind_t::Hardware;
+    }
+    const char* backendName(void) const override
+    {
+        return "arduino";
     }
     bus::BusCapabilities capabilities(void) const override
     {
@@ -108,14 +112,13 @@ public:
 
 private:
     template <class Policy>
-    friend struct NativeProvider_arduino;
+    friend struct NativeProvider;
 
-    result_t<void> adoptBorrowedNative(
-        ::TwoWire& wire, const IBusConfig& config,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token);
+    result_t<void> adoptBorrowedNative(::TwoWire& wire, const IBusConfig& config);
     result_t<void> teardown(void);
 
 protected:
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     // Tier-C implementation of the staged backend seam. The base validates
     // and stages the complete Source before this hook touches TwoWire, so an
     // aborted transfer cannot flush a partial local TX buffer onto the wire.
@@ -133,16 +136,18 @@ private:
 
     result_t<void> prepareWire(const i2c::MasterAccessConfig& cfg, uint32_t stall_register);
     result_t<bus::WaitFor> fixedStallLimit(bool empty_transfer) const;
+    bool linesIdle() const;
+    result_t<void> confirmBusIdle();
+    result_t<void> recoverWireAfterFault(error::error_t fault);
     uint32_t _stall_source_hz = 0;
     ::TwoWire* _wire          = nullptr;
     std::atomic<bool> _owns_wire{false};
+    bool _rebuild_pending = false;
     std::atomic<size_t> _borrowed_capacity{0};
     uint32_t _last_freq             = 0;  // 0 sentinel: no setClock call has been made yet
     uint32_t _last_timeout_ms       = 0;
     bool _timeout_applied           = false;
     uint32_t _last_stretch_limit_us = 0;
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
-    bus::NativeToken _native_token{};
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::LocalResourceContext& resources,
@@ -151,17 +156,9 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
     return bus::makePortableBackend<IBus, Bus_arduino, IBusConfig>(resources, config);
 }
 
-template <class Policy>
-struct NativeProvider_arduino {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
-
 template <>
-struct NativeProvider_arduino<native::Borrowed<::TwoWire>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::TwoWire>);
+struct NativeProvider<native::Borrowed<::TwoWire>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::TwoWire>);
 };
 
 }  // namespace m5::hal::v2::i2c

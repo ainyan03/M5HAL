@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
+#include <m5_hal/hal/v2/data/limited.hpp>
 
 #include <array>
 #include <cstdint>

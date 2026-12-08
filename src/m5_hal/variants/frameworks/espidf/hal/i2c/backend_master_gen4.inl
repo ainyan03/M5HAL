@@ -8,6 +8,7 @@
 #if defined(ESP_PLATFORM) && !M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
 
 #include "../../detail/esp_err_map.hpp"
+#include "detail/port_ledger.hpp"
 #include "master_stall_limit.hpp"
 #include <soc/i2c_reg.h>
 #if __has_include(<soc/soc.h>)
@@ -17,6 +18,7 @@
 #include <esp_private/esp_clk.h>
 #endif
 
+#include <driver/gpio.h>
 #include <esp_err.h>
 
 #include <cstdint>
@@ -81,10 +83,17 @@ result_t<void> Bus_espidf::init(const IBusConfig& config)
     return initBackend(config, static_cast<int8_t>(I2C_NUM_0));
 }
 
-result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controller)
+result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controller, bool recovering)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    if (recovering) {
+        if (!initializationAllowed(false)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+    } else {
+        auto init_allowed = checkInitialization(false);
+        if (!init_allowed.has_value()) {
+            return m5::stl::make_unexpected(init_allowed.error());
+        }
     }
     if (config.pin_scl < 0 || config.pin_sda < 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -101,6 +110,11 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     _config = config;
     _port   = static_cast<::i2c_port_t>(controller);
 
+    if (!detail_espidf_i2c_slave::tryClaimPort(controller)) {
+        return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+    _port_claimed = true;
+
     ::i2c_config_t conf   = {};
     conf.mode             = I2C_MODE_MASTER;
     conf.sda_io_num       = static_cast<int>(_config.pin_sda);
@@ -114,16 +128,21 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     auto mapped = impl_espidf_gen4::mapEspErr(status);
     if (error::isError(mapped)) {
         ::m5::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_param_config", status, mapped);
+        detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_port));
+        _port_claimed = false;
         return m5::stl::make_unexpected(mapped);
     }
     status = ::i2c_driver_install(_port, I2C_MODE_MASTER, 0, 0, 0);
     mapped = impl_espidf_gen4::mapEspErr(status);
     if (error::isError(mapped)) {
         ::m5::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_driver_install", status, mapped);
+        detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_port));
+        _port_claimed = false;
         return m5::stl::make_unexpected(mapped);
     }
     _installed    = true;
     _applied_freq = conf.master.clk_speed;
+    recordEffectiveFrequency(_applied_freq);
     // Replace the ten SCL periods installed by i2c_param_config with the
     // same default we use for transfers without an explicit stall limit.
     const auto limits  = impl_espidf_gen4::stallLimits();
@@ -138,11 +157,14 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
         return m5::stl::make_unexpected(mapped);
     }
     _applied_scl_timeout = setting->register_value;
-    auto initialized     = markInitializationSucceeded(false);
-    if (!initialized.has_value()) {
-        (void)teardownBackend();
-        return initialized;
+    if (!recovering) {
+        auto initialized = markInitializationSucceeded(false);
+        if (!initialized.has_value()) {
+            (void)teardownBackend();
+            return initialized;
+        }
     }
+    _rebuild_pending = false;
     return {};
 }
 
@@ -160,10 +182,81 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
             return bus::CloseOutcome::noMutation(mapped);
         }
         _installed           = false;
+        _rebuild_pending     = false;
         _applied_freq        = 0;
         _applied_scl_timeout = 0;
+        recordEffectiveFrequency(0);
+    }
+    if (_port_claimed) {
+        detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_port));
+        _port_claimed = false;
     }
     return bus::CloseOutcome::success();
+}
+
+bool Bus_espidf::linesIdle() const
+{
+    if (_config.pin_scl < 0 || _config.pin_sda < 0) return true;
+    return ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) != 0 &&
+           ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) != 0;
+}
+
+result_t<void> Bus_espidf::confirmBusIdle()
+{
+    if (linesIdle()) return {};
+    constexpr uint32_t kIdleWaitBudgetUs = 15000;
+    constexpr uint32_t kIdlePollStepUs   = 50;
+    const uint64_t idle_started          = service::sharedNowUs();
+    while (!linesIdle()) {
+        if (service::sharedNowUs() - idle_started >= kIdleWaitBudgetUs) {
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
+        runtime::yield();
+        runtime::delayUs(kIdlePollStepUs);
+    }
+    return {};
+}
+
+result_t<void> Bus_espidf::recoverBusAfterWireFault()
+{
+    if (!_installed) {
+        if (!_rebuild_pending) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        const auto config = _config;
+        auto rebuilt      = initBackend(config, static_cast<int8_t>(_port), true);
+        if (!rebuilt.has_value()) {
+            _rebuild_pending = true;
+            return rebuilt;
+        }
+        return confirmBusIdle();
+    }
+    // Wait briefly for an in-flight STOP or transient stretch before tearing
+    // down and rebuilding the driver.
+    if (confirmBusIdle().has_value()) return {};
+    (void)::i2c_reset_tx_fifo(_port);
+    (void)::i2c_reset_rx_fifo(_port);
+    if (linesIdle()) return {};
+    const auto config     = _config;
+    const auto controller = static_cast<int8_t>(_port);
+    auto closed           = teardownBackend();
+    if (closed.disposition != bus::CloseDisposition::Success) {
+        M5HAL_LOGE("i2c", "gen4 recovery teardown failed: %s", error::toString(closed.error_code));
+        return m5::stl::make_unexpected(closed.error_code);
+    }
+    auto rebuilt = initBackend(config, controller, true);
+    if (!rebuilt.has_value()) {
+        _rebuild_pending = true;
+        return m5::stl::make_unexpected(rebuilt.error());
+    }
+    auto idle = confirmBusIdle();
+    if (!idle.has_value()) {
+        M5HAL_LOGE("i2c", "gen4 recovery idle check failed: %s", error::toString(idle.error()));
+    }
+    return idle;
+}
+
+result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
+{
+    return recoverBusAfterWireFault();
 }
 
 // Unlike the gen5 driver, the legacy `i2c_master_cmd_begin` timeout paths
@@ -222,6 +315,7 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         }
         _applied_freq        = freq;
         _applied_scl_timeout = 0;
+        recordEffectiveFrequency(_applied_freq);
     }
     if (_applied_scl_timeout != setting->register_value) {
         auto mapped = impl_espidf_gen4::mapEspErr(::i2c_set_timeout(_port, static_cast<int>(setting->register_value)));
@@ -240,6 +334,14 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         context.runtime.ending = bus::EndState::Unknown;
         auto mapped            = impl_espidf_gen4::mapEspErr(call(portMAX_DELAY));
         if (error::isError(mapped)) {
+            auto recovered = recoverBusAfterWireFault();
+            if (!recovered.has_value()) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = recovered.error();
+                context.runtime.stage        = bus::TransferStage::Recover;
+            } else {
+                context.runtime.ending = bus::EndState::Released;
+            }
             return m5::stl::make_unexpected(mapped);
         }
         context.runtime.ending = bus::EndState::Released;
@@ -252,9 +354,17 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         if (cmd == nullptr) {
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
-        (void)::i2c_master_start(cmd);
-        (void)::i2c_master_write_byte(cmd, static_cast<uint8_t>((cfg.address << 1) | I2C_MASTER_WRITE), true);
-        (void)::i2c_master_stop(cmd);
+        auto build_err = ::i2c_master_start(cmd);
+        if (build_err == ESP_OK) {
+            build_err = ::i2c_master_write_byte(cmd, static_cast<uint8_t>((cfg.address << 1) | I2C_MASTER_WRITE), true);
+        }
+        if (build_err == ESP_OK) {
+            build_err = ::i2c_master_stop(cmd);
+        }
+        if (build_err != ESP_OK) {
+            ::i2c_cmd_link_delete(cmd);
+            return m5::stl::make_unexpected(impl_espidf_gen4::mapEspErr(build_err));
+        }
         auto result = runWire([&](auto ticks) { return ::i2c_master_cmd_begin(_port, cmd, ticks); });
         ::i2c_cmd_link_delete(cmd);
         return result;

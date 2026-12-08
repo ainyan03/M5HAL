@@ -28,6 +28,8 @@ result_t<void> Bus_console::init(FILE* in, FILE* out)
     (void)out;
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 #else
+    // No pin of the local device is resolved here, so this bus does not wait
+    // for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -132,6 +134,16 @@ result_t<void> Bus_console::beginOperationBackend(bus::OperationContext<AccessCo
 result_t<void> Bus_console::recoverAccessBackend(const bus::OperationRuntime& runtime)
 {
     if (_delegate != nullptr) return recoverAccessOn(*_delegate, runtime);
+#if defined(ESP_PLATFORM)
+    if (_transport == Transport::Uart) {
+        const auto status = ::uart_wait_tx_done(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM), portMAX_DELAY);
+        if (status != ESP_OK) {
+            return m5::stl::make_unexpected(status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR
+                                                                      : error::error_t::IO_ERROR);
+        }
+        return {};
+    }
+#endif
     return Bus_streaming::recoverAccessBackend(runtime);
 }
 
@@ -144,9 +156,10 @@ result_t<void> Bus_console::endOperationBackend(bus::OperationContext<AccessConf
     if (_transport == Transport::Uart && context.runtime.mode == bus::OperationMode::Tx) {
         const auto status = ::uart_wait_tx_done(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM), portMAX_DELAY);
         if (status != ESP_OK) {
-            context.runtime.ending = bus::EndState::Unknown;
-            return m5::stl::make_unexpected(status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR
-                                                                      : error::error_t::IO_ERROR);
+            const auto err = status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR : error::error_t::IO_ERROR;
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = err;
+            return m5::stl::make_unexpected(err);
         }
         context.runtime.ending = bus::EndState::Released;
         return {};

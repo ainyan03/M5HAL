@@ -1,8 +1,10 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
+#include <m5_hal/hal/v2/remote/runner_access.hpp>
 #include <m5_hal/hal/v2/bus/local_backend.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <algorithm>
@@ -323,11 +325,11 @@ TEST(PdmBusView, InternsIdentityAndRejectsConfigDrift)
     backend.registerPortableProvider(provider);
     v2::pdm::BusView view{&backend};
     v2::pdm::FakeBusConfig first = v2::pdm::FakeBusConfig{}.setPinClk(20).setPinDin(21);
-    auto a = view.acquire(first);
+    auto a                       = view.acquire(first);
     ASSERT_TRUE(a.has_value());
     auto b = view.acquire(first);
     ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a->get(), b->get());
+    EXPECT_EQ(a.value(), b.value());
 
     auto changed           = first;
     changed.rx_buffer_size = 4096;
@@ -364,8 +366,8 @@ TEST(PdmBytecode, RunnerUsesIndependentRxBinding)
     uint8_t dst[4]   = {};
     size_t actual_tx = 99;
     size_t actual_rx = 0;
-    auto transferred =
-        runner.streamTransferChunk(v2::types::bus_kind_t::PDM, 2, {}, {}, {dst, sizeof(dst)}, actual_tx, actual_rx);
+    auto transferred = v2::remote::detail::RunnerAccess::streamTransferChunk(
+        runner, v2::types::bus_kind_t::PDM, 2, {}, {}, {dst, sizeof(dst)}, actual_tx, actual_rx);
     ASSERT_TRUE(transferred.has_value());
     EXPECT_EQ(actual_tx, 0u);
     EXPECT_EQ(actual_rx, sizeof(dst));
@@ -388,5 +390,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

@@ -3,6 +3,8 @@
 #define M5_HAL_HAL_V2_I2C_SLAVE_HPP_
 
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
+#include "../bus/global_registry.hpp"
 #include "../data.hpp"
 #include "../error.hpp"
 #include "../runtime/runtime.hpp"
@@ -23,7 +25,32 @@ namespace m5::hal::v2::i2c {
 
 class SlaveAccessor;
 
+using SlaveBusHandle = bus::TypedBusHandle<types::bus_kind_t::I2C, bus::BusRole::Slave>;
+
 enum class TxUnderrun : uint8_t { Fill, Stretch };
+
+/*!
+  @brief Policy for I2C slave TX underrun (empty TX queue during a master read).
+
+  `fill()` immediately serves `fill_byte` without clock stretching.
+  `stretchThenFill()` stretches SCL up to `stretch_limit` waiting for TX data,
+  then falls back to `fill_byte`. A backend without stretch hardware rejects
+  `Stretch` at `init()` with `UNSUPPORTED`.
+ */
+struct TxUnderrunPolicy {
+    TxUnderrun mode            = TxUnderrun::Fill;
+    uint8_t fill_byte          = 0xFF;
+    bus::WaitFor stretch_limit = bus::WaitFor::ms(0);
+
+    static constexpr TxUnderrunPolicy fill(uint8_t fill_byte = 0xFF)
+    {
+        return TxUnderrunPolicy{TxUnderrun::Fill, fill_byte, bus::WaitFor::ms(0)};
+    }
+    static constexpr TxUnderrunPolicy stretchThenFill(bus::WaitFor stretch_limit, uint8_t fill_byte = 0xFF)
+    {
+        return TxUnderrunPolicy{TxUnderrun::Stretch, fill_byte, stretch_limit};
+    }
+};
 
 // ISR-safe register-map hook signatures, shared between SlaveRegMapAccessor and
 // any backend ISR fast path bound directly into it (ISlaveBus::bindIsrRegMap
@@ -39,7 +66,12 @@ using RegMapOnWriteFn = void (*)(uint8_t reg, uint8_t value, void *ctx);
 // a different translation unit (e.g. an IRAM-attributed backend ISR) pulls the
 // whole body into its own function rather than an out-of-line call that could
 // straddle a flash-cache-disabled window.
+#if defined(__GNUC__) || defined(__clang__)
+inline __attribute__((always_inline)) uint8_t regMapReadByte(data::DataSpan reg_file, uint8_t reg,
+                                                             RegMapOnReadFn on_read, void *ctx)
+#else
 inline uint8_t regMapReadByte(data::DataSpan reg_file, uint8_t reg, RegMapOnReadFn on_read, void *ctx)
+#endif
 {
     if (on_read != nullptr) {
         return on_read(reg, ctx);
@@ -47,7 +79,12 @@ inline uint8_t regMapReadByte(data::DataSpan reg_file, uint8_t reg, RegMapOnRead
     return (reg_file.data != nullptr && reg < reg_file.size) ? reg_file.data[reg] : uint8_t{0};
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+inline __attribute__((always_inline)) void regMapWriteByte(data::DataSpan reg_file, uint8_t reg, uint8_t value,
+                                                           RegMapOnWriteFn on_write, void *ctx)
+#else
 inline void regMapWriteByte(data::DataSpan reg_file, uint8_t reg, uint8_t value, RegMapOnWriteFn on_write, void *ctx)
+#endif
 {
     if (reg_file.data != nullptr && reg < reg_file.size) {
         reg_file.data[reg] = value;
@@ -59,8 +96,8 @@ inline void regMapWriteByte(data::DataSpan reg_file, uint8_t reg, uint8_t value,
 
 // Shared state for the optional ISR regmap fast path. Owned by the accessor
 // (must outlive the binding; the destructor unbinds); the backend ISR reads
-// and writes it directly, so it must live in ordinary RAM (any static/member
-// storage qualifies -- only code needs IRAM, not data).
+// and writes it directly, so an IRAM-safe ISR requires the binding and its
+// register file to reside in internal RAM.
 struct IsrRegMapBinding {
     data::DataSpan reg_file{};
     RegMapOnReadFn on_read   = nullptr;
@@ -87,16 +124,13 @@ struct IsrRegMapBinding {
 };
 
 struct SlaveBusConfig : public bus::IBusConfig {
-    bus::Wait end_wait           = bus::detail::kDefaultSlaveEndWait;  ///< Finite cleanup grace.
     types::gpio_number_t pin_scl = -1;
     types::gpio_number_t pin_sda = -1;
     uint16_t address             = 0;
     bool address_is_10bit        = false;
-    TxUnderrun tx_underrun       = TxUnderrun::Fill;
-    uint8_t tx_fill_byte         = 0xFF;
-    uint32_t stretch_timeout_ms  = 100;
+    TxUnderrunPolicy tx_underrun = TxUnderrunPolicy::fill();
     // Hardware controller index this slave should occupy, e.g. the value
-    // returned by `bus::BusView::claimController` on the I2C BusView. -1
+    // returned by `i2c::BusView::claimController` on the I2C BusView. -1
     // (default) means "the backend's own default port" -- outside the
     // controller pool's bookkeeping entirely, so the caller is responsible
     // for not colliding with a master bus (see spec/design/i2c_slave.md).
@@ -104,19 +138,6 @@ struct SlaveBusConfig : public bus::IBusConfig {
 
     constexpr SlaveBusConfig(void) : bus::IBusConfig{types::bus_kind_t::I2C}
     {
-    }
-
-    /*! @brief Set the slave cleanup wait. */
-    constexpr SlaveBusConfig &setEndWait(bus::Wait value) &
-    {
-        end_wait = value;
-        return *this;
-    }
-
-    /*! @overload */
-    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&
-    {
-        return std::move(setEndWait(value));
     }
 
     /*! @brief Set the SCL pin. */
@@ -172,42 +193,16 @@ struct SlaveBusConfig : public bus::IBusConfig {
     }
 
     /*! @brief Set the slave TX underrun policy. */
-    constexpr SlaveBusConfig &setTxUnderrun(TxUnderrun value) &
+    constexpr SlaveBusConfig &setTxUnderrun(TxUnderrunPolicy value) &
     {
         tx_underrun = value;
         return *this;
     }
 
     /*! @overload */
-    constexpr SlaveBusConfig setTxUnderrun(TxUnderrun value) &&
+    constexpr SlaveBusConfig setTxUnderrun(TxUnderrunPolicy value) &&
     {
         return std::move(setTxUnderrun(value));
-    }
-
-    /*! @brief Set the slave TX fill byte. */
-    constexpr SlaveBusConfig &setTxFillByte(uint8_t value) &
-    {
-        tx_fill_byte = value;
-        return *this;
-    }
-
-    /*! @overload */
-    constexpr SlaveBusConfig setTxFillByte(uint8_t value) &&
-    {
-        return std::move(setTxFillByte(value));
-    }
-
-    /*! @brief Set the clock-stretch timeout in milliseconds. */
-    constexpr SlaveBusConfig &setStretchTimeoutMs(uint32_t value) &
-    {
-        stretch_timeout_ms = value;
-        return *this;
-    }
-
-    /*! @overload */
-    constexpr SlaveBusConfig setStretchTimeoutMs(uint32_t value) &&
-    {
-        return std::move(setStretchTimeoutMs(value));
     }
 
     /*! @brief Set the hardware controller index. */
@@ -270,6 +265,10 @@ public:
 };
 
 struct ISlaveBus : public bus::IBus {
+    bus::BusRole busRole(void) const override
+    {
+        return bus::BusRole::Slave;
+    }
     const SlaveBusConfig &getConfig(void) const override
     {
         return _config;
@@ -292,7 +291,7 @@ struct ISlaveBus : public bus::IBus {
         }
         return begun;
     }
-    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig> &context,
+    bus::EndResult endOperation(bus::OperationContext<SlaveAccessConfig> &context,
                                 const bus::OperationRuntime &close_budget)
     {
         if (!_operation_slot.valid(context, this, _lock_owner)) {
@@ -302,7 +301,7 @@ struct ISlaveBus : public bus::IBus {
                 }
                 _operation_slot.invalidate(context);
             }
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
         }
         // The backend owns worker/ISR quiescence. Invalidate only after it has
         // returned, including its failure paths, so no retained Context can be
@@ -320,28 +319,23 @@ struct ISlaveBus : public bus::IBus {
         (void)owner;
     }
 
-    // Block the calling consumer task until the backend observes wire activity
-    // (RX became readable, a transaction completed, or TX reply room opened),
-    // or `timeout_ms` elapses. This is the backend's activity-notification seam
-    // (runtime.md's wait-loop rule applied to the slave): a backend with an ISR
-    // overrides it to wake on a notification, so a custom consumer loop can
-    // park here instead of sleeping a fixed poll interval. The level-triggered
-    // queued event endpoint (`SlaveAccessor::setEventCallback` / dispatch) is
-    // task-polled and cannot carry this blocking wake, which is why the seam
-    // lives on the bus. The default is a 1 ms poll for backends without an ISR
-    // wake (software). Never blocks the bus: the backend keeps advancing under
-    // its ISR / service tick while the consumer waits here.
-    //
-    // Returns `true` when the backend confirmed an activity wake before the timeout,
-    // `false` when the wait elapsed with no confirmed signal. The poll fallback cannot
-    // observe a wake reason, so it always reports `false`; either way the caller must
-    // re-check its consumable state -- the bool is an advisory hint, not a
-    // substitute for that check.
-    virtual result_t<bool> waitForActivity(bus::IAccessor *owner, uint32_t timeout_ms)
+    // Internal activity-wait seam called by SlaveAccessor::waitForActivity().
+    // Returns true on confirmed wake, false on timeout (not an error).
+    // Default is an advisory 1 ms poll fallback for backends without an
+    // interrupt/event wake source: WaitFor::ms(0) returns false immediately;
+    // any non-zero wait sleeps up to 1 ms and returns false so callers loop.
+    virtual result_t<bool> waitForActivity(bus::IAccessor *owner, bus::Wait wait)
     {
         (void)owner;
-        (void)timeout_ms;
-        runtime::delayMs(1);
+        auto converted = bus::detail::checkedWaitMilliseconds(wait);
+        if (!converted.has_value()) {
+            return m5::stl::make_unexpected(converted.error());
+        }
+        const uint32_t ms = *converted;
+        if (ms == 0) {
+            return false;
+        }
+        runtime::delayMs(ms == types::TIMEOUT_FOREVER ? 1u : (ms < 1u ? ms : 1u));
         return false;
     }
 
@@ -350,16 +344,16 @@ struct ISlaveBus : public bus::IBus {
     // `binding` directly into the ISR so a repeated-START read is answered
     // inside the window a task-context loop cannot meet. `owner` identifies the
     // accessor the binding belongs to. `binding` must outlive the binding (the
-    // owning accessor unbinds it in `endAccess` / its destructor). Callers
-    // reach this only through `SlaveRegMapAccessor::beginAccess`, which binds
+    // owning accessor unbinds it in `stopListening` / its destructor). Callers
+    // reach this only through `SlaveRegMapAccessor::startListening`, which binds
     // while the address comparator is still parked -- there is no bind path
     // with a live wire, so a re-bind can never race an in-flight read.
     //
     // Ownership: the backend keeps a single mutable slot. While a binding is
     // held, binding a DIFFERENT struct fails with INVALID_STATE; re-binding the
     // SAME struct is allowed and resets its per-transaction fields
-    // (pointer_received / write_offset / tx_offset) while re-composing the TX
-    // prefill. `binding->pointer` itself is left as the caller set it (bind
+    // (pointer_received / write_offset / tx_offset); TX priming is performed by
+    // the operation begin path. `binding->pointer` itself is left as the caller set it (bind
     // does not clobber an already-persisted wire pointer). Errors:
     // INVALID_ARGUMENT for a null binding; INVALID_STATE while a byte-queue
     // Access is active or a foreign binding is held (hardware and `binding`
@@ -386,12 +380,12 @@ protected:
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+    virtual bus::EndResult endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
                                                const bus::OperationRuntime &close_budget)
     {
         (void)close_budget;
         (void)context;
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        return bus::EndResult::failure(error::error_t::UNSUPPORTED, bus::EndState::NotRun);
     }
 
     bus::IAccessor &operationOwner(bus::OperationContext<SlaveAccessConfig> &context)
@@ -404,7 +398,7 @@ protected:
 };
 
 // Register-file slave accessor: the common "emulate a register device" policy,
-// served by the backend's ISR regmap engine between beginAccess and endAccess.
+// served by the backend's ISR regmap engine between startListening and stopListening.
 //
 // Holds an application-owned register file (data::DataSpan), an 8-bit register
 // pointer with auto-increment, and optional onRead / onWrite hooks. The wire
@@ -421,8 +415,8 @@ protected:
 //     the differentiating point of an M5HAL stretch-capable slave).
 //
 // Execution model: set hooks while inactive, open one long-lived Access with
-// beginAccess(), and let the backend's ISR engine serve the wire; endAccess()
-// stops acceptance. A backend without the ISR engine refuses beginAccess with
+// startListening(), and let the backend's ISR engine serve the wire; stopListening()
+// stops acceptance. A backend without the ISR engine refuses startListening with
 // UNSUPPORTED (no silent degradation). For a wire-independent single-thread
 // model (native determinism tests, custom tick loops), drive the
 // transaction-step API (beginExchange / ingest / composeReply) directly.
@@ -442,28 +436,51 @@ public:
     // served via onRead must tolerate this read-ahead.
 
     // Construction only captures the register file; nothing binds here. The
-    // ISR engine binds inside beginAccess (while the address comparator is
-    // still parked) and unbinds in endAccess -- there is no standalone bind
+    // ISR engine binds inside startListening (while the address comparator is
+    // still parked) and unbinds in stopListening -- there is no standalone bind
     // outside an Access.
     SlaveRegMapAccessor(ISlaveBus &bus, data::DataSpan reg_file)
         : bus::IAccessor{bus}, _access_context{makeOperationContext(SlaveAccessConfig{})}, _reg_file{reg_file}
     {
         _isr_binding.reg_file = _reg_file;
     }
-    // A live Access is ended here (best effort) BEFORE the binding goes away:
-    // destroying the accessor mid-Access with only an unbind would leave the
-    // backend's regmap lifecycle armed (_regmap_active) with no owner able to
-    // end it -- the address comparator keeps matching and every later
-    // byte-queue endAccess is refused, wedging the bus until close()/re-init.
-    // endAccess always releases the binding, even on a failed teardown.
+    SlaveRegMapAccessor(SlaveBusHandle bus, data::DataSpan reg_file)
+        : bus::IAccessor{}, _access_context{makeOperationContext(SlaveAccessConfig{})}, _reg_file{reg_file}
+    {
+        _isr_binding.reg_file = _reg_file;
+        _bindHandle(bus.token());
+    }
     ~SlaveRegMapAccessor()
     {
-        if (inAccess()) {
-            (void)endAccess();
+        if (isListening()) {
+            (void)stopListening(bus::WaitFor::ms(0));
         }
     }
     SlaveRegMapAccessor(const SlaveRegMapAccessor &)            = delete;
     SlaveRegMapAccessor &operator=(const SlaveRegMapAccessor &) = delete;
+
+    result_t<void> bind(SlaveBusHandle bus)
+    {
+        if (isListening() || _access_unlock_failed) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        if (!bus.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        auto unbound = _unbindAny();
+        if (!unbound.has_value()) {
+            return unbound;
+        }
+        _bindHandle(bus.token());
+        return {};
+    }
+    result_t<void> unbind(void)
+    {
+        if (isListening() || _access_unlock_failed) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        return _unbindAny();
+    }
 
     // --- Application-side register access (independent of the wire). ---------
     // getRegister / setRegister read and write the backing store directly; they
@@ -495,12 +512,12 @@ public:
     }
 
     // --- Access lifecycle (the queued lifecycle's regmap form). --------------
-    // beginAccess binds the ISR engine into the backend (checked -- a foreign
+    // startListening binds the ISR engine into the backend (checked -- a foreign
     // binding or an active byte-queue Access refuses), then begins the backend
     // operation, which arms the address comparator (parked outside an Access).
     // The register file and the hooks ARE the data path: this accessor exposes
     // no byte-queue I/O, no queue diagnostics, and no event endpoint -- a
-    // master write is observable through reg_file/onWrite only. endAccess
+    // master write is observable through reg_file/onWrite only. stopListening
     // parks, waits out an in-flight wire transaction within the budget, and
     // ALWAYS releases the binding (a failed teardown cannot leave a live fast
     // path behind).
@@ -512,47 +529,38 @@ public:
     {
         return static_cast<ISlaveBus &>(bus::IAccessor::getBus());
     }
-    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
-    result_t<void> beginAccess()
+    /*! @brief Start slave reception without waiting for a contending lock (returns BUSY if contended). */
+    result_t<void> startListening(void)
     {
-        return _beginAccess(std::nullopt);
+        auto gate = _enterHandleGate(types::bus_kind_t::I2C, bus::BusRole::Slave);
+        if (!gate.has_value()) {
+            return gate;
+        }
+        auto result = _startListeningLocked();
+        if (!result.has_value()) {
+            _leaveHandleGateAfterAccess();
+        }
+        return result;
     }
-    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
-    result_t<void> beginAccess(bus::Wait wait)
+    /*! @brief Stop slave reception, waiting up to `frame_grace` for an in-flight master transaction. */
+    bus::EndResult stopListening(bus::Wait frame_grace)
     {
-        return _beginAccess(wait);
+        if (!_inOperationAccess()) {
+            return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+        }
+        auto result =
+            _endSlaveOperationAccess(_access_context, frame_grace,
+                                     [&](auto &context, const bus::OperationRuntime &close_budget) -> bus::EndResult {
+                                         auto ended = getBus().endOperation(context, close_budget);
+                                         _pointer   = __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED);
+                                         getBus().unbindIsrRegMap(&_isr_binding);
+                                         _isr_bound = false;
+                                         return ended;
+                                     });
+        _leaveHandleGateAfterAccess();
+        return result;
     }
-    result_t<void> endAccess()
-    {
-        return endAccess(getBus().getConfig().end_wait);
-    }
-    result_t<void> endAccess(bus::Wait wait)
-    {
-        auto converted = bus::detail::checkedWaitMilliseconds(wait);
-        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
-        const auto timeout_ms = *converted;  // Internal close-hook boundary, in milliseconds.
-
-        return _endOperationAccess(_access_context, timeout_ms,
-                                   [&](auto &context, const bus::OperationRuntime &close_budget) -> result_t<void> {
-                                       auto ended = getBus().endOperation(context, close_budget);
-                                       // The operation parked and quiesced (or hard-stopped and killed
-                                       // the controller clock) -- either way the ISR no longer touches
-                                       // the binding; release the slot unconditionally. The wire-side
-                                       // pointer the engine advanced is carried back into the task-side
-                                       // _pointer first, so pointer() keeps reporting the wire value
-                                       // between Accesses (the SPLIT-read contract) -- the binding's own
-                                       // pointer also persists and re-arms the engine on the next
-                                       // beginAccess. Read it the same relaxed-atomic way pointer() does:
-                                       // the quiesce above is what makes a plain read defensible, but
-                                       // leaving one of the two task-side reads of this field plain invites
-                                       // the next reader to conclude the atomicity is optional.
-                                       _pointer = __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED);
-                                       getBus().unbindIsrRegMap(&_isr_binding);
-                                       _isr_bound = false;
-                                       return ended;
-                                   });
-    }
-    bool inAccess(void) const
+    bool isListening(void) const
     {
         return _inOperationAccess();
     }
@@ -564,7 +572,7 @@ public:
     // Hook exchange is inactive-only: while an Access is live the ISR reads
     // the hook pair straight out of the shared binding -- INVALID_STATE
     // instead of a mid-Access swap. The pending hook pair is pushed into the
-    // binding at the next beginAccess (syncBindingFields), so nothing rebinds
+    // binding at the next startListening (syncBindingFields), so nothing rebinds
     // here and a swap can never race an in-flight transaction.
     // [[nodiscard]]: this call REFUSING (INVALID_STATE during an Access) with
     // the hook silently not installed is exactly the failure a caller ported
@@ -613,12 +621,9 @@ public:
     size_t composeReply(data::DataSpan dst, size_t offset = 0);
 
 private:
-    result_t<void> _beginAccess(std::optional<bus::Wait> wait)
+    result_t<void> _startListeningLocked(void)
     {
-        return _beginSlaveOperationAccess(_access_context, wait, [&](auto &context) -> result_t<void> {
-            if (!bus::detail::waitFitsMilliseconds(getBus().getConfig().end_wait)) {
-                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-            }
+        return _beginSlaveOperationAccess(_access_context, [&](auto &context) -> result_t<void> {
             syncBindingFields();
             auto bound = getBus().bindIsrRegMap(this, &_isr_binding);
             if (!bound.has_value()) {
@@ -626,9 +631,6 @@ private:
             }
             auto begun = getBus().beginOperation(context);
             if (!begun.has_value()) {
-                // A refused begin must not leave a live fast path (no
-                // silent mode fallback) -- binds exist only inside an
-                // Access, so there is never a prior bind to restore.
                 getBus().unbindIsrRegMap(&_isr_binding);
                 _isr_bound = false;
                 return begun;
@@ -667,11 +669,11 @@ private:
     OnWriteFn _on_write   = nullptr;
     void *_on_write_ctx   = nullptr;
     // Backend-visible binding for the ISR regmap engine (see IsrRegMapBinding);
-    // synced at every beginAccess, valid (i.e. actually reflected by the
+    // synced at every startListening, valid (i.e. actually reflected by the
     // backend) only while _isr_bound is true.
     IsrRegMapBinding _isr_binding{};
-    // True while an Access holds the backend bind (set by beginAccess, cleared
-    // by endAccess and by a failed begin's rollback).
+    // True while an Access holds the backend bind (set by startListening, cleared
+    // by stopListening and by a failed start's rollback).
     bool _isr_bound = false;
 };
 
@@ -734,14 +736,24 @@ public:
 
     result_t<void> init(const SlaveBusConfig &cfg) override;
 
+    const char *backendName(void) const override
+    {
+        return "software";
+    }
+
     bus::BusCapabilities capabilities(void) const override
     {
         return bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()}
             .enable(bus::BusFeature::SlaveByteTx)
             .enable(bus::BusFeature::SlaveByteRx)
             .enable(bus::BusFeature::SlaveFrameRx)
-            .enable(bus::BusFeature::ClockStretch, _config.tx_underrun == TxUnderrun::Stretch)
+            .enable(bus::BusFeature::ClockStretch, _config.tx_underrun.mode == TxUnderrun::Stretch)
             .build();
+    }
+
+    bool isBroken(void) const override
+    {
+        return bus::IBus::isBroken() || _queued_detached.load(std::memory_order_acquire);
     }
 
     service::IService *service() override;
@@ -764,7 +776,7 @@ protected:
     }
 
     result_t<void> beginOperationBackend(bus::OperationContext<SlaveAccessConfig> &context) override;
-    result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+    bus::EndResult endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
                                        const bus::OperationRuntime &close_budget) override;
 
 private:
@@ -828,6 +840,8 @@ private:
     service::fast_tick_t _stretch_budget      = 0;
     service::fast_tick_t _svc_now             = 0;  // private virtual clock (ctx.elapsed accumulation)
     runtime::Mutex _queued_mutex;
+    std::atomic<bool> _queued_detached{false};
+    std::atomic<uint32_t> _service_in_flight{0};
     SlaveAccessor *_queued_accessor                           = nullptr;
     bus::OperationContext<SlaveAccessConfig> *_queued_context = nullptr;
     I2cObservedFrameReservation _queued_frame{};

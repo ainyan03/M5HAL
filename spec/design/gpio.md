@@ -386,15 +386,11 @@ private:
 - **規約**: `addGPIO` / `removeGPIO` は startup 時のみ、 以降 immutable
 - runtime には read-only access と watcher dispatch が走る。`addGPIO` / `removeGPIO` / `setDenyMask` は startup 時に確定させる
 - 規約違反 (runtime register / 走査中 register / 走査中 mask 変更) の動作は未定義
-- **Hal 管理 remote slot の例外**: `Hal::connect` / `initUart` / `initTcp` は watcher と connection
-  service を外した切替区間で remote `IGPIO` を内部的に remove/add する。登録先は既存 remote slot を
-  reclaim 可能とみなした slot key 0〜127 の lowest-free とし、事前に pin count 1〜256 と dense storage
-  容量 (`kMaxEntries` = 16) を検証する。事前検証の失敗は `INVALID_ARGUMENT` で、旧 connection と登録を
-  変更しない。caller が runtime に
-  `GPIOGroup::removeGPIO` してよいという意味ではない。切替前に取得済みの `Pin` / `PortAccess` は
-  raw `IPort*` を含むため、旧 remote port storage はその `Hal` の破棄まで保持される。旧 handle は
-  close 済みなので新 peer へ付け替わらず、read は最終 cache、write は no-op となり、`setMode()` は `CLOSED` を返す
-  ([remote.md](remote.md) §Hal facade)
+- **機器の GPIO は slot 0**。`Hal::begin()` は MCU の GPIO を、`remote::connect(...)` は
+  peer が公開した GPIO を同じ slot に登録する。追加の GPIO は slot 1 以降に登録し、
+  最後の束縛を `end()` する前に外す。終了時には watch と slot 0 の登録を解除する。
+  `Pin` / `PortAccess` の利用は `end()` の前に終える。旧 remote port の storage は
+  `Hal` の破棄まで保持され、read は最終 cache、write は no-op、`setMode()` は `CLOSED` となる。
 - watcher API 自体の並行性契約は上の §watcher API (port mask 方式) を参照
 - watch サービスは `ServiceRunner` に登録して駆動される。sink コールバックの実行コンテキスト・
   再入可否・ロック外呼び出しの一般契約は [service.md](service.md) の R6 (コールバック契約) /

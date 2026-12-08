@@ -28,7 +28,7 @@ struct SlaveTxBoundaryResult {
   @brief Fixed-capacity provenance ledger for an I2C slave TX FIFO.
 
   `observeFifoOccupancy()` confirms only departures older than the one byte
-  that may already have moved from the FIFO into the hardware shifter. A wire
+  that may already have moved from the FIFO into the hardware shifter.
   A STOP/abort boundary does not prove that the final prefetched byte outside
   the FIFO reached the wire: after a multi-byte read, an early master NACK may
   leave one byte in the hardware shifter. A one-byte read has no prior ACK that

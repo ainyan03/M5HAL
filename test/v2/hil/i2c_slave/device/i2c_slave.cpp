@@ -112,6 +112,12 @@ extern "C" void app_main(void)
     // board serves without this line (a repurposed board left an
     // address unserved and the sweep's all-NACK run read as a master bug).
     ESP_LOGI("i2c_slave", "regmap slave fixture: addr=0x%02X SDA=%d SCL=%d", SLAVE_ADDR, PIN_SDA, PIN_SCL);
+    // The directly built slave bus resolves its pins through M5_Hal.
+    auto hal_begun = m5hal::M5_Hal.begin();
+    if (!hal_begun.has_value()) {
+        ESP_LOGE("i2c_slave", "M5_Hal.begin failed error=%d", static_cast<int>(hal_begun.error()));
+        return;
+    }
     initRegFile();
 
     m5hal::i2c::SlaveBusConfig cfg;
@@ -126,12 +132,10 @@ extern "C" void app_main(void)
 // whenever the ISR wins the race, which the reference sweeps show it does
 // through 400 kHz.
 #if defined(SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE) && SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE
-    cfg.tx_underrun = m5hal::i2c::TxUnderrun::Stretch;
+    cfg.tx_underrun = m5hal::i2c::TxUnderrunPolicy::stretchThenFill(m5::hal::v2::bus::WaitFor::ms(100), 0xFF);
 #else
-    cfg.tx_underrun = m5hal::i2c::TxUnderrun::Fill;
+    cfg.tx_underrun = m5hal::i2c::TxUnderrunPolicy::fill(0xFF);
 #endif
-    cfg.tx_fill_byte       = 0xFF;  // only seen if the app never writes in time
-    cfg.stretch_timeout_ms = 100;   // fall back to a fill byte past this budget
 
     auto init_result = slave_bus.init(cfg);
     if (!init_result.has_value()) {
@@ -153,7 +157,7 @@ extern "C" void app_main(void)
     if (!acc.setOnRead(&onReadRegister, nullptr).has_value()) {
         ESP_LOGE("i2c_slave", "setOnRead refused -- fixture would serve raw bytes, not the onRead oracle");
     }
-    auto begun = acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
+    auto begun = acc.startListening();
     if (!begun.has_value()) {
         for (;;) {
             ESP_LOGE("i2c_slave", "beginAccess failed (err=%d) -- the address is parked, nothing will ACK",
@@ -202,7 +206,7 @@ extern "C" void app_main(void)
             // one register -- an acceptable trade because confirming the reinit
             // fired outweighs the single-byte content-preservation check.
             reg_file[0xF0] = 0xA5;
-            auto rearmed   = acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
+            auto rearmed   = acc.startListening();
             if (!rearmed.has_value()) {
                 ESP_LOGE("i2c_slave", "diag reinit: beginAccess failed (err=%d) -- nothing will ACK from here",
                          static_cast<int>(rearmed.error()));

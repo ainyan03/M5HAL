@@ -17,7 +17,7 @@ remote SPIで開始または終了の応答を失った場合は、次の取得�
 
 SPIはI2Cと同じく`Bus` / `Accessor` / `TransferDesc` / `Source` / `Sink`で扱い、
 software / hardware backendに同じ呼び出し面を提供する。
-SPI slave の `SpiSlaveAccessor::beginAccess()` はロックを一度だけ試み、競合時は `BUSY` を返す。
+SPI slave の `SpiSlaveAccessor::startListening()` はロックを一度だけ試み、競合時は `BUSY` を返す。
 slave の受付待ちと caller-owned queue の契約は [slave_queue.md](slave_queue.md) を参照する。
 
 - `MasterAccessor` の `beginAccess` / `endAccess` が排他・設定・CS assert/deassert・完了待ちを包む。
@@ -43,8 +43,10 @@ DMAキューに積み、完了待ちや`transferBusy()`の呼び出しでchunk�
 
 共通機構は [bus_accessor.md](bus_accessor.md) §Bus の保持 を参照。本 kind 固有の差分のみ以下に示す。
 
-- **portable acquireのidentity projection = `Pins` tagのCLK / MOSI / MISO**。DC / CS / quadピン
-  (`d2..d7`)はidentity外で**first-config-wins** ([bus_accessor.md](bus_accessor.md) §Busの保持)。
+- **portable acquireのidentity projection = `Pins` tagのCLK / MOSI / MISO**。DC / quadピン
+  (`d2..d7`)はidentity外だが、再取得時には主キーと合わせて互換性検査され、不一致は
+  `INVALID_STATE` で拒否される（黙って first-config-wins にはならない）。CS はバス設定ではなく
+  `MasterAccessConfig`（Access ごと）が持つ ([bus_accessor.md](bus_accessor.md) §Busの保持)。
 - SPI は I2C と同じ **managed BusView policy** を使う。portable `acquire(cfg)`はbuildで選ばれた
   providerを使い、`LogicalBusConfig` による `acquire(cfg)` は配線と `AllocationIntent` だけを
   記録し、`commitBuses(m5::hal::v2::bus::WaitForever{})` が HW controller を優先度順に割り当てる。commit の優先度、snapshot 駆動の
@@ -85,13 +87,13 @@ auto bus = M5_Hal.SPI.acquire(cfg);
 transfer開始後の`UNSUPPORTED`を契機とした再実行は、CS区間・Source消費・wire副作用を
 重複させ得るため行わない。
 
-backendの機能要件はbus確定前の`AllocationIntent`へ宣言する。MISO-less half-duplex RXには
+backendの機能要件はbus確定前の`AllocationIntent`へ宣言する。MOSI共有受信 (`DataPath::HalfDuplexSharedMosi`)には
 `requireMosiSharedRx(intent)`を使う。このhelperはSPI固有のrequired capabilityを既存intentへ合成し、
 identityには影響しない。`requireMosiSharedRx(preferHardware())`では対応hardwareを優先し、非対応なら
 この機能を提供するsoftware SPIへfallbackする。`requireMosiSharedRx(requireHardware())`ではfallbackを
 禁止し、対応controllerがなければ`commitBuses(m5::hal::v2::bus::WaitForever{})`がtransfer開始前に`OUT_OF_RESOURCE`を返す。同一identityを
 この要件付きで再acquireした場合も、次のcommitで非対応hardwareからsoftwareへdemoteしてから使用する。
-accessorの`spi_data_mode`をcommit後に見てbackendを切り替える方式は採らない。
+accessorの`data_path`をcommit後に見てbackendを切り替える方式は採らない。
 remoteの`BusCreate` wire形式はintent/capabilityを搬送しないため、この要件を指定したremote logical acquireは
 黙って無視せず`UNSUPPORTED`を返す。peer capability negotiationを追加するまでremote保証には含めない。
 
@@ -103,15 +105,17 @@ CLK だけでも dummy clock 専用の転送を行える。送信データ、com
 独立した受信線が必要な転送には MISO が要る。必要な信号が未配線なら、該当の転送をワイヤに出す前に
 `UNSUPPORTED` を返す。Arduino の既定配線経路では `SPIClass` の配線を使う。
 
-software と ESP-IDF は `HalfDuplex` / `HalfDuplexWithPinDc` / `HalfDuplexWithDcBit` で
-MOSI を送受信兼用の単一データ線にできる。MISO を省略した場合、MOSI を TX phase の後で入力へ切り替えて
-受信する。ESP-IDF では `SPI_DEVICE_3WIRE` に対応する。Arduino `SPIClass` で受信する場合は MISO が要る。
+受信線は device の契約としてアクセサ設定で明示する (§データ経路の 3 軸)。バス配線から推測しない:
+MISO の無いバスで `HalfDuplex` の受信をしても MOSI 共有受信へは切り替わらず `UNSUPPORTED` になる。
 追加データ線とバス既定の D/C ピンは `setPinD2`〜`setPinD7` と `setPinDc` で指定する。
 
-ローカルの D/C pin は二段で解決する。 バス共通の既定は `IBusConfig::pin_dc`、device 差が
+ローカルの D/C pin は `DcMode::Pin` のときだけ二段で解決する。 バス共通の既定は `IBusConfig::pin_dc`、device 差が
 あるときだけ `MasterAccessConfig::pin_dc` (非負) が transfer 単位でそれを上書き
 する。単一 display の配線では bus 側だけ設定すればよく、D/C 配線の異なる
 display 系 device を同一バスに 2 つぶら下げる構成は accessor 側で表現する。
+`DcMode::None` (既定) と `DcMode::Bit` はバス既定の `pin_dc` にも触れない。D/C の無い device が
+同居する display の D/C レベルを動かさないためである。`DcMode::Pin` で解決後の pin が無い (`-1`) 場合は
+転送をワイヤに出す前に `UNSUPPORTED` を返す。
 remote の動的取得はバス設定の `pin_dc` と `pin_d2`〜`pin_d7` を搬送せず、既定値 `-1` 以外を
 `UNSUPPORTED` で拒否する。アクセサ設定の `pin_dc` は `BusConfigure` で指定できる。
 
@@ -123,16 +127,41 @@ CS区間はAccessそのものであり、`bus::ScopedAccess scope{dev};`でRAII�
 display 系の定型設定は `MasterAccessConfig` の setup プリセットでまとめて入る:
 
 - **`setupWithPinDc(pin_dc)`** — D/C を専用ピンで搬送 (データシート用語の
-  4-wire / 4-line serial)。device の D/C pin・`HalfDuplexWithPinDc` モード・
-  `writeCommand*` が前提にする 8-bit command phase を 1 呼び出しで設定する
+  4-wire / 4-line serial)。device の D/C pin・`DcMode::Pin`・`DataPath::HalfDuplex`・
+  `writeCommand*` が前提にする 8-bit command phase を 1 呼び出しで設定する。
+  受信は MISO のまま。データ入力線で応答する panel は
+  `.setDataPath(DataPath::HalfDuplexSharedMosi)` を続けて書く
 - **`setupWithDcBit()`** — D/C をデータ先頭の 9 ビット目で搬送 (同 3-wire /
-  3-line serial)。D/C pin は使わない (`HalfDuplexWithDcBit` モード)
+  3-line serial)。D/C pin は使わない (`DcMode::Bit`・`DataPath::HalfDuplex`)
 
 命名は **D/C の搬送方法** に基づく: 3-wire / 4-wire という線数ベースの呼称は
 LCD 文脈 (D/C ビット内蔵 9-bit) とセンサ文脈 (MOSI/MISO 共有半二重) で意味が
-衝突する多義語のため採らない。メソッド名と選択される enum 値の語彙が一致する
+衝突する多義語のため採らない。メソッド名と選択される `DcMode` の値の語彙が一致する
 ので、対応が見たまま分かる。プリセットを先に呼び、個別の上書きを後続のセッターで指定する。
 呼び出し順や戻り値は [設定メソッドの命名](../style/coding_style.md#設定メソッドの命名) を参照。
+
+### データ経路の 3 軸
+
+データ線の使い方は直交する 3 軸で表す。どれも `MasterAccessConfig` の device 単位の設定である。
+
+| 軸 | 型 / メンバ | 値 |
+|---|---|---|
+| 送受信の経路 | `DataPath data_path` (`setDataPath`) | `FullDuplex` (既定。MOSI 送信と MISO 受信を同時) / `HalfDuplex` (送信の後に受信。単線なら MISO、複線なら共有レーン) / `HalfDuplexSharedMosi` (半二重で MOSI 1 本を送受信に共有) |
+| D/C の搬送 | `DcMode dc_mode` (`setDcMode`) | `None` (既定) / `Pin` / `Bit` (9 ビット目) |
+| 相ごとのレーン数 | `PhaseWidths line_widths` (`setLineWidths`) | command / address / data それぞれ `LaneWidth::Single` / `Dual` / `Quad` / `Octal` (SDR、1 クロックあたりの並列 bit 数) |
+
+`HalfDuplexSharedMosi` はバスが MISO を配線していても MOSI で受信する。ESP-IDF では device ごとの
+`SPI_DEVICE_3WIRE` に対応し、同じバス上の `FullDuplex` device (SD 等) と共存できる。software は受信相で
+MOSI を入力へ切り替える。Arduino `SPIClass` は送受の向きを切り替えられないため `UNSUPPORTED` を返す。
+
+誤りは 2 段で分類する。
+
+- **構造違反は共通層で `INVALID_ARGUMENT`**: 列挙子の範囲外、`FullDuplex` または `HalfDuplexSharedMosi`
+  で複線の相を持つ組、`DcMode::Bit` で複線の相を持つ組。`setConfig`・`beginAccess`・`transfer` (相の上書きを
+  含む)・bytecode の `configure` が backend に渡す前に拒否する
+- **欠線・能力不足・未実装は backend が `UNSUPPORTED`**: `HalfDuplex` で MISO の無い受信、
+  `HalfDuplexSharedMosi` で MOSI が無い・非対応 backend、`DcMode::Pin` で解決後の pin が無い、
+  未実装の複線 (`Dual` / `Quad` / `Octal`) と `DcMode::Bit`。最初の転送クロックと Source の消費より前に返す
 
 `setSpiMode` には `spi::Mode::Mode0`〜`Mode3`、`setBitOrder` には `spi::BitOrder::MsbFirst` または
 `spi::BitOrder::LsbFirst` を渡す。master の `MasterAccessConfig` と slave の `SlaveBusConfig` で共通。
@@ -192,9 +221,12 @@ SPI slave は address phase や clock stretch を持たず、master がclockを�
 利用できるため、停止後のRX drainと次回Access用TX preloadが可能である。
 ESP-IDF backend は全二重 `spi_slave` driver を使う。半二重の `spi_slave_hd` は classic ESP32 が
 非対応で、全 chip で同一モデルを成立させるには全二重が唯一の選択である。
+ESP-IDF backend の SPI slave は ESP-IDF 5.5 以降で提供する (停止処理が使う `spi_slave_disable()` が
+5.4 系には無い)。それより古い IDF では `SpiSlaveBus_espidf` を提供しない（`M5HAL_ESPIDF_SPI_HAS_SLAVE=0`）。SPI master は引き続き利用できる。
 
 `SlaveAccessConfig::transaction_bytes`はbackendへqueueする一回の最大CS frame長で、TX/RXの
 `QueueMode::Byte` / `QueueMode::Frame`は方向ごとに固定する。TX不足分は`SlaveBusConfig::tx_fill_byte`で埋め、
+L1 cache 経由の ESP-IDF DMA では descriptor 長を 64 byte 単位へ切り上げ、最大設定値を 32704 byte とする。余剰クロックには fill を送り、公開データと `wire_bytes` は設定長に制限する。
 RX容量不足は未読dataを上書きせずstatusへdrop/truncateを記録する。一つのCS区間は一つのcommon frameとして
 publishされ、`FrameMetadata::wire_bytes`と`stored_bytes`で実clock量と保存量を区別する。event callbackはISRから
 直接呼ばず、`dispatchEvents()`または`eventService()`でtask文脈へ配送する。queueとeventの共通契約は
@@ -233,6 +265,11 @@ per-call 情報だけを `spi::TransferDesc` に置く。
   > [variants.md](variants.md) の分類では **platform variant の技法**。register-level
   > 実装が必要な場合は `platforms/espressif/esp32` SPI の責務とし、framework variant
   > 側にチップレジスタを持ち込まない。
+
+- `override_line_widths` / `line_widths` (`setLineWidths`)
+  この転送だけ相ごとのレーン数を差し替える。省略時はアクセサ設定の `line_widths` を組ごと継承する。
+  相単位の継承は持たず、上書きは 3 相一組で行う。上書き後の組も構造検査の対象になる。
+  remote / bytecode の転送メタは上書きの有無と 3 相を損失なく運ぶ。
 
 `TransferDesc` は最初から大きなdescriptorにせず、複数backendで意味を固定できる
 具体的要求とtestが揃った語彙だけを追加する。
@@ -342,7 +379,7 @@ endTransferBackend(aborted)
 
 - full-duplex では tx と rx が同一クロックで同時に進むため、chunk は**対 span** で渡す。重複区間は
   両者の連続貸出の短い方の長さで刻み、`tx_len ≠ rx_len` の残余は片側 empty の chunk で続ける。
-  write-only / read-only / MISO-less half-duplex は最初から片側 empty
+  write-only / read-only / half-duplex は最初から片側 empty
 - desc のメタ相 (command / address / dummy cycle、DC 遷移) は `beginTransferBackend` で backend が
   ワイヤへ出す。data 相の実体が無い transfer (`sendDummyClock` 等) でも begin → end は必ず走り、
   メタ相は送出される

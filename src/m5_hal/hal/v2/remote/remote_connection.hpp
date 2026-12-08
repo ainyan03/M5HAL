@@ -3,19 +3,33 @@
 #ifndef M5_HAL_REMOTE_REMOTE_CONNECTION_HPP_
 #define M5_HAL_REMOTE_REMOTE_CONNECTION_HPP_
 
+#include "../bus/hal_binding.hpp"
+#include "../data/stream.hpp"
 #include "../gpio/group.hpp"
 #include "../runtime/runtime.hpp"
 #include "../service/service.hpp"
 #include "./remote.hpp"
 #include "./session_handle.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
+
+namespace m5 {
+namespace hal {
+M5HAL_INLINE_V2 namespace v2
+{
+    class Hal;
+}
+}  // namespace hal
+}  // namespace m5
 
 namespace m5::hal::v2::remote {
 
 class RemoteBackend;
 class RemoteSession;
+
+constexpr uint32_t kRemoteBindingTag = 0x52454D31u;  // "REM1"
 
 /*! @brief Type-erased owner for a connection's remote GPIO object.
 
@@ -25,12 +39,10 @@ class RemoteSession;
   transport and its buffers are not retained: ports only share the separately
   closed `RemoteSessionHandle`.
  */
-class RemoteGpioOwner {
+class RemoteGpioOwner : public bus::IRetiredStorage {
 public:
     virtual ~RemoteGpioOwner()              = default;
     virtual const gpio::IGPIO* gpio() const = 0;
-
-    std::unique_ptr<RemoteGpioOwner> next;
 };
 
 template <typename T>
@@ -60,17 +72,22 @@ struct PumpConfig {
     uint32_t keepalive_interval_ms = 20;
 };
 
-struct RemoteConnectionState {
-    virtual ~RemoteConnectionState()                             = default;
+struct RemoteConnectionState : public bus::IHalBinding {
+    virtual ~RemoteConnectionState() = default;
+    uint32_t bindingTypeTag(void) const override
+    {
+        return kRemoteBindingTag;
+    }
     virtual RemoteSession& session()                             = 0;
     virtual std::shared_ptr<RemoteSessionHandle> sessionHandle() = 0;
     virtual RemoteBackend& backend()                             = 0;
-    virtual const Capabilities& capabilities() const             = 0;
-    virtual service::IService* service()
+    bus::IHalBackend& halBackend(void) override;
+    virtual const Capabilities& capabilities() const = 0;
+    service::IService* service() override
     {
         return nullptr;
     }
-    virtual const gpio::IGPIO* gpio() const
+    const gpio::IGPIO* gpio() const override
     {
         return nullptr;
     }
@@ -78,8 +95,25 @@ struct RemoteConnectionState {
     {
         return {};
     }
-    virtual void bindGpioEvents(gpio::GPIOGroup&, types::gpio_slot_t)
+    void bindGpioEvents(gpio::GPIOGroup&, types::gpio_slot_t) override
     {
+    }
+    result_t<void> closeSession(void) override
+    {
+        auto handle = sessionHandle();
+        if (handle != nullptr) {
+            return handle->close();
+        }
+        return {};
+    }
+    bool onPeerUnconfirmedClose(void) override
+    {
+        auto handle = sessionHandle();
+        return handle != nullptr && (handle->close().has_value() || handle->isClosing());
+    }
+    std::unique_ptr<bus::IRetiredStorage> releaseRetiredStorage(void) override
+    {
+        return releaseGpioOwnership();
     }
 
     result_t<size_t> pollSession();
@@ -88,6 +122,26 @@ struct RemoteConnectionState {
 private:
     uint32_t _last_keepalive_ms = 0;
 };
+
+/*! @brief Bind `hal` to a remote device named by `endpoint` ("uart:..." or "tcp:..."),
+           or to the local device when `endpoint` is nullptr / "" / "local". */
+[[nodiscard]] result_t<void> connect(Hal& hal, const char* endpoint, const DeviceConfig& cfg = {});
+
+/*! @brief Bind `hal` to a remote peer over caller-provided byte streams. */
+[[nodiscard]] result_t<void> connect(Hal& hal, data::StreamReader& reader, data::StreamWriter& writer,
+                                     const DeviceConfig& cfg = {});
+
+/*! @brief Whether `hal` currently owns a remote connection binding. */
+bool hasRemoteConnection(const Hal& hal);
+
+/*! @brief Borrowed low-level pointer to `hal`'s active RemoteSession, or nullptr. */
+RemoteSession* session(Hal& hal);
+
+/*! @brief Borrowed pointer to the negotiated peer Capabilities, or nullptr. */
+const Capabilities* capabilities(const Hal& hal);
+
+/*! @brief Drive remote keepalive (when enabled) and one service poll cycle on `hal`. */
+result_t<bool> pump(Hal& hal, const PumpConfig& cfg = {});
 
 }  // namespace m5::hal::v2::remote
 

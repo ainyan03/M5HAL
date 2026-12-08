@@ -4,7 +4,7 @@
 
 I2C/SPI slaveは、外部masterがいつ通信を開始するかをapplication taskから予測できない。
 正準APIはcaller-owned queueへTX予定dataを事前投入し、既に受信されたRX dataを後から取り出す。
-`beginAccess` / `endAccess`はslave engineの受付期間を表し、local queue I/Oの可否を表さない。
+`startListening()` / `stopListening(frame_grace)`はslave engineの受付期間を表し、local queue I/Oの可否を表さない。
 
 ## 所有とstorage
 
@@ -26,7 +26,7 @@ consumer。RXはbackendがproducer、applicationがconsumer。payload/descriptor
 indexをpublishし、consumerがacquireで観測する。descriptor自体へatomicやvptrを入れない。
 
 Accessor、queue、storage、event callbackの寿命はbackend producerより長くなければならない。
-`endAccess`はproducerを停止・退去させてからcaller pointerをdetachする。期限内に停止できないbackendは
+`stopListening`はproducerを停止・退去させてからcaller pointerをdetachする。期限内に停止できないbackendは
 hard abortまたは明示errorを返し、caller storageへ後から触れてはならない。
 
 ## Byte / Frame mode
@@ -47,7 +47,7 @@ frame API:
 - producerは`reserveFrame` → payload書込み → `commitFrame`、または`writeFrame`を使う
 - reservationはmove-only tokenで識別し、stale/wrong-owner/double commitを拒否する
 - zero-length frameもdescriptor一個を消費する
-- Access境界を越える未commit reservationは禁止。`endAccess`はcancel後もbackend終了とunlockを続行し、
+- Access境界を越える未commit reservationは禁止。`stopListening`はcancel後もbackend終了とunlockを続行し、
   より強いcleanup errorがなければ`INVALID_STATE`を返す
 
 ## metadataとkind固有detail
@@ -63,8 +63,8 @@ frameとし、初期APIにSPI固有segment配列を持たない。
 
 ## overflow、underrun、status
 
-RX容量不足では未読dataを上書きせず、新着の保存できないsuffixをdropする。TX不足はAccessConfigの
-backend capabilityに従いfill/stretch/NACK等でwireを進めるが、存在しない実dataを消費済みにしない。
+RX容量不足では未読dataを上書きせず、新着の保存できないsuffixをdropする。TX不足はkindごとのbus設定
+（I2Cは`SlaveBusConfig::tx_underrun`、SPIは`SlaveBusConfig::tx_fill_byte`）とbackend capabilityに従いfill/stretch等でwireを進めるが、存在しない実dataを消費済みにしない。
 `QueueStatus`はdropped byte/frame、underrun回数、sticky eventを32-bit counterで保持する。
 status clearはsnapshotを返し、queue dataを消去しない。queue dataの`clearTx/clearRx`はinactive時だけ許可する。
 
@@ -80,21 +80,21 @@ backend capabilityで決まる**:
   **どちらも「消費を怠ってよい」という意味ではない**:
   - 申告するbackendは、次のwrite addressまたは取引途中でwireを保持し、backend内部には最大HW FIFO
     tailとその受信eventを保存できる固定reserveを残す。従ってSTOP境界で初めてdrainされる短いtailと
-    通常の`endAccess`最終drainもdropしない。consumerが再びdrainするまでmaster側の取引はstretchされ、
-    drain再開後はそのまま進行する。`endAccess(timeout)`の期限切れによる強制teardownはこの正常系保証の
+    通常の`stopListening`最終drainもdropしない。consumerが再びdrainするまでmaster側の取引はstretchされ、
+    drain再開後はそのまま進行する。`stopListening(frame_grace)`の期限切れによる強制teardownはこの正常系保証の
     外であり、Busをbrokenにする。
   - 申告しないbackendは、取引の途中でもbacklog超過分をその場でdropする。
   いずれもsilent truncateはしない。**「容量超でもbyte-perfect」が成立するのは、consumerが
   drainを続けている限りにおいて**である。
 - **TX (送信)**: 容量超が送れるかは**backendがTX queueをいつ解放するか**で決まる。取引中に
   「実際にwireへ出た」と確定できるbackendは、producerが`write`/`commitFrame`でrefillし続ける限り
-  容量超を送れる。refillが間に合わない場合は`SlaveBusConfig::tx_underrun`に従い、
-  `TxUnderrun::Stretch`を受理するbackendはwireを保持するので取引はbyte-perfectのまま延びる。
-  `TxUnderrun::Fill`だけを受理するbackendは`tx_fill_byte`をwireへ送出しunderrun counterを上げる
-  (**fill byteはwire上で実dataと区別できない**)。
+  容量超を送れる。refillが間に合わない場合の扱いはkindで異なる: I2Cは`SlaveBusConfig::tx_underrun`
+  (`mode` / `fill_byte` / `stretch_limit`) に従い、`TxUnderrun::Stretch`を受理するbackendはwireを保持するので
+  取引はbyte-perfectのまま延びる。SPIにunderrun方針はなく、常に`SlaveBusConfig::tx_fill_byte`をwireへ送出する。
+  いずれもfill送出はunderrun counterを上げる (**fill byteはwire上で実dataと区別できない**)。
   ESP-IDF I2C slaveのqueued backend (LL / BE) も、HW FIFO占有と取引境界の証拠から確定したbyteを
   caller queueへ返すため、容量超TXを提供する。LLは`Stretch`を選べるため、producerが
-  `stretch_timeout_ms`以内にrefillする限りbyte-perfectである。timeout後はfillへfallbackする。
+  `tx_underrun.stretch_limit`以内にrefillする限りbyte-perfectである。timeout後はfillへfallbackする。
   LL / BEで`Fill`を選んだ場合はproducerのrefillがwireに間に合う保証はなく、間に合わなければ
   fill送出とunderrun計上になる。BEはclock stretchを持たないため`Stretch`を受理しない。
 
@@ -108,7 +108,8 @@ backend capabilityで決まる**:
 consumer / producerのループ周期がそのまま律速になる。wireの1byteは100kHzで約90µs・400kHzで約23µs
 なので、`delayMs(1)`刻みのpollingループは100kHzで約11byte・400kHzで約44byte進む間眠る — 64byte級の
 queueでは1回の空振りで容量に達する。容量超streamingのループは、sleep無しのtight pollか
-`ISlaveBus::waitForActivity`による起床で組む。
+起床口による起床で組む。起床口はkindごとに異なり、I2Cは`SlaveAccessor::waitForActivity(bus::Wait)`、
+SPIには待機口がなく`setEventCallback` / `dispatchEvents()`（または`eventService()`）のevent配送を使う。
 
 ## event
 
@@ -119,23 +120,32 @@ ownerの`acknowledgeEvents()`まで再配送しない。acknowledgeはclear後�
 主なeventはRX available、TX space、frame completed、overflow、underrun、bus brokenである。eventは通知で
 あってqueue dataの所有権移動ではないため、consumerは配送後にqueueを再確認する。
 
-## Access lifecycle
+## Listening lifecycle
 
-`beginAccess`はlock取得、OperationContext runtime初期化、backend `beginOperation`、外部受付開始を行う。
-`endAccess`は新規受付をfenceし、進行中wire frameを期限内に完了またはabortし、backend `endOperation`、
-lock解放を行う。Accessはnon-nestable。一つのAccessに任意個の外部master frameが到着し得る。
+`startListening()`は引数なし・非待機でlock取得（競合時は即`BUSY`）、OperationContext runtime初期化、
+backend `beginOperation`（backend 内部排他・worker 起動は backend 固有の有限定数待ち）、外部受付開始を行う。
+`stopListening(bus::Wait frame_grace)`は必須の進行中フレーム猶予を取り、新規受付をfenceし、進行中wire frameを
+`frame_grace`内に完了またはabortしたうえで、backend 固有の有限定数で worker を退去させ、lock を解放して
+`bus::EndResult` を返す（`frame_grace` と worker 退去の待ちは分け合わない）。
+受付はnon-nestable。一つの受付期間に任意個の外部master frameが到着し得る。
+
+slave の Bus は `Hal::I2C.acquireSlave(cfg)` / `Hal::SPI.acquireSlave(cfg)` で `SlaveBusHandle`
+（registry 単独所有の不透明値型ハンドル）として取得する（ESP-IDF variant が選択された構成で利用可能。
+非対応の構成では `NOT_IMPLEMENTED` を返す）。同一ピンの master と slave は同じ pin key の
+role 不一致として `INVALID_STATE` で拒否される。受付中の `unbind()` は `INVALID_STATE`。
+デストラクタおよび `close()` からの停止は待たずに切る（`WaitFor::ms(0)` 相当）。
+slave Accessor は受付が 1 スコープで終わる誤用を防ぐため `bus::ScopedAccess` の対象外とする。
 
 `beginOperation/endOperation`はAccessor-owned Contextを検査するnon-virtual入口で、providerの派生点は
 `beginOperationBackend/endOperationBackend`である。Bus・Accessor・generation・live lock owner不一致は
-`INVALID_STATE`。backend endの成否にかかわらず、worker/ISRがquiesceしてhookから戻った後にContext slotを失効する。
+`INVALID_STATE`。backend endの成否にかかわらず、worker/ISRがquiesceしてhookから戻った後にContext slotを失効し、
+停止後は利用者のメモリ（受付に渡したバッファ）へ触らない。
 
-slaveの`endAccess()`は`SlaveBusConfig::end_wait`（既定1000 ms）を使い、`endAccess(bus::Wait)`で上書きできる。終了は開始区間とは独立した予算を持つ。終了hookにはconstの終了用
-`bus::OperationRuntime`を別引数で渡し、Accessの開始時刻・予算を書き換えない。
-slaveのAccessorも `bus::ScopedAccess` で利用できる。受付終了の成否を確認するには `finish()` を使う。
-明示の `endAccess(bus::Wait)` に内部表現に収まらない値を渡した場合は `UNSUPPORTED` を返し、
-受付は継続する。表現可能な待ちで再度終了できる。
+`stopListening(bus::Wait)` に内部表現に収まらない値を渡した場合は `EndResult::failure(UNSUPPORTED, EndState::NotRun)`
+を返し、受付は継続する。`Stuck` が返るときは `IBus::isBroken()` / `BusView::isBroken(handle)` も同時に立ち、
+以降の `startListening()` は全 backend 共通で `INVALID_STATE` で拒否される。
 
-TX preloadとinactive後のRX drainは許可するため、local `read/write`はAccess外でも使える。Config変更、callback
+TX preloadとinactive後のRX drainは許可するため、local `read/write`は受付外でも使える。Config変更、callback
 交換、queue clear、mode変更はinactiveかつ該当queueが安全な状態でだけ許可する。
 
 backendが要求mode、frame境界、abort、lifetime fenceを正確に実装できない場合、近似せず
@@ -148,23 +158,28 @@ backendが要求mode、frame境界、abort、lifetime fenceを正確に実装で
 - [spi.md](spi.md)
 - [errors.md](errors.md)
 
-## 受付開始の結果
+## 受付開始・停止の結果
 
-I2C / SPI slave の引数なし `beginAccess()` は、別の受付期間が終わるまでロックが解放されないため、
-一度だけロックを試行する。確保後の準備ではバックエンド固有の有限予算を使う。
-`beginAccess(bus::Wait)` はロックと準備で同じ期限を共有する。明示のゼロもロックは即時試行となる。
+| 状況 (`startListening()`) | 結果 |
+|---|---|
+| 他タスクがロックを保持 | 即 `BUSY` |
+| 同じタスクが別の Accessor でロックを保持 | 即 `INVALID_STATE` |
+| 同じ Accessor の二重開始 / Bus 隔離済み (`isBroken()`) | `INVALID_STATE` |
+| バスが閉じている | `CLOSED` |
+| ロック取得後、バックエンド準備（worker 起動等）が期限切れ | `TIMEOUT_ERROR` |
 
-| 状況 | `beginAccess()` | `beginAccess(bus::Wait)` |
+| 状況 (`stopListening(frame_grace)`) | `operation` | `ending` (`endingError`) |
 |---|---|---|
-| 他タスクがロックを保持 | 即 `BUSY` | 有限待ちが満了すると `TIMEOUT_ERROR` |
-| 同じタスクが別の Accessor でロックを保持 | 即 `INVALID_STATE` | 即 `INVALID_STATE` |
-| 同じ Accessor の二重開始 | `INVALID_STATE` | `INVALID_STATE` |
-| mutex が初期化されていない | `INVALID_STATE` | `INVALID_STATE` |
-| バスが閉じている | `CLOSED` | `CLOSED` |
-| ロック取得後、バックエンド準備が期限切れ | `TIMEOUT_ERROR` | `TIMEOUT_ERROR` |
+| きれいに止まった | `OK` | `Released` |
+| 利用者の予約が残っていたので取り消した | `INVALID_STATE` | `Released` |
+| 猶予切れで取引を切った・線を手放せた (software I2C 等) | `TIMEOUT_ERROR` | `Released` |
+| 猶予切れで切り Bus を隔離 (ESP-IDF I2C) | `TIMEOUT_ERROR` | `Stuck (TIMEOUT_ERROR)` |
+| 猶予切れだが切れなかった (ESP-IDF SPI, CS low) | `TIMEOUT_ERROR` | `Stuck (UNSUPPORTED)` |
+| 取引は終わったが worker 退去の有限定数が切れて隔離 | `OK` | `Stuck (TIMEOUT_ERROR)` |
+| 取引は終わったが driver 解放・unlock が失敗 | `OK` (または先行エラー) | `Stuck (そのエラー)` |
+| 受付中に Bus を検疫した（RX 取りこぼし・bridge 破損等。handle の close と再取得が必要） | `INVALID_STATE` | `Stuck (INVALID_STATE)` |
+| backend 内部の排他を有限時間で取れず切り離した (software I2C) | `OK` | `Stuck (そのエラー)` |
+| 受付中に worker が記録した失敗、片付けは成功 | そのエラー | `Released` |
+| 受付中ではなかった | `INVALID_STATE` | `NotRun` |
 
-`bus::ScopedAccess{slave}` は引数なしの `beginAccess()` と同じ結果を返す。待ちを指定した
-`bus::ScopedAccess{slave, wait}` は明示の overload を呼ぶ。
-
-`endAccess()` は `SlaveBusConfig::end_wait`（既定1000 ms）を使い、
-`endAccess(bus::Wait)` で上書きできる。ローカルキューの I/O 待ちは各 I/O 呼び出しで指定する。
+I2C の `SlaveAccessor::waitForActivity(bus::Wait)` は Accessor 側の口として提供し、タイムアウト満了は失敗ではなく `false` を返す。SPI にはこの待機口はなく、event 配送（`setEventCallback` / `dispatchEvents()`）を使う。

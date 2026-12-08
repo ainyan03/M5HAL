@@ -2,7 +2,9 @@
 #include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
+#include "support/bus_handle_peek.hpp"
 
 // Reuse the virtual open-drain bus + GPIO injection from the software-I2C
 // suite for the M5_Hal.I2C integration test (real software backend on
@@ -13,31 +15,13 @@
 #include <memory>
 #include <condition_variable>
 #include <mutex>
-#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
-namespace m5::hal::v2::bus {
-struct BusRegistryTestAccess {
-    static void seedGeneration(BusRegistry& registry, size_t slot, uint32_t generation)
-    {
-        BusRegistry::Guard guard{registry._mutex};
-        registry._slots[slot].generation = generation;
-    }
-};
-}  // namespace m5::hal::v2::bus
-
-// bus::BusRegistry — interns buses by (kind, identity),
-// owns them via shared_ptr/weak_ptr, capacity-bounded. The direct tests pin
-// the registry logic with a no-I/O fake; the M5_Hal.I2C tests cover the
-// real BusView -> facade -> software backend path.
-
 namespace {
 namespace v2 = m5::hal::v2;
 
-// Minimal i2c bus for the direct registry tests (no I/O; i2c::IBus is
-// instantiable, its virtuals default to NOT_IMPLEMENTED).
 class FakeI2cBus : public v2::i2c::IBus {
 public:
     FakeI2cBus() = default;
@@ -47,48 +31,17 @@ public:
         _config.pin_sda = sda;
     }
 
-    ~FakeI2cBus() override
-    {
-        if (_registry != nullptr && _registry->beginAbandon(_token, _key, this)) {
-            _registry->finishAbandon(_token, _key, this, true);
-        }
-    }
-
-    bool bindRegistryRegistration(v2::bus::BusRegistry& registry, const v2::bus::ResourceKey& key, uint16_t slot,
-                                  uint32_t generation) override
-    {
-        _registry = &registry;
-        _key      = key;
-        _token    = {slot, 0, generation};
-        return _token.valid();
-    }
-    const v2::bus::ResourceKey* registryResourceKey(void) const override
-    {
-        return &_key;
-    }
-
     v2::result_t<void> close(void)
     {
         return v2::bus::IBus::close();
     }
 
-private:
-    v2::bus::BusRegistry* _registry = nullptr;
-    v2::bus::ResourceKey _key;
-    v2::bus::RegistryEntryToken _token;
 };
 
 class RegistryBoundCloseI2cBus : public FakeI2cBus {
 public:
     RegistryBoundCloseI2cBus() : FakeI2cBus{22, 21}
     {
-    }
-
-    bool bindRegistryRegistration(v2::bus::BusRegistry& registry, const v2::bus::ResourceKey& key, uint16_t slot,
-                                  uint32_t generation) override
-    {
-        ++bind_calls;
-        return FakeI2cBus::bindRegistryRegistration(registry, key, slot, generation);
     }
 
 protected:
@@ -99,7 +52,6 @@ protected:
     }
 
 public:
-    int bind_calls  = 0;
     int close_calls = 0;
 };
 
@@ -237,133 +189,44 @@ public:
     int close_calls = 0;
 };
 
-struct DestructionBarrier {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool destructor_entered = false;
-    bool allow_begin        = false;
-    bool closing_reserved   = false;
-    bool allow_finish       = false;
-    bool begin_succeeded    = false;
-};
-
-class RegisteredFakeI2cBus : public FakeI2cBus {
-public:
-    explicit RegisteredFakeI2cBus(DestructionBarrier& barrier) : _barrier{barrier}
-    {
-    }
-    ~RegisteredFakeI2cBus() override
-    {
-        {
-            std::unique_lock<std::mutex> lock{_barrier.mutex};
-            _barrier.destructor_entered = true;
-            _barrier.cv.notify_all();
-            _barrier.cv.wait(lock, [&] { return _barrier.allow_begin; });
-        }
-        const bool begun = _registry != nullptr && _registry->beginAbandon(_token, _key, this);
-        {
-            std::unique_lock<std::mutex> lock{_barrier.mutex};
-            _barrier.begin_succeeded  = begun;
-            _barrier.closing_reserved = true;
-            _barrier.cv.notify_all();
-            _barrier.cv.wait(lock, [&] { return _barrier.allow_finish; });
-        }
-        if (begun) {
-            _registry->finishAbandon(_token, _key, this, true);
-        }
-    }
-
-    bool bindRegistryRegistration(v2::bus::BusRegistry& registry, const v2::bus::ResourceKey& key, uint16_t slot,
-                                  uint32_t generation) override
-    {
-        _registry = &registry;
-        _key      = key;
-        _token    = {slot, 0, generation};
-        return _token.valid();
-    }
-    const v2::bus::ResourceKey* registryResourceKey(void) const override
-    {
-        return &_key;
-    }
-
-private:
-    DestructionBarrier& _barrier;
-    v2::bus::BusRegistry* _registry = nullptr;
-    v2::bus::ResourceKey _key;
-    v2::bus::RegistryEntryToken _token;
-};
-
-// External-lifecycle shape: no registry destructor callback, but an Open
-// tombstone remains visible from weak expiration until teardown commits.
-class LifecycleOnlyFakeI2cBus : public FakeI2cBus {
-public:
-    explicit LifecycleOnlyFakeI2cBus(DestructionBarrier& barrier) : FakeI2cBus{22, 21}, _barrier{barrier}
-    {
-    }
-    ~LifecycleOnlyFakeI2cBus() override
-    {
-        {
-            std::unique_lock<std::mutex> lock{_barrier.mutex};
-            _barrier.destructor_entered = true;
-            _barrier.cv.notify_all();
-            _barrier.cv.wait(lock, [&] { return _barrier.allow_finish; });
-        }
-        v2::bus::BusLifecycle::Close closing{*_lifecycle};
-        if (closing) {
-            (void)closing.commit();
-        }
-    }
-
-    bool bindRegistryRegistration(v2::bus::BusRegistry&, const v2::bus::ResourceKey&, uint16_t, uint32_t) override
-    {
-        return false;
-    }
-    std::shared_ptr<v2::bus::BusLifecycle> lifecycleHandle(void) const override
-    {
-        return _lifecycle;
-    }
-
-private:
-    DestructionBarrier& _barrier;
-    std::shared_ptr<v2::bus::BusLifecycle> _lifecycle = std::make_shared<v2::bus::BusLifecycle>();
-};
-
-class UnsafeUnmanagedFakeI2cBus : public FakeI2cBus {
-public:
-    bool bindRegistryRegistration(v2::bus::BusRegistry&, const v2::bus::ResourceKey&, uint16_t, uint32_t) override
-    {
-        return false;
-    }
-};
-
+// Publishes I2C fakes in the global registry under its own owner domain,
+// as LocalBackend does. `next_bus` injects the bus the next miss publishes.
 class FakeHalBackend : public v2::bus::IHalBackend {
 public:
-    v2::bus::BusRegistry& busRegistry(void) override
+    FakeHalBackend()
     {
-        return _registry;
+        auto id = v2::bus::GlobalBusRegistry::instance().allocateDomainId();
+        EXPECT_TRUE(id.has_value());
+        if (id.has_value()) {
+            _domain = id.value();
+        }
     }
-    const v2::bus::BusRegistry& busRegistry(void) const override
+    ~FakeHalBackend() override
     {
-        return _registry;
+        auto& registry = v2::bus::GlobalBusRegistry::instance();
+        (void)registry.closeDomain(_domain);
+        registry.releaseDomainId(_domain);
     }
-    v2::result_t<std::shared_ptr<v2::bus::IBus>> acquireBusPortable(v2::types::bus_kind_t kind,
-                                                                    const v2::bus::ResourceKey& id,
-                                                                    const v2::bus::IBusConfig& cfg) override
+    uint8_t ownerDomainId(void) const override
     {
-        (void)kind;
+        return _domain;
+    }
+    v2::result_t<v2::bus::BusHandleToken> acquireBusPortable(v2::types::bus_kind_t kind, const v2::bus::ResourceKey& id,
+                                                             const v2::bus::IBusConfig& cfg) override
+    {
         const auto& i2c_cfg = static_cast<const v2::i2c::IBusConfig&>(cfg);
-        return busRegistry().acquireOrFind(id, [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-            ++make_calls;
-            if (next_bus) {
-                return std::move(next_bus);
-            }
-            return std::shared_ptr<v2::bus::IBus>{std::make_shared<FakeI2cBus>(i2c_cfg.pin_scl, i2c_cfg.pin_sda)};
-        });
+        return v2::bus::GlobalBusRegistry::instance().acquireOrFind(
+            _domain, kind, v2::bus::BusRole::Master, id, [&]() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                ++make_calls;
+                if (next_bus) {
+                    return std::move(next_bus);
+                }
+                return std::unique_ptr<v2::bus::IBus>{new FakeI2cBus(i2c_cfg.pin_scl, i2c_cfg.pin_sda)};
+            });
     }
 
-    v2::result_t<std::shared_ptr<v2::bus::IBus>> acquireBusLogical(v2::types::bus_kind_t kind,
-                                                                   const v2::bus::ResourceKey& id,
-                                                                   const v2::bus::AllocationRequest& req) override
+    v2::result_t<v2::bus::BusHandleToken> acquireBusLogical(v2::types::bus_kind_t kind, const v2::bus::ResourceKey& id,
+                                                            const v2::bus::AllocationRequest& req) override
     {
         (void)kind;
         (void)id;
@@ -378,11 +241,16 @@ public:
         return {};
     }
 
+    size_t liveCount(void) const
+    {
+        return v2::bus::GlobalBusRegistry::instance().occupiedCount(_domain);
+    }
+
     int make_calls = 0;
-    std::shared_ptr<v2::bus::IBus> next_bus;
+    std::unique_ptr<v2::bus::IBus> next_bus;
 
 private:
-    v2::bus::BusRegistry _registry;
+    uint8_t _domain = 0;
 };
 
 // A fake backend that reports a distinct hardware identity and counts its
@@ -476,359 +344,32 @@ private:
     int* _closes;
 };
 
-// make-fn: always succeeds with a fresh FakeI2cBus, counting invocations so
-// a hit (no make call) is distinguishable from a miss.
-struct CountingMaker {
-    int* calls;
-    v2::result_t<std::shared_ptr<v2::bus::IBus>> operator()() const
-    {
-        ++(*calls);
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<FakeI2cBus>()};
-    }
-};
-
-v2::bus::ResourceKey keyOf(v2::types::gpio_number_t first, v2::types::gpio_number_t second,
-                           v2::types::bus_kind_t kind = v2::types::bus_kind_t::I2C)
-{
-    return v2::bus::ResourceKey::fromPins(kind, {first, second});
-}
-
 }  // namespace
 
-// ---- bus::BusRegistry direct unit tests (intern / cap / reuse) -----------
-
-TEST(BusRegistry, SamePinsReturnSameInstanceAndMakeOnce)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    auto a    = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    auto b    = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(a.has_value());
-    ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a.value().get(), b.value().get());  // interned -> same instance
-    EXPECT_EQ(calls, 1);                          // make ran only on the miss
-    EXPECT_EQ(reg.liveCount(), 1u);
-}
-
-TEST(BusRegistry, SameIdentityRejectsAnIncompatibleNativeBindingBeforeMake)
-{
-    v2::bus::BusRegistry registry;
-    v2::bus::BindingDescriptor borrowed;
-    borrowed.provider    = 9;
-    borrowed.ownership   = v2::bus::Ownership::Borrowed;
-    borrowed.native_kind = v2::bus::NativeBindingKind::Native;
-    borrowed.native      = {1, 0, 1};
-
-    int calls     = 0;
-    auto validate = [](const std::shared_ptr<v2::bus::IBus>&) -> v2::result_t<void> { return {}; };
-    auto first    = registry.acquireOrFind(keyOf(22, 21), borrowed, validate, CountingMaker{&calls});
-    ASSERT_TRUE(first.has_value());
-
-    auto same = registry.acquireOrFind(keyOf(22, 21), borrowed, validate, CountingMaker{&calls});
-    ASSERT_TRUE(same.has_value());
-    EXPECT_EQ(same.value(), first.value());
-
-    auto managed      = borrowed;
-    managed.ownership = v2::bus::Ownership::Managed;
-    auto conflict     = registry.acquireOrFind(keyOf(22, 21), managed, validate, CountingMaker{&calls});
-    ASSERT_FALSE(conflict.has_value());
-    EXPECT_EQ(conflict.error(), v2::error::error_t::INVALID_STATE);
-    EXPECT_EQ(calls, 1);
-}
-
-TEST(BusRegistry, DistinctPinsReturnDistinctInstances)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    auto a    = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    auto b    = reg.acquireOrFind(keyOf(33, 32), CountingMaker{&calls});
-    ASSERT_TRUE(a.has_value());
-    ASSERT_TRUE(b.has_value());
-    EXPECT_NE(a.value().get(), b.value().get());
-    EXPECT_EQ(calls, 2);
-    EXPECT_EQ(reg.liveCount(), 2u);
-}
-
-TEST(BusRegistry, ManagedFacadeNaturalTeardownFailureQuarantinesIdentity)
-{
-    v2::bus::BusRegistry registry;
-    int closes = 0;
-    auto made  = registry.acquireOrFind(keyOf(22, 21), [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        auto facade  = std::make_shared<v2::i2c::Bus>();
-        auto swapped = facade->swapBackend(std::unique_ptr<v2::i2c::IBus>{new FailingCloseHwBackend(1, &closes)},
-                                            m5::hal::v2::bus::WaitForever{});
-        if (!swapped.has_value()) {
-            return m5::stl::make_unexpected(swapped.error());
-        }
-        return std::shared_ptr<v2::bus::IBus>{std::move(facade)};
-    });
-    ASSERT_TRUE(made.has_value());
-    ASSERT_TRUE(made.value());
-
-    made.value().reset();
-    EXPECT_EQ(closes, 1);
-    EXPECT_EQ(registry.liveCount(), 1u);
-
-    int remake_calls = 0;
-    auto reacquired  = registry.acquireOrFind(keyOf(22, 21), CountingMaker{&remake_calls});
-    EXPECT_FALSE(reacquired.has_value());
-    EXPECT_EQ(reacquired.error(), v2::error::error_t::BUSY);
-    EXPECT_EQ(remake_calls, 0);
-}
-
-TEST(BusRegistry, UnsetPinsAreOrdinaryIdentityValuesAndFailedMakeIsNotInterned)
-{
-    v2::bus::BusRegistry reg;
-    const auto unset = keyOf(-1, -1, v2::types::bus_kind_t::SPI);
-    int failed_calls = 0;
-    auto failed      = reg.acquireOrFind(unset, [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        ++failed_calls;
-        return m5::stl::make_unexpected(v2::error::error_t::INVALID_ARGUMENT);
-    });
-    ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(failed.error(), v2::error::error_t::INVALID_ARGUMENT);
-    EXPECT_EQ(failed_calls, 1);
-    EXPECT_EQ(reg.liveCount(), 0u);
-
-    int success_calls = 0;
-    auto a            = reg.acquireOrFind(unset, CountingMaker{&success_calls});
-    auto b            = reg.acquireOrFind(unset, CountingMaker{&success_calls});
-    ASSERT_TRUE(a.has_value());
-    ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a.value().get(), b.value().get());
-    EXPECT_EQ(success_calls, 1);
-    EXPECT_EQ(reg.liveCount(), 1u);
-}
-
-TEST(BusRegistry, FullRegistryReturnsOutOfResource)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    std::vector<std::shared_ptr<v2::bus::IBus>> held;
-    for (size_t i = 0; i < v2::bus::BusRegistry::kCapacity; ++i) {
-        auto r = reg.acquireOrFind(keyOf(static_cast<v2::types::gpio_number_t>(i), 100), CountingMaker{&calls});
-        ASSERT_TRUE(r.has_value());
-        held.push_back(r.value());
-    }
-    EXPECT_EQ(reg.liveCount(), v2::bus::BusRegistry::kCapacity);
-    auto overflow = reg.acquireOrFind(keyOf(120, 121), CountingMaker{&calls});
-    ASSERT_FALSE(overflow.has_value());
-    EXPECT_EQ(overflow.error(), v2::error::error_t::OUT_OF_RESOURCE);
-}
-
-TEST(BusRegistry, DroppedBusFreesSlotForReuse)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    std::vector<std::shared_ptr<v2::bus::IBus>> held;
-    for (size_t i = 0; i < v2::bus::BusRegistry::kCapacity; ++i) {
-        auto r = reg.acquireOrFind(keyOf(static_cast<v2::types::gpio_number_t>(i), 100), CountingMaker{&calls});
-        ASSERT_TRUE(r.has_value());
-        held.push_back(r.value());
-    }
-    // Full: a new key fails.
-    ASSERT_FALSE(reg.acquireOrFind(keyOf(120, 121), CountingMaker{&calls}).has_value());
-    // Drop one holder -> its weak entry expires -> slot reclaimed.
-    held.pop_back();
-    EXPECT_EQ(reg.liveCount(), v2::bus::BusRegistry::kCapacity - 1);
-    auto reused = reg.acquireOrFind(keyOf(120, 121), CountingMaker{&calls});
-    EXPECT_TRUE(reused.has_value());
-    EXPECT_EQ(reg.liveCount(), v2::bus::BusRegistry::kCapacity);
-}
-
-TEST(BusRegistry, ConstructingIdentityIsBusyAndFactoryRunsOutsideRegistryLock)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-
-    auto outer = reg.acquireOrFind(keyOf(22, 21), [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        auto same = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-        EXPECT_FALSE(same.has_value());
-        EXPECT_EQ(same.error(), v2::error::error_t::BUSY);
-
-        auto different = reg.acquireOrFind(keyOf(18, 19), CountingMaker{&calls});
-        EXPECT_TRUE(different.has_value());
-        ++calls;
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<FakeI2cBus>(22, 21)};
-    });
-
-    ASSERT_TRUE(outer.has_value());
-    EXPECT_EQ(calls, 2);
-    EXPECT_EQ(reg.liveCount(), 1u);  // the nested different-key temporary expired
-}
-
-TEST(BusRegistry, MalformedKeyNeverCallsFactoryOrConsumesCapacity)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    v2::bus::ResourceKey malformed;
-
-    auto rejected = reg.acquireOrFind(malformed, CountingMaker{&calls});
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), v2::error::error_t::INVALID_ARGUMENT);
-    EXPECT_EQ(calls, 0);
-    EXPECT_EQ(reg.liveCount(), 0u);
-
-    auto valid = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(valid.has_value());
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(reg.liveCount(), 1u);
-}
-
-#if defined(__cpp_exceptions)
-TEST(BusRegistry, ThrowingFactoryRollsBackConstructingReservation)
-{
-    v2::bus::BusRegistry reg;
-    EXPECT_THROW((void)reg.acquireOrFind(
-                     keyOf(22, 21), []() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> { throw std::bad_alloc{}; }),
-                 std::bad_alloc);
-    EXPECT_EQ(reg.liveCount(), 0u);
-    int calls  = 0;
-    auto valid = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    EXPECT_TRUE(valid.has_value());
-}
-#endif
-
-TEST(BusRegistryLifecycle, WeakExpiredGapAndClosingBothRejectReacquire)
-{
-    v2::bus::BusRegistry reg;
-    DestructionBarrier barrier;
-    int calls = 0;
-    auto make = [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        ++calls;
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<RegisteredFakeI2cBus>(barrier)};
-    };
-    auto acquired = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_TRUE(acquired.has_value());
-    std::shared_ptr<v2::bus::IBus> owner = std::move(acquired.value());
-
-    std::thread destroyer{[owned = std::move(owner)]() mutable { owned.reset(); }};
-    {
-        std::unique_lock<std::mutex> lock{barrier.mutex};
-        barrier.cv.wait(lock, [&] { return barrier.destructor_entered; });
-    }
-
-    auto weak_gap = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_FALSE(weak_gap.has_value());
-    EXPECT_EQ(weak_gap.error(), v2::error::error_t::BUSY);
-    {
-        std::lock_guard<std::mutex> lock{barrier.mutex};
-        barrier.allow_begin = true;
-        barrier.cv.notify_all();
-    }
-    {
-        std::unique_lock<std::mutex> lock{barrier.mutex};
-        barrier.cv.wait(lock, [&] { return barrier.closing_reserved; });
-        EXPECT_TRUE(barrier.begin_succeeded);
-    }
-
-    auto closing = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_FALSE(closing.has_value());
-    EXPECT_EQ(closing.error(), v2::error::error_t::BUSY);
-    {
-        std::lock_guard<std::mutex> lock{barrier.mutex};
-        barrier.allow_finish = true;
-        barrier.cv.notify_all();
-    }
-    destroyer.join();
-
-    auto reacquired = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(reacquired.has_value());
-    EXPECT_EQ(calls, 2);
-}
-
-TEST(BusRegistryLifecycle, ExternalTombstoneBlocksReacquireDuringDestructorWithoutCallback)
-{
-    v2::bus::BusRegistry reg;
-    DestructionBarrier barrier;
-    int calls = 0;
-    auto make = [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        ++calls;
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<LifecycleOnlyFakeI2cBus>(barrier)};
-    };
-    auto acquired = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_TRUE(acquired.has_value());
-    std::thread destroyer{[owned = std::move(acquired.value())]() mutable { owned.reset(); }};
-    {
-        std::unique_lock<std::mutex> lock{barrier.mutex};
-        barrier.cv.wait(lock, [&] { return barrier.destructor_entered; });
-    }
-
-    auto during_destructor = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_FALSE(during_destructor.has_value());
-    EXPECT_EQ(during_destructor.error(), v2::error::error_t::BUSY);
-    EXPECT_EQ(calls, 1);
-
-    {
-        std::lock_guard<std::mutex> lock{barrier.mutex};
-        barrier.allow_finish = true;
-        barrier.cv.notify_all();
-    }
-    destroyer.join();
-
-    auto reacquired = reg.acquireOrFind(keyOf(22, 21), make);
-    ASSERT_TRUE(reacquired.has_value());
-    EXPECT_EQ(calls, 2);
-}
-
-TEST(BusRegistryLifecycle, RejectsBusWithoutDestructorCallbackOrLifecycleTombstone)
-{
-    v2::bus::BusRegistry reg;
-    auto rejected = reg.acquireOrFind(keyOf(22, 21), []() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<UnsafeUnmanagedFakeI2cBus>()};
-    });
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), v2::error::error_t::INVALID_STATE);
-    EXPECT_EQ(reg.liveCount(), 0u);
-}
-
-TEST(BusRegistryRelease, ReleasingIdentityRejectsAcquireUntilCancel)
-{
-    v2::bus::BusRegistry reg;
-    int calls = 0;
-    auto bus  = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-
-    auto ticket = reg.beginRelease(keyOf(22, 21), bus.value());
-    ASSERT_TRUE(ticket.has_value()) << "err=" << v2::error::toString(ticket.error());
-
-    auto during_release = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_FALSE(during_release.has_value());
-    EXPECT_EQ(during_release.error(), v2::error::error_t::BUSY);
-    EXPECT_FALSE(reg.findByIdentity(keyOf(22, 21)));
-    EXPECT_EQ(calls, 1);
-
-    auto cancelled = reg.cancelRelease(ticket.value());
-    ASSERT_TRUE(cancelled.has_value()) << "err=" << v2::error::toString(cancelled.error());
-    auto after_cancel = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(after_cancel.has_value()) << "err=" << v2::error::toString(after_cancel.error());
-    EXPECT_EQ(after_cancel.value().get(), bus.value().get());
-    EXPECT_EQ(calls, 1);
-}
-
-TEST(BusRegistryRelease, BackendTeardownCompletesBeforeIdentityCanBeReacquired)
+TEST(BusViewClose, TeardownCompletesBeforeTheIdentityCanBeReacquired)
 {
     FakeHalBackend backend;
+    v2::i2c::BusView view{&backend};
+    v2::i2c::BusConfig cfg;
+    cfg.pin_scl = 22;
+    cfg.pin_sda = 21;
     CloseBarrier barrier;
-    int calls = 0;
-    auto id   = keyOf(22, 21);
-    auto bus  = backend.busRegistry().acquireOrFind(id, [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
-        ++calls;
-        return std::shared_ptr<v2::bus::IBus>{std::make_shared<BlockingCloseI2cBus>(barrier)};
-    });
-    ASSERT_TRUE(bus.has_value());
+    backend.next_bus.reset(new BlockingCloseI2cBus(barrier));
+    auto bus = view.acquire(cfg);
+    ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
+    EXPECT_EQ(backend.make_calls, 1);
 
     v2::result_t<void> close_result;
-    std::thread closer{[&] { close_result = backend.closeBus(v2::types::bus_kind_t::I2C, id, bus.value()); }};
+    std::thread closer{[&] { close_result = view.close(bus.value()); }};
     {
         std::unique_lock<std::mutex> lock{barrier.mutex};
         barrier.cv.wait(lock, [&] { return barrier.entered; });
     }
 
-    auto during_teardown = backend.busRegistry().acquireOrFind(id, CountingMaker{&calls});
+    auto during_teardown = view.acquire(cfg);
     ASSERT_FALSE(during_teardown.has_value());
     EXPECT_EQ(during_teardown.error(), v2::error::error_t::BUSY);
-    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(backend.make_calls, 1);
 
     {
         std::lock_guard<std::mutex> lock{barrier.mutex};
@@ -836,12 +377,12 @@ TEST(BusRegistryRelease, BackendTeardownCompletesBeforeIdentityCanBeReacquired)
         barrier.cv.notify_all();
     }
     closer.join();
-    ASSERT_TRUE(close_result.has_value());
+    ASSERT_TRUE(close_result.has_value()) << "err=" << v2::error::toString(close_result.error());
 
-    bus.value().reset();
-    auto reacquired = backend.busRegistry().acquireOrFind(id, CountingMaker{&calls});
+    auto reacquired = view.acquire(cfg);
     ASSERT_TRUE(reacquired.has_value());
-    EXPECT_EQ(calls, 2);
+    EXPECT_NE(reacquired.value(), bus.value());
+    EXPECT_EQ(backend.make_calls, 2);
 }
 
 TEST(BusDirectClose, ConcurrentAndRepeatedCloseNeverRepeatBackendTeardown)
@@ -911,7 +452,8 @@ TEST(BusDirectClose, ActiveAccessReturnsBusyWithoutBackendTeardownThenCanClose)
     EXPECT_EQ(closes, 0);
 
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(closes, 1);
@@ -934,9 +476,11 @@ TEST(BusDirectClose, UartBothChannelAccessesFormCloseBarrier)
     EXPECT_EQ(bus.close_calls, 0);
 
     auto tx_ended = tx.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
     auto rx_ended = rx.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(bus.close_calls, 1);
@@ -963,9 +507,11 @@ TEST(BusDirectClose, I2sBothChannelAccessesFormCloseBarrier)
     EXPECT_EQ(bus.close_calls, 0);
 
     auto tx_ended = tx.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
     auto rx_ended = rx.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(bus.close_calls, 1);
@@ -975,53 +521,7 @@ TEST(BusDirectClose, I2sBothChannelAccessesFormCloseBarrier)
     EXPECT_EQ(after_close.error(), v2::error::error_t::CLOSED);
 }
 
-TEST(BusRegistryRelease, ReusedSlotChangesGenerationAndRejectsStaleTicket)
-{
-    v2::bus::BusRegistry reg;
-    int calls  = 0;
-    auto first = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(first.has_value());
-    auto stale = reg.beginRelease(keyOf(22, 21), first.value());
-    ASSERT_TRUE(stale.has_value());
-    ASSERT_TRUE(reg.commitRelease(stale.value()).has_value());
-    first.value().reset();
-
-    auto second = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(second.has_value());
-    auto current = reg.beginRelease(keyOf(22, 21), second.value());
-    ASSERT_TRUE(current.has_value());
-    EXPECT_EQ(stale->entry.slot, current->entry.slot);
-    EXPECT_NE(stale->entry.generation, current->entry.generation);
-
-    auto stale_commit = reg.commitRelease(stale.value());
-    ASSERT_FALSE(stale_commit.has_value());
-    EXPECT_EQ(stale_commit.error(), v2::error::error_t::INVALID_STATE);
-    ASSERT_TRUE(reg.cancelRelease(current.value()).has_value());
-}
-
-TEST(BusRegistryRelease, MaxGenerationRetiresSlotInsteadOfWrapping)
-{
-    v2::bus::BusRegistry reg;
-    v2::bus::BusRegistryTestAccess::seedGeneration(reg, 0, std::numeric_limits<uint32_t>::max() - 1);
-    int calls = 0;
-    auto last = reg.acquireOrFind(keyOf(22, 21), CountingMaker{&calls});
-    ASSERT_TRUE(last.has_value());
-    auto last_ticket = reg.beginRelease(keyOf(22, 21), last.value());
-    ASSERT_TRUE(last_ticket.has_value());
-    EXPECT_EQ(last_ticket->entry.slot, 0u);
-    EXPECT_EQ(last_ticket->entry.generation, std::numeric_limits<uint32_t>::max());
-    ASSERT_TRUE(reg.commitRelease(last_ticket.value()).has_value());
-    last.value().reset();
-
-    auto next = reg.acquireOrFind(keyOf(18, 19), CountingMaker{&calls});
-    ASSERT_TRUE(next.has_value());
-    auto next_ticket = reg.beginRelease(keyOf(18, 19), next.value());
-    ASSERT_TRUE(next_ticket.has_value());
-    EXPECT_EQ(next_ticket->entry.slot, 1u);
-    EXPECT_EQ(next_ticket->entry.generation, 1u);
-}
-
-TEST(BusViewClose, ConsumesSoleOwnerAndAllowsReacquire)
+TEST(BusViewClose, ClosesTheBusAndAllowsReacquire)
 {
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
@@ -1032,21 +532,24 @@ TEST(BusViewClose, ConsumesSoleOwnerAndAllowsReacquire)
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
     EXPECT_EQ(backend.make_calls, 1);
-    std::weak_ptr<v2::i2c::IBus> closed_instance = bus.value();
+    EXPECT_EQ(backend.liveCount(), 1u);
 
     auto closed = view.close(bus.value());
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
-    EXPECT_FALSE(bus.value());
-    EXPECT_TRUE(closed_instance.expired());
-    EXPECT_EQ(backend.busRegistry().liveCount(), 0u);
+    EXPECT_EQ(backend.liveCount(), 0u);
+    EXPECT_EQ(m5hal_test_support::peekBus(bus.value()), nullptr);
+    // Every copy of the handle now names a closed bus.
+    auto again = view.close(bus.value());
+    ASSERT_FALSE(again.has_value());
+    EXPECT_EQ(again.error(), v2::error::error_t::CLOSED);
 
     auto reacquired = view.acquire(cfg);
     ASSERT_TRUE(reacquired.has_value()) << "err=" << v2::error::toString(reacquired.error());
-    EXPECT_TRUE(reacquired.value());
+    EXPECT_NE(reacquired.value(), bus.value());
     EXPECT_EQ(backend.make_calls, 2);
 }
 
-TEST(BusViewClose, RegistryBoundBusRejectsDirectWrapperAndClosesThroughView)
+TEST(BusViewClose, RegistryOwnedBusRejectsDirectCloseAndClosesThroughView)
 {
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
@@ -1054,27 +557,21 @@ TEST(BusViewClose, RegistryBoundBusRejectsDirectWrapperAndClosesThroughView)
     cfg.pin_scl = 22;
     cfg.pin_sda = 21;
 
-    auto candidate    = std::make_shared<RegistryBoundCloseI2cBus>();
-    backend.next_bus  = candidate;
-    auto closed_guard = std::weak_ptr<RegistryBoundCloseI2cBus>{candidate};
-    candidate.reset();
+    auto* candidate = new RegistryBoundCloseI2cBus();
+    backend.next_bus.reset(candidate);
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto concrete = std::dynamic_pointer_cast<RegistryBoundCloseI2cBus>(bus.value());
-    ASSERT_TRUE(concrete);
-    EXPECT_EQ(concrete->bind_calls, 1);
+    ASSERT_EQ(m5hal_test_support::peekBus(bus.value()), candidate);
 
-    auto direct = concrete->close();
+    auto direct = candidate->close();
     ASSERT_FALSE(direct.has_value());
     EXPECT_EQ(direct.error(), v2::error::error_t::INVALID_STATE);
-    EXPECT_EQ(concrete->close_calls, 0);
+    EXPECT_EQ(candidate->close_calls, 0);
 
-    concrete.reset();
     auto closed = view.close(bus.value());
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
-    EXPECT_FALSE(bus.value());
-    EXPECT_TRUE(closed_guard.expired());
+    EXPECT_EQ(backend.liveCount(), 0u);
 }
 
 TEST(BusViewClose, DowncastFacadeCannotBypassRegistryCloseOrdering)
@@ -1085,48 +582,49 @@ TEST(BusViewClose, DowncastFacadeCannotBypassRegistryCloseOrdering)
     cfg.pin_scl = 22;
     cfg.pin_sda = 21;
 
-    auto facade    = std::make_shared<v2::i2c::Bus>();
+    std::unique_ptr<v2::i2c::Bus> facade{new v2::i2c::Bus()};
     auto scripted  = std::unique_ptr<ScriptedCloseI2cBus>{new ScriptedCloseI2cBus({v2::bus::CloseOutcome::success()})};
     auto* observed = scripted.get();
     auto installed = facade->swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
-    backend.next_bus = facade;
-    facade.reset();
+    backend.next_bus = std::move(facade);
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto concrete = std::dynamic_pointer_cast<v2::i2c::Bus>(bus.value());
-    ASSERT_TRUE(concrete);
+    auto* concrete = dynamic_cast<v2::i2c::Bus*>(m5hal_test_support::peekBus(bus.value()));
+    ASSERT_NE(concrete, nullptr);
 
     auto direct = concrete->close();
     ASSERT_FALSE(direct.has_value());
     EXPECT_EQ(direct.error(), v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(observed->close_calls, 0);
 
-    concrete.reset();
     auto closed = view.close(bus.value());
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
-    EXPECT_FALSE(bus.value());
 }
 
-TEST(BusViewClose, DistinguishesUnconnectedViewFromNullHandle)
+TEST(BusViewClose, DistinguishesUnconnectedViewFromInvalidHandle)
 {
-    v2::i2c::BusView unconnected;
-    auto bus           = std::shared_ptr<v2::i2c::IBus>{std::make_shared<FakeI2cBus>(22, 21)};
-    auto not_connected = unconnected.close(bus);
-    ASSERT_FALSE(not_connected.has_value());
-    EXPECT_EQ(not_connected.error(), v2::error::error_t::NOT_CONNECTED);
-    EXPECT_TRUE(bus);
-
     FakeHalBackend backend;
     v2::i2c::BusView connected{&backend};
-    std::shared_ptr<v2::i2c::IBus> empty;
-    auto invalid = connected.close(empty);
+    v2::i2c::BusConfig cfg;
+    cfg.pin_scl = 22;
+    cfg.pin_sda = 21;
+    auto bus    = connected.acquire(cfg);
+    ASSERT_TRUE(bus.has_value());
+
+    v2::i2c::BusView unconnected;
+    auto not_connected = unconnected.close(bus.value());
+    ASSERT_FALSE(not_connected.has_value());
+    EXPECT_EQ(not_connected.error(), v2::error::error_t::NOT_CONNECTED);
+    EXPECT_NE(m5hal_test_support::peekBus(bus.value()), nullptr);
+
+    auto invalid = connected.close(v2::i2c::BusHandle{});
     ASSERT_FALSE(invalid.has_value());
     EXPECT_EQ(invalid.error(), v2::error::error_t::INVALID_ARGUMENT);
 }
 
-TEST(BusViewClose, CoOwnerAndAccessorReturnBusyWithoutConsumingCaller)
+TEST(BusViewClose, DormantAccessorDoesNotBlockCloseButAnOpenAccessDoes)
 {
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
@@ -1136,50 +634,51 @@ TEST(BusViewClose, CoOwnerAndAccessorReturnBusyWithoutConsumingCaller)
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto* original = bus.value().get();
-    {
-        auto alias = bus.value();
-        auto busy  = view.close(bus.value());
-        ASSERT_FALSE(busy.has_value());
-        EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
-        EXPECT_EQ(bus.value().get(), original);
-    }
+    const auto copy = bus.value();
 
-    {
-        v2::i2c::MasterAccessConfig access_cfg{};
-        access_cfg.address = 0x42;
-        v2::i2c::MasterAccessor accessor{bus.value(), access_cfg};
-        auto busy = view.close(bus.value());
-        ASSERT_FALSE(busy.has_value());
-        EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
-        EXPECT_EQ(bus.value().get(), original);
-    }
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
+    v2::i2c::MasterAccessor accessor{bus.value(), access_cfg};
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    auto busy = view.close(bus.value());
+    ASSERT_FALSE(busy.has_value());
+    EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
+    EXPECT_EQ(backend.liveCount(), 1u);
+    ASSERT_TRUE(accessor.endAccess().has_value());
 
-    auto closed = view.close(bus.value());
+    // The accessor stays bound while dormant; that does not block closing.
+    auto closed = view.close(copy);
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
-    EXPECT_FALSE(bus.value());
+    auto reopened = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(reopened.has_value());
+    EXPECT_EQ(reopened.error(), v2::error::error_t::CLOSED);
 }
 
-TEST(BusViewClose, ForeignBusWithSameIdentityIsInvalidArgument)
+TEST(BusViewClose, HandleOfAnotherBackendIsInvalidArgument)
 {
     FakeHalBackend backend;
+    FakeHalBackend other_backend;
     v2::i2c::BusView view{&backend};
+    v2::i2c::BusView other_view{&other_backend};
     v2::i2c::BusConfig cfg;
     cfg.pin_scl = 22;
     cfg.pin_sda = 21;
 
     auto registered = view.acquire(cfg);
     ASSERT_TRUE(registered.has_value()) << "err=" << v2::error::toString(registered.error());
-    auto foreign = std::shared_ptr<v2::i2c::IBus>{std::make_shared<FakeI2cBus>(22, 21)};
+    auto foreign = other_view.acquire(cfg);
+    ASSERT_TRUE(foreign.has_value()) << "err=" << v2::error::toString(foreign.error());
+    // The same pins in two domains are two buses.
+    EXPECT_NE(foreign.value(), registered.value());
 
-    auto invalid = view.close(foreign);
+    auto invalid = view.close(foreign.value());
     ASSERT_FALSE(invalid.has_value());
     EXPECT_EQ(invalid.error(), v2::error::error_t::INVALID_ARGUMENT);
-    EXPECT_TRUE(foreign);
+    EXPECT_EQ(other_backend.liveCount(), 1u);
 
     auto same = view.acquire(cfg);
     ASSERT_TRUE(same.has_value()) << "err=" << v2::error::toString(same.error());
-    EXPECT_EQ(same.value().get(), registered.value().get());
+    EXPECT_EQ(same.value(), registered.value());
     EXPECT_EQ(backend.make_calls, 1);
 }
 
@@ -1188,32 +687,26 @@ TEST(BusViewClose, NoMutationFailureRollsBackLiveAndCanRetry)
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
     v2::i2c::BusConfig cfg;
-    cfg.pin_scl      = 22;
-    cfg.pin_sda      = 21;
-    auto scripted    = std::make_shared<ScriptedCloseI2cBus>(std::vector<v2::bus::CloseOutcome>{
+    cfg.pin_scl    = 22;
+    cfg.pin_sda    = 21;
+    auto* scripted = new ScriptedCloseI2cBus(std::vector<v2::bus::CloseOutcome>{
         v2::bus::CloseOutcome::noMutation(v2::error::error_t::TIMEOUT_ERROR),
         v2::bus::CloseOutcome::success(),
     });
-    backend.next_bus = scripted;
+    backend.next_bus.reset(scripted);
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value());
-    scripted.reset();
 
     auto first = view.close(bus.value());
     ASSERT_FALSE(first.has_value());
     EXPECT_EQ(first.error(), v2::error::error_t::TIMEOUT_ERROR);
-    ASSERT_TRUE(bus.value());
-
-    auto live = backend.busRegistry().findByIdentity(keyOf(22, 21));
-    ASSERT_TRUE(live);
-    EXPECT_EQ(live.get(), bus.value().get());
-    live.reset();
+    // Nothing changed: the same handle still names the same live bus.
+    EXPECT_EQ(m5hal_test_support::peekBus(bus.value()), scripted);
 
     auto retried = view.close(bus.value());
     ASSERT_TRUE(retried.has_value());
-    EXPECT_FALSE(bus.value());
-    EXPECT_EQ(backend.busRegistry().liveCount(), 0u);
+    EXPECT_EQ(backend.liveCount(), 0u);
 }
 
 TEST(BusViewClose, PartialFailureQuarantinesAcquireAndSameHandleCanRetry)
@@ -1221,23 +714,20 @@ TEST(BusViewClose, PartialFailureQuarantinesAcquireAndSameHandleCanRetry)
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
     v2::i2c::BusConfig cfg;
-    cfg.pin_scl      = 22;
-    cfg.pin_sda      = 21;
-    auto scripted    = std::make_shared<ScriptedCloseI2cBus>(std::vector<v2::bus::CloseOutcome>{
+    cfg.pin_scl = 22;
+    cfg.pin_sda = 21;
+    backend.next_bus.reset(new ScriptedCloseI2cBus(std::vector<v2::bus::CloseOutcome>{
         v2::bus::CloseOutcome::partialOrUnknown(v2::error::error_t::IO_ERROR),
         v2::bus::CloseOutcome::success(),
-    });
-    backend.next_bus = scripted;
+    }));
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value());
-    scripted.reset();
 
     auto first = view.close(bus.value());
     ASSERT_FALSE(first.has_value());
     EXPECT_EQ(first.error(), v2::error::error_t::IO_ERROR);
-    ASSERT_TRUE(bus.value());
-    EXPECT_EQ(backend.busRegistry().liveCount(), 1u);
+    EXPECT_EQ(backend.liveCount(), 1u);
 
     auto blocked = view.acquire(cfg);
     ASSERT_FALSE(blocked.has_value());
@@ -1245,18 +735,17 @@ TEST(BusViewClose, PartialFailureQuarantinesAcquireAndSameHandleCanRetry)
 
     v2::i2c::MasterAccessConfig access_cfg{};
     access_cfg.address = 0x42;
-    v2::i2c::MasterAccessor accessor{*bus.value(), access_cfg};
+    v2::i2c::MasterAccessor accessor{bus.value(), access_cfg};
     auto operation = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(operation.has_value());
     EXPECT_EQ(operation.error(), v2::error::error_t::CLOSED);
 
     auto retried = view.close(bus.value());
     ASSERT_TRUE(retried.has_value());
-    EXPECT_FALSE(bus.value());
-    EXPECT_EQ(backend.busRegistry().liveCount(), 0u);
+    EXPECT_EQ(backend.liveCount(), 0u);
 }
 
-TEST(BusViewClose, DroppedQuarantinedFacadeRetriesTeardownAndReclaimsSlot)
+TEST(BusViewClose, QuarantinedFacadeIsRetriedByCloseDomainAndReclaimsSlot)
 {
     FakeHalBackend backend;
     v2::i2c::BusView view{&backend};
@@ -1264,29 +753,28 @@ TEST(BusViewClose, DroppedQuarantinedFacadeRetriesTeardownAndReclaimsSlot)
     cfg.pin_scl = 22;
     cfg.pin_sda = 21;
 
-    auto facade    = std::make_shared<v2::i2c::Bus>();
+    std::unique_ptr<v2::i2c::Bus> facade{new v2::i2c::Bus()};
     auto scripted  = std::unique_ptr<ScriptedCloseI2cBus>{new ScriptedCloseI2cBus({
         v2::bus::CloseOutcome::partialOrUnknown(v2::error::error_t::IO_ERROR),
         v2::bus::CloseOutcome::success(),
     })};
     auto* observed = scripted.get();
     ASSERT_TRUE(facade->swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{}).has_value());
-    backend.next_bus = facade;
+    backend.next_bus = std::move(facade);
 
     auto bus = view.acquire(cfg);
     ASSERT_TRUE(bus.has_value());
-    facade.reset();
 
     auto first = view.close(bus.value());
     ASSERT_FALSE(first.has_value());
     EXPECT_EQ(first.error(), v2::error::error_t::IO_ERROR);
     EXPECT_EQ(observed->close_calls, 1);
-    EXPECT_EQ(backend.busRegistry().liveCount(), 1u);
+    EXPECT_EQ(backend.liveCount(), 1u);
 
-    // No explicit retry: the facade destructor retries the still-owned
-    // backend. Confirmed success releases the quarantined registry slot.
-    bus.value().reset();
-    EXPECT_EQ(backend.busRegistry().liveCount(), 0u);
+    // Closing the whole domain retries the quarantined teardown; its success
+    // frees the slot.
+    ASSERT_TRUE(v2::bus::GlobalBusRegistry::instance().closeDomain(backend.ownerDomainId()).has_value());
+    EXPECT_EQ(backend.liveCount(), 0u);
 
     auto reacquired = view.acquire(cfg);
     ASSERT_TRUE(reacquired.has_value());
@@ -1371,24 +859,26 @@ TEST(I2cBusView, AcquireInternsAndDrivesBackend)
     // First acquire creates the facade (software backend) for these pins.
     auto a = hal.I2C.acquire(cfg);
     ASSERT_TRUE(a.has_value());
-    ASSERT_TRUE(a.value());                                 // non-null shared_ptr
-    EXPECT_EQ(a.value()->getConfig().pin_scl, gpio.scl());  // facade exposes the wiring
+    ASSERT_TRUE(a.value().valid());
+    auto* bus = m5hal_test_support::peekBus(a.value());
+    ASSERT_NE(bus, nullptr);
+    EXPECT_EQ(bus->getConfig().pin_scl, gpio.scl());  // facade exposes the wiring
 
-    // Same pins -> SAME interned instance (one physical wiring, one bus).
+    // Same pins -> SAME interned bus (one physical wiring, one bus).
     auto b = hal.I2C.acquire(cfg);
     ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a.value().get(), b.value().get());
+    EXPECT_EQ(a.value(), b.value());
 
-    // The registry-created facade actually drives the wire: probe the slave.
-    EXPECT_TRUE(a.value()
-                    ->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50))
-                    .has_value());  // slave ACKs through the acquired bus
-    EXPECT_FALSE(a.value()->probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // no device -> NACK
+    // The registry-created facade actually drives the wire: probe the slave
+    // through the handle (the probe passes the registry's lifetime gate).
+    EXPECT_TRUE(a.value().probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());   // slave ACKs
+    EXPECT_FALSE(a.value().probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // no device -> NACK
 
     // The facade forwards the query API to its (software) backend, so an
     // selected software acquire reports software with no controller.
-    EXPECT_EQ(a.value()->backendKind(), v2::types::backend_kind_t::Software);
-    EXPECT_EQ(a.value()->controllerId(), -1);
+    EXPECT_EQ(bus->backendKind(), v2::types::backend_kind_t::Software);
+    EXPECT_EQ(bus->controllerId(), -1);
+    ASSERT_TRUE(hal.I2C.close(a.value()).has_value());
 }
 
 // ---- M5_Hal.I2C logical acquire (pins + intent,) ---------
@@ -1425,15 +915,15 @@ TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
     // Logical acquire states pins + intent, not a backend type. Before any
     // commit it lands on the software backend, so the bus works immediately.
     v2::i2c::LogicalBusConfig req = v2::i2c::LogicalBusConfig{}.setPinScl(gpio.scl()).setPinSda(gpio.sda());
-    req.intent = v2::i2c::automatic();
+    req.intent                    = v2::i2c::automatic();
 
     auto a = hal.I2C.acquire(req);
     ASSERT_TRUE(a.has_value());
-    ASSERT_TRUE(a.value());
-    EXPECT_EQ(a.value()->getConfig().pin_scl, gpio.scl());
-    EXPECT_EQ(a.value()->backendKind(), v2::types::backend_kind_t::Software);  // software before commit
-    EXPECT_TRUE(
-        a.value()->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // drives the wire on software
+    auto* bus = m5hal_test_support::peekBus(a.value());
+    ASSERT_NE(bus, nullptr);
+    EXPECT_EQ(bus->getConfig().pin_scl, gpio.scl());
+    EXPECT_EQ(bus->backendKind(), v2::types::backend_kind_t::Software);                   // software before commit
+    EXPECT_TRUE(a.value().probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // drives the wire on software
 
     // Identity is the pins alone: a portable acquire of the SAME wiring
     // shares the interned instance (first backend wins).
@@ -1442,7 +932,8 @@ TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
     portable.pin_sda = gpio.sda();
     auto b           = hal.I2C.acquire(portable);
     ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a.value().get(), b.value().get());  // same wiring -> same bus
+    EXPECT_EQ(a.value(), b.value());  // same wiring -> same bus
+    ASSERT_TRUE(hal.I2C.close(a.value()).has_value());
 }
 
 // ---- i2c::Bus facade hot-swap --------------------------
@@ -1613,7 +1104,8 @@ TEST(I2cFacadeSwap, NoMutationCloseFailureKeepsFacadeLiveAndPropagatesExactError
     auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
 
     auto retried = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, nullptr)},
                                       m5::hal::v2::bus::WaitForever{});
@@ -1726,19 +1218,20 @@ TEST(I2cFacadeClose, DirectCloseThenInitReopensForAccess)
     auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
+        << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
 
     auto reclosed = bus.close();
     ASSERT_TRUE(reclosed.has_value()) << "err=" << v2::error::toString(reclosed.error());
 }
 
-// ---- Accessor co-ownership of an acquired bus (canonical registry path) ---
+// ---- Accessor bound through a handle (canonical registry path) ---------
 //
-// `M5_Hal.<kind>.acquire(cfg)` returns a shared_ptr; constructing an accessor
-// from it co-owns the bus. The registry holds only a weak_ptr, so once the
-// acquire temporary drops, the accessor's shared_ptr is the SOLE owner. If
-// co-own works, the accessor still drives the wire afterwards.
-TEST(I2cBusViewCoOwn, AccessorOutlivesAcquireTemporary)
+// `M5_Hal.<kind>.acquire(cfg)` returns a handle; the registry owns the bus.
+// An accessor built from the acquire temporary keeps only the handle, and the
+// bus stays open after the temporary is gone, so the accessor still drives
+// the wire. Closing the bus makes the dormant accessor report CLOSED.
+TEST(I2cBusViewHandle, AccessorBuiltFromTheAcquireTemporaryDrivesTheBus)
 {
     using namespace service_proto;
 
@@ -1763,22 +1256,23 @@ TEST(I2cBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     v2::i2c::MasterAccessConfig absent{};
     absent.address = 0x21;  // no device -> NACK
 
-    // Co-own straight from the acquire temporary: both the result_t and the
-    // shared_ptr it holds are destroyed at the end of this full expression,
-    // leaving the accessor's `_owner` as the only strong reference.
     v2::i2c::MasterAccessor dev{hal.I2C.acquire(cfg).value(), present};
-
-    // The bus is alive solely because the accessor co-owns it, and still
-    // drives the wire: 0x42 ACKs, a different address NACKs.
     EXPECT_TRUE(dev.probe().has_value());
     v2::i2c::MasterAccessor miss{hal.I2C.acquire(cfg).value(), absent};
     EXPECT_FALSE(miss.probe().has_value());
+
+    ASSERT_TRUE(hal.I2C.close(dev.handle()).has_value());
+    auto closed = dev.probe();
+    ASSERT_FALSE(closed.has_value());
+    EXPECT_EQ(closed.error(), v2::error::error_t::CLOSED);
 }
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }
 

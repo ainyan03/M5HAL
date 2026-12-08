@@ -12,8 +12,10 @@
 // subclassed.
 
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
+#include <m5_hal/hal/v2/data/ring.hpp>
 
 #include "i2c_virtual_bus.hpp"
 
@@ -948,8 +950,8 @@ TEST(SoftwareIBus, TransferRejectsInvalidFrequency)
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(rec.scl(), rec.sda())).has_value());
 
     m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
-    acc_cfg.address  = 0x68;
-    acc_cfg.freq     = 0;
+    acc_cfg.address = 0x68;
+    acc_cfg.freq    = 0;
 
     auto r = transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(r.has_value());
@@ -1588,6 +1590,122 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareSupportsReadOnly)
 
     const std::vector<bool> expected_master_acks{true, false};
     EXPECT_EQ(slave.masterAcks(), expected_master_acks);
+}
+
+// A Sink whose first reserve calls lend nothing (backpressure, not
+// closed) must not end the read as a silent short success: the master
+// waits in RxReserve and reads once the sink lends.
+TEST(SoftwareIBus, ReadWaitsForSinkThatLendsNothingAtFirst)
+{
+    using namespace service_proto;
+
+    VirtualOpenDrainBus lines;
+    ServiceRunner runner;
+    SlaveEndpoint slave{lines, 0x42};
+    SlaveTransactionResponder responder{slave, {0xA5, 0x5A}};
+    EXPECT_SERVICE_OK(runner.add(slave.service()));
+    EXPECT_SERVICE_OK(runner.add(responder));
+    lines.setRunner(&runner);
+
+    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
+    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
+    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
+
+    m5::hal::v2::i2c::Bus_software bus;
+    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
+
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+
+    struct DelayedSink : m5::hal::v2::data::Sink {
+        m5::hal::v2::data::MemorySink inner;
+        size_t reserve_calls = 0;
+        explicit DelayedSink(m5::hal::v2::data::DataSpan span) : inner{span}
+        {
+        }
+        m5::hal::v2::result_t<m5::hal::v2::data::DataSpan> reserve(size_t max_len) override
+        {
+            if (++reserve_calls <= 3) {
+                return m5::hal::v2::data::DataSpan{};
+            }
+            return inner.reserve(max_len);
+        }
+        m5::hal::v2::result_t<void> commit(size_t n) override
+        {
+            return inner.commit(n);
+        }
+        bool closed() const override
+        {
+            return inner.closed();
+        }
+    };
+    uint8_t rx_bytes[2] = {};
+    DelayedSink rx_sink{m5::hal::v2::data::DataSpan{rx_bytes, sizeof(rx_bytes)}};
+
+    m5::hal::v2::i2c::TransferDesc desc;
+    auto r = transferThroughAccessor(bus, acc_cfg, desc, nullptr, 0, &rx_sink, SIZE_MAX);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(rx_sink.inner.written(), size_t{2});
+    EXPECT_EQ(rx_bytes[0], 0xA5);
+    EXPECT_EQ(rx_bytes[1], 0x5A);
+}
+
+TEST(SoftwareIBus, SynchronousReadStopsAtOpenSinkBackpressure)
+{
+    using namespace service_proto;
+
+    VirtualOpenDrainBus lines;
+    ServiceRunner runner;
+    SlaveEndpoint slave{lines, 0x42};
+    SlaveTransactionResponder responder{slave, {0xA5, 0x5A}};
+    EXPECT_SERVICE_OK(runner.add(slave.service()));
+    EXPECT_SERVICE_OK(runner.add(responder));
+    lines.setRunner(&runner);
+
+    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
+    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
+    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
+
+    m5::hal::v2::i2c::Bus_software bus;
+    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
+
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+
+    struct LimitedOpenSink : m5::hal::v2::data::Sink {
+        uint8_t byte{};
+        size_t available = 0;
+        size_t accepted  = 0;
+        m5::hal::v2::result_t<m5::hal::v2::data::DataSpan> reserve(size_t) override
+        {
+            return m5::hal::v2::data::DataSpan{&byte, available};
+        }
+        m5::hal::v2::result_t<void> commit(size_t count) override
+        {
+            accepted += count;
+            available -= count;
+            return {};
+        }
+        bool closed() const override
+        {
+            return false;
+        }
+    } sink;
+    m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
+    auto empty = accessor.read(sink, 2);
+    ASSERT_FALSE(empty.has_value());
+    EXPECT_EQ(empty.error(), m5::hal::v2::error::error_t::WOULD_BLOCK);
+    sink.available = 1;
+    auto partial   = accessor.read(sink, 2);
+    ASSERT_TRUE(partial.has_value()) << m5::hal::v2::error::toString(partial.error());
+    EXPECT_EQ(*partial, 1u);
+    EXPECT_EQ(sink.accepted, 1u);
+    EXPECT_EQ(sink.byte, 0xa5);
+    EXPECT_EQ(slave.masterAcks(), std::vector<bool>{false});
 }
 
 TEST(SoftwareIBus, VirtualSlaveBusSoftwareSupportsWriteThenReadWithoutRestart)
@@ -2247,8 +2365,8 @@ TEST(SoftwareI2CMasterSourceSink, ReadWithShortReserveSinkReceivesAllBytesAcross
     // contiguous bytes remaining before the ring wraps (a "short
     // reserve"), forcing TransferState into a second chunk.
     auto r = accessor.read(ring.sink(), tx_bytes.size());
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(r)) << "err="
-                               << m5::hal::v2::error::toString(m5hal_test_support::resultError(r));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r))
+        << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(r));
     EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), tx_bytes.size());
 
     // Drain the ring and confirm every requested byte arrived, in order,
@@ -2554,8 +2672,8 @@ TEST(SoftwareIBus, DefaultStallStillBoundsWireAndStopCleanup)
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
     m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
-    acc_cfg.address  = 0x42;
-    acc_cfg.freq     = 100000;
+    acc_cfg.address = 0x42;
+    acc_cfg.freq    = 100000;
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     auto begun = accessor.beginAccess();
@@ -2592,7 +2710,7 @@ TEST(SoftwareIBus, VirtualOpenDrainBusReportsBusErrorWhenSdaHeldLowAtStop)
     auto begun = accessor.beginAccess();
     ASSERT_TRUE(begun.has_value()) << m5::hal::v2::error::toString(begun.error());
     uint8_t value = 0xFF;
-    auto r = accessor.read(&value, 1);
+    auto r        = accessor.read(&value, 1);
     ASSERT_TRUE(r.has_value()) << m5::hal::v2::error::toString(r.error());
     EXPECT_EQ(r.value(), 1u);
     EXPECT_EQ(value, 0u);
@@ -3714,10 +3832,10 @@ TEST(SlaveRegMapAccessorAccess, BeginAccessWithoutFastPathFailsInsteadOfSilentFa
     m5::hal::v2::i2c::SlaveBus_software bus;
     uint8_t regs[16] = {};
     m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{regs, sizeof(regs)}};
-    auto begun = rm.beginAccess(m5::hal::v2::bus::WaitFor::ms(50));
+    auto begun = rm.startListening();
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
-    EXPECT_FALSE(rm.inAccess());
+    EXPECT_FALSE(rm.isListening());
 }
 
 }  // namespace regmap_access
@@ -3893,9 +4011,9 @@ TEST(QueuedSoftwareI2cSlave, WireAcceptanceIsScopedToAccess)
     v2::i2c::MasterAccessor master{master_bus, master_config};
 
     EXPECT_FALSE(master.probe().has_value());
-    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(slave.accessor.startListening().has_value());
     EXPECT_TRUE(master.probe().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess().has_value());
+    ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
     EXPECT_FALSE(master.probe().has_value());
 }
 
@@ -3909,8 +4027,8 @@ TEST(QueuedSoftwareI2cSlave, LifecycleIsSerializedAgainstAutoRunPoll)
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     ASSERT_SERVICE_OK(runner.startAutoRun());
     for (size_t i = 0; i < 100; ++i) {
-        ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
-        ASSERT_TRUE(slave.accessor.endAccess().has_value());
+        ASSERT_TRUE(slave.accessor.startListening().has_value());
+        ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
     }
     EXPECT_SERVICE_OK(runner.stopAutoRun());
     EXPECT_FALSE(lines.sda_low.load(std::memory_order_relaxed));
@@ -3929,7 +4047,7 @@ TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)
     QueuedSoftwareSlaveEndpoint<8, 8, 0, 2, 4> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(slave.accessor.startListening().has_value());
     const uint8_t reply[] = {0xDE, 0xAD};
     ASSERT_TRUE(slave.accessor.write({reply, sizeof(reply)}).has_value());
 
@@ -3947,11 +4065,12 @@ TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)
     uint8_t received[2] = {};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer(v2::i2c::TransferDesc{uint8_t{0x10}}, {}, {received, sizeof(received)});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer))
+        << v2::error::toString(m5hal_test_support::resultError(transfer));
     EXPECT_EQ(received[0], 0xDE);
     EXPECT_EQ(received[1], 0xAD);
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess().has_value());
+    ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
 
     auto frame = slave.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << v2::error::toString(frame.error());
@@ -3986,7 +4105,7 @@ TEST(QueuedSoftwareI2cSlave, FrameOverflowPreservesPrefixAndExactWireLength)
     QueuedSoftwareSlaveEndpoint<1, 1, 0, 1, 1> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(slave.accessor.startListening().has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
@@ -4001,9 +4120,10 @@ TEST(QueuedSoftwareI2cSlave, FrameOverflowPreservesPrefixAndExactWireLength)
     const uint8_t tail[] = {0xA1, 0xA2};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer(v2::i2c::TransferDesc{uint8_t{0xA0}}, {tail, sizeof(tail)}, {});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer))
+        << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess().has_value());
+    ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
 
     auto frame = slave.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << v2::error::toString(frame.error());
@@ -4028,7 +4148,7 @@ TEST(QueuedSoftwareI2cSlave, ByteRxModeUsesLocalReadWithoutFrameCursor)
     QueuedSoftwareSlaveEndpoint<1, 4, 0, 0, 0> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(slave.accessor.startListening().has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
@@ -4043,9 +4163,10 @@ TEST(QueuedSoftwareI2cSlave, ByteRxModeUsesLocalReadWithoutFrameCursor)
     const uint8_t payload[] = {1, 2, 3};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer({}, {payload, sizeof(payload)}, {});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer))
+        << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess().has_value());
+    ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
     uint8_t drained[3] = {};
     auto read          = slave.accessor.read({drained, sizeof(drained)});
     ASSERT_TRUE(read.has_value()) << v2::error::toString(read.error());
@@ -4066,7 +4187,7 @@ TEST(QueuedSoftwareI2cSlave, ReadUnderrunUsesFillAndMarksObservedFrame)
     QueuedSoftwareSlaveEndpoint<2, 1, 0, 1, 1> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(slave.accessor.startListening().has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
@@ -4081,9 +4202,10 @@ TEST(QueuedSoftwareI2cSlave, ReadUnderrunUsesFillAndMarksObservedFrame)
     uint8_t received[2] = {};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer({}, {}, {received, sizeof(received)});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer))
+        << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess().has_value());
+    ASSERT_TRUE(slave.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(100)).completed());
     EXPECT_EQ(received[0], 0xFF);
     EXPECT_EQ(received[1], 0xFF);
     EXPECT_GT(slave.accessor.txStatus().underrun_count, 0u);
@@ -4104,10 +4226,10 @@ TEST(QueuedSoftwareI2cSlave, TxFrameModeFailsExplicitlyBeforeAcceptance)
     v2::i2c::SlaveAccessConfig config;
     config.tx_mode = v2::slave::QueueMode::Frame;
     QueuedSoftwareSlaveEndpoint<2, 2, 1, 1, 1> slave{lines, 0x42, config};
-    auto begun = slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
+    auto begun = slave.accessor.startListening();
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), v2::error::error_t::UNSUPPORTED);
-    EXPECT_FALSE(slave.accessor.inAccess());
+    EXPECT_FALSE(slave.accessor.isListening());
 }
 
 }  // namespace
@@ -4120,5 +4242,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

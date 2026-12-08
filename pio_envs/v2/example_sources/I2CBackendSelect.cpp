@@ -1,2 +1,1 @@
-// SPDX-License-Identifier: MIT
-#include "../../../examples/v2/HowToUse/I2CBackendSelect/I2CBackendSelect.ino"
+#include "../../../examples/v2/Advanced/I2CBackendSelect/I2CBackendSelect.ino"

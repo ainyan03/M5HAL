@@ -38,8 +38,14 @@ public:
             .enable(bus::BusFeature::Transmit, has_mosi)
             .enable(bus::BusFeature::Receive, has_miso || has_mosi)
             .enable(bus::BusFeature::FullDuplex, has_mosi && has_miso)
-            .enable(bus::BusFeature::MosiSharedRx, has_mosi && !has_miso)
+            // A MOSI-shared receive is chosen per device (DataPath::HalfDuplexSharedMosi),
+            // so a bus that also wires MISO still offers it.
+            .enable(bus::BusFeature::MosiSharedRx, has_mosi)
             .build();
+    }
+    const char* backendName(void) const override
+    {
+        return "software";
     }
 
 private:
@@ -47,6 +53,7 @@ private:
 
 protected:
     bus::CloseOutcome closeBackend(void) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
@@ -68,6 +75,9 @@ private:
     // re-resolved only when the configured number changes.
     gpio::Pin _pin_dc_acc{};
     types::gpio_number_t _acc_dc_num = -1;
+    // Invalid pin handed to the transfer service when the accessor does not
+    // use D/C. It is a member because the service keeps a reference to it.
+    gpio::Pin _pin_dc_none{};
     // Current expected level of the bus-level D/C pin. Per-accessor override
     // pins do not affect it.
     bool _dc_level_high = false;
@@ -112,14 +122,6 @@ inline result_t<IBus*> makeSoftwareBackendForSPI(const bus::LocalResourceContext
     }
     return static_cast<IBus*>(backend);
 }
-
-template <class Policy>
-struct NativeProvider_software {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::spi
 

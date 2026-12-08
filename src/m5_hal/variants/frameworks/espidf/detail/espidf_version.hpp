@@ -6,6 +6,10 @@
 // Prefer capability probes over raw version checks so backports and future
 // driver reshuffles stay local to this file.
 
+// The public query is present in 5.2.8 and 5.4.3, and absent in 5.3.1.
+#define M5HAL_DETAIL_ESPIDF_VERSION_HAS_BUS_QUERY_(v) \
+    (((v) >= ESP_IDF_VERSION_VAL(5, 2, 8) && (v) < ESP_IDF_VERSION_VAL(5, 3, 0)) || (v) >= ESP_IDF_VERSION_VAL(5, 4, 3))
+
 #if defined(ESP_PLATFORM)
 
 #include <esp_idf_version.h>
@@ -69,6 +73,12 @@
 #endif
 
 #define M5HAL_ESPIDF_I2C_HAS_MASTER (M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 || M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4)
+
+#if M5HAL_DETAIL_ESPIDF_I2C_HAS_GEN5_DRIVER_ && M5HAL_DETAIL_ESPIDF_VERSION_HAS_BUS_QUERY_(ESP_IDF_VERSION)
+#define M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_ 1
+#else
+#define M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_ 0
+#endif
 
 // No M5HAL_ESPIDF_I2C_HAS_SLAVE_V2 probe: M5HAL's I2C slave never uses ESP-IDF's
 // callback slave driver, because that driver cannot report the ordered facts the
@@ -134,13 +144,14 @@
 
 #else
 
-#define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 0
-#define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4 0
-#define M5HAL_ESPIDF_I2C_HAS_MASTER      0
-#define M5HAL_ESPIDF_SPI_HAS_MASTER      0
-#define M5HAL_ESPIDF_I2S_HAS_STD         0
-#define M5HAL_ESPIDF_PDM_HAS_RX_PCM      0
-#define M5HAL_ESPIDF_I2C_LP_POOL         0
+#define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5            0
+#define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4            0
+#define M5HAL_ESPIDF_I2C_HAS_MASTER                 0
+#define M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_ 0
+#define M5HAL_ESPIDF_SPI_HAS_MASTER                 0
+#define M5HAL_ESPIDF_I2S_HAS_STD                    0
+#define M5HAL_ESPIDF_PDM_HAS_RX_PCM                 0
+#define M5HAL_ESPIDF_I2C_LP_POOL                    0
 
 #endif
 

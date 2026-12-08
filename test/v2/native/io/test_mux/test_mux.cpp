@@ -3,12 +3,13 @@
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -450,6 +451,317 @@ TEST(MuxFrameEncoder, CreditGateLimitsDataFrames)
     enc.releaseAll();
 }
 
+// Drop everything the encoder queued, as if it had left on the wire.
+void drainOutput(data::MuxFrameEncoder& enc)
+{
+    auto& out = enc.output();
+    for (;;) {
+        auto p = out.peek(frame::kMaxFrameSize);
+        if (!p.has_value() || p.value().size == 0) {
+            return;
+        }
+        ASSERT_TRUE(out.advance(p.value().size).has_value());
+    }
+}
+
+// Queue `n` Data frames through pump(), drained between rounds so the
+// bounded output queue never limits the count.
+size_t pumpDataFrames(data::MuxFrameEncoder& enc, size_t n)
+{
+    std::vector<uint8_t> raw(n * frame::kMaxDataPayload, 0x3c);
+    data::MemorySource src{raw.data(), raw.size()};
+    EXPECT_TRUE(enc.attach(0, src));
+    size_t total = 0;
+    for (;;) {
+        const size_t frames = pumpValue(enc);
+        total += frames;
+        drainOutput(enc);
+        if (frames == 0) {
+            break;
+        }
+    }
+    enc.detach(0);
+    return total;
+}
+
+TEST(MuxFrameEncoder, CreditAckSubtractsFramesStillInFlight)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_TRUE(enc.creditGated());
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+    EXPECT_EQ(pumpDataFrames(enc, 12), 10u);
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+
+    // A second report sent before the peer took any of the ten frames must
+    // not grant them again; neither must one that saw only one of them.
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+    enc.updateRemoteCredit(9, 1);
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+
+    // Four consumed, six still in flight: four of the ten free blocks remain.
+    enc.updateRemoteCredit(10, 4);
+    EXPECT_EQ(enc.remoteCredit(), 4u);
+    EXPECT_EQ(pumpDataFrames(enc, 12), 4u);
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+}
+
+TEST(MuxFrameEncoder, CreditAckAnchorsToAPeerCountFromAnEarlierConnection)
+{
+    // The peer has already consumed 500 frames of an earlier client.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(20, 500);
+    EXPECT_EQ(enc.remoteCredit(), 20u);
+    EXPECT_EQ(pumpDataFrames(enc, 5), 5u);
+    EXPECT_EQ(enc.remoteCredit(), 15u);
+
+    enc.updateRemoteCredit(20, 500);
+    EXPECT_EQ(enc.remoteCredit(), 15u);
+    enc.updateRemoteCredit(20, 505);
+    EXPECT_EQ(enc.remoteCredit(), 20u);
+}
+
+TEST(MuxFrameEncoder, CreditAckIsExactAcrossTheSixteenBitWrap)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    // Ungated (no Credit yet): bring the sent count to 0xFFFA.
+    const uint8_t byte = 0x7e;
+    for (uint32_t i = 0; i < 0xFFFAu; ++i) {
+        ASSERT_TRUE(enc.writeFrame(frame::Kind::Data, 0, {&byte, 1}).has_value());
+        drainOutput(enc);
+    }
+
+    // The first report anchors with nothing in flight, the peer's count
+    // just below its wrap.
+    enc.updateRemoteCredit(20, 0xFFFE);
+    EXPECT_EQ(enc.remoteCredit(), 20u);
+
+    // Ten more frames carry the sent count past 0xFFFF to 0x0004.
+    EXPECT_EQ(pumpDataFrames(enc, 10), 10u);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+
+    // Three consumed: the peer's count wrapped to 0x0001, seven in flight.
+    enc.updateRemoteCredit(20, 0x0001);
+    EXPECT_EQ(enc.remoteCredit(), 13u);
+    // All ten consumed.
+    enc.updateRemoteCredit(20, 0x0008);
+    EXPECT_EQ(enc.remoteCredit(), 20u);
+}
+
+TEST(MuxFrameEncoder, CreditAckRecoversFromALostCreditOnTheNextOne)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(pumpDataFrames(enc, 10), 10u);
+    // Credit(10, 5) is lost. The next report alone gives the exact grant.
+    enc.updateRemoteCredit(10, 8);
+    EXPECT_EQ(enc.remoteCredit(), 8u);
+}
+
+TEST(MuxFrameEncoder, CreditAckReanchorsWhenThePeerCountGoesBackwards)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 100);
+    EXPECT_EQ(pumpDataFrames(enc, 5), 5u);
+    // The peer restarted and counts from zero again. Read against the old
+    // base this is 102 frames in flight, which would hold the grant at zero.
+    enc.updateRemoteCredit(10, 3);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+    EXPECT_EQ(pumpDataFrames(enc, 2), 2u);
+    enc.updateRemoteCredit(10, 3);
+    EXPECT_EQ(enc.remoteCredit(), 8u);
+}
+
+TEST(MuxFrameEncoder, CreditAckReanchorsWhenThePeerCountPassesTheSentCount)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    // Three frames are still in flight at the resync point, and the first
+    // report after it predates them: the anchor takes them as consumed, so
+    // the peer count runs three ahead and passes the sent count once they
+    // arrive.
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(pumpDataFrames(enc, 3), 3u);
+    enc.resyncRemoteCredit();
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+    enc.updateRemoteCredit(10, 3);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+    EXPECT_EQ(pumpDataFrames(enc, 4), 4u);
+    enc.updateRemoteCredit(10, 3);
+    EXPECT_EQ(enc.remoteCredit(), 6u);
+}
+
+TEST(MuxFrameEncoder, CreditAckFirstReportAfterUngatedDataTakesItAsConsumed)
+{
+    // An ungated encoder sent two frames, and the peer consumed both before
+    // its first report. Taking them as still in flight would hold the grant
+    // at zero with nothing left to change the peer's next report.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    EXPECT_EQ(pumpDataFrames(enc, 2), 2u);
+    enc.updateRemoteCredit(2, 2);
+    EXPECT_EQ(enc.remoteCredit(), 2u);
+    EXPECT_EQ(pumpDataFrames(enc, 3), 2u);
+}
+
+TEST(MuxFrameEncoder, ResyncKeepsTheGrantOfAPeerWithoutAck)
+{
+    // A peer that sends the older absolute-only Credit readvertises only
+    // when its own state changes, so a grant dropped at a handshake would
+    // never come back. The last report's form decides.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    enc.updateRemoteCredit(4);
+    enc.resyncRemoteCredit();
+    EXPECT_EQ(enc.remoteCredit(), 4u);
+    EXPECT_EQ(pumpDataFrames(enc, 6), 4u);
+}
+
+TEST(MuxFrameEncoder, ResyncHoldsPumpDataUntilTheAnchoringCredit)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(pumpDataFrames(enc, 4), 4u);
+    EXPECT_EQ(enc.remoteCredit(), 6u);
+    enc.resyncRemoteCredit();
+    EXPECT_TRUE(enc.creditGated());
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+    EXPECT_EQ(pumpDataFrames(enc, 4), 0u);
+
+    // writeFrame() Data is not held; it is in flight against the resync
+    // point. The new peer count 5 maps to the four frames sent before it.
+    const uint8_t byte = 0x24;
+    ASSERT_TRUE(enc.writeFrame(frame::Kind::Data, 0, {&byte, 1}).has_value());
+    ASSERT_TRUE(enc.writeFrame(frame::Kind::Data, 0, {&byte, 1}).has_value());
+    drainOutput(enc);
+    enc.updateRemoteCredit(10, 5);
+    EXPECT_EQ(enc.remoteCredit(), 8u);
+    enc.updateRemoteCredit(10, 7);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
+TEST(MuxFrameEncoder, ResyncLeavesAnUngatedEncoderUngated)
+{
+    // A peer that never sends Credit must not be stalled by a handshake.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.resyncRemoteCredit();
+    EXPECT_FALSE(enc.creditGated());
+    EXPECT_EQ(pumpDataFrames(enc, 3), 3u);
+}
+
+TEST(MuxFrameEncoder, ResyncAndReleaseAllReanchorOnTheNextCreditAck)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(pumpDataFrames(enc, 4), 4u);
+    // A new peer whose count is 2 with none of ours in flight. Against the
+    // old base that reads as two consumed and two in flight, which neither
+    // the backwards check nor the passed-the-sent-count check can tell.
+    enc.resyncRemoteCredit();
+    enc.updateRemoteCredit(10, 2);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+
+    // Queued frames dropped by releaseAll() never reach the peer. Without the
+    // re-anchor they would stay four frames in flight.
+    std::vector<uint8_t> raw(4 * frame::kMaxDataPayload, 0x11);
+    data::MemorySource src{raw.data(), raw.size()};
+    ASSERT_TRUE(enc.attach(0, src));
+    EXPECT_EQ(pumpValue(enc), 4u);
+    EXPECT_EQ(enc.remoteCredit(), 6u);
+    enc.releaseAll();
+    EXPECT_EQ(enc.remoteCredit(), 0u);
+    enc.updateRemoteCredit(10, 2);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
+// Queue `n` one-byte Data frames through writeFrame(), which credit does not
+// gate, to build in-flight counts near half the 16-bit range.
+void writeDataFrames(data::MuxFrameEncoder& enc, uint32_t n)
+{
+    const uint8_t byte = 0x5e;
+    for (uint32_t i = 0; i < n; ++i) {
+        ASSERT_TRUE(enc.writeFrame(frame::Kind::Data, 0, {&byte, 1}).has_value());
+        drainOutput(enc);
+    }
+}
+
+TEST(MuxFrameEncoder, CreditAckReanchorsAPeerCountThatRestartsHalfTheRangeBack)
+{
+    // In sync with nothing in flight, the peer count restarts from 0x8000
+    // to 0. Both differences are then exactly 0x8000.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0x8000);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+    enc.updateRemoteCredit(10, 0x0000);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
+TEST(MuxFrameEncoder, CreditAckTakesABackwardsStepOfHalfTheRangeAsARestart)
+{
+    // 0x8001 frames in flight make the in-flight estimate small (1) when the
+    // peer count steps back by 0x8000, so only the backwards check sees it.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0x8000);
+    writeDataFrames(enc, 0x8001u);
+    enc.updateRemoteCredit(10, 0x0000);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
+TEST(MuxFrameEncoder, CreditAckTakesHalfTheRangeInFlightAsPassed)
+{
+    // 0x8000 frames sent and none acknowledged, the peer count unchanged:
+    // only the in-flight check can see it, and 2^15 is past the range in
+    // which in-flight is exact.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    writeDataFrames(enc, 0x8000u);
+    enc.updateRemoteCredit(10, 0);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
+TEST(MuxFrameEncoder, WriteFrameDataCountsAsSentAndSpendsCredit)
+{
+    // A peer counts every Data frame it consumes, so Data queued through
+    // writeFrame() must be in flight here too.
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10, 0);
+    const uint8_t byte = 0x42;
+    ASSERT_TRUE(enc.writeFrame(frame::Kind::Data, 1, {&byte, 1}).has_value());
+    ASSERT_TRUE(enc.writeFrameWithOptionalPrefix(frame::Kind::Data, 1, {&byte, 1}, frame::Kind::Data, 1, {&byte, 1})
+                    .has_value());
+    ASSERT_TRUE(enc.writeFrame(frame::Kind::Ping, 0, {}).has_value());
+    EXPECT_EQ(enc.remoteCredit(), 7u);
+    drainOutput(enc);
+
+    enc.updateRemoteCredit(10, 1);
+    EXPECT_EQ(enc.remoteCredit(), 8u);
+}
+
+TEST(MuxFrameEncoder, LegacyCreditWithoutAckIsTakenAsTheGrant)
+{
+    data::MuxFrameEncoder enc{memory::defaultAllocator()};
+
+    enc.updateRemoteCredit(10);
+    EXPECT_EQ(pumpDataFrames(enc, 10), 10u);
+    enc.updateRemoteCredit(10);
+    EXPECT_EQ(enc.remoteCredit(), 10u);
+}
+
 TEST(MuxFrameEncoder, WriteDelimiter)
 {
     auto& alloc = memory::defaultAllocator();
@@ -676,6 +988,8 @@ TEST(MuxFrameDecoder, DeliverDataCountsPartiallyAcceptedCommitPrefix)
 
     size_t pumps = 0;
     while (sink.bytes().size() < sizeof(payload)) {
+        // A frame still being retried is not counted as consumed yet.
+        EXPECT_EQ(dec.dataFramesConsumedTotal(), 0u);
         pumpValue(dec, wire_src);
         ++pumps;
         ASSERT_LT(pumps, 20u) << "no progress -- accepted prefix not counted as delivered";
@@ -685,12 +999,143 @@ TEST(MuxFrameDecoder, DeliverDataCountsPartiallyAcceptedCommitPrefix)
     EXPECT_EQ(pumps, 4u);
     ASSERT_EQ(sink.bytes().size(), sizeof(payload));
     EXPECT_EQ(::memcmp(sink.bytes().data(), payload, sizeof(payload)), 0);
+    EXPECT_EQ(dec.dataFramesConsumedTotal(), 1u);
 
     // Fully delivered -> the frame is consumed, nothing is redelivered.
     EXPECT_EQ(pumpValue(dec, wire_src), 0u);
     EXPECT_EQ(sink.bytes().size(), sizeof(payload));
+    EXPECT_EQ(dec.dataFramesConsumedTotal(), 1u);
 
     dec.releaseAll();
+}
+
+// Hands over one chunk per pump(): after a chunk is read up, the next peek
+// finds nothing, and the peek after that sees the next chunk. This is how a
+// transport that reads without waiting splits the bytes on the wire.
+class ChunkedSource : public data::Source {
+public:
+    void add(std::vector<uint8_t> chunk)
+    {
+        _chunks.push_back(std::move(chunk));
+    }
+    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    {
+        if (_offset >= _current.size()) {
+            if (!_open || _next >= _chunks.size()) {
+                _open = true;
+                return data::ConstDataSpan{};
+            }
+            _current = _chunks[_next++];
+            _offset  = 0;
+            _open    = false;
+        }
+        const size_t left = _current.size() - _offset;
+        return data::ConstDataSpan{_current.data() + _offset, left < max_len ? left : max_len};
+    }
+    m5::hal::v2::result_t<void> advance(size_t n) override
+    {
+        if (fail_advances_at_delimiter > 0 && _offset < _current.size() &&
+            _current[_offset] == static_cast<uint8_t>(frame::Kind::Delimiter)) {
+            // Fails without moving, as a transport error the caller retries.
+            --fail_advances_at_delimiter;
+            return m5::stl::make_unexpected(error_t::IO_ERROR);
+        }
+        _offset += n;
+        return {};
+    }
+    bool eof() const override
+    {
+        return false;
+    }
+
+    size_t fail_advances_at_delimiter = 0;
+
+private:
+    std::vector<std::vector<uint8_t>> _chunks;
+    std::vector<uint8_t> _current;
+    size_t _next   = 0;
+    size_t _offset = 0;
+    bool _open     = true;
+};
+
+std::vector<uint8_t> pongFrame(uint8_t seq)
+{
+    uint8_t buf[frame::kMaxFrameSize];
+    auto n = frame::encodeChecked({buf, sizeof(buf)}, frame::Kind::Pong, seq, {});
+    return n.has_value() ? std::vector<uint8_t>(buf, buf + n.value()) : std::vector<uint8_t>{};
+}
+
+struct PongCounter {
+    size_t pongs     = 0;
+    uint8_t last_seq = 0xFF;
+    static void onFrame(void* ctx, const frame::View& view)
+    {
+        if (view.kind == frame::Kind::Pong) {
+            auto* self = static_cast<PongCounter*>(ctx);
+            ++self->pongs;
+            self->last_seq = view.b3;
+        }
+    }
+};
+
+TEST(MuxFrameDecoder, DelimiterSplitAcrossReadsIsNotTakenForAFrameLength)
+{
+    // The 0x00 of a Delimiter arrives alone. Its 0x55 must finish the
+    // Delimiter, not start a frame of length 0x55 that swallows the Pong.
+    data::MuxFrameDecoder dec{memory::defaultAllocator()};
+    PongCounter counter;
+    dec.setFrameHandler(&PongCounter::onFrame, &counter);
+    ChunkedSource wire;
+    wire.add({0x00});
+    auto rest = pongFrame(7);
+    rest.insert(rest.begin(), static_cast<uint8_t>(frame::Kind::Delimiter));
+    wire.add(rest);
+
+    EXPECT_EQ(pumpValue(dec, wire), 0u);
+    EXPECT_EQ(pumpValue(dec, wire), 1u);
+    EXPECT_EQ(counter.pongs, 1u);
+    EXPECT_EQ(counter.last_seq, 7u);
+}
+
+TEST(MuxFrameDecoder, SplitDelimiterTailIsRetriedAfterAFailedAdvance)
+{
+    // Consuming the 0x55 fails once. The retry must still treat it as the
+    // end of the Delimiter, not as the length of a frame.
+    data::MuxFrameDecoder dec{memory::defaultAllocator()};
+    PongCounter counter;
+    dec.setFrameHandler(&PongCounter::onFrame, &counter);
+    ChunkedSource wire;
+    wire.fail_advances_at_delimiter = 1;
+    wire.add({0x00});
+    auto rest = pongFrame(9);
+    rest.insert(rest.begin(), static_cast<uint8_t>(frame::Kind::Delimiter));
+    wire.add(rest);
+
+    EXPECT_EQ(pumpValue(dec, wire), 0u);
+    auto failed = dec.pump(wire);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), error_t::IO_ERROR);
+    EXPECT_EQ(pumpValue(dec, wire), 1u);
+    EXPECT_EQ(counter.pongs, 1u);
+    EXPECT_EQ(counter.last_seq, 9u);
+}
+
+TEST(MuxFrameDecoder, LonePaddingBeforeAFrameInTheNextReadStaysPadding)
+{
+    data::MuxFrameDecoder dec{memory::defaultAllocator()};
+    PongCounter counter;
+    dec.setFrameHandler(&PongCounter::onFrame, &counter);
+    ChunkedSource wire;
+    wire.add({0x00});
+    wire.add(pongFrame(3));
+    wire.add({0x00, 0x00});
+    wire.add(pongFrame(4));
+
+    for (int i = 0; i < 4; ++i) {
+        pumpValue(dec, wire);
+    }
+    EXPECT_EQ(counter.pongs, 2u);
+    EXPECT_EQ(counter.last_seq, 4u);
 }
 
 TEST(MuxFrameDecoder, MultipleStreams)
@@ -867,25 +1312,18 @@ TEST(MuxFrameDecoder, BlockStreamUsesTempBlocksUntilConsumed)
     const size_t before = alloc.usedBlocks();
     data::MemorySource wire_src{wire, used};
     EXPECT_EQ(pumpValue(dec, wire_src), 3u);
-    EXPECT_EQ(alloc.usedBlocks(), before + 3);
+    // Payloads share one one-block Temp run, so the first bytes do not free a block.
+    EXPECT_EQ(alloc.usedBlocks(), before + 1u);
 
-    auto p = src->peek(256);
+    uint8_t packed[sizeof(d0) + sizeof(d1) + sizeof(d2)];
+    ::memcpy(packed, d0, sizeof(d0));
+    ::memcpy(packed + sizeof(d0), d1, sizeof(d1));
+    ::memcpy(packed + sizeof(d0) + sizeof(d1), d2, sizeof(d2));
+    auto p = src->peek(sizeof(packed));
     ASSERT_TRUE(p.has_value());
-    ASSERT_EQ(p.value().size, sizeof(d0));
-    EXPECT_EQ(::memcmp(p.value().data, d0, sizeof(d0)), 0);
-    ASSERT_TRUE(src->advance(p.value().size).has_value());
-    EXPECT_EQ(alloc.usedBlocks(), before + 2);
-
-    p = src->peek(256);
-    ASSERT_TRUE(p.has_value());
-    ASSERT_EQ(p.value().size, sizeof(d1));
-    EXPECT_EQ(::memcmp(p.value().data, d1, sizeof(d1)), 0);
-    ASSERT_TRUE(src->advance(p.value().size).has_value());
-
-    p = src->peek(256);
-    ASSERT_TRUE(p.has_value());
-    ASSERT_EQ(p.value().size, sizeof(d2));
-    EXPECT_EQ(::memcmp(p.value().data, d2, sizeof(d2)), 0);
+    ASSERT_EQ(p.value().size, sizeof(packed));
+    EXPECT_EQ(::memcmp(p.value().data, packed, sizeof(packed)), 0);
+    EXPECT_EQ(alloc.usedBlocks(), before + 1u);
     ASSERT_TRUE(src->advance(p.value().size).has_value());
     EXPECT_EQ(alloc.usedBlocks(), before);
 
@@ -915,9 +1353,9 @@ TEST(MuxFrameDecoder, BlockStreamRejectsFallbackDespiteIndependentPoolUsageChang
     g_pool_change_fallback_allocs = 0;
     g_pool_change_fallback_frees  = 0;
 
-    // The fallback hook releases an unrelated pool allocation between the
-    // old before/after counter observations, without changing where the
-    // newly returned pointer came from.
+    // A full pool cannot start a run. The decoder must refuse the payload
+    // without adopting a fallback buffer, even though the hook would free
+    // a pool block if fallback malloc ran.
     const size_t pumped  = pumpValue(dec, wire_src);
     void* remaining_held = g_pool_change_held;
     g_pool_change_alloc  = nullptr;
@@ -927,8 +1365,8 @@ TEST(MuxFrameDecoder, BlockStreamRejectsFallbackDespiteIndependentPoolUsageChang
     }
 
     EXPECT_EQ(pumped, 0u);
-    EXPECT_EQ(g_pool_change_fallback_allocs, 1u);
-    EXPECT_EQ(g_pool_change_fallback_frees, 1u);
+    EXPECT_EQ(g_pool_change_fallback_allocs, 0u);
+    EXPECT_EQ(g_pool_change_fallback_frees, 0u);
     EXPECT_EQ(alloc.usedBlocks(), 0u);
     auto peeked = src->peek(1);
     ASSERT_TRUE(peeked.has_value());
@@ -1047,6 +1485,56 @@ TEST(MuxFrameRoundtrip, ControlFrameEndToEnd)
 
     enc.releaseAll();
     dec.releaseAll();
+}
+
+// A wire whose next advance() fails once, then behaves normally.
+class FailFirstAdvanceSource : public data::Source {
+public:
+    explicit FailFirstAdvanceSource(data::Source& inner) : _inner{inner}
+    {
+    }
+
+    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    {
+        return _inner.peek(max_len);
+    }
+
+    m5::hal::v2::result_t<void> advance(size_t n) override
+    {
+        if (_fail) {
+            _fail = false;
+            return m5::stl::make_unexpected(error_t::IO_ERROR);
+        }
+        return _inner.advance(n);
+    }
+
+    bool eof() const override
+    {
+        return _inner.eof();
+    }
+
+private:
+    data::Source& _inner;
+    bool _fail = true;
+};
+
+TEST(MuxFrameDecoder, DataLeftOnTheWireByAFailedAdvanceIsCountedOnce)
+{
+    // The consumed count is the Credit acknowledgement. The same frame read
+    // again after a failed advance must not be acknowledged twice.
+    data::MuxFrameDecoder dec{memory::defaultAllocator()};
+    uint8_t buf[frame::kMaxFrameSize];
+    const uint8_t byte = 0x61;
+    auto n             = frame::encodeData({buf, sizeof(buf)}, 9, {&byte, 1});
+    ASSERT_TRUE(n.has_value());
+    data::MemorySource wire{buf, n.value()};
+    FailFirstAdvanceSource failing{wire};
+
+    auto first = dec.pump(failing);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(dec.dataFramesConsumedTotal(), 0u);
+    EXPECT_EQ(pumpValue(dec, failing), 1u);
+    EXPECT_EQ(dec.dataFramesConsumedTotal(), 1u);
 }
 
 }  // namespace

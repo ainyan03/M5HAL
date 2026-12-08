@@ -8,7 +8,8 @@
 // directly before calling m5hal_hostharness::fireLastIsr() (see
 // ../../README.md "How the fake device model works").
 //
-// Two fields are the exception -- `ctr.sda_force_out` / `ctr.scl_force_out`
+// A few fields are the exception -- `ctr.sda_force_out` / `ctr.scl_force_out`
+// / `ctr.rx_full_ack_level`
 // and `fifo_conf.fifo_prt_en` / `fifo_conf.fifo_addr_cfg_en` -- because the
 // espidf slave backend pokes them directly as bitfields (`hw->ctr.sda_force_out
 // = 1;` etc., bypassing the LL helpers for these few portable-but-unhelpered
@@ -29,9 +30,14 @@ struct i2c_dev_t {
     struct {
         unsigned sda_force_out : 1;
         unsigned scl_force_out : 1;
+#if !defined(CONFIG_IDF_TARGET_ESP32)
+        unsigned rx_full_ack_level : 1;
+#endif
     } ctr{};
     struct {
+#if !defined(CONFIG_IDF_TARGET_ESP32)
         unsigned fifo_prt_en : 1;
+#endif
         unsigned fifo_addr_cfg_en : 1;
     } fifo_conf{};
 
@@ -87,7 +93,9 @@ struct i2c_dev_t {
     // i2c_ll_rxfifo_rst's fifo_count reset -- if a test wants deltas, it
     // must snapshot before/after rather than assume a zero baseline (this
     // model is a process-wide singleton per port; see hal/i2c_ll.h).
-    unsigned txfifo_rst_count = 0;
-    unsigned rxfifo_rst_count = 0;
-    unsigned update_count     = 0;
+    unsigned txfifo_rst_count    = 0;
+    unsigned rxfifo_rst_count    = 0;
+    unsigned stretch_clear_count = 0;
+    unsigned txfifo_sample_count = 0;
+    unsigned update_count        = 0;
 };

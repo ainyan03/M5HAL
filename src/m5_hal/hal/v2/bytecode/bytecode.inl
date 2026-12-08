@@ -2,8 +2,7 @@
 #ifndef M5_HAL_BYTECODE_BYTECODE_INL_
 #define M5_HAL_BYTECODE_BYTECODE_INL_
 
-#include "bytecode.hpp"
-#include "../remote/bus_capabilities_wire.hpp"
+#include "bytecode_internal.hpp"
 
 #include <string.h>
 #include <algorithm>
@@ -18,9 +17,21 @@ using bus::wire::putU16;
 using bus::wire::putU32;
 using bus::wire::putU64;
 
+using detail::beginBoundAccess;
+using detail::beginSpiAccess;
+using detail::checkedAdd;
+using detail::checkedPayload;
+using detail::decodeMeta;
+using detail::encodeVarU32;
+using detail::finishSpiTransaction;
+using detail::requireAccessor;
+using detail::takeInterval;
+using detail::transferWithEnding;
+using detail::varU32Size;
+
 // ---- transfer meta ----------------------------------------------------------
 
-constexpr size_t kSPIMetaSize = 15;
+using detail::kSPIMetaSize;
 
 size_t i2cMetaSize(const i2c::TransferDesc& desc)
 {
@@ -33,51 +44,9 @@ void encodeMeta(uint8_t* dst, const i2c::TransferDesc& desc)
     ::memcpy(dst + 1, desc.prefix, desc.prefix_len);
 }
 
-bool decodeMeta(data::ConstDataSpan src, i2c::TransferDesc& desc)
-{
-    FieldReader r{src};
-    if (!r.u8(desc.prefix_len) || desc.prefix_len > i2c::TransferDesc::PREFIX_CAPACITY || r.n < desc.prefix_len) {
-        return false;
-    }
-    ::memcpy(desc.prefix, r.p, desc.prefix_len);
-    return true;
-}
-
 void encodeMeta(uint8_t* dst, const spi::TransferDesc& desc)
 {
-    dst[0] = static_cast<uint8_t>((desc.dc_level_valid ? 0x01 : 0x00) | (desc.dc_level ? 0x02 : 0x00));
-    dst[1] = static_cast<uint8_t>(desc.command_dc_level);
-    dst[2] = static_cast<uint8_t>(desc.address_dc_level);
-    dst[3] = static_cast<uint8_t>(desc.data_dc_level);
-    putU32(dst + 4, desc.command);
-    putU32(dst + 8, desc.address);
-    dst[12] = desc.command_bytes;
-    dst[13] = desc.address_bytes;
-    dst[14] = desc.dummy_cycles;
-}
-
-bool decodeMeta(data::ConstDataSpan src, spi::TransferDesc& desc)
-{
-    if (src.size < kSPIMetaSize) {
-        return false;
-    }
-    FieldReader r{src};
-    uint8_t flags = 0, cmd_dc = 0, addr_dc = 0, data_dc = 0;
-    (void)r.u8(flags);
-    (void)r.u8(cmd_dc);
-    (void)r.u8(addr_dc);
-    (void)r.u8(data_dc);
-    (void)r.u32(desc.command);
-    (void)r.u32(desc.address);
-    (void)r.u8(desc.command_bytes);
-    (void)r.u8(desc.address_bytes);
-    (void)r.u8(desc.dummy_cycles);
-    desc.dc_level_valid   = (flags & 0x01) != 0;
-    desc.dc_level         = (flags & 0x02) != 0;
-    desc.command_dc_level = static_cast<int8_t>(cmd_dc);
-    desc.address_dc_level = static_cast<int8_t>(addr_dc);
-    desc.data_dc_level    = static_cast<int8_t>(data_dc);
-    return true;
+    detail::encodeSpiMeta(dst, desc);
 }
 
 // Grow a peek until it can lend `need` bytes. Returns BUFFER_UNDERFLOW
@@ -103,85 +72,81 @@ result_t<data::ConstDataSpan> peekAtLeast(data::Source& src, size_t need)
     }
 }
 
-result_t<size_t> checkedAdd(size_t lhs, size_t rhs)
+uint64_t saturatingAddU64(uint64_t a, uint64_t b)
 {
-    if (lhs > static_cast<size_t>(-1) - rhs) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    return lhs + rhs;
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
 }
 
-result_t<size_t> checkedPayload(size_t base, size_t extra)
+uint32_t readBigEndianU32(const uint8_t* src, uint8_t bytes)
 {
-    return checkedAdd(base, extra);
-}
-
-result_t<size_t> checkedPayload(size_t base, size_t extra0, size_t extra1)
-{
-    auto sum = checkedAdd(base, extra0);
-    if (!sum.has_value()) {
-        return m5::stl::make_unexpected(sum.error());
+    uint32_t v = 0;
+    for (uint8_t i = 0; i < bytes; ++i) {
+        v = (v << 8) | src[i];
     }
-    return checkedAdd(sum.value(), extra1);
+    return v;
 }
 
 }  // namespace
 
 namespace detail {
 
-// Thin public entry points over the anonymous-namespace packing above
-// (kept next to their decode counterparts). Qualified lookup resolves
-// to the unnamed-namespace definitions, not back into detail.
-}  // namespace detail
-
-LenVar decodeLenVar(data::ConstDataSpan src)
+bool decodeMeta(data::ConstDataSpan src, i2c::TransferDesc& desc)
 {
-    LenVar out;
-    if (src.data == nullptr || src.size < 1) {
-        return out;
+    FieldReader r{src};
+    if (!r.u8(desc.prefix_len) || desc.prefix_len > i2c::TransferDesc::PREFIX_CAPACITY || r.n < desc.prefix_len) {
+        return false;
     }
-    const uint8_t head = src.data[0];
-    if (head <= 0xFC) {
-        out.value    = head;
-        out.consumed = 1;
-        return out;
-    }
-    if (head == 0xFF) {
-        out.valid = false;
-        return out;
-    }
-    if (head == 0xFD) {
-        if (src.size < 3) {
-            return out;
-        }
-        out.value    = static_cast<size_t>(src.data[1] | (src.data[2] << 8));
-        out.consumed = 3;
-        return out;
-    }
-    // head == 0xFE
-    if (src.size < 5) {
-        return out;
-    }
-    out.value = static_cast<size_t>(src.data[1]) | (static_cast<size_t>(src.data[2]) << 8) |
-                (static_cast<size_t>(src.data[3]) << 16) | (static_cast<size_t>(src.data[4]) << 24);
-    out.consumed = 5;
-    return out;
+    ::memcpy(desc.prefix, r.p, desc.prefix_len);
+    return true;
 }
 
-size_t detail::encodeLenVar(uint8_t* dst, uint32_t value)
+bool decodeMeta(data::ConstDataSpan src, spi::TransferDesc& desc)
 {
-    if (value <= 0xFC) {
-        dst[0] = static_cast<uint8_t>(value);
-        return 1;
+    if (src.size < kSPIMetaSize) {
+        return false;
     }
-    if (value <= 0xFFFF) {
-        dst[0] = 0xFD;
-        putU16(dst + 1, static_cast<uint16_t>(value));
-        return 3;
-    }
-    dst[0] = 0xFE;
-    putU32(dst + 1, value);
-    return 5;
+    FieldReader r{src};
+    uint8_t flags = 0, cmd_dc = 0, addr_dc = 0, data_dc = 0;
+    (void)r.u8(flags);
+    (void)r.u8(cmd_dc);
+    (void)r.u8(addr_dc);
+    (void)r.u8(data_dc);
+    (void)r.u32(desc.command);
+    (void)r.u32(desc.address);
+    (void)r.u8(desc.command_bytes);
+    (void)r.u8(desc.address_bytes);
+    (void)r.u8(desc.dummy_cycles);
+    uint8_t widths = 0;
+    (void)r.u8(widths);
+    desc.override_line_widths = (widths & 0x80) != 0;
+    desc.line_widths.command  = static_cast<spi::LaneWidth>(widths & 0x03);
+    desc.line_widths.address  = static_cast<spi::LaneWidth>((widths >> 2) & 0x03);
+    desc.line_widths.data     = static_cast<spi::LaneWidth>((widths >> 4) & 0x03);
+    desc.dc_level_valid       = (flags & 0x01) != 0;
+    desc.dc_level             = (flags & 0x02) != 0;
+    desc.command_dc_level     = static_cast<int8_t>(cmd_dc);
+    desc.address_dc_level     = static_cast<int8_t>(addr_dc);
+    desc.data_dc_level        = static_cast<int8_t>(data_dc);
+    return true;
+}
+
+}  // namespace detail
+
+void detail::encodeSpiMeta(uint8_t* dst, const spi::TransferDesc& desc)
+{
+    dst[0] = static_cast<uint8_t>((desc.dc_level_valid ? 0x01 : 0x00) | (desc.dc_level ? 0x02 : 0x00));
+    dst[1] = static_cast<uint8_t>(desc.command_dc_level);
+    dst[2] = static_cast<uint8_t>(desc.address_dc_level);
+    dst[3] = static_cast<uint8_t>(desc.data_dc_level);
+    putU32(dst + 4, desc.command);
+    putU32(dst + 8, desc.address);
+    dst[12] = desc.command_bytes;
+    dst[13] = desc.address_bytes;
+    dst[14] = desc.dummy_cycles;
+    dst[15] = static_cast<uint8_t>((desc.override_line_widths ? 0x80 : 0x00) |
+                                   (static_cast<uint8_t>(desc.line_widths.command) & 0x03) |
+                                   ((static_cast<uint8_t>(desc.line_widths.address) & 0x03) << 2) |
+                                   ((static_cast<uint8_t>(desc.line_widths.data) & 0x03) << 4));
 }
 
 // ---- BytecodeEncoder --------------------------------------------------------
@@ -220,11 +185,81 @@ result_t<void> BytecodeEncoder::emit(void)
 
 result_t<void> BytecodeEncoder::delayMs(uint32_t ms)
 {
-    auto payload = beginInstruction(OpCode::DelayMs, 4);
+    const size_t width = varU32Size(ms);
+    auto payload       = beginInstruction(OpCode::DelayMs, width);
     if (!payload.has_value()) {
         return m5::stl::make_unexpected(payload.error());
     }
-    putU32(payload.value().data, ms);
+    encodeVarU32(payload.value().data, ms, width);
+    return emit();
+}
+
+result_t<void> BytecodeEncoder::delayUs(uint32_t us)
+{
+    const size_t width = varU32Size(us);
+    auto payload       = beginInstruction(OpCode::DelayUs, width);
+    if (!payload.has_value()) {
+        return m5::stl::make_unexpected(payload.error());
+    }
+    encodeVarU32(payload.value().data, us, width);
+    return emit();
+}
+
+result_t<void> BytecodeEncoder::i2cMaskedWrite(uint8_t bus_id, data::ConstDataSpan reg, uint8_t mask, uint8_t value)
+{
+    if (bus_id >= kMaxBusBindings || reg.data == nullptr || reg.size == 0 || reg.size > 2 || mask == 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    auto payload = beginInstruction(OpCode::I2cMaskedWrite, 4 + reg.size);
+    if (!payload.has_value()) {
+        return m5::stl::make_unexpected(payload.error());
+    }
+    uint8_t* p = payload.value().data;
+    p[0]       = bus_id;
+    p[1]       = static_cast<uint8_t>(reg.size);
+    ::memcpy(p + 2, reg.data, reg.size);
+    p[2 + reg.size] = mask;
+    p[3 + reg.size] = value;
+    return emit();
+}
+
+result_t<void> BytecodeEncoder::i2cWaitReady(uint8_t bus_id, uint32_t timeout_us, uint32_t interval_us)
+{
+    if (bus_id >= kMaxBusBindings || interval_us == 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    auto payload = beginInstruction(OpCode::I2cWaitReady, 9);
+    if (!payload.has_value()) {
+        return m5::stl::make_unexpected(payload.error());
+    }
+    uint8_t* p = payload.value().data;
+    p[0]       = bus_id;
+    putU32(p + 1, timeout_us);
+    putU32(p + 5, interval_us);
+    return emit();
+}
+
+result_t<void> BytecodeEncoder::spiWriteCmdList(uint8_t bus_id, uint8_t cmd_bytes, uint8_t addr_bytes, bool keep_cs,
+                                                data::ConstDataSpan entries)
+{
+    if (bus_id >= kMaxBusBindings || cmd_bytes > 4 || addr_bytes > 4 ||
+        (entries.data == nullptr && entries.size != 0)) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    auto payload_size = checkedPayload(2, entries.size);
+    if (!payload_size.has_value()) {
+        return m5::stl::make_unexpected(payload_size.error());
+    }
+    auto payload = beginInstruction(OpCode::SpiWriteCmdList, payload_size.value());
+    if (!payload.has_value()) {
+        return m5::stl::make_unexpected(payload.error());
+    }
+    uint8_t* p = payload.value().data;
+    p[0]       = bus_id;
+    p[1]       = static_cast<uint8_t>((cmd_bytes & 0x07u) | ((addr_bytes & 0x07u) << 3) | (keep_cs ? 0x40u : 0x00u));
+    if (entries.size != 0) {
+        ::memcpy(p + 2, entries.data, entries.size);
+    }
     return emit();
 }
 
@@ -244,7 +279,7 @@ result_t<void> BytecodeEncoder::configure(uint8_t bus_id, const i2c::MasterAcces
 
 result_t<void> BytecodeEncoder::configure(uint8_t bus_id, const spi::MasterAccessConfig& cfg)
 {
-    if (!spi::detail::validModeAndBitOrder(cfg.spi_mode, cfg.bit_order)) {
+    if (!spi::detail::validAccessConfig(cfg)) {
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
     auto payload = beginInstruction(OpCode::BusConfigure, 2 + bus::WireCodec<spi::MasterAccessConfig>::kSize);
@@ -367,6 +402,12 @@ result_t<void> BytecodeEncoder::transfer(uint8_t bus_id, const spi::TransferDesc
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
     if (src.data == nullptr && src.size != 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    // The meta packs each width into 2 bits; an out-of-range value would be
+    // masked into a different, valid width instead of reaching the server's
+    // structural check.
+    if (desc.override_line_widths && !spi::detail::validLaneWidths(desc.line_widths)) {
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
     const uint32_t wire_rx_len = static_cast<uint32_t>(rx_len);
@@ -538,129 +579,9 @@ result_t<void> BytecodeEncoder::gpioPortWrite(types::gpio_slot_t slot, uint8_t p
     return emit();
 }
 
-result_t<void> BytecodeEncoder::gpioSubscribe(const types::gpio_number_t* pins, size_t count)
+result_t<void> BytecodeEncoder::busAccessBegin(types::bus_kind_t kind, uint8_t bus_id)
 {
-    if (pins == nullptr && count != 0) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    auto payload_size = checkedAdd(count, count);
-    if (!payload_size.has_value()) {
-        return m5::stl::make_unexpected(payload_size.error());
-    }
-    auto payload = beginInstruction(OpCode::GpioSubscribe, payload_size.value());
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    for (size_t i = 0; i < count; ++i) {
-        putU16(payload.value().data + i * 2, static_cast<uint16_t>(pins[i]));
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::gpioUnsubscribe(const types::gpio_number_t* pins, size_t count)
-{
-    if (pins == nullptr && count != 0) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    auto payload_size = checkedAdd(count, count);
-    if (!payload_size.has_value()) {
-        return m5::stl::make_unexpected(payload_size.error());
-    }
-    auto payload = beginInstruction(OpCode::GpioUnsubscribe, payload_size.value());
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    for (size_t i = 0; i < count; ++i) {
-        putU16(payload.value().data + i * 2, static_cast<uint16_t>(pins[i]));
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::evtGpioState(const types::gpio_number_t* pins, const bool* levels, size_t count)
-{
-    if ((pins == nullptr || levels == nullptr) && count != 0) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    // Each entry: 2 bytes pin + 1 byte level = 3 bytes
-    auto pin_bytes = checkedAdd(count, count);
-    if (!pin_bytes.has_value()) {
-        return m5::stl::make_unexpected(pin_bytes.error());
-    }
-    auto payload_size = checkedAdd(pin_bytes.value(), count);
-    if (!payload_size.has_value()) {
-        return m5::stl::make_unexpected(payload_size.error());
-    }
-    auto payload = beginInstruction(OpCode::EvtGpioState, payload_size.value());
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    uint8_t* p = payload.value().data;
-    for (size_t i = 0; i < count; ++i) {
-        putU16(p, static_cast<uint16_t>(pins[i]));
-        p[2] = levels[i] ? 1 : 0;
-        p += 3;
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::streamTransfer(types::bus_kind_t kind, uint8_t bus_id, uint8_t stream_id,
-                                               uint32_t tx_len, uint32_t rx_len, data::ConstDataSpan meta)
-{
-    // meta_size is a single u8 on the wire (p[3]); reject anything that would
-    // silently truncate. A null data pointer with non-zero size is incoherent.
-    if (meta.size > 255 || (meta.data == nullptr && meta.size != 0)) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    const size_t payload_size = 4 + 8 + meta.size;  // kind+bus_id+stream_id+meta_size + tx_len(4) + rx_len(4) + meta
-    auto payload              = beginInstruction(OpCode::BusStreamTransfer, payload_size);
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    uint8_t* p = payload.value().data;
-    p[0]       = static_cast<uint8_t>(kind);
-    p[1]       = bus_id;
-    p[2]       = stream_id;
-    p[3]       = static_cast<uint8_t>(meta.size);
-    p[4]       = static_cast<uint8_t>(tx_len & 0xFF);
-    p[5]       = static_cast<uint8_t>((tx_len >> 8) & 0xFF);
-    p[6]       = static_cast<uint8_t>((tx_len >> 16) & 0xFF);
-    p[7]       = static_cast<uint8_t>((tx_len >> 24) & 0xFF);
-    p[8]       = static_cast<uint8_t>(rx_len & 0xFF);
-    p[9]       = static_cast<uint8_t>((rx_len >> 8) & 0xFF);
-    p[10]      = static_cast<uint8_t>((rx_len >> 16) & 0xFF);
-    p[11]      = static_cast<uint8_t>((rx_len >> 24) & 0xFF);
-    if (meta.size > 0 && meta.data != nullptr) {
-        ::memcpy(p + 12, meta.data, meta.size);
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::busCreate(types::bus_kind_t kind, uint8_t bus_id, uint8_t store_id,
-                                          data::ConstDataSpan pin_config)
-{
-    if (pin_config.data == nullptr && pin_config.size != 0) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    auto payload_size = checkedPayload(3, pin_config.size);
-    if (!payload_size.has_value()) {
-        return m5::stl::make_unexpected(payload_size.error());
-    }
-    auto payload = beginInstruction(OpCode::BusCreate, payload_size.value());
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    payload.value().data[0] = static_cast<uint8_t>(kind);
-    payload.value().data[1] = bus_id;
-    payload.value().data[2] = store_id;
-    if (pin_config.size > 0 && pin_config.data != nullptr) {
-        ::memcpy(payload.value().data + 3, pin_config.data, pin_config.size);
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::busRelease(types::bus_kind_t kind, uint8_t bus_id)
-{
-    auto payload = beginInstruction(OpCode::BusRelease, 2);
+    auto payload = beginInstruction(OpCode::BusAccessBegin, 2);
     if (!payload.has_value()) {
         return m5::stl::make_unexpected(payload.error());
     }
@@ -669,98 +590,14 @@ result_t<void> BytecodeEncoder::busRelease(types::bus_kind_t kind, uint8_t bus_i
     return emit();
 }
 
-result_t<void> BytecodeEncoder::busBeginTransaction(types::bus_kind_t kind, uint8_t bus_id)
+result_t<void> BytecodeEncoder::busAccessEnd(types::bus_kind_t kind, uint8_t bus_id)
 {
-    auto payload = beginInstruction(OpCode::BusBeginTransaction, 2);
+    auto payload = beginInstruction(OpCode::BusAccessEnd, 2);
     if (!payload.has_value()) {
         return m5::stl::make_unexpected(payload.error());
     }
     payload.value().data[0] = static_cast<uint8_t>(kind);
     payload.value().data[1] = bus_id;
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::busEndTransaction(types::bus_kind_t kind, uint8_t bus_id)
-{
-    auto payload = beginInstruction(OpCode::BusEndTransaction, 2);
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    payload.value().data[0] = static_cast<uint8_t>(kind);
-    payload.value().data[1] = bus_id;
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::storeData(uint8_t store_id, data::ConstDataSpan bytes)
-{
-    if (bytes.data == nullptr && bytes.size != 0) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    auto payload_size = checkedPayload(1, bytes.size);
-    if (!payload_size.has_value()) {
-        return m5::stl::make_unexpected(payload_size.error());
-    }
-    auto payload = beginInstruction(OpCode::StoreData, payload_size.value());
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    uint8_t* p = payload.value().data;
-    p[0]       = store_id;
-    if (bytes.size != 0) {
-        ::memcpy(p + 1, bytes.data, bytes.size);
-    }
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::reportError(error_t err, size_t offset)
-{
-    if (offset > UINT32_MAX) {
-        M5HAL_ASSERT(false, "bytecode error offset exceeds the u32 wire limit");
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    const uint32_t wire_offset = static_cast<uint32_t>(offset);
-    auto payload               = beginInstruction(OpCode::ReportError, 1 + detail::lenVarSize(wire_offset));
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    uint8_t* p = payload.value().data;
-    p[0]       = static_cast<uint8_t>(static_cast<int8_t>(err));
-    detail::encodeLenVar(p + 1, wire_offset);
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::busWait(types::bus_kind_t kind, uint8_t bus_id, bus::Wait remaining)
-{
-    if (!remaining.representable()) return m5::stl::make_unexpected(error_t::UNSUPPORTED);
-    auto payload = beginInstruction(OpCode::BusWait, 11);
-    if (!payload.has_value()) return m5::stl::make_unexpected(payload.error());
-    auto* p = payload->data;
-    p[0]    = static_cast<uint8_t>(kind);
-    p[1]    = bus_id;
-    p[2]    = remaining.forever() ? 1 : 0;
-    putU64(p + 3, remaining.microseconds());
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::reportOutcome(const bus::TransferResult<void>& outcome)
-{
-    auto payload = beginInstruction(OpCode::ReportOutcome, 4);
-    if (!payload.has_value()) return m5::stl::make_unexpected(payload.error());
-    auto* p = payload->data;
-    p[0]    = static_cast<uint8_t>(outcome.operation());
-    p[1]    = static_cast<uint8_t>(outcome.ending());
-    p[2]    = static_cast<uint8_t>(outcome.endingError());
-    p[3]    = static_cast<uint8_t>(outcome.stage());
-    return emit();
-}
-
-result_t<void> BytecodeEncoder::reportComplete(error_t status)
-{
-    auto payload = beginInstruction(OpCode::ReportComplete, 1);
-    if (!payload.has_value()) {
-        return m5::stl::make_unexpected(payload.error());
-    }
-    payload.value().data[0] = static_cast<uint8_t>(static_cast<int8_t>(status));
     return emit();
 }
 
@@ -791,14 +628,6 @@ error_t endResultWireError(const bus::EndResult& result)
 namespace {
 
 using RunnerBusBinding = detail::RunnerBusBinding;
-
-result_t<void> requireAccessor(const void* ptr)
-{
-    if (ptr == nullptr) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
-    }
-    return {};
-}
 
 result_t<void> i2cConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_bytes)
 {
@@ -890,34 +719,6 @@ result_t<void> pdmConfigure(RunnerBusBinding& binding, data::ConstDataSpan cfg_b
     return rx->setConfig(cfg);
 }
 
-result_t<bus::Wait> takeInterval(RunnerBusBinding& binding, bus::Wait fallback, bool consume = true)
-{
-    if (binding.has_pending_interval) {
-        if (consume) binding.has_pending_interval = false;
-        return bus::remainingWait(binding.pending_interval, service::sharedNowUs());
-    }
-    if (binding.require_pending_interval) return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    return fallback;
-}
-
-// BusWait is a receipt-time communication cap on the wire. Its encoding stays
-// unchanged; local beginAccess arguments now control acquisition only.
-template <class Accessor>
-result_t<void> beginBoundAccess(Accessor& accessor, bus::Wait wait, bool has_receipt_interval)
-{
-    if (!has_receipt_interval) return accessor.beginAccess();
-    bus::OperationRuntime receipt;
-    receipt.begin(service::sharedNowUs(), wait, bus::OperationMode::TxRx);
-    if constexpr (std::is_base_of_v<bus::IAccessor, Accessor>) {
-        bus::detail::ScopedReceiptInterval guard{accessor, receipt};
-        return accessor.beginAccess();
-    } else {
-        bus::detail::ScopedReceiptInterval tx_guard{accessor.tx(), receipt};
-        bus::detail::ScopedReceiptInterval rx_guard{accessor.rx(), receipt};
-        return accessor.beginAccess();
-    }
-}
-
 template <class T>
 void captureOutcome(RunnerBusBinding& binding, const bus::TransferResult<T>& result)
 {
@@ -926,12 +727,31 @@ void captureOutcome(RunnerBusBinding& binding, const bus::TransferResult<T>& res
         bus::TransferResult<void>::failure(result.operation(), result.ending(), result.stage(), result.endingError());
 }
 
+}  // namespace
+
+namespace detail {
+
+result_t<bus::Wait> takeInterval(RunnerBusBinding& binding, bus::Wait fallback, bool consume)
+{
+    if (binding.has_pending_interval) {
+        if (consume && !binding.require_pending_interval) binding.has_pending_interval = false;
+        auto remaining = bus::remainingWait(binding.pending_interval, service::sharedNowUs());
+        if (!remaining.forever() && remaining.microseconds() == 0 && !binding.request_wait_immediate) {
+            return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+        }
+        return remaining;
+    }
+    if (binding.require_pending_interval) return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    return fallback;
+}
+
 result_t<void> beginSpiAccess(RunnerBusBinding& binding, spi::MasterAccessor& accessor, bus::Wait wait,
-                              bool has_receipt, bool deferred_tx)
+                              bool has_receipt, bool deferred_tx, bool immediate)
 {
     auto ending = bus::EndResult::notRun();
     auto begun  = [&]() {
         if (!has_receipt) return spi::detail::DeferredTx::begin(accessor, deferred_tx, ending);
+        if (immediate) return spi::detail::DeferredTx::begin(accessor, deferred_tx, ending, bus::WaitFor::us(0));
         bus::OperationRuntime receipt;
         receipt.begin(service::sharedNowUs(), wait, bus::OperationMode::TxRx);
         bus::detail::ScopedReceiptInterval guard{accessor, receipt};
@@ -960,6 +780,29 @@ bus::TransferResult<void> transferWithEnding(error_t operation, const bus::EndRe
     return bus::TransferResult<void>::failure(operation, ended.ending(), stage, ended.endingError());
 }
 
+bus::EndResult finishSpiTransaction(RunnerBusBinding& binding, spi::MasterAccessor& accessor, error_t drain_error)
+{
+    auto ended = bus::EndResult::notRun();
+    if (error::isError(drain_error)) {
+        ended = spi::detail::DeferredTx::finishStuck(accessor, drain_error);
+    } else if (accessor.inAccess()) {
+        ended = bus::detail::AccessEnd::finish(accessor);
+    } else {
+        ended = spi::detail::DeferredTx::recover(accessor);
+    }
+    // Force-ending a stream also closes its enclosing protocol transaction.
+    // Retain the depth if an explicit End must retry a failed wire release.
+    binding.spi_recovery_pending = ended.ending() == bus::EndState::Stuck;
+    if (!binding.spi_recovery_pending) {
+        binding.protocol_transaction_depth = 0;
+    }
+    return ended;
+}
+
+}  // namespace detail
+
+namespace {
+
 result_t<void> i2cTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, data::ConstDataSpan src,
                            data::DataSpan dst, size_t& actual_tx_len, size_t& actual_rx_len)
 {
@@ -981,7 +824,7 @@ result_t<void> i2cTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, 
         const bool has_receipt_interval = binding.has_pending_interval;
         auto interval                   = takeInterval(binding, bus::WaitForever{});
         if (!interval.has_value()) return m5::stl::make_unexpected(interval.error());
-        begin = beginBoundAccess(*acc, *interval, has_receipt_interval);
+        begin = beginBoundAccess(*acc, *interval, has_receipt_interval, binding.request_wait_immediate);
     }
     if (!begin.has_value()) {
         return m5::stl::make_unexpected(begin.error());
@@ -1020,10 +863,12 @@ result_t<void> spiTransfer(RunnerBusBinding& binding, data::ConstDataSpan meta, 
     const bool has_receipt_interval = binding.has_pending_interval;
     auto interval                   = takeInterval(binding, bus::WaitForever{});
     if (!interval.has_value()) return m5::stl::make_unexpected(interval.error());
-    if (has_receipt_interval && !interval->forever() && interval->microseconds() == 0)
+    if (has_receipt_interval && !interval->forever() && interval->microseconds() == 0 &&
+        !binding.request_wait_immediate)
         return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
     if (!borrowed) {
-        auto begun = beginSpiAccess(binding, *acc, *interval, has_receipt_interval, false);
+        auto begun =
+            beginSpiAccess(binding, *acc, *interval, has_receipt_interval, false, binding.request_wait_immediate);
         if (!begun.has_value()) return begun;
     }
     // The request frame owns these inline bytes, even under a borrowed Access.
@@ -1049,8 +894,9 @@ auto streamAccess(RunnerBusBinding& binding, Accessor& accessor, Fn fn) -> declt
         // chunks. Each physical access receives its freshly measured remainder.
         auto wait = takeInterval(binding, bus::WaitForever{}, false);
         if (!wait.has_value()) return m5::stl::make_unexpected(wait.error());
-        if (!wait->forever() && wait->microseconds() == 0) return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
-        auto begun = beginBoundAccess(accessor, *wait, binding.has_pending_interval);
+        if (!wait->forever() && wait->microseconds() == 0 && !binding.request_wait_immediate)
+            return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+        auto begun = beginBoundAccess(accessor, *wait, binding.has_pending_interval, binding.request_wait_immediate);
         if (!begun.has_value()) return m5::stl::make_unexpected(begun.error());
     }
     auto result          = fn();
@@ -1101,31 +947,11 @@ result_t<void> spiBeginTransaction(RunnerBusBinding& binding)
     const bool has_receipt_interval = binding.has_pending_interval;
     auto interval                   = takeInterval(binding, bus::WaitForever{});
     if (!interval.has_value()) return m5::stl::make_unexpected(interval.error());
-    auto begun = beginSpiAccess(binding, *acc, *interval, has_receipt_interval, false);
+    auto begun = beginSpiAccess(binding, *acc, *interval, has_receipt_interval, false, binding.request_wait_immediate);
     if (begun.has_value()) {
         binding.protocol_transaction_depth = 1;
     }
     return begun;
-}
-
-bus::EndResult finishSpiTransaction(RunnerBusBinding& binding, spi::MasterAccessor& accessor,
-                                    error_t drain_error = error_t::OK)
-{
-    auto ended = bus::EndResult::notRun();
-    if (error::isError(drain_error)) {
-        ended = spi::detail::DeferredTx::finishStuck(accessor, drain_error);
-    } else if (accessor.inAccess()) {
-        ended = bus::detail::AccessEnd::finish(accessor);
-    } else {
-        ended = spi::detail::DeferredTx::recover(accessor);
-    }
-    // Force-ending a stream also closes its enclosing protocol transaction.
-    // Retain the depth if an explicit End must retry a failed wire release.
-    binding.spi_recovery_pending = ended.ending() == bus::EndState::Stuck;
-    if (!binding.spi_recovery_pending) {
-        binding.protocol_transaction_depth = 0;
-    }
-    return ended;
 }
 
 result_t<void> spiEndTransaction(RunnerBusBinding& binding)
@@ -1182,10 +1008,17 @@ result_t<void> i2sTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
     actual_rx_len = 0;
     if (acc != nullptr) {
         auto transferred = streamAccess(binding, *acc, [&] {
-            auto r = acc->transfer(src, dst);
+            const auto before = acc->getLastTransferStatus();
+            auto r            = acc->transfer(src, dst);
             if (r.has_value()) {
                 actual_tx_len = std::min(r->tx, src.size);
                 actual_rx_len = std::min(r->rx, dst.size);
+            } else {
+                auto status = acc->getLastTransferStatus();
+                if (status.has_value() && (!before.has_value() || status->transfer_id != before->transfer_id)) {
+                    actual_tx_len = std::min(status->totals.tx, src.size);
+                    actual_rx_len = std::min(status->totals.rx, dst.size);
+                }
             }
             return r;
         });
@@ -1198,11 +1031,11 @@ result_t<void> i2sTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
     }
     if (src.size != 0) {
         if (tx == nullptr) {
-            return m5::stl::make_unexpected(error_t::NOT_IMPLEMENTED);
+            return m5::stl::make_unexpected(error_t::UNSUPPORTED);
         }
         auto written = streamAccess(binding, *tx, [&] {
-            auto r = tx->write(src);
-            if (r.has_value()) actual_tx_len = std::min(*r, src.size);
+            auto r        = tx->write(src);
+            actual_tx_len = r.has_value() ? std::min(*r, src.size) : std::min(tx->partialWriteAccepted(), src.size);
             return r;
         });
         if (!written.has_value()) {
@@ -1212,11 +1045,19 @@ result_t<void> i2sTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
     }
     if (dst.size != 0) {
         if (rx == nullptr) {
-            return m5::stl::make_unexpected(error_t::NOT_IMPLEMENTED);
+            return m5::stl::make_unexpected(error_t::UNSUPPORTED);
         }
         auto got = streamAccess(binding, *rx, [&] {
-            auto r = rx->read(dst);
-            if (r.has_value()) actual_rx_len = std::min(*r, dst.size);
+            const auto before = rx->getLastTransferStatus();
+            auto r            = rx->read(dst);
+            if (r.has_value()) {
+                actual_rx_len = std::min(*r, dst.size);
+            } else {
+                auto status = rx->getLastTransferStatus();
+                if (status.has_value() && (!before.has_value() || status->transfer_id != before->transfer_id)) {
+                    actual_rx_len = std::min(status->totals.rx, dst.size);
+                }
+            }
             return r;
         });
         if (!got.has_value()) {
@@ -1240,7 +1081,7 @@ result_t<void> pdmTransfer(RunnerBusBinding& binding, data::ConstDataSpan, data:
         return m5::stl::make_unexpected(error_t::INVALID_STATE);
     }
     if (src.size != 0) {
-        return m5::stl::make_unexpected(error_t::NOT_IMPLEMENTED);
+        return m5::stl::make_unexpected(error_t::UNSUPPORTED);
     }
     actual_tx_len = 0;
     auto got      = streamAccess(binding, *rx, [&] {
@@ -1308,15 +1149,6 @@ result_t<bus::BusCapabilities> BytecodeRunner::busCapabilities(types::bus_kind_t
     return builder.build();
 }
 
-result_t<bus::Wait> BytecodeRunner::pendingInterval(types::bus_kind_t kind, uint8_t id) const
-{
-    const auto* slot = binding(kind, id);
-    if (slot == nullptr) return m5::stl::make_unexpected(error_t::INVALID_STATE);
-    if (slot->has_pending_interval) return bus::remainingWait(slot->pending_interval, service::sharedNowUs());
-    if (slot->require_pending_interval) return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    return bus::WaitForever{};
-}
-
 bus::TransferResult<void> BytecodeRunner::executionOutcome(error_t status) const
 {
     if (!_has_execution_outcome) return bus::TransferResult<void>::failure(status, bus::EndState::NotRun);
@@ -1325,127 +1157,6 @@ bus::TransferResult<void> BytecodeRunner::executionOutcome(error_t status) const
                                                   _execution_outcome.endingError());
     }
     return _execution_outcome;
-}
-
-spi::MasterAccessor* BytecodeRunner::spiStreamAccessor(uint8_t bus_id) const
-{
-    const auto* slot = binding(types::bus_kind_t::SPI, bus_id);
-    return slot == nullptr ? nullptr : static_cast<spi::MasterAccessor*>(slot->main);
-}
-
-result_t<spi::MasterAccessor*> BytecodeRunner::startSpiStream(uint8_t bus_id, data::ConstDataSpan meta,
-                                                              data::Source& source, size_t tx_len, bool& owned_access)
-{
-    auto* accessor = spiStreamAccessor(bus_id);
-    if (accessor == nullptr || !spi::detail::DeferredTx::supported(accessor->getBus())) {
-        return m5::stl::make_unexpected(error_t::UNSUPPORTED);
-    }
-    auto& slot = *binding(types::bus_kind_t::SPI, bus_id);
-    if (!accessor->getConfig().configured() || (!accessor->inAccess() && slot.protocol_transaction_depth != 0)) {
-        return m5::stl::make_unexpected(error_t::INVALID_STATE);
-    }
-    spi::TransferDesc desc;
-    if (!decodeMeta(meta, desc)) {
-        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    }
-    const bool has_receipt = slot.has_pending_interval;
-    auto interval          = takeInterval(slot, bus::WaitForever{});
-    if (!interval.has_value()) return m5::stl::make_unexpected(interval.error());
-    if (has_receipt && !interval->forever() && interval->microseconds() == 0)
-        return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
-    owned_access = !accessor->inAccess();
-    if (owned_access) {
-        auto begun = beginSpiAccess(slot, *accessor, *interval, has_receipt, true);
-        if (!begun.has_value()) {
-            _has_execution_outcome = true;
-            _execution_outcome     = slot.outcome;
-            return m5::stl::make_unexpected(begun.error());
-        }
-    }
-    auto started = accessor->transfer(desc, &source, tx_len, nullptr, 0);
-    if (!started.has_value()) {
-        auto ended             = finishSpiTransaction(slot, *accessor);
-        _has_execution_outcome = true;
-        _execution_outcome     = bus::TransferResult<void>::failure(started.error(), ended.ending(),
-                                                                    bus::TransferStage::Data, ended.endingError());
-        return m5::stl::make_unexpected(started.error());
-    }
-    return accessor;
-}
-
-bus::EndResult BytecodeRunner::finishSpiStream(uint8_t bus_id, spi::MasterAccessor& accessor, error_t drain_error)
-{
-    auto* slot = binding(types::bus_kind_t::SPI, bus_id);
-    if (slot == nullptr || slot->main != &accessor) {
-        if (error::isError(drain_error)) return spi::detail::DeferredTx::finishStuck(accessor, drain_error);
-        return bus::detail::AccessEnd::finish(accessor);
-    }
-    return finishSpiTransaction(*slot, accessor, drain_error);
-}
-
-result_t<void> BytecodeRunner::streamTransferChunk(types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan meta,
-                                                   data::ConstDataSpan src, data::DataSpan dst, size_t& actual_tx_len,
-                                                   size_t& actual_rx_len, const bus::Wait* continuation_wait)
-{
-    auto* bus = binding(kind, bus_id);
-    if (bus == nullptr) {
-        return m5::stl::make_unexpected(error_t::INVALID_STATE);
-    }
-    actual_tx_len = 0;
-    actual_rx_len = 0;
-
-    if (bus->ops == nullptr || bus->ops->transfer == nullptr) {
-        return m5::stl::make_unexpected(error_t::UNSUPPORTED);
-    }
-    const auto admission = bus->pending_interval;
-    if (continuation_wait != nullptr && bus->has_pending_interval) {
-        bus->pending_interval.started_us = service::sharedNowUs();
-        bus->pending_interval.budget     = *continuation_wait;
-    }
-    bus->has_outcome       = false;
-    auto result            = bus->ops->transfer(*bus, meta, src, dst, actual_tx_len, actual_rx_len);
-    bus->pending_interval  = admission;
-    _has_execution_outcome = true;
-    _execution_outcome     = bus->has_outcome
-                                 ? bus->outcome
-                                 : bus::TransferResult<void>::failure(result.has_value() ? error_t::OK : result.error(),
-                                                                  bus::EndState::NotRun);
-    if (!result.has_value()) {
-        return m5::stl::make_unexpected(result.error());
-    }
-    if (actual_rx_len > dst.size) {
-        actual_rx_len = dst.size;
-    }
-    return {};
-}
-
-result_t<void> BytecodeRunner::uartReadContinuationChunk(uint8_t bus_id, data::DataSpan dst, size_t& actual_rx_len,
-                                                         const bus::Wait* continuation_wait)
-{
-    auto* bus = binding(types::bus_kind_t::UART, bus_id);
-    if (bus == nullptr || bus->main == nullptr) {
-        return m5::stl::make_unexpected(error_t::INVALID_STATE);
-    }
-    auto* acc                           = static_cast<uart::Accessor*>(bus->main);
-    const auto saved_cfg                = acc->rx().getConfig();
-    auto continuation_cfg               = saved_cfg;
-    continuation_cfg.first_byte_timeout = continuation_cfg.inter_byte_timeout;
-    auto configured                     = acc->rx().setConfig(continuation_cfg);
-    if (!configured.has_value()) {
-        return configured;
-    }
-
-    size_t actual_tx_len = 0;
-    auto transfer = streamTransferChunk(types::bus_kind_t::UART, bus_id, {}, {}, dst, actual_tx_len, actual_rx_len,
-                                        continuation_wait);
-    auto restored = acc->rx().setConfig(saved_cfg);
-    if (!transfer.has_value()) {
-        return transfer;
-    }
-    if (!restored.has_value()) {
-        return restored;
-    }
-    return {};
 }
 
 detail::RunnerBusBinding* BytecodeRunner::binding(types::bus_kind_t kind, uint8_t bus_id)
@@ -1468,33 +1179,156 @@ const detail::RunnerBusBinding* BytecodeRunner::binding(types::bus_kind_t kind, 
     return nullptr;
 }
 
-result_t<void> BytecodeRunner::registerBinding(types::bus_kind_t kind, uint8_t bus_id, const detail::RunnerBusOps& ops,
-                                               void* main, void* tx, void* rx, bus::IBus& physical_bus)
+namespace {
+
+// The bus an accessor is bound to, for a binding that outlives any Access.
+struct BindingBus {
+    bus::IBus* bus = nullptr;
+    // Valid when `bus` is kept open by a wire reference the caller now owns.
+    bus::BusHandleToken pin = {};
+};
+
+void releaseBindingPin(const bus::BusHandleToken& pin)
 {
-    if (bus_id >= kMaxBusBindings || ops.configure == nullptr || (main == nullptr && tx == nullptr && rx == nullptr)) {
-        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    if (pin.valid()) {
+        auto released = bus::GlobalBusRegistry::instance().releaseWireRef(pin);
+        M5HAL_ASSERT(released.has_value(), "binding pin was not counted");
+        (void)released;
     }
-    if (binding(kind, bus_id) != nullptr) {
+}
+
+// A reference-bound accessor names its bus directly (the caller keeps it
+// alive, as before). A handle-bound accessor resolves its bus only inside an
+// Access, so the binding takes a wire reference instead: the registry then
+// refuses to close the bus while it is registered, which keeps the pointer
+// valid for capability queries made outside any Access.
+template <class Accessor>
+result_t<BindingBus> resolveBindingBus(Accessor& accessor)
+{
+    BindingBus resolved;
+    const auto handle = accessor.handle();
+    if (!handle.valid()) {
+        if (!accessor.isBound()) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        }
+        resolved.bus = &accessor.getBus();
+        return resolved;
+    }
+    auto& registry = bus::GlobalBusRegistry::instance();
+    const auto pin = handle.token();
+    auto retained  = registry.retainWireRef(pin);
+    if (!retained.has_value()) {
+        return m5::stl::make_unexpected(retained.error());
+    }
+    auto entered = registry.enterAccess(pin, handle.kKind, handle.kRole);
+    if (!entered.has_value()) {
+        releaseBindingPin(pin);
+        return m5::stl::make_unexpected(entered.error());
+    }
+    resolved.bus = entered.value();
+    resolved.pin = pin;
+    auto left    = registry.leaveAccess(pin);
+    M5HAL_ASSERT(left.has_value(), "registry access gate was not entered by this registration");
+    (void)left;
+    return resolved;
+}
+
+template <class CombinedAccessor>
+result_t<BindingBus> resolveCombinedBindingBus(CombinedAccessor& accessor)
+{
+    auto& tx = accessor.tx();
+    auto& rx = accessor.rx();
+    if (!tx.isBound() || !rx.isBound()) {
         return m5::stl::make_unexpected(error_t::INVALID_STATE);
     }
-    detail::RunnerBusBinding* slot = nullptr;
-    for (size_t i = 0; i < kMaxBindingSlots; ++i) {
-        if (!_bindings[i].registered()) {
-            slot = &_bindings[i];
-            break;
+    const auto tx_handle = tx.handle();
+    const auto rx_handle = rx.handle();
+    if (tx_handle.valid() || rx_handle.valid()) {
+        if (!tx_handle.valid() || !rx_handle.valid() || !(tx_handle == rx_handle)) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        }
+        return resolveBindingBus(tx);
+    }
+    auto* tx_bus = &tx.getBus();
+    auto* rx_bus = &rx.getBus();
+    if (tx_bus != rx_bus) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+    BindingBus resolved;
+    resolved.bus = tx_bus;
+    return resolved;
+}
+
+}  // namespace
+
+BytecodeRunner::~BytecodeRunner()
+{
+    // Accessors may already be gone: only the registry references are dropped.
+    for (auto& slot : _bindings) {
+        if (slot.registered()) {
+            releaseBindingPin(slot.pin);
+            slot.pin = {};
         }
     }
-    if (slot == nullptr) {
-        return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+}
+
+result_t<void> BytecodeRunner::registerBinding(types::bus_kind_t kind, uint8_t bus_id, const detail::RunnerBusOps& ops,
+                                               void* main, void* tx, void* rx, bus::IBus* physical_bus,
+                                               bus::BusHandleToken pin)
+{
+    error_t refused                = error_t::OK;
+    detail::RunnerBusBinding* slot = nullptr;
+    if (bus_id >= kMaxBusBindings || ops.configure == nullptr || physical_bus == nullptr ||
+        (main == nullptr && tx == nullptr && rx == nullptr)) {
+        refused = error_t::INVALID_ARGUMENT;
+    } else if (binding(kind, bus_id) != nullptr) {
+        refused = error_t::INVALID_STATE;
+    } else if ([&] {
+                   // One accessor object may back only one binding: two
+                   // slots naming it would share its config/access state
+                   // while looking like independent buses (unregistering
+                   // one would drop the other's live configuration).
+                   for (const auto& other : _bindings) {
+                       if (!other.registered()) {
+                           continue;
+                       }
+                       if ((main != nullptr && main == other.main) || (tx != nullptr && tx == other.tx) ||
+                           (rx != nullptr && rx == other.rx)) {
+                           return true;
+                       }
+                   }
+                   return false;
+               }()) {
+        refused = error_t::INVALID_STATE;
+    } else {
+        for (size_t i = 0; i < kMaxBindingSlots; ++i) {
+            if (!_bindings[i].registered()) {
+                slot = &_bindings[i];
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            refused = error_t::OUT_OF_RESOURCE;
+        }
+    }
+    if (refused != error_t::OK) {
+        releaseBindingPin(pin);
+        return m5::stl::make_unexpected(refused);
     }
     slot->kind                     = kind;
     slot->bus_id                   = bus_id;
     slot->main                     = main;
     slot->tx                       = tx;
     slot->rx                       = rx;
-    slot->bus                      = &physical_bus;
+    slot->bus                      = physical_bus;
+    slot->pin                      = pin;
     slot->ops                      = &ops;
-    slot->require_pending_interval = _interval_cap.has_value();
+    slot->require_pending_interval = _request_wait.has_value();
+    slot->request_wait_immediate   = _request_wait_immediate;
+    if (_request_wait.has_value()) {
+        slot->pending_interval.begin(_request_received_us, *_request_wait, bus::OperationMode::Control);
+        slot->has_pending_interval = true;
+    }
     return {};
 }
 
@@ -1509,12 +1343,18 @@ void BytecodeRunner::unregisterBinding(types::bus_kind_t kind, uint8_t bus_id)
         slot->protocol_transaction_depth = 1;
         (void)slot->ops->end_transaction(*slot);
     }
+    releaseBindingPin(slot->pin);
     slot->clear();
 }
 
 result_t<void> BytecodeRunner::registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc)
 {
-    return registerBinding(types::bus_kind_t::I2C, bus_id, kI2COps, &acc, nullptr, nullptr, acc.getBus());
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::I2C, bus_id, kI2COps, &acc, nullptr, nullptr, resolved.value().bus,
+                           resolved.value().pin);
 }
 
 result_t<void> BytecodeRunner::registerSPI(uint8_t bus_id, spi::MasterAccessor& acc)
@@ -1524,12 +1364,22 @@ result_t<void> BytecodeRunner::registerSPI(uint8_t bus_id, spi::MasterAccessor& 
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
     }
-    return registerBinding(types::bus_kind_t::SPI, bus_id, kSPIOps, &acc, nullptr, nullptr, acc.getBus());
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::SPI, bus_id, kSPIOps, &acc, nullptr, nullptr, resolved.value().bus,
+                           resolved.value().pin);
 }
 
 result_t<void> BytecodeRunner::registerUART(uint8_t bus_id, uart::Accessor& acc)
 {
-    return registerBinding(types::bus_kind_t::UART, bus_id, kUARTOps, &acc, &acc.tx(), &acc.rx(), acc.getBus());
+    auto resolved = resolveCombinedBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::UART, bus_id, kUARTOps, &acc, &acc.tx(), &acc.rx(), resolved.value().bus,
+                           resolved.value().pin);
 }
 
 void BytecodeRunner::unregisterI2C(uint8_t bus_id)
@@ -1549,17 +1399,32 @@ void BytecodeRunner::unregisterUART(uint8_t bus_id)
 
 result_t<void> BytecodeRunner::registerI2S(uint8_t bus_id, i2s::Accessor& acc)
 {
-    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, &acc, &acc.tx(), &acc.rx(), acc.getBus());
+    auto resolved = resolveCombinedBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, &acc, &acc.tx(), &acc.rx(), resolved.value().bus,
+                           resolved.value().pin);
 }
 
 result_t<void> BytecodeRunner::registerI2S(uint8_t bus_id, i2s::TxAccessor& acc)
 {
-    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, nullptr, &acc, nullptr, acc.getBus());
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, nullptr, &acc, nullptr, resolved.value().bus,
+                           resolved.value().pin);
 }
 
 result_t<void> BytecodeRunner::registerI2S(uint8_t bus_id, i2s::RxAccessor& acc)
 {
-    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, nullptr, nullptr, &acc, acc.getBus());
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::I2S, bus_id, kI2SOps, nullptr, nullptr, &acc, resolved.value().bus,
+                           resolved.value().pin);
 }
 
 void BytecodeRunner::unregisterI2S(uint8_t bus_id)
@@ -1569,7 +1434,12 @@ void BytecodeRunner::unregisterI2S(uint8_t bus_id)
 
 result_t<void> BytecodeRunner::registerPDM(uint8_t bus_id, pdm::RxAccessor& acc)
 {
-    return registerBinding(types::bus_kind_t::PDM, bus_id, kPDMOps, nullptr, nullptr, &acc, acc.getBus());
+    auto resolved = resolveBindingBus(acc);
+    if (!resolved.has_value()) {
+        return m5::stl::make_unexpected(resolved.error());
+    }
+    return registerBinding(types::bus_kind_t::PDM, bus_id, kPDMOps, nullptr, nullptr, &acc, resolved.value().bus,
+                           resolved.value().pin);
 }
 
 void BytecodeRunner::unregisterPDM(uint8_t bus_id)
@@ -1619,8 +1489,8 @@ result_t<void> BytecodeRunner::opBusCreate(data::ConstDataSpan payload)
     }
     // A legacy or custom lifecycle handler may create a resource without
     // registering an accessor in this runner. Preserve that v1 success shape:
-    // no StoreData means "capability unreported" to the new host.
-    if (!hasBinding(kind, bid)) {
+    // An empty capability slot means "capability unreported" to the host.
+    if (!hasBinding(kind, bid) || _bus_caps_encode_fn == nullptr) {
         return {};
     }
     auto rollback = [&](error_t original_error) -> result_t<void> {
@@ -1634,21 +1504,26 @@ result_t<void> BytecodeRunner::opBusCreate(data::ConstDataSpan payload)
     if (!capabilities.has_value()) {
         return rollback(capabilities.error());
     }
-    uint8_t record[remote::detail::kBusCapabilitiesWireMaxKnownRecordSize];
+    uint8_t record[kMaxBusCapabilitiesRecordSize];
     std::optional<bus::WaitFor> stall;
     if (kind == types::bus_kind_t::I2C) {
         auto maximum = i2cMaxStallLimit(bid);
         if (maximum.has_value()) stall = *maximum;
     }
-    auto encoded = remote::detail::encodeBusCapabilitiesWire(capabilities.value(), {record, sizeof(record)}, stall);
+    auto encoded = _bus_caps_encode_fn(_bus_caps_encode_ctx, capabilities.value(), {record, sizeof(record)}, stall);
     if (!encoded.has_value()) {
         return rollback(encoded.error());
+    }
+    if (encoded.value() > sizeof(record)) {
+        return rollback(error_t::PROTOCOL_ERROR);
     }
     auto allocated = allocStore(store_id, encoded.value());
     if (!allocated.has_value()) {
         return rollback(allocated.error());
     }
-    ::memcpy(allocated.value()->buf.data(), record, encoded.value());
+    if (encoded.value() > 0) {
+        ::memcpy(allocated.value()->buf.data(), record, encoded.value());
+    }
     allocated.value()->len = encoded.value();
     return {};
 }
@@ -1668,10 +1543,25 @@ result_t<void> BytecodeRunner::opBusRelease(data::ConstDataSpan payload)
 
 result_t<void> BytecodeRunner::opGpioAllowlist(data::ConstDataSpan payload)
 {
+    if ((payload.size % 2) != 0) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
     if (_gpio_allowlist_fn == nullptr) {
         return {};
     }
-    return _gpio_allowlist_fn(_gpio_allowlist_ctx, payload.data, payload.size);
+    const size_t count = payload.size / 2;
+    types::gpio_number_t local_pins[16];
+    types::gpio_number_t* pins = local_pins;
+    memory::TempBuffer storage;
+    if (count > sizeof(local_pins) / sizeof(local_pins[0])) {
+        storage = memory::TempBuffer{*_alloc, payload.size};
+        if (!storage) return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+        pins = static_cast<types::gpio_number_t*>(storage.data());
+    }
+    for (size_t i = 0; i < count; ++i) {
+        pins[i] = static_cast<types::gpio_number_t>(bus::wire::getU16(payload.data + i * 2));
+    }
+    return _gpio_allowlist_fn(_gpio_allowlist_ctx, pins, count);
 }
 
 result_t<void> BytecodeRunner::opGpioPortRead(data::ConstDataSpan payload)
@@ -1805,33 +1695,34 @@ result_t<size_t> BytecodeRunner::run(data::ConstDataSpan script)
     return run(source);
 }
 
+void BytecodeRunner::setRequestWait(bus::Wait wait)
+{
+    setRequestWait(wait, service::sharedNowUs());
+}
+
+void BytecodeRunner::setRequestWait(bus::Wait wait, uint64_t received_us)
+{
+    if (_interval_cap.has_value()) {
+        wait = bus::detail::shorterWait(wait, bus::Wait{*_interval_cap});
+    }
+    _request_wait           = wait;
+    _request_received_us    = received_us;
+    _request_wait_immediate = !wait.forever() && wait.microseconds() == 0;
+    for (auto& slot : _bindings) {
+        if (!slot.registered()) continue;
+        slot.require_pending_interval = true;
+        slot.request_wait_immediate   = _request_wait_immediate;
+        slot.pending_interval.begin(_request_received_us, wait, bus::OperationMode::Control);
+        slot.has_pending_interval = true;
+    }
+}
+
 result_t<size_t> BytecodeRunner::run(data::Source& script)
 {
     clearStored();
-    for (auto& binding : _bindings) binding.has_pending_interval = false;
-    _outcome_reported      = false;
     _has_execution_outcome = false;
-    _reported_outcome      = bus::TransferResult<void>::success(bus::EndState::NotRun);
     _execution_outcome     = bus::TransferResult<void>::success(bus::EndState::NotRun);
-    _status_reported       = false;
-    _reported_status       = error_t::OK;
-    _reported_offset       = 0;
-    _event_mode            = false;
     return runLoop(script);
-}
-
-result_t<size_t> BytecodeRunner::runEvent(data::ConstDataSpan script)
-{
-    // Event scripts execute WITHOUT touching the request state: no slot
-    // clear, no report reset, and store/report instructions inside the
-    // script are ignored by their handlers while _event_mode is set.
-    // No early-return path exists between here and runLoop's exit, so
-    // the flag reset below is reliable.
-    data::MemorySource source{script};
-    _event_mode = true;
-    auto r      = runLoop(source);
-    _event_mode = false;
-    return r;
 }
 
 result_t<size_t> BytecodeRunner::runLoop(data::Source& script)
@@ -1908,42 +1799,17 @@ result_t<size_t> BytecodeRunner::runLoop(data::Source& script)
 
 result_t<void> BytecodeRunner::dispatch(uint8_t opcode, data::ConstDataSpan payload)
 {
-    // Receive-only runners (the host session's) accept only the
-    // receive-side opcodes: a peer's script fills data and reports
-    // status, it never drives local buses, pins, or the clock.
-    // Unknown opcodes still reach the forward-compatibility default.
-    if (_receive_only) {
-        switch (static_cast<OpCode>(opcode)) {
-            case OpCode::DelayMs:
-            case OpCode::BusConfigure:
-            case OpCode::BusTransfer:
-            case OpCode::BusStreamTransfer:
-            case OpCode::GpioSetMode:
-            case OpCode::GpioWriteHigh:
-            case OpCode::GpioWriteLow:
-            case OpCode::GpioRead:
-            case OpCode::GpioSubscribe:
-            case OpCode::GpioUnsubscribe:
-            case OpCode::GpioAllowlist:
-            case OpCode::GpioPortRead:
-            case OpCode::GpioPortWrite:
-            case OpCode::BusCreate:
-            case OpCode::BusRelease:
-            case OpCode::BusBeginTransaction:
-            case OpCode::BusEndTransaction:
-            case OpCode::BusWait:
-                return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-            default:
-                break;
-        }
-    }
     switch (static_cast<OpCode>(opcode)) {
         case OpCode::DelayMs:
             return opDelay(payload);
-        case OpCode::BusWait:
-            return opBusWait(payload);
-        case OpCode::ReportOutcome:
-            return opReportOutcome(payload);
+        case OpCode::DelayUs:
+            return opDelayUs(payload);
+        case OpCode::I2cMaskedWrite:
+            return opI2cMaskedWrite(payload);
+        case OpCode::I2cWaitReady:
+            return opI2cWaitReady(payload);
+        case OpCode::SpiWriteCmdList:
+            return opSpiWriteCmdList(payload);
         case OpCode::BusConfigure:
             return opBusConfigure(payload);
         case OpCode::BusTransfer:
@@ -1968,18 +1834,20 @@ result_t<void> BytecodeRunner::dispatch(uint8_t opcode, data::ConstDataSpan payl
             return opBusCreate(payload);
         case OpCode::BusRelease:
             return opBusRelease(payload);
-        case OpCode::EvtGpioState:
-            return opEvtGpioState(payload);
-        case OpCode::BusBeginTransaction:
-            return opBusBeginTransaction(payload);
-        case OpCode::BusEndTransaction:
-            return opBusEndTransaction(payload);
-        case OpCode::StoreData:
-            return opStoreData(payload);
-        case OpCode::ReportError:
-        case OpCode::ReportComplete:
-            return opReport(opcode, payload);
+        case OpCode::BusAccessBegin:
+            return opBusAccessBegin(payload);
+        case OpCode::BusAccessEnd:
+            return opBusAccessEnd(payload);
         default:
+            if (_opcode_ext_fn != nullptr) {
+                auto ext = _opcode_ext_fn(_opcode_ext_ctx, opcode, payload);
+                if (!ext.has_value()) {
+                    return m5::stl::make_unexpected(ext.error());
+                }
+                if (ext.value() == ExtensionStatus::Handled) {
+                    return {};
+                }
+            }
             if (opcode & kCriticalOpcodeBit) {
                 return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
             }
@@ -1990,9 +1858,8 @@ result_t<void> BytecodeRunner::dispatch(uint8_t opcode, data::ConstDataSpan payl
 
 result_t<void> BytecodeRunner::opDelay(data::ConstDataSpan payload)
 {
-    FieldReader r{payload};
     uint32_t ms = 0;
-    if (!r.u32(ms)) {
+    if (!detail::decodeVarU32(payload, ms)) {
         return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
     }
     if (_delay_fn != nullptr) {
@@ -2003,43 +1870,518 @@ result_t<void> BytecodeRunner::opDelay(data::ConstDataSpan payload)
     return {};
 }
 
-result_t<void> BytecodeRunner::opBusWait(data::ConstDataSpan payload)
+result_t<void> BytecodeRunner::opDelayUs(data::ConstDataSpan payload)
 {
-    FieldReader r{payload};
-    uint8_t kind = 0, id = 0, forever = 0;
-    uint64_t us = 0;
-    if (!r.u8(kind) || !r.u8(id) || !r.u8(forever) || !r.u64(us) || r.n != 0 || forever > 1 || id >= kMaxBusBindings ||
-        (forever && us != 0)) {
+    uint32_t us = 0;
+    if (!detail::decodeVarU32(payload, us)) {
         return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
     }
-    auto* slot = binding(static_cast<types::bus_kind_t>(kind), id);
-    if (slot == nullptr) return m5::stl::make_unexpected(error_t::INVALID_STATE);
-    bus::Wait wait{bus::WaitFor::us(us)};
-    if (forever) wait = bus::WaitForever{};
-    if (_interval_cap) wait = bus::detail::shorterWait(wait, bus::Wait{*_interval_cap});
-    // The server interval begins at receipt, not at later accessor begin.
-    slot->pending_interval.begin(service::sharedNowUs(), wait, bus::OperationMode::Control);
-    slot->has_pending_interval = true;
+    if (_delay_us_fn != nullptr) {
+        _delay_us_fn(us);
+    } else {
+        m5::utility::delayMicroseconds(us);
+    }
     return {};
 }
 
-result_t<void> BytecodeRunner::opReportOutcome(data::ConstDataSpan payload)
+bool BytecodeRunner::hasAnyOpenTransaction() const
 {
-    if (_event_mode) return {};
-    if (payload.size != 4 || _outcome_reported) return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    const auto operation    = static_cast<error_t>(static_cast<int8_t>(payload.data[0]));
-    const auto ending_error = static_cast<error_t>(static_cast<int8_t>(payload.data[2]));
-    const auto known = [](error_t value) { return value >= error_t::WOULD_BLOCK && value <= error_t::ASYNC_RUNNING; };
-    if (!known(operation) || !known(ending_error) || payload.data[1] > static_cast<uint8_t>(bus::EndState::Stuck) ||
-        payload.data[3] > static_cast<uint8_t>(bus::TransferStage::End) ||
-        (ending_error != error_t::OK && payload.data[1] < static_cast<uint8_t>(bus::EndState::Unknown))) {
+    for (size_t i = 0; i < kMaxBindingSlots; ++i) {
+        if (_bindings[i].registered() && _bindings[i].protocol_transaction_depth > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+result_t<void> BytecodeRunner::opI2cMaskedWrite(data::ConstDataSpan payload)
+{
+    if (payload.data == nullptr || payload.size < 5) {
         return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
     }
-    _reported_outcome =
-        bus::TransferResult<void>::failure(operation, static_cast<bus::EndState>(payload.data[1]),
-                                           static_cast<bus::TransferStage>(payload.data[3]), ending_error);
-    _outcome_reported = true;
+    const uint8_t bus_id  = payload.data[0];
+    const uint8_t reg_len = payload.data[1];
+    if (bus_id >= kMaxBusBindings || reg_len == 0 || reg_len > 2 || payload.size != 4u + reg_len) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
+    const uint8_t mask  = payload.data[2 + reg_len];
+    const uint8_t value = payload.data[3 + reg_len];
+    if (mask == 0) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
+    auto* slot = binding(types::bus_kind_t::I2C, bus_id);
+    if (slot == nullptr) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+    auto* acc = static_cast<i2c::MasterAccessor*>(slot->main);
+    auto ok   = requireAccessor(acc);
+    if (!ok.has_value()) {
+        return ok;
+    }
+    if (!acc->getConfig().configured()) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+
+    const bool borrowed = acc->inAccess();
+    if (!borrowed) {
+        const bool has_receipt = slot->has_pending_interval;
+        auto interval          = takeInterval(*slot, bus::WaitForever{});
+        if (!interval.has_value()) {
+            return m5::stl::make_unexpected(interval.error());
+        }
+        auto begun = beginBoundAccess(*acc, *interval, has_receipt, slot->request_wait_immediate);
+        if (!begun.has_value()) {
+            _has_execution_outcome = true;
+            _execution_outcome     = bus::TransferResult<void>::failure(begun.error(), bus::EndState::NotRun);
+            return m5::stl::make_unexpected(begun.error());
+        }
+    }
+
+    i2c::TransferDesc desc{};
+    desc.prefix_len = reg_len;
+    ::memcpy(desc.prefix, payload.data + 2, reg_len);
+
+    uint8_t old_val = 0;
+    auto rd         = acc->transfer(desc, {}, {&old_val, 1});
+    if (!rd.has_value()) {
+        auto ended = i2c::detail::TransferOutcomeObserver::ending(*acc);
+        if (!borrowed) ended = bus::detail::AccessEnd::finish(*acc);
+        const auto status      = acc->getLastTransferStatus();
+        const auto stage       = status.has_value() ? status->stage : bus::TransferStage::Unknown;
+        _has_execution_outcome = true;
+        _execution_outcome     = transferWithEnding(rd.error(), ended, stage);
+        return m5::stl::make_unexpected(rd.error());
+    }
+
+    const uint8_t new_val = static_cast<uint8_t>((old_val & static_cast<uint8_t>(~mask)) | (value & mask));
+    auto wr               = acc->transfer(desc, {&new_val, 1}, {});
+    auto ended            = i2c::detail::TransferOutcomeObserver::ending(*acc);
+    if (!borrowed) ended = bus::detail::AccessEnd::finish(*acc);
+    const auto status      = acc->getLastTransferStatus();
+    const auto stage       = status.has_value() ? status->stage : bus::TransferStage::Unknown;
+    _has_execution_outcome = true;
+    _execution_outcome     = transferWithEnding(wr.has_value() ? error_t::OK : wr.error(), ended, stage);
+    if (!wr.has_value()) {
+        return m5::stl::make_unexpected(wr.error());
+    }
     return {};
+}
+
+result_t<bool> BytecodeRunner::probeI2cAckOnce(uint8_t bus_id)
+{
+    auto* slot = binding(types::bus_kind_t::I2C, bus_id);
+    if (slot == nullptr) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+    auto* acc = static_cast<i2c::MasterAccessor*>(slot->main);
+    auto ok   = requireAccessor(acc);
+    if (!ok.has_value()) {
+        return m5::stl::make_unexpected(ok.error());
+    }
+    if (!acc->getConfig().configured() || acc->inAccess()) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+
+    const bool has_receipt = slot->has_pending_interval;
+    auto interval          = takeInterval(*slot, bus::WaitForever{}, false);
+    if (!interval.has_value()) {
+        return m5::stl::make_unexpected(interval.error());
+    }
+    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot->request_wait_immediate) {
+        return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+    }
+    auto begun = beginBoundAccess(*acc, *interval, has_receipt, slot->request_wait_immediate);
+    if (!begun.has_value()) {
+        _has_execution_outcome = true;
+        _execution_outcome     = bus::TransferResult<void>::failure(begun.error(), bus::EndState::NotRun);
+        return m5::stl::make_unexpected(begun.error());
+    }
+    i2c::TransferDesc empty_desc{};
+    auto res               = acc->transfer(empty_desc, {}, {});
+    auto ended             = bus::detail::AccessEnd::finish(*acc);
+    const auto status      = acc->getLastTransferStatus();
+    const auto stage       = status.has_value() ? status->stage : bus::TransferStage::Unknown;
+    _has_execution_outcome = true;
+    _execution_outcome     = transferWithEnding(res.has_value() ? error_t::OK : res.error(), ended, stage);
+    if (res.has_value()) {
+        return true;
+    }
+    if (res.error() == error_t::I2C_NO_ACK) {
+        return false;
+    }
+    return m5::stl::make_unexpected(res.error());
+}
+
+result_t<void> BytecodeRunner::opI2cWaitReady(data::ConstDataSpan payload)
+{
+    FieldReader r{payload};
+    uint8_t bus_id       = 0;
+    uint32_t timeout_us  = 0;
+    uint32_t interval_us = 0;
+    if (!r.u8(bus_id) || !r.u32(timeout_us) || !r.u32(interval_us) || r.n != 0 || bus_id >= kMaxBusBindings ||
+        interval_us == 0) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
+    if (_interval_cap && timeout_us > _interval_cap->microseconds()) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    const uint64_t started  = service::sharedNowUs();
+    const uint64_t deadline = saturatingAddU64(started, timeout_us);
+    for (;;) {
+        auto probed = probeI2cAckOnce(bus_id);
+        if (!probed.has_value()) {
+            return m5::stl::make_unexpected(probed.error());
+        }
+        if (probed.value()) {
+            return {};
+        }
+        const uint64_t now = service::sharedNowUs();
+        if (now >= deadline) {
+            return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+        }
+        const uint64_t rem  = deadline - now;
+        const uint64_t wait = rem < interval_us ? rem : interval_us;
+        const uint32_t ms   = static_cast<uint32_t>(wait / 1000u);
+        const uint32_t us   = static_cast<uint32_t>(wait % 1000u);
+        if (ms > 0) {
+            if (_delay_fn != nullptr) {
+                _delay_fn(ms);
+            } else {
+                m5::utility::delay(ms);
+            }
+        }
+        if (us > 0) {
+            if (_delay_us_fn != nullptr) {
+                _delay_us_fn(us);
+            } else {
+                m5::utility::delayMicroseconds(us);
+            }
+        }
+    }
+}
+
+result_t<void> BytecodeRunner::opSpiWriteCmdList(data::ConstDataSpan payload)
+{
+    if (payload.data == nullptr || payload.size < 2) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
+    const uint8_t bus_id     = payload.data[0];
+    const uint8_t flags      = payload.data[1];
+    const uint8_t cmd_bytes  = static_cast<uint8_t>(flags & 0x07u);
+    const uint8_t addr_bytes = static_cast<uint8_t>((flags >> 3) & 0x07u);
+    const bool keep_cs       = (flags & 0x40u) != 0;
+    const bool reserved      = (flags & 0x80u) != 0;
+    if (bus_id >= kMaxBusBindings || cmd_bytes > 4 || addr_bytes > 4 || reserved) {
+        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+    }
+    const size_t min_entry = static_cast<size_t>(cmd_bytes) + static_cast<size_t>(addr_bytes);
+
+    // Pre-validate every entry boundary before touching the SPI bus.
+    const uint8_t* p = payload.data + 2;
+    size_t rem       = payload.size - 2;
+    while (rem > 0) {
+        const LenVar lv = decodeLenVar({p, rem});
+        if (!lv.valid || lv.consumed == 0) {
+            return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+        }
+        p += lv.consumed;
+        rem -= lv.consumed;
+        if (lv.value == 0) {
+            if (rem != 0) {
+                return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+            }
+            break;
+        }
+        if (lv.value < min_entry || rem < lv.value) {
+            return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
+        }
+        p += lv.value;
+        rem -= lv.value;
+    }
+
+    auto* slot = binding(types::bus_kind_t::SPI, bus_id);
+    if (slot == nullptr) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+    auto* acc = static_cast<spi::MasterAccessor*>(slot->main);
+    auto ok   = requireAccessor(acc);
+    if (!ok.has_value()) {
+        return ok;
+    }
+    if (!acc->getConfig().configured()) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+    const bool borrowed = acc->inAccess();
+    if (!borrowed && slot->protocol_transaction_depth != 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
+
+    const bool has_receipt = slot->has_pending_interval;
+    auto interval          = takeInterval(*slot, bus::WaitForever{});
+    if (!interval.has_value()) {
+        return m5::stl::make_unexpected(interval.error());
+    }
+    if (has_receipt && !interval->forever() && interval->microseconds() == 0 && !slot->request_wait_immediate) {
+        return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+    }
+
+    bus::OperationRuntime list_budget{};
+    if (has_receipt) {
+        list_budget.begin(service::sharedNowUs(), *interval, bus::OperationMode::TxRx);
+    }
+
+    bool held_access = false;
+    if (keep_cs && !borrowed) {
+        auto begun = beginSpiAccess(*slot, *acc, *interval, has_receipt, false, slot->request_wait_immediate);
+        if (!begun.has_value()) {
+            _has_execution_outcome = true;
+            _execution_outcome     = slot->outcome;
+            return begun;
+        }
+        held_access = true;
+    }
+
+    p   = payload.data + 2;
+    rem = payload.size - 2;
+    while (rem > 0) {
+        const LenVar lv = decodeLenVar({p, rem});
+        p += lv.consumed;
+        rem -= lv.consumed;
+        if (lv.value == 0) {
+            break;
+        }
+        const uint8_t* entry = p;
+        const size_t elen    = lv.value;
+        p += elen;
+        rem -= elen;
+
+        spi::TransferDesc desc{};
+        desc.command_bytes = cmd_bytes;
+        desc.address_bytes = addr_bytes;
+        if (cmd_bytes > 0) {
+            desc.command          = readBigEndianU32(entry, cmd_bytes);
+            desc.command_dc_level = 0;
+            desc.address_dc_level = 1;
+            desc.data_dc_level    = 1;
+        }
+        if (addr_bytes > 0) {
+            desc.address = readBigEndianU32(entry + cmd_bytes, addr_bytes);
+        }
+        const data::ConstDataSpan tx{entry + min_entry, elen - min_entry};
+
+        if (has_receipt) {
+            const auto step_wait = bus::remainingWait(list_budget, service::sharedNowUs());
+            if (!step_wait.forever() && step_wait.microseconds() == 0 && !slot->request_wait_immediate) {
+                auto end = bus::EndResult::notRun();
+                if (held_access) {
+                    end         = bus::detail::AccessEnd::finish(*acc);
+                    held_access = false;
+                }
+                _has_execution_outcome = true;
+                _execution_outcome     = transferWithEnding(error_t::TIMEOUT_ERROR, end, bus::TransferStage::Begin);
+                return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+            }
+            if (!borrowed && !held_access) {
+                auto begun = beginSpiAccess(*slot, *acc, step_wait, has_receipt, false, slot->request_wait_immediate);
+                if (!begun.has_value()) {
+                    _has_execution_outcome = true;
+                    _execution_outcome     = slot->outcome;
+                    return begun;
+                }
+            }
+        } else if (!borrowed && !held_access) {
+            auto begun = beginSpiAccess(*slot, *acc, *interval, false, false);
+            if (!begun.has_value()) {
+                _has_execution_outcome = true;
+                _execution_outcome     = slot->outcome;
+                return begun;
+            }
+        }
+
+        auto result = spi::detail::TransferCompletion::transfer(*acc, desc, tx, {});
+        auto end    = bus::EndResult::notRun();
+        if (!borrowed && !held_access) {
+            end = bus::detail::AccessEnd::finish(*acc);
+        } else if (!result.has_value() && held_access) {
+            end         = bus::detail::AccessEnd::finish(*acc);
+            held_access = false;
+        }
+        _has_execution_outcome = true;
+        _execution_outcome =
+            transferWithEnding(result.has_value() ? error_t::OK : result.error(), end, bus::TransferStage::Data);
+        if (!result.has_value()) {
+            return m5::stl::make_unexpected(result.error());
+        }
+    }
+
+    if (held_access) {
+        auto end               = bus::detail::AccessEnd::finish(*acc);
+        _has_execution_outcome = true;
+        _execution_outcome     = transferWithEnding(error_t::OK, end, bus::TransferStage::End);
+        const auto folded      = detail::endResultWireError(end);
+        if (folded != error_t::OK) {
+            return m5::stl::make_unexpected(folded);
+        }
+    }
+    return {};
+}
+
+void BytecodeRunner::start(BytecodeExecution& exec, data::ConstDataSpan script)
+{
+    clearStored();
+    _has_execution_outcome = false;
+    _execution_outcome     = bus::TransferResult<void>::success(bus::EndState::NotRun);
+    _last_offset           = 0;
+    _unknown_skipped       = 0;
+    exec.script_           = script;
+    exec.offset_           = 0;
+    exec.next_offset_      = 0;
+    exec.wait_kind_        = BytecodeExecution::WaitKind::None;
+    exec.deadline_us_      = 0;
+    exec.next_probe_us_    = 0;
+    exec.interval_us_      = 0;
+    exec.wait_bus_id_      = 0;
+    exec.active_           = true;
+}
+
+StepResult BytecodeRunner::step(BytecodeExecution& exec, uint64_t now_us)
+{
+    auto fail = [&](error_t err) -> StepResult {
+        exec.wait_kind_ = BytecodeExecution::WaitKind::None;
+        exec.active_    = false;
+        return StepResult{StepState::Error, err, 0, exec.offset_};
+    };
+
+    if (!exec.active_) {
+        return StepResult{StepState::Done, error_t::OK, 0, exec.offset_};
+    }
+
+    // Resume an in-progress timed wait first.
+    if (exec.wait_kind_ == BytecodeExecution::WaitKind::Delay) {
+        if (now_us < exec.deadline_us_) {
+            return StepResult{StepState::Pending, error_t::OK, exec.deadline_us_ - now_us, exec.offset_};
+        }
+        exec.offset_    = exec.next_offset_;
+        exec.wait_kind_ = BytecodeExecution::WaitKind::None;
+    } else if (exec.wait_kind_ == BytecodeExecution::WaitKind::I2cWaitReady) {
+        if (now_us < exec.next_probe_us_) {
+            return StepResult{StepState::Pending, error_t::OK, exec.next_probe_us_ - now_us, exec.offset_};
+        }
+        auto probed = probeI2cAckOnce(exec.wait_bus_id_);
+        if (!probed.has_value()) {
+            return fail(probed.error());
+        }
+        if (probed.value()) {
+            exec.offset_    = exec.next_offset_;
+            exec.wait_kind_ = BytecodeExecution::WaitKind::None;
+        } else {
+            if (now_us >= exec.deadline_us_) {
+                return fail(error_t::TIMEOUT_ERROR);
+            }
+            const uint64_t next = saturatingAddU64(now_us, exec.interval_us_);
+            exec.next_probe_us_ = next < exec.deadline_us_ ? next : exec.deadline_us_;
+            return StepResult{StepState::Pending, error_t::OK, exec.next_probe_us_ - now_us, exec.offset_};
+        }
+    }
+
+    // Advance instructions until Done, Error, or a timed Pending yield.
+    for (;;) {
+        if (exec.offset_ >= exec.script_.size) {
+            exec.active_ = false;
+            return StepResult{StepState::Done, error_t::OK, 0, exec.offset_};
+        }
+        const data::ConstDataSpan rem{exec.script_.data + exec.offset_, exec.script_.size - exec.offset_};
+        const LenVar lv = decodeLenVar(rem);
+        if (!lv.valid) {
+            _last_offset = exec.offset_;
+            return fail(error_t::PROTOCOL_ERROR);
+        }
+        if (lv.consumed == 0) {
+            _last_offset = exec.offset_;
+            return fail(error_t::BUFFER_UNDERFLOW);
+        }
+        if (lv.value == 0) {
+            exec.offset_ += lv.consumed;
+            exec.active_ = false;
+            return StepResult{StepState::Done, error_t::OK, 0, exec.offset_};
+        }
+        // Reject sizes that would wrap `need` on 32-bit targets (matches runLoop).
+        if (lv.value > static_cast<size_t>(-1) - lv.consumed) {
+            _last_offset = exec.offset_;
+            return fail(error_t::PROTOCOL_ERROR);
+        }
+        const size_t need = lv.consumed + lv.value;
+        if (rem.size < need) {
+            _last_offset = exec.offset_;
+            return fail(error_t::BUFFER_UNDERFLOW);
+        }
+
+        const uint8_t opcode = rem.data[lv.consumed];
+        const data::ConstDataSpan payload{rem.data + lv.consumed + 1, lv.value - 1};
+        _last_offset = exec.offset_;
+
+        if (static_cast<OpCode>(opcode) == OpCode::DelayMs || static_cast<OpCode>(opcode) == OpCode::DelayUs) {
+            uint32_t raw = 0;
+            if (!detail::decodeVarU32(payload, raw)) {
+                return fail(error_t::PROTOCOL_ERROR);
+            }
+            if (hasAnyOpenTransaction()) {
+                return fail(error_t::INVALID_STATE);
+            }
+            const uint64_t dur_us =
+                (static_cast<OpCode>(opcode) == OpCode::DelayMs) ? (static_cast<uint64_t>(raw) * 1000ULL) : raw;
+            if (dur_us == 0) {
+                exec.offset_ += need;
+                continue;
+            }
+            exec.next_offset_ = exec.offset_ + need;
+            exec.wait_kind_   = BytecodeExecution::WaitKind::Delay;
+            exec.deadline_us_ = saturatingAddU64(now_us, dur_us);
+            return StepResult{StepState::Pending, error_t::OK, dur_us, exec.offset_};
+        }
+
+        if (static_cast<OpCode>(opcode) == OpCode::I2cWaitReady) {
+            FieldReader r{payload};
+            uint8_t bus_id       = 0;
+            uint32_t timeout_us  = 0;
+            uint32_t interval_us = 0;
+            if (!r.u8(bus_id) || !r.u32(timeout_us) || !r.u32(interval_us) || r.n != 0 || bus_id >= kMaxBusBindings ||
+                interval_us == 0) {
+                return fail(error_t::PROTOCOL_ERROR);
+            }
+            if (_interval_cap && timeout_us > _interval_cap->microseconds()) {
+                return fail(error_t::INVALID_ARGUMENT);
+            }
+            if (hasAnyOpenTransaction()) {
+                return fail(error_t::INVALID_STATE);
+            }
+            auto probed = probeI2cAckOnce(bus_id);
+            if (!probed.has_value()) {
+                return fail(probed.error());
+            }
+            if (probed.value()) {
+                exec.offset_ += need;
+                continue;
+            }
+            if (timeout_us == 0) {
+                return fail(error_t::TIMEOUT_ERROR);
+            }
+            exec.next_offset_   = exec.offset_ + need;
+            exec.wait_kind_     = BytecodeExecution::WaitKind::I2cWaitReady;
+            exec.wait_bus_id_   = bus_id;
+            exec.interval_us_   = interval_us;
+            exec.deadline_us_   = saturatingAddU64(now_us, timeout_us);
+            const uint64_t next = saturatingAddU64(now_us, interval_us);
+            exec.next_probe_us_ = next < exec.deadline_us_ ? next : exec.deadline_us_;
+            return StepResult{StepState::Pending, error_t::OK, exec.next_probe_us_ - now_us, exec.offset_};
+        }
+
+        auto status = dispatch(opcode, payload);
+        if (!status.has_value()) {
+            return fail(status.error());
+        }
+        exec.offset_ += need;
+    }
 }
 
 result_t<void> BytecodeRunner::opBusConfigure(data::ConstDataSpan payload)
@@ -2125,7 +2467,7 @@ result_t<void> BytecodeRunner::opBusTransfer(data::ConstDataSpan payload)
     // Clamp to the allocated dst before recording the store length (same
     // guard as streamTransferChunk): a backend over-reporting actual_rx_len
     // must not make the slot claim bytes beyond its buffer — a later
-    // StoreData would read out of bounds.
+    // Response encoding would otherwise read out of bounds.
     if (actual_rx_len > dst.size) {
         actual_rx_len = dst.size;
     }
@@ -2162,7 +2504,9 @@ result_t<void> BytecodeRunner::opGpio(uint8_t opcode, data::ConstDataSpan payloa
             return m5::stl::make_unexpected(allocated.error());
         }
         slot = allocated.value();
-        ::memset(slot->buf.data(), 0, slot->buf.size());
+        if (slot->buf.size() > 0) {
+            ::memset(slot->buf.data(), 0, slot->buf.size());
+        }
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -2207,50 +2551,6 @@ result_t<void> BytecodeRunner::opGpio(uint8_t opcode, data::ConstDataSpan payloa
     return {};
 }
 
-result_t<void> BytecodeRunner::opStoreData(data::ConstDataSpan payload)
-{
-    if (_event_mode) {
-        return {};  // events must not clobber request slots
-    }
-    FieldReader r{payload};
-    uint8_t store_id = 0;
-    if (!r.u8(store_id) || store_id == kDiscardStoreId) {
-        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    }
-    auto allocated = allocStore(store_id, r.n);
-    if (!allocated.has_value()) {
-        return m5::stl::make_unexpected(allocated.error());
-    }
-    if (r.n != 0) {
-        ::memcpy(allocated.value()->buf.data(), r.p, r.n);
-    }
-    allocated.value()->len = r.n;
-    return {};
-}
-
-result_t<void> BytecodeRunner::opReport(uint8_t opcode, data::ConstDataSpan payload)
-{
-    if (_event_mode) {
-        return {};  // events must not clobber the report state
-    }
-    FieldReader r{payload};
-    uint8_t raw_status = 0;
-    if (!r.u8(raw_status)) {
-        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    }
-    _status_reported = true;
-    _reported_status = static_cast<error_t>(static_cast<int8_t>(raw_status));
-    _reported_offset = 0;
-    if (static_cast<OpCode>(opcode) == OpCode::ReportError) {
-        auto offset_var = decodeLenVar({r.p, r.n});
-        if (!offset_var.valid || offset_var.consumed == 0) {
-            return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-        }
-        _reported_offset = offset_var.value;
-    }
-    return {};
-}
-
 result_t<void> BytecodeRunner::opGpioSubscribe(uint8_t opcode, data::ConstDataSpan payload)
 {
     if ((payload.size % 2) != 0) {
@@ -2283,27 +2583,7 @@ result_t<void> BytecodeRunner::opGpioSubscribe(uint8_t opcode, data::ConstDataSp
     return _gpio_subscribe_fn(_gpio_subscribe_ctx, subscribe, pins, count);
 }
 
-result_t<void> BytecodeRunner::opEvtGpioState(data::ConstDataSpan payload)
-{
-    if ((payload.size % 3) != 0) {
-        return m5::stl::make_unexpected(error_t::PROTOCOL_ERROR);
-    }
-    if (_gpio_event_fn == nullptr) {
-        // Silently ignore when no handler installed
-        return {};
-    }
-    const size_t count = payload.size / 3;
-    for (size_t i = 0; i < count; ++i) {
-        const uint16_t raw             = static_cast<uint16_t>(static_cast<uint16_t>(payload.data[i * 3]) |
-                                                               (static_cast<uint16_t>(payload.data[i * 3 + 1]) << 8));
-        const types::gpio_number_t pin = static_cast<types::gpio_number_t>(raw);
-        const bool level               = payload.data[i * 3 + 2] != 0;
-        _gpio_event_fn(_gpio_event_ctx, pin, level);
-    }
-    return {};
-}
-
-result_t<void> BytecodeRunner::opBusBeginTransaction(data::ConstDataSpan payload)
+result_t<void> BytecodeRunner::opBusAccessBegin(data::ConstDataSpan payload)
 {
     FieldReader r{payload};
     uint8_t kind = 0, bus_id = 0;
@@ -2327,7 +2607,7 @@ result_t<void> BytecodeRunner::opBusBeginTransaction(data::ConstDataSpan payload
     return begun;
 }
 
-result_t<void> BytecodeRunner::opBusEndTransaction(data::ConstDataSpan payload)
+result_t<void> BytecodeRunner::opBusAccessEnd(data::ConstDataSpan payload)
 {
     FieldReader r{payload};
     uint8_t kind = 0, bus_id = 0;
@@ -2350,30 +2630,6 @@ result_t<void> BytecodeRunner::opBusEndTransaction(data::ConstDataSpan payload)
                                  : bus::TransferResult<void>::failure(ended.has_value() ? error_t::OK : ended.error(),
                                                                   bus::EndState::NotRun);
     return ended;
-}
-
-result_t<void> BytecodeRunner::writeResponse(data::Sink& dst, error_t status)
-{
-    BytecodeEncoder encoder{dst};
-    for (const auto& slot : _slots) {
-        if (slot.id == kDiscardStoreId) {
-            continue;
-        }
-        auto written = encoder.storeData(slot.id, {static_cast<const uint8_t*>(slot.buf.data()), slot.len});
-        if (!written.has_value()) {
-            return written;
-        }
-    }
-    auto reported =
-        (status == error_t::OK) ? encoder.reportComplete(status) : encoder.reportError(status, _last_offset);
-    if (!reported.has_value()) {
-        return reported;
-    }
-    auto outcome = encoder.reportOutcome(_has_execution_outcome
-                                             ? _execution_outcome
-                                             : bus::TransferResult<void>::failure(status, bus::EndState::NotRun));
-    if (!outcome.has_value()) return outcome;
-    return encoder.end();
 }
 
 }  // namespace m5::hal::v2::bytecode

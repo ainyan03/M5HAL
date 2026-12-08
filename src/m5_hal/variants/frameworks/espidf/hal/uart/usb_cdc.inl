@@ -94,6 +94,8 @@ void Bus_espidf_usb_cdc::onRxReady()
 
 result_t<void> Bus_espidf_usb_cdc::init(tinyusb_cdcacm_itf_t itf)
 {
+    // No pin of the local device is resolved here, so this bus does not wait
+    // for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -198,15 +200,15 @@ result_t<void> Bus_espidf_usb_cdc::endOperationBackend(bus::OperationContext<uar
     context.runtime.ending = bus::EndState::NotRun;
     if (context.runtime.mode != bus::OperationMode::Tx || !_tx_pending_flush) return {};
     // The bytes stay in the native queue on failure. This Access owns the
-    // drain result, so a later Access that writes nothing doesn't replay it.
+    // drain result, so a later Access that writes nothing doesn't replay it;
+    // the bus itself stays usable for subsequent Accesses.
     _tx_pending_flush                  = false;
-    context.runtime.ending             = bus::EndState::Unknown;
+    context.runtime.ending             = bus::EndState::Released;
     constexpr uint32_t kFlushTimeoutMs = 1000;
     auto converted                     = ticks(kFlushTimeoutMs);
     if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
     const auto flushed = impl_espidf::mapEspErr(tinyusb_cdcacm_write_flush(_itf, *converted));
     if (error::isError(flushed)) return m5::stl::make_unexpected(flushed);
-    context.runtime.ending = bus::EndState::Released;
     return {};
 }
 

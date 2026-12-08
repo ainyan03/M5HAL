@@ -21,7 +21,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+namespace m5::hal::v2 {
+class Hal;
+}
+
 namespace m5::hal::v2::gpio {
+
+namespace detail {
+struct DeviceSlotAccess;
+}  // namespace detail
 
 /*!
   @brief Slot-based registry that resolves a global `gpio_number_t`
@@ -29,6 +37,13 @@ namespace m5::hal::v2::gpio {
 
   Registration happens during startup only; afterwards the registry
   is treated as immutable and read-only (no locking).
+
+  Slot 0 is the connected device: the MCU this code runs on, or the remote
+  device a `Hal` is connected to. Only `Hal::begin` fills it and only
+  `Hal::end` empties it, so a pin number without a slot always means a pin
+  of the device the `Hal` talks to. Until then slot 0 is empty: `tryGetPin`
+  of such a pin returns `NOT_CONNECTED` and `getPin` stops the program.
+  Expanders are registered by the application in slots 1 and above.
  */
 class GPIOGroup : private service::IService {
 public:
@@ -56,7 +71,10 @@ public:
       Must be short and non-blocking. May call watch()/unwatch()/
       setWatchSink() re-entrantly (a self-unregister does not wait, R6).
       Must NOT call notifyPinStateChanged(), runOnce(), or start bus /
-      remote transactions. A push callback runs inside the remote session
+      remote transactions, and must NOT call addGPIO() / removeGPIO() (the
+      poll pass holds the slot table while it calls the sink; the call is
+      refused with `INVALID_STATE` where the calling task can be identified).
+      A push callback runs inside the remote session
       lease, so it also must not destroy or reconnect the owning Hal/session.
       Dropping ordinary proxy references is allowed.
      */
@@ -64,8 +82,9 @@ public:
 
     GPIOGroup() noexcept;
 
-    /*! @brief Load the MCU GPIO into slot 0 (or build an empty group
-        when `mcu_gpio == nullptr`). */
+    /*! @brief Build a group whose connected device (slot 0) is `mcu_gpio`
+        from the start (or an empty group when `mcu_gpio == nullptr`). For a
+        group used without a `Hal`. */
     explicit GPIOGroup(const IGPIO* mcu_gpio) noexcept;
 
     GPIOGroup(const GPIOGroup&)            = delete;
@@ -74,23 +93,38 @@ public:
     GPIOGroup& operator=(GPIOGroup&&)      = delete;
 
     /*!
-      @brief Register an `IGPIO` at `slot` (startup-only operation).
+      @brief Register an expander `IGPIO` at `slot` (startup-only operation).
 
       Rejected (returns `INVALID_ARGUMENT`) when: `gpio == nullptr`,
-      `slot >= kSlotCount`, pin count not in `[1, 256]`, the slot is
-      already in use, or storage is full. See spec §addGPIO for the
-      full rule set.
+      `slot == 0` (reserved for the connected device), `slot >= kSlotCount`,
+      pin count not in `[1, 256]`, the slot is already in use, or storage
+      is full. See spec §addGPIO for the full rule set.
+
+      `BUSY` from the moment the `Hal::end()` of this group's domain starts
+      until it has finished or given up without closing anything: an
+      expander added meanwhile would be left behind in an unbound domain.
+      `INVALID_STATE` when called from inside the watch sink.
+
+      The slot table is changed under the lock the poll pass holds, so the
+      call waits for a pass in progress; pins resolved by other tasks at the
+      same time are not covered (hence startup-only).
      */
     [[nodiscard]] result_t<void> addGPIO(const IGPIO* gpio, types::gpio_slot_t slot);
 
     /*!
-      @brief Unregister the IGPIO at `slot` (startup-only operation).
+      @brief Unregister the expander at `slot` (startup-only operation).
 
-      Rejected when `slot >= kSlotCount` or the slot is not currently
-      registered. The hole is filled by moving the last entry over it
-      (swap-and-pop; the entry order is not preserved).
+      Rejected (`INVALID_ARGUMENT`) when `slot == 0` (the connected device
+      leaves with `Hal::end`), `slot >= kSlotCount`, or the slot is not
+      currently registered. The hole is filled by moving the last entry
+      over it (swap-and-pop; the entry order is not preserved). The watches
+      of the slot go with it. `INVALID_STATE` when called from inside the
+      watch sink. Waits for a poll pass in progress, like `addGPIO`.
      */
     [[nodiscard]] result_t<void> removeGPIO(types::gpio_slot_t slot);
+
+    /*! @brief Whether an expander is registered (any slot other than 0). */
+    bool hasExpander(void) const;
 
     void bindServiceRunner(service::ServiceRunner* runner);
 
@@ -187,6 +221,10 @@ public:
     /*!
       @brief Checked resolution. Invalid or denied input recovers
              through the `expected` error path.
+
+      `NOT_CONNECTED` for a pin of the connected device (slot 0) while no
+      device is connected (before `Hal::begin`, after `Hal::end`);
+      `INVALID_ARGUMENT` for every other pin that cannot be resolved.
      */
     result_t<Pin> tryGetPin(types::gpio_number_t gpio_num) const;
 
@@ -194,10 +232,30 @@ public:
       @brief Unchecked fast-path resolution. Contract violations
              assert / are UB; use `tryGetPin` when the caller needs
              to recover.
+
+      One violation is checked in every build, release included: a pin of
+      the connected device (slot 0) while no device is connected reports the
+      reason and stops the program at the call.
      */
     Pin getPin(types::gpio_number_t gpio_num) const;
 
 private:
+    // The connected device in slot 0 is managed by Hal alone (begin / end),
+    // and by host simulators through detail::DeviceSlotAccess.
+    friend class ::m5::hal::v2::Hal;
+    friend struct detail::DeviceSlotAccess;
+    result_t<void> attachDevice(const IGPIO* gpio);
+    // Takes slot 0 out together with its watches; the sink and the watches
+    // of the other slots stay.
+    result_t<void> detachDevice(void);
+    // While held, addGPIO() returns BUSY (see there).
+    void holdExpanders(bool held);
+    result_t<void> addEntry(const IGPIO* gpio, types::gpio_slot_t slot);
+    result_t<void> removeEntry(types::gpio_slot_t slot);
+    // Whether the calling task is inside a sink callback (false when the
+    // task cannot be identified).
+    bool dispatchingOnThisTask(void) const;
+
     static constexpr size_t kMaxPortsPerEntry   = 2;
     static constexpr size_t kMaxSinkDispatchers = 4;
 
@@ -251,8 +309,14 @@ private:
 
     service::ServicePoll serviceImpl(const service::ServiceContext& ctx) override;
 
+    // Serializes changes of the slot table (_entries, _count and the rows
+    // of the watch arrays that move with them) against the poll pass, which
+    // holds it from its first entry to its last, sink callbacks included.
+    // Readers on other tasks (pin resolution, watch()) do not take it.
+    mutable runtime::Mutex _entries_mutex;
     Entry _entries[kMaxEntries] = {};
     size_t _count               = 0;
+    std::atomic<bool> _expanders_held{false};
 
     service::ServiceRunner* _service_runner = nullptr;
 
@@ -276,6 +340,23 @@ private:
     std::atomic<uint32_t> _sink_inflight{0};
     std::atomic<void*> _sink_dispatch_tasks[kMaxSinkDispatchers];
 };
+
+namespace detail {
+
+// Internal seam for host simulators that swap slot 0 at startup without
+// opening addGPIO(..., 0) / removeGPIO(0) to general callers.
+struct DeviceSlotAccess {
+    static result_t<void> attach(GPIOGroup& group, const IGPIO* gpio)
+    {
+        return group.attachDevice(gpio);
+    }
+    static result_t<void> detach(GPIOGroup& group)
+    {
+        return group.detachDevice();
+    }
+};
+
+}  // namespace detail
 
 }  // namespace m5::hal::v2::gpio
 

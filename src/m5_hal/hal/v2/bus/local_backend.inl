@@ -16,6 +16,11 @@ void LocalBackend::registerPortableProvider(ILocalPortableProvider& provider)
     _slots[kindIndex(provider.kind())].portable_provider = &provider;
 }
 
+void LocalBackend::registerSlaveProvider(ILocalSlaveProvider& provider)
+{
+    _slots[kindIndex(provider.kind())].slave_provider = &provider;
+}
+
 void LocalBackend::adoptKind(std::unique_ptr<ILocalKindAdapter> adapter)
 {
     if (!adapter) {
@@ -43,6 +48,19 @@ void LocalBackend::adoptPortableProvider(std::unique_ptr<ILocalPortableProvider>
     }
     slot.owned_provider    = std::move(provider);
     slot.portable_provider = slot.owned_provider.get();
+}
+
+void LocalBackend::adoptSlaveProvider(std::unique_ptr<ILocalSlaveProvider> provider)
+{
+    if (!provider) {
+        return;
+    }
+    auto& slot = _slots[kindIndex(provider->kind())];
+    if (slot.slave_provider != nullptr) {
+        return;
+    }
+    slot.owned_slave_provider = std::move(provider);
+    slot.slave_provider       = slot.owned_slave_provider.get();
 }
 
 result_t<void> LocalBackend::ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar)
@@ -75,8 +93,15 @@ result_t<void> LocalBackend::ensureKindRegistered(types::bus_kind_t kind, KindRe
     return result;
 }
 
-result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
-                                                                 const IBusConfig& cfg)
+result_t<BusHandleToken> LocalBackend::acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
+                                                          const IBusConfig& cfg)
+{
+    bool created;
+    return acquireBusPortableTracked(kind, id, cfg, created);
+}
+
+result_t<BusHandleToken> LocalBackend::acquireBusPortableTracked(types::bus_kind_t kind, const ResourceKey& id,
+                                                                 const IBusConfig& cfg, bool& created)
 {
     if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -85,22 +110,38 @@ result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusPortable(types::bus_kind
     if (provider == nullptr) {
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
     }
-    if (!(provider->identityFromConfig(cfg) == id)) {
+    if (!(provider->identityFromConfig(cfg) == id) || !provider->validPortableWiring(cfg)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return busRegistry().acquireOrFind(
-        id,
-        [provider, &cfg](const std::shared_ptr<IBus>& existing) -> result_t<void> {
-            if (!provider->configCompatible(existing->getConfig(), cfg)) {
+    const uint8_t domain = ownerDomainId();
+    if (domain == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    // A provider whose bus lands on one fixed framework object or controller
+    // claims it like the native policy for that resource does: the registry
+    // then refuses whichever of the two paths comes second.
+    NativeClaim claim;
+    const NativeIdentity fixed_native = provider->fixedNativeIdentity(cfg);
+    if (fixed_native.isValid()) {
+        auto claimed = resourceDomain().claimNative(fixed_native);
+        if (!claimed.has_value()) {
+            return m5::stl::make_unexpected(claimed.error());
+        }
+        claim = std::move(claimed.value());
+    }
+    return GlobalBusRegistry::instance().acquireOrFind(
+        domain, kind, BusRole::Master, id, BindingDescriptor{}, claim,
+        [provider, &cfg](IBus& existing) -> result_t<void> {
+            if (!provider->configCompatible(existing.getConfig(), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [this, provider, &cfg]() { return provider->createFacade(localResources(), cfg); });
+        [this, provider, &cfg]() { return provider->createFacade(localResources(), cfg); }, &created);
 }
 
-result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
-                                                                const AllocationRequest& req)
+result_t<BusHandleToken> LocalBackend::acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
+                                                         const AllocationRequest& req)
 {
     if (!id.isValid() || id.kind != kind || req.kind != kind || !(req.identity == id) || req.config == nullptr ||
         !req.intent.valid()) {
@@ -110,14 +151,40 @@ result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusLogical(types::bus_kind_
     if (!slot.adapter) {
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
     }
-    auto acquired = busRegistry().acquireOrFind(
-        id, [&](const std::shared_ptr<IBus>& existing) { return slot.adapter->checkLogicalReuse(*existing, req); },
+    const uint8_t domain = ownerDomainId();
+    if (domain == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    auto& registry = GlobalBusRegistry::instance();
+    auto acquired  = registry.acquireOrFind(
+        domain, kind, BusRole::Master, id, BindingDescriptor{},
+        [&](IBus& existing) { return slot.adapter->checkLogicalReuse(existing, req); },
         [&]() { return slot.adapter->createLogicalFacade(req); });
     if (!acquired.has_value()) {
         return acquired;
     }
-    slot.adapter->retagIntent(*acquired.value(), req);
-    return acquired;
+    // Record the requested intent for the next commit. The lifetime gate
+    // keeps the bus alive while it is retagged; a bus closed in between
+    // reports CLOSED instead of a handle to nothing.
+    const auto token = acquired.value();
+    auto entered     = registry.enterAccess(token, kind, BusRole::Master);
+    if (!entered.has_value()) {
+        return m5::stl::make_unexpected(entered.error());
+    }
+    // Leaves the gate on every exit: a retag that throws must not keep the
+    // bus counted as in flight (it could then never be closed).
+    struct GateExit {
+        GlobalBusRegistry& registry;
+        BusHandleToken token;
+        ~GateExit()
+        {
+            auto left = registry.leaveAccess(token);
+            M5HAL_ASSERT(left.has_value(), "registry access gate was not entered by this acquire");
+            (void)left;
+        }
+    } gate_exit{registry, token};
+    slot.adapter->retagIntent(*entered.value(), req);
+    return token;
 }
 
 result_t<void> LocalBackend::completeLogicalRequest(types::bus_kind_t kind, void* logical_config)
@@ -138,6 +205,12 @@ result_t<void> LocalBackend::commitBuses(types::bus_kind_t kind, bus::Wait wait)
     auto* core = slot.adapter->allocationCore();
     if (!core) {
         return {};
+    }
+    // Without an owner domain id this backend never published a bus, and id 0
+    // is the one direct registry users share: a commit there would rebuild
+    // this backend's pool from buses that are not its own.
+    if (ownerDomainId() == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     return core->commitBuses(wait);
 }
@@ -176,6 +249,19 @@ result_t<void> LocalBackend::releaseClaimedController(types::bus_kind_t kind, in
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
     }
     return core->releaseClaimedController(controller);
+}
+
+result_t<BusHandleToken> LocalBackend::acquireSlaveBus(types::bus_kind_t kind, const ResourceKey& id,
+                                                       const IBusConfig& cfg)
+{
+    if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    auto& slot = _slots[kindIndex(kind)];
+    if (!slot.slave_provider) {
+        return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
+    }
+    return slot.slave_provider->acquire(*this, id, cfg);
 }
 
 size_t LocalBackend::kindIndex(types::bus_kind_t k)

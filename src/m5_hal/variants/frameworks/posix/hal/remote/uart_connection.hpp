@@ -106,9 +106,13 @@ private:
     {
         m5hal::uart::AccessConfig cfg = m5hal::uart::AccessConfig{};
         cfg.baud_rate                 = baud;
-        cfg.first_byte_timeout        = m5::hal::v2::bus::WaitFor::ms(2);
-        cfg.inter_byte_timeout        = m5::hal::v2::bus::WaitFor::ms(2);
-        cfg.write_timeout             = m5::hal::v2::bus::WaitFor::ms(1000);
+        // Reads never wait: the session pump returns to sending as soon as
+        // the receive buffer is empty, and sleeps only when neither side
+        // moved (RemoteSession::awaitResponse()). A 2 ms wait here was paid
+        // on every empty poll and after every short Credit frame.
+        cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+        cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+        cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(1000);
         return cfg;
     }
 

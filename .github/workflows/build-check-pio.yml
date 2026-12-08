@@ -55,14 +55,14 @@ jobs:
           - name: coexistence checks
             envs: -e v0v2_check_esp32_arduino -e v0v2_check_esp32s3_arduino -e v0v2_check_esp32_espidf
           - name: examples build
-            envs: -e HowToUse_I2C_esp32 -e HowToUse_I2C_esp32s3 -e HowToUse_I2C_esp32_espidf -e HowToUse_I2C_host -e HowToUse_I2CBackendSelect_esp32 -e HowToUse_I2CBackendSelect_esp32_espidf -e HowToUse_SPI_esp32 -e HowToUse_SPI_esp32s3 -e HowToUse_SPI_esp32_espidf -e HowToUse_SPI_host -e HowToUse_UART_esp32 -e HowToUse_UART_esp32s3 -e HowToUse_UART_esp32_espidf -e HowToUse_UART_host -e HowToUse_UARTEcho_esp32 -e HowToUse_UARTEcho_esp32s3 -e HowToUse_I2CRegistry_esp32 -e HowToUse_I2CRegistry_esp32s3 -e HowToUse_I2SAudio_esp32s3 -e HowToUse_I2SAudio_esp32 -e HowToUse_Bytecode_esp32 -e HowToUse_Remote_host -e HowToUse_RemoteI2S_host
+            envs: -e HowToUse_GPIO_esp32 -e HowToUse_GPIO_esp32s3 -e HowToUse_GPIO_esp32_espidf -e HowToUse_I2C_esp32 -e HowToUse_I2C_esp32s3 -e HowToUse_I2C_esp32_espidf -e HowToUse_I2C_host -e HowToUse_SPI_esp32 -e HowToUse_SPI_esp32s3 -e HowToUse_SPI_esp32_espidf -e HowToUse_SPI_host -e HowToUse_UART_esp32 -e HowToUse_UART_esp32s3 -e HowToUse_UART_esp32_espidf -e HowToUse_UART_host -e HowToUse_I2SAudio_esp32s3 -e HowToUse_I2SAudio_esp32 -e HowToUse_Bytecode_esp32 -e HowToUse_Bytecode_esp32s3 -e HowToUse_Bytecode_host -e Advanced_I2CScopedAccess_esp32 -e Advanced_I2CScopedAccess_esp32s3 -e Advanced_I2CBackendSelect_esp32 -e Advanced_I2CBackendSelect_esp32_espidf -e Advanced_I2CRegistry_esp32 -e Advanced_I2CRegistry_esp32s3 -e Advanced_SPIFramed_esp32 -e Advanced_SPIFramed_esp32s3 -e Advanced_UARTEcho_esp32 -e Advanced_UARTEcho_esp32s3 -e Advanced_BytecodeAsync_esp32
           - name: build test (API surface verification)
             envs: -e BuildTest_esp32 -e BuildTest_esp32s3 -e BuildTest_host
           # RemoteServer (device firmware) + RemoteTest (host diagnostic).
           # This entry is the only fence for the arduino-framework socket
           # layer and for the native host menu, so it must not be dropped.
           - name: remote harness build
-            envs: -e RemoteServer_esp32 -e RemoteServer_esp32_host_i2c -e RemoteServer_esp32s3 -e RemoteServer_esp32_arduino -e RemoteServerTCP_esp32 -e RemoteServerTCP_esp32_arduino -e RemoteServerTCP_esp32s3_arduino -e RemoteTest_host
+            envs: -e RemoteClient_host -e RemoteI2S_host -e RemoteServer_esp32 -e RemoteServer_esp32_host_i2c -e RemoteServer_esp32s3 -e RemoteServer_esp32_arduino -e RemoteServerTCP_esp32 -e RemoteServerTCP_esp32_arduino -e RemoteServerTCP_esp32s3_arduino -e RemoteTest_host
     steps:
       - name: Checkout M5HAL
         uses: actions/checkout@v6

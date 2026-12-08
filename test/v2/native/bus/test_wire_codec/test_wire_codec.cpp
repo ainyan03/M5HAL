@@ -98,23 +98,28 @@ TEST(WireCodec, I2cAccess)
 TEST(WireCodec, SpiAccess)
 {
     v2::spi::MasterAccessConfig cfg;
-    cfg.pin_cs                = 123;
-    cfg.pin_dc                = 302;
-    cfg.freq                  = 0x01020304;
-    cfg.spi_data_mode         = v2::spi::SpiDataMode::OctalIo;
-    cfg.spi_mode              = v2::spi::Mode::Mode3;
-    cfg.bit_order             = v2::spi::BitOrder::LsbFirst;
-    cfg.command_bits          = 1;
-    cfg.address_bits          = 32;
-    cfg.read_dummy_cycles     = 255;
-    cfg.write_dummy_cycles    = 17;
-    const uint8_t expected[]  = {123, 0, 46, 1, 4, 3, 2, 1, 11, 7, 1, 32, 255, 17};
+    cfg.pin_cs             = 123;
+    cfg.pin_dc             = 302;
+    cfg.freq               = 0x01020304;
+    cfg.data_path          = v2::spi::DataPath::HalfDuplex;
+    cfg.dc_mode            = v2::spi::DcMode::Pin;
+    cfg.line_widths        = {v2::spi::LaneWidth::Single, v2::spi::LaneWidth::Quad, v2::spi::LaneWidth::Octal};
+    cfg.spi_mode           = v2::spi::Mode::Mode3;
+    cfg.bit_order          = v2::spi::BitOrder::LsbFirst;
+    cfg.command_bits       = 1;
+    cfg.address_bits       = 32;
+    cfg.read_dummy_cycles  = 255;
+    cfg.write_dummy_cycles = 17;
+    // dst[8] = cmd 0 | addr 2<<2 | data 3<<4 | dc 1<<6; dst[9] = mode 3 | LSB 0x04 | path 1<<3.
+    const uint8_t expected[] = {123, 0, 46, 1, 4, 3, 2, 1, 120, 15, 1, 32, 255, 17};
     v2::spi::MasterAccessConfig decoded;
     checkWire(cfg, expected, decoded);
     EXPECT_EQ(decoded.pin_cs, cfg.pin_cs);
     EXPECT_EQ(decoded.pin_dc, cfg.pin_dc);
     EXPECT_EQ(decoded.freq, cfg.freq);
-    EXPECT_EQ(decoded.spi_data_mode, cfg.spi_data_mode);
+    EXPECT_EQ(decoded.data_path, cfg.data_path);
+    EXPECT_EQ(decoded.dc_mode, cfg.dc_mode);
+    EXPECT_EQ(decoded.line_widths, cfg.line_widths);
     EXPECT_EQ(static_cast<int>(decoded.spi_mode), static_cast<int>(cfg.spi_mode));
     EXPECT_EQ(static_cast<int>(decoded.bit_order), static_cast<int>(cfg.bit_order));
     EXPECT_EQ(decoded.command_bits, cfg.command_bits);
@@ -124,14 +129,71 @@ TEST(WireCodec, SpiAccess)
 
     using Codec = WireCodec<v2::spi::MasterAccessConfig>;
     uint8_t bytes[Codec::kSize]{};
-    cfg.pin_cs                = -1;
-    cfg.pin_dc                = -1;
-    cfg.write_dummy_cycles    = 42;
+    cfg.pin_cs             = -1;
+    cfg.pin_dc             = -1;
+    cfg.write_dummy_cycles = 42;
     Codec::encode(bytes, cfg);
     Codec::decodePrefix({bytes, sizeof(bytes) - 1}, decoded);
     EXPECT_EQ(decoded.pin_cs, 123);
     EXPECT_EQ(decoded.pin_dc, 302);
     EXPECT_EQ(decoded.write_dummy_cycles, 17);
+}
+
+TEST(WireCodec, SpiPrefixEndingAfterTheShapeByteAppliesTheShape)
+{
+    using Config = v2::spi::MasterAccessConfig;
+    using Codec  = WireCodec<Config>;
+    const auto source =
+        Config{}
+            .setPinCs(17)
+            .setPinDc(18)
+            .setFreq(4000000)
+            .setDcMode(v2::spi::DcMode::Pin)
+            .setLineWidths(v2::spi::LaneWidth::Single, v2::spi::LaneWidth::Quad, v2::spi::LaneWidth::Octal)
+            .setDataPath(v2::spi::DataPath::HalfDuplex)
+            .setSpiMode(v2::spi::Mode::Mode3);
+    uint8_t bytes[Codec::kSize]{};
+    Codec::encode(bytes, source);
+
+    // 2 B: pin_cs only; 4 B: pin_cs + pin_dc; 8 B: pin_cs + pin_dc + freq (shape untouched).
+    Config decoded_2 = Config{}.setPinCs(5).setPinDc(6).setFreq(1000000);
+    Codec::decodePrefix({bytes, 2}, decoded_2);
+    EXPECT_EQ(decoded_2.pin_cs, 17);
+    EXPECT_EQ(decoded_2.pin_dc, 6);
+    EXPECT_EQ(decoded_2.freq, 1000000u);
+
+    Config decoded_4 = Config{}.setPinCs(5).setPinDc(6).setFreq(1000000);
+    Codec::decodePrefix({bytes, 4}, decoded_4);
+    EXPECT_EQ(decoded_4.pin_cs, 17);
+    EXPECT_EQ(decoded_4.pin_dc, 18);
+    EXPECT_EQ(decoded_4.freq, 1000000u);
+
+    Config decoded_8 = Config{}.setPinCs(5).setPinDc(6).setFreq(1000000);
+    Codec::decodePrefix({bytes, 8}, decoded_8);
+    EXPECT_EQ(decoded_8.pin_cs, 17);
+    EXPECT_EQ(decoded_8.pin_dc, 18);
+    EXPECT_EQ(decoded_8.freq, 4000000u);
+    EXPECT_EQ(decoded_8.dc_mode, v2::spi::DcMode::None);
+
+    // Bytes 0..8 (pins, freq, shape) are present; byte 9 (mode, bit order,
+    // data path) is not, so those keep the candidate's values.
+    Config decoded = Config{}.setPinCs(5).setPinDc(6);
+    Codec::decodePrefix({bytes, 9}, decoded);
+    EXPECT_EQ(decoded.pin_cs, 17);
+    EXPECT_EQ(decoded.pin_dc, 18);
+    EXPECT_EQ(decoded.freq, 4000000u);
+    EXPECT_EQ(decoded.dc_mode, v2::spi::DcMode::Pin);
+    EXPECT_EQ(decoded.line_widths, source.line_widths);
+    EXPECT_EQ(decoded.data_path, v2::spi::DataPath::FullDuplex);
+    EXPECT_EQ(decoded.spi_mode, v2::spi::Mode::Mode0);
+
+    // An undefined D/C value (3) in the shape byte reaches the candidate and
+    // the structural check rejects it.
+    bytes[8] = static_cast<uint8_t>(3u << 6);
+    Config undefined_dc;
+    Codec::decodePrefix({bytes, 9}, undefined_dc);
+    EXPECT_EQ(static_cast<uint8_t>(undefined_dc.dc_mode), 3u);
+    EXPECT_FALSE(v2::spi::detail::validAccessConfig(undefined_dc));
 }
 
 TEST(WireCodec, SpiModeAndBitOrderKeepTheirWireValues)
@@ -246,8 +308,8 @@ TEST(WireCodec, SpiBusCreate)
     v2::spi::IBusConfig cfg  = v2::spi::IBusConfig{}.setPinClk(302).setPinMosi(5);
     const uint8_t expected[] = {46, 1, 5, 0, 0xFF, 0xFF};
     v2::spi::IBusConfig decoded;
-    decoded.pin_dc    = 88;
-    decoded.pin_miso  = 19;
+    decoded.pin_dc   = 88;
+    decoded.pin_miso = 19;
     checkWire(cfg, expected, decoded);
     EXPECT_EQ(decoded.pin_clk, cfg.pin_clk);
     EXPECT_EQ(decoded.pin_mosi, cfg.pin_mosi);

@@ -2,12 +2,138 @@
 
 #include "../log.hpp"
 #include "i2c.hpp"
+#include "../bus/global_registry.hpp"
 #include "../bus/transfer_drain.hpp"
 #include "../error.hpp"
 
 #include <cstring>
 
 namespace m5::hal::v2::i2c {
+
+result_t<void> detail::StreamTx::requireSupport(MasterAccessor& accessor)
+{
+    if (accessor._bus != nullptr) {
+        if (!supported(accessor.getBus())) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+        return {};
+    }
+    if (!accessor._handleBound()) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    auto entered = accessor._enterHandleGate(types::bus_kind_t::I2C, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    MasterAccessor::HandleGateExit<> gate_exit{accessor};
+    if (!supported(accessor.getBus())) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    return {};
+}
+
+result_t<void> detail::StreamTx::start(MasterAccessor& accessor, const TransferDesc& desc, data::Source& source,
+                                       size_t tx_len)
+{
+    if (!accessor._inOperationAccess()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (!supported(accessor.getBus())) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    ++accessor._next_transfer_id;
+    if (accessor._next_transfer_id == 0) {
+        ++accessor._next_transfer_id;
+    }
+    accessor._last_transfer_status             = {};
+    accessor._last_transfer_status.transfer_id = accessor._next_transfer_id;
+
+    if (accessor.getBus().transferBusy(accessor._context)) {
+        auto previous = accessor.getBus().waitTransfer(accessor._context);
+        accessor.rememberTransferEnding();
+        if (!previous.has_value()) {
+            accessor._last_transfer_status.error      = previous.error();
+            accessor._last_transfer_status.completion = bus::CompletionLevel::Aborted;
+            accessor._last_transfer_status.stage      = accessor._context.runtime.stage;
+            accessor._context.runtime.ending          = bus::EndState::NotRun;
+            accessor._context.runtime.ending_error    = error::error_t::OK;
+            return m5::stl::make_unexpected(previous.error());
+        }
+    }
+
+    accessor._context.runtime.beginTransfer();
+    auto& bus = accessor.getBus();
+    if (!bus._operation_slot.valid(accessor._context, &bus, bus._lock_owner)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    auto recovered = bus.recoverAccess(accessor._context.runtime);
+    if (!recovered.has_value()) {
+        accessor._last_transfer_status.error = recovered.error();
+        accessor._last_transfer_status.stage = accessor._context.runtime.stage;
+        accessor.rememberTransferEnding();
+        return m5::stl::make_unexpected(recovered.error());
+    }
+    const auto remaining = bus::remainingWait(accessor._context.runtime, service::sharedNowUs());
+    if (!remaining.forever() && remaining.microseconds() == 0) {
+        accessor._context.runtime.ending     = bus::EndState::NotRun;
+        accessor._context.runtime.stage      = bus::TransferStage::Data;
+        accessor._last_transfer_status.error = error::error_t::TIMEOUT_ERROR;
+        accessor._last_transfer_status.stage = bus::TransferStage::Data;
+        accessor.rememberTransferEnding();
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    auto started = bus.startStreamTxBackend(accessor._context, desc, tx_len > 0 ? &source : nullptr, tx_len);
+    if (!started.has_value() || !bus.transferBusyBackend(accessor._context)) {
+        bus.rememberTermination(accessor._context.runtime);
+    }
+    if (!started.has_value()) {
+        accessor._last_transfer_status.error = started.error();
+        accessor._last_transfer_status.stage = accessor._context.runtime.stage;
+        accessor.rememberTransferEnding();
+        return m5::stl::make_unexpected(started.error());
+    }
+    accessor._last_transfer_status.completion = bus::CompletionLevel::Accepted;
+    return {};
+}
+
+result_t<detail::StreamTxPollState> detail::StreamTx::poll(MasterAccessor& accessor)
+{
+    if (!accessor._inOperationAccess()) {
+        return StreamTxPollState::Drained;
+    }
+    auto& bus     = accessor.getBus();
+    auto& context = accessor._context;
+    if (!bus._operation_slot.valid(context, &bus, bus._lock_owner)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    auto state = bus.streamTxPollBackend(context);
+    if (!state.has_value() || *state != StreamTxPollState::Drained) {
+        return state;
+    }
+    finishTransfer(accessor);
+    return StreamTxPollState::Drained;
+}
+
+void detail::StreamTx::finishTransfer(MasterAccessor& accessor)
+{
+    if (!accessor._inOperationAccess()) {
+        return;
+    }
+    if (accessor._last_transfer_status.completion != bus::CompletionLevel::Accepted) {
+        return;
+    }
+    auto waited = accessor.getBus().waitTransfer(accessor._context);
+    if (!waited.has_value()) {
+        accessor._last_transfer_status.error      = waited.error();
+        accessor._last_transfer_status.completion = bus::CompletionLevel::Aborted;
+        accessor._last_transfer_status.stage      = accessor._context.runtime.stage;
+        accessor.rememberTransferEnding();
+        return;
+    }
+    accessor._last_transfer_status.totals     = waited.value();
+    accessor._last_transfer_status.completion = bus::CompletionLevel::Complete;
+    accessor.rememberTransferEnding();
+}
 
 MasterAccessor::MasterAccessor(IBus& bus, const MasterAccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
@@ -19,6 +145,37 @@ MasterAccessor::MasterAccessor(std::shared_ptr<IBus> bus, const MasterAccessConf
 {
 }
 
+MasterAccessor::MasterAccessor(const BusHandle& bus, const MasterAccessConfig& access_config)
+    : _context{makeOperationContext(access_config)}
+{
+    _handle = bus.token();
+}
+
+MasterAccessor::~MasterAccessor()
+{
+    // Every binding (handle, reference, shared_ptr) holds the bus lock for
+    // an open Access; ending it here keeps a destroyed accessor from
+    // leaking the lock (and, for a handle, the registry gate entry). A
+    // refused end fences the bus as broken instead of leaving it
+    // silently locked.
+    if (_inOperationAccess()) {
+        (void)endAccessInternal();
+        if (_inOperationAccess()) {
+            _markBusBrokenOnDestroy();
+        }
+    }
+}
+
+m5::hal::v2::result_t<void> MasterAccessor::bind(const BusHandle& bus)
+{
+    return _bindHandle(bus.token());
+}
+
+m5::hal::v2::result_t<void> MasterAccessor::unbind(void)
+{
+    return _unbindAny();
+}
+
 IBus& MasterAccessor::getBus(void) const
 {
     // `_bus` was upcast from IBus& in the ctor, so the static_cast back is safe.
@@ -27,7 +184,8 @@ IBus& MasterAccessor::getBus(void) const
 
 bool MasterAccessor::transferBusy(void)
 {
-    return getBus().transferBusy(_context);
+    // A handle-bound accessor has no bus outside an Access.
+    return _bus != nullptr && getBus().transferBusy(_context);
 }
 
 m5::hal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& cfg)
@@ -46,9 +204,22 @@ result_t<void> MasterAccessor::beginAccess()
 
 m5::hal::v2::result_t<void> MasterAccessor::beginAccess(bus::Wait wait)
 {
+    // The gate is entered before waiting for the bus lock, so a waiting
+    // Access also keeps the bus from being closed underneath it.
+    auto entered = _enterHandleGate(types::bus_kind_t::I2C, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
     auto begun = _beginOperationAccess(_context, wait, bus::OperationMode::TxRx,
                                        [&](auto& context) { return getBus().beginOperation(context); });
-    if (begun.has_value()) _access_ending = bus::EndResult::notRun();
+    if (begun.has_value()) {
+        _access_ending = bus::EndResult::notRun();
+    } else {
+        // Leaves only when the bus lock is known to be free. After a failed
+        // rollback unlock the gate stays entered, which keeps the bus from
+        // being closed under a lock that may still be held.
+        _leaveHandleGateAfterAccess();
+    }
     return begun;
 }
 
@@ -78,7 +249,11 @@ bus::EndResult MasterAccessor::endAccessInternal()
                                                  context.runtime.ending, context.runtime.ending_error);
     });
     // Keep this Access's first ending failure even after the bus recovers.
-    return bus::detail::combineEndResults(_access_ending, ended_access);
+    auto ended = bus::detail::combineEndResults(_access_ending, ended_access);
+    // The registry may consider the bus idle only once its lock is known to
+    // be released. A failed unlock keeps the gate entered (see beginAccess).
+    _leaveHandleGateAfterAccess();
+    return ended;
 }
 
 void MasterAccessor::rememberTransferEnding()
@@ -191,7 +366,9 @@ result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& d
             return m5::stl::make_unexpected(begun.error());
         }
     }
-    auto transferred = transfer(desc, src, tx_len, dst, rx_len);
+    _context.runtime.stop_on_rx_backpressure = dst != nullptr;
+    auto transferred                         = transfer(desc, src, tx_len, dst, rx_len);
+    _context.runtime.stop_on_rx_backpressure = false;
     if (!borrowed) {
         (void)endAccess();
     }
@@ -243,6 +420,29 @@ result_t<void> MasterAccessor::probe(void)
     auto r                  = transferSync(desc, data::ConstDataSpan{}, data::DataSpan{});
     if (r.has_value()) return {};
     return m5::stl::make_unexpected(r.error());
+}
+
+result_t<void> BusHandle::probe(uint16_t address) const
+{
+    return probe(address, bus::WaitForever{});
+}
+
+result_t<void> BusHandle::probe(uint16_t address, bus::Wait wait, uint32_t freq) const
+{
+    // Copy first: the probe may run code that overwrites the object holding
+    // this handle, and the gate must be left with the token it was entered with.
+    const auto entered_token = token();
+    auto& registry           = bus::GlobalBusRegistry::instance();
+    auto entered             = registry.enterAccess(entered_token, kKind, kRole);
+    if (!entered.has_value()) {
+        return m5::stl::make_unexpected(entered.error());
+    }
+    // The registry verified the slot kind and role, so the bus is an I2C master bus.
+    auto probed = static_cast<IBus*>(entered.value())->probe(address, wait, freq);
+    auto left   = registry.leaveAccess(entered_token);
+    M5HAL_ASSERT(left.has_value(), "registry access gate was not entered by this probe");
+    (void)left;
+    return probed;
 }
 
 result_t<void> IBus::probe(uint16_t address)
@@ -336,19 +536,29 @@ void IBus::recordTimeoutDegradation(bool completion_degraded, bool stall_degrade
     auto& diagnostics = *_timeout_diagnostics;
     diagnostics.count.fetch_add(1, std::memory_order_relaxed);
 
+    auto atomicOr = [](std::atomic<uint32_t>& target, uint32_t bits, std::memory_order order) -> uint32_t {
+        auto current = target.load(std::memory_order_relaxed);
+        while (!target.compare_exchange_weak(current, current | bits, order, std::memory_order_relaxed)) {
+        }
+        return current;
+    };
+
     auto report = [&](uint32_t flag, auto&& emit) {
         if ((diagnostics.warnings.load(std::memory_order_relaxed) & flag) != 0) return;
-        if ((diagnostics.reporting.fetch_or(flag, std::memory_order_acquire) & flag) != 0) return;
+        if ((atomicOr(diagnostics.reporting, flag, std::memory_order_acquire) & flag) != 0) return;
         struct ReleaseClaim {
             std::atomic<uint32_t>& reporting;
             uint32_t flag;
             ~ReleaseClaim()
             {
-                reporting.fetch_and(~flag, std::memory_order_release);
+                auto current = reporting.load(std::memory_order_relaxed);
+                while (!reporting.compare_exchange_weak(current, current & ~flag, std::memory_order_release,
+                                                        std::memory_order_relaxed)) {
+                }
             }
         } claim{diagnostics.reporting, flag};
         if ((diagnostics.warnings.load(std::memory_order_relaxed) & flag) == 0 && emit()) {
-            diagnostics.warnings.fetch_or(flag, std::memory_order_relaxed);
+            (void)atomicOr(diagnostics.warnings, flag, std::memory_order_relaxed);
         }
     };
 

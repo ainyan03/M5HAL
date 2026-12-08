@@ -3,6 +3,7 @@
 #define M5_HAL_PDM_PDM_INL_
 
 #include "pdm.hpp"
+#include "../bus/global_registry.hpp"
 
 namespace m5::hal::v2::pdm {
 
@@ -23,6 +24,37 @@ RxAccessor::RxAccessor(IBus& bus, const AccessConfig& access_config)
 RxAccessor::RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config)
     : bus::IAccessor{std::move(bus)}, _context{makeOperationContext(access_config)}
 {
+}
+
+RxAccessor::RxAccessor(const BusHandle& bus, const AccessConfig& access_config)
+    : _context{makeOperationContext(access_config)}
+{
+    _handle = bus.token();
+}
+
+RxAccessor::~RxAccessor()
+{
+    // Every binding (handle, reference, shared_ptr) holds the bus lock for
+    // an open Access; ending it here keeps a destroyed accessor from
+    // leaking the lock (and, for a handle, the registry gate entry). A
+    // refused end fences the bus as broken instead of leaving it
+    // silently locked.
+    if (_inOperationAccess()) {
+        (void)endAccessInternal();
+        if (_inOperationAccess()) {
+            _markBusBrokenOnDestroy();
+        }
+    }
+}
+
+result_t<void> RxAccessor::bind(const BusHandle& bus)
+{
+    return _bindHandle(bus.token());
+}
+
+result_t<void> RxAccessor::unbind(void)
+{
+    return _unbindAny();
 }
 
 IBus& RxAccessor::getBus() const
@@ -52,8 +84,19 @@ result_t<void> RxAccessor::beginAccess(bus::Wait wait)
     if (!supportsAudioFormat(_context.config)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return _beginOperationAccess(_context, wait, bus::OperationMode::Rx,
-                                 [&](auto& context) { return getBus().beginOperation(context); });
+    // The gate is entered before waiting for the bus lock, so a waiting
+    // Access also keeps the bus from being closed underneath it.
+    auto entered = _enterHandleGate(types::bus_kind_t::PDM, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    auto begun = _beginOperationAccess(_context, wait, bus::OperationMode::Rx,
+                                       [&](auto& context) { return getBus().beginOperation(context); });
+    if (!begun.has_value()) {
+        // Leaves only when the bus lock is known to be free.
+        _leaveHandleGateAfterAccess();
+    }
+    return begun;
 }
 
 result_t<void> RxAccessor::endAccess()
@@ -63,11 +106,18 @@ result_t<void> RxAccessor::endAccess()
 
 bus::EndResult RxAccessor::endAccessInternal()
 {
-    return _endTransferAccess(_context, [&](auto& context) {
+    if (!_inOperationAccess()) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    }
+    auto ended = _endTransferAccess(_context, [&](auto& context) {
         auto result = getBus().endOperation(context);
         return bus::detail::observedEndOperation(result.has_value() ? error::error_t::OK : result.error(),
                                                  context.runtime.ending, context.runtime.ending_error);
     });
+    // The registry may consider the bus idle only once its lock is known to
+    // be released; a failed unlock keeps the gate entered.
+    _leaveHandleGateAfterAccess();
+    return ended;
 }
 
 result_t<bus::TransferStatus> RxAccessor::getLastTransferStatus() const

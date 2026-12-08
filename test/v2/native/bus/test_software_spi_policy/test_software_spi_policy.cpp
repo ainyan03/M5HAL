@@ -8,6 +8,7 @@
 
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <algorithm>
@@ -313,7 +314,7 @@ TEST_F(SoftwareSpiPolicy, ClosedShortSourceIsANaturalShortWrite)
 
 TEST_F(SoftwareSpiPolicy, HalfDuplexZeroLendSinkDegradesToWriteOnly)
 {
-    _mcfg.spi_data_mode = v2::spi::spi_data_mode_t::HalfDuplex;
+    _mcfg.data_path = v2::spi::DataPath::HalfDuplex;
     v2::spi::MasterAccessor dev{_bus, _mcfg};
     const uint8_t payload[] = {0x5A, 0xA5};
     ChunkedSource source{payload, sizeof(payload), sizeof(payload)};
@@ -403,5 +404,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

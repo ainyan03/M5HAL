@@ -14,6 +14,7 @@
 
 #include "../../../../../hal/v2/error.hpp"
 #include "../../../../../hal/v2/types.hpp"
+#include "event.hpp"
 
 namespace m5::variants::frameworks::freertos::hal::v2::runtime {
 
@@ -44,6 +45,7 @@ public:
         _fn  = fn;
         _arg = arg;
         _done.store(false, std::memory_order_relaxed);
+        (void)_done_event.wait(0);
 
         BaseType_t core_id = tskNO_AFFINITY;
         if (core >= 0) {
@@ -76,6 +78,14 @@ public:
             return;
         }
         while (!_done.load(std::memory_order_acquire)) {
+            if (_done_event.wait(::m5::hal::v2::types::TIMEOUT_FOREVER).has_value()) {
+                // notify() arrived; wait until taskEntry publishes _done (the
+                // last touch of `self`) before returning and allowing ~Task().
+                while (!_done.load(std::memory_order_acquire)) {
+                    vTaskDelay(1);
+                }
+                break;
+            }
             vTaskDelay(1);
         }
         _handle = nullptr;
@@ -93,6 +103,7 @@ private:
     {
         auto* self = static_cast<Task*>(raw);
         self->_fn(self->_arg);
+        self->_done_event.notify();
         self->_done.store(true, std::memory_order_release);
         vTaskDelete(nullptr);
     }
@@ -101,6 +112,7 @@ private:
     void* _arg           = nullptr;
     TaskHandle_t _handle = nullptr;
     std::atomic<bool> _done{true};
+    Event _done_event;
 };
 
 /*!

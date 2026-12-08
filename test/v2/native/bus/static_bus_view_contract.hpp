@@ -4,6 +4,7 @@
 
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 
 namespace m5::hal::v2::test::bus_contract {
 
@@ -21,26 +22,26 @@ void expectStaticLogicalAcquireContract(View& view, LogicalConfig valid_req, Log
     ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
     auto logical = view.acquire(valid_req);
     ASSERT_TRUE(logical.has_value()) << error::toString(logical.error());
-    EXPECT_EQ(logical->get(), portable->get());
+    EXPECT_EQ(logical.value(), portable.value());
 
-    LogicalConfig hardware = valid_req;
+    LogicalConfig hardware  = valid_req;
     hardware.intent.require = types::backend_caps::HARDWARE;
-    auto required = view.acquire(hardware);
+    auto required           = view.acquire(hardware);
     ASSERT_TRUE(required.has_value()) << error::toString(required.error());
-    EXPECT_EQ(required->get(), portable->get());
+    EXPECT_EQ(required.value(), portable.value());
 
     auto unset_pins = view.acquire(Traits::portableConfig(unset_pin_req));
-    auto unset_pin = view.acquire(unset_pin_req);
+    auto unset_pin  = view.acquire(unset_pin_req);
     ASSERT_EQ(unset_pin.has_value(), unset_pins.has_value());
     if (unset_pins.has_value()) {
-        EXPECT_EQ(unset_pin->get(), unset_pins->get());
+        EXPECT_EQ(unset_pin.value(), unset_pins.value());
     } else {
         EXPECT_EQ(unset_pin.error(), unset_pins.error());
     }
 
     LogicalConfig software = valid_req;
     software.intent.forbid = types::backend_caps::HARDWARE;
-    auto conflicting = view.acquire(software);
+    auto conflicting       = view.acquire(software);
     ASSERT_FALSE(conflicting.has_value());
     EXPECT_EQ(conflicting.error(), error::error_t::UNSUPPORTED);
 

@@ -4,8 +4,8 @@
 #define M5_HAL_BUS_BUS_VIEW_HPP_
 
 #include "./bus.hpp"
+#include "./bus_handle.hpp"
 #include "./hal_backend.hpp"
-#include "./registry.hpp"
 #include "./acquire_log.hpp"
 
 #include <memory>
@@ -18,6 +18,22 @@
  */
 namespace m5::hal::v2::bus {
 
+namespace detail {
+struct PoolBusAcquisition {
+    template <class View>
+    static auto acquire(View& view, const typename View::IBusConfig& cfg, bool& created)
+    {
+        return view.acquirePortable(cfg, &created);
+    }
+
+    template <class View, class Policy>
+    static auto acquire(View& view, const typename View::IBusConfig& cfg, bool& created, Policy policy)
+    {
+        return view.acquireWithPolicy(cfg, policy, &created);
+    }
+};
+}  // namespace detail
+
 /*!
   @brief Kind-neutral BusView spine, parameterized by a per-kind Traits type.
 
@@ -27,7 +43,7 @@ namespace m5::hal::v2::bus {
   the only per-kind variation is whether `hardwareInUse()` forwards to the
   backend (I2C / SPI) or is always zero (UART / I2S / PDM). The
   `Traits` supplies: `IBus`, `IBusConfig`, `LogicalBusConfig`, `BusType`,
-  `KIND`, `MANAGED_ALLOCATION`, and the identity / compatibility helpers
+  `BusHandle`, `KIND`, `MANAGED_ALLOCATION`, and the identity / compatibility helpers
   (`identityFromConfig`, `identityFromLogical`, `configCompatible`). Static
   kinds also supply `portableConfig` to translate logical pins.
  */
@@ -38,6 +54,7 @@ public:
     using IBusConfig                        = typename Traits::IBusConfig;
     using LogicalBusConfig                  = typename Traits::LogicalBusConfig;
     using BusType                           = typename Traits::BusType;
+    using BusHandle                         = typename Traits::BusHandle;
     static constexpr types::bus_kind_t KIND = Traits::KIND;
 
     BusViewCore() : _backend{nullptr}
@@ -59,63 +76,49 @@ public:
 
       The public `BusConfig` denotes the variant-independent `IBusConfig`;
       provider selection is independent of the config's concrete C++ type.
+      Returns a handle to the bus, which the process-wide bus registry owns.
+      Acquiring the same pins again from the same backend returns the same
+      handle while the bus is open. The handle never owns the bus: copying or
+      dropping it changes nothing, and the bus stays open until `close()`.
      */
-    [[nodiscard]] result_t<std::shared_ptr<IBus>> acquire(const IBusConfig& cfg)
+    [[nodiscard]] result_t<BusHandle> acquire(const IBusConfig& cfg)
     {
-        if (_backend == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
-        }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return acquireError(ensured.error(), "Check which bus providers are enabled");
-        }
-        const ResourceKey id = Traits::identityFromConfig(cfg);
-        auto acquired        = _backend->acquireBusPortable(KIND, id, cfg);
-        if (!acquired.has_value()) {
-            if constexpr (KIND == types::bus_kind_t::UART) {
-                if (_backend->localResourceDomain() != nullptr && acquired.error() == error::error_t::UNSUPPORTED) {
-                    return acquireError(
-                        acquired.error(),
-                        "On Arduino use acquire(cfg, native::borrowed(Serial1)); on POSIX use a managed NativePath");
-                }
-            }
-            return acquireError(acquired.error(), "Check the bus pins and the provider on the target");
-        }
-        return std::static_pointer_cast<IBus>(acquired.value());
+        return acquirePortable(cfg, nullptr);
     }
 
     /*!
       @brief Acquire through an explicit native ownership policy.
 
       The method name and portable config remain identical to the ordinary
-      path. The selected provider accepts only its strongly typed borrowed or
-      managed policies; remote providers reject this call before wire I/O.
+      path. The provider is chosen by the type of the native resource (see the
+      kind's `NativeProvider`), independent of the provider that serves
+      `acquire(cfg)`; a type no enabled framework accepts returns
+      `UNSUPPORTED`, and so does every native policy on a remote backend,
+      before any wire I/O.
+
+      Identity: when `cfg` names the wiring the bus is keyed by its pins, like
+      any other bus of those pins; when `cfg` omits the wiring (every bus pin
+      `-1`; SPI `pin_dc` is outside the bus wiring) it is keyed by the native
+      resource. A wiring that is only partly given, or a pin below `-1`, is
+      `INVALID_ARGUMENT`. One native resource backs at most one bus: asking for it again under another identity returns
+      `INVALID_STATE` (`BUSY` while the bus that holds it is being
+      constructed or closed), also when the other bus came from
+      `acquire(cfg)` and uses that resource implicitly.
+
+      Not every policy takes pins. A resource that fixes its own wiring (a
+      POSIX device opened by path or borrowed as a descriptor) requires every
+      pin of `cfg` to stay `-1` and is always keyed by the resource.
      */
     template <class Policy>
-    [[nodiscard]] result_t<std::shared_ptr<IBus>> acquire(const IBusConfig& cfg, Policy&& policy)
+    [[nodiscard]] result_t<BusHandle> acquire(const IBusConfig& cfg, Policy&& policy)
     {
-        using PolicyT = typename std::decay<Policy>::type;
-        static_assert(native::is_borrowed<PolicyT>::value || native::is_managed<PolicyT>::value,
-                      "the second acquire argument must be native::borrowed(...) or native::managed(...)");
-        if (_backend == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
-        }
-        auto ensured = ensureLocalKind();
-        if (!ensured.has_value()) {
-            return acquireError(ensured.error(), "Check which bus providers are enabled");
-        }
-        auto acquired = Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy));
-        if (!acquired.has_value()) {
-            return acquireError(acquired.error(),
-                                "Check that the native resource is initialized and supported by the provider");
-        }
-        return acquired;
+        return acquireWithPolicy(cfg, std::forward<Policy>(policy));
     }
 
     /*! @brief Acquire logical pins with the requested allocation intent.
         Static kinds accept default and hardware-compatible intents without
         controller or frequency constraints. Other intents return UNSUPPORTED. */
-    [[nodiscard]] result_t<std::shared_ptr<IBus>> acquire(const LogicalBusConfig& req)
+    [[nodiscard]] result_t<BusHandle> acquire(const LogicalBusConfig& req)
     {
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
@@ -154,7 +157,7 @@ public:
         if (!acquired.has_value()) {
             return acquireError(acquired.error(), "Check the bus pins and the provider on the target");
         }
-        return std::static_pointer_cast<IBus>(acquired.value());
+        return toHandle(acquired.value());
     }
 
     result_t<void> commitBuses(bus::Wait wait)
@@ -170,43 +173,99 @@ public:
     }
 
     /*!
-      @brief Close a bus acquired via acquire().
+      @brief Close a bus acquired via acquire() and free its registry slot.
 
-      This is a consuming operation: the caller must be the sole remaining
-      strong owner (destroy accessors and aliases first). On success it clears
-      the passed handle and immediately reclaims the registry slot. For a
-      remote backend it also sends BusRelease to the peer. On failure the
-      handle remains unchanged. Pass the `shared_ptr<IBus>` returned by acquire().
-      Returns `NOT_CONNECTED` if this view has no backend,
-      `INVALID_ARGUMENT` if the bus is null or no matching exact instance is
-      registered, and `BUSY`
-      if another strong owner exists or close is already in progress.
+      The handle is taken by value; it is not changed, and every copy of it
+      names a closed bus afterwards. Accessors that are still bound but not
+      in an Access do not block closing: their next `beginAccess()` (and
+      every one-shot sugar that reaches the Access open) returns `CLOSED`.
+      For a remote backend closing also releases the peer's bus.
+      Returns `NOT_CONNECTED` if this view has no backend, `INVALID_ARGUMENT`
+      for an invalid handle or one acquired through another backend,
+      `CLOSED` if the bus is already closed, `BUSY` while an Access is in
+      flight or waiting for the bus (or a remote session still refers to the
+      bus), and the teardown error if the bus could not be torn down.
      */
-    [[nodiscard]] result_t<void> close(std::shared_ptr<IBus>& bus)
+    [[nodiscard]] result_t<void> close(BusHandle handle)
     {
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        if (!bus) {
+        if (!handle.valid()) {
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         auto ensured = ensureLocalKind();
         if (!ensured.has_value()) {
             return m5::stl::make_unexpected(ensured.error());
         }
-        const ResourceKey* registered = bus->registryResourceKey();
-        ResourceKey id = registered != nullptr ? *registered : Traits::identityFromConfig(bus->getConfig());
-        // Move the caller's ownership into the type-erased backend argument.
-        // This avoids creating an extra strong owner that would make the
-        // registry's sole-owner check indistinguishable from a real alias.
-        std::shared_ptr<m5::hal::v2::bus::IBus> expected{std::move(bus)};
-        auto closed = _backend->closeBus(KIND, id, expected);
-        if (!closed.has_value()) {
-            bus = std::static_pointer_cast<IBus>(expected);
-            return m5::stl::make_unexpected(closed.error());
+        return _backend->closeBus(KIND, handle.token());
+    }
+
+    /*!
+      @brief Query whether a bus acquired via acquire() is quarantined as broken.
+     */
+    [[nodiscard]] result_t<bool> isBroken(BusHandle handle) const
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
-        expected.reset();
-        return {};
+        if (!handle.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return GlobalBusRegistry::instance().isBroken(handle.token(), KIND, BusRole::Master);
+    }
+
+    /*!
+      @brief Query the concrete backend name currently driving a bus handle.
+
+      The returned pointer has static storage duration and remains valid after
+      the handle is closed.
+     */
+    [[nodiscard]] result_t<const char*> backendName(BusHandle handle) const
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        if (!handle.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return GlobalBusRegistry::instance().backendName(handle.token(), KIND, BusRole::Master);
+    }
+
+    /*! @brief Query whether a bus handle is driven by hardware or software right now. */
+    [[nodiscard]] result_t<types::backend_kind_t> backendKind(BusHandle handle) const
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        if (!handle.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return GlobalBusRegistry::instance().backendKind(handle.token(), KIND, BusRole::Master);
+    }
+
+    /*! @brief Query the upper frequency ceiling (Hz, 0 = unknown) of a bus handle. */
+    [[nodiscard]] result_t<uint32_t> maxFrequency(BusHandle handle) const
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        if (!handle.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return GlobalBusRegistry::instance().maxFrequency(handle.token(), KIND, BusRole::Master);
+    }
+
+    /*! @brief Query the most recently applied effective frequency (Hz, 0 = not yet applied or unknown). */
+    [[nodiscard]] result_t<uint32_t> effectiveFrequency(BusHandle handle) const
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        if (!handle.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return GlobalBusRegistry::instance().effectiveFrequency(handle.token(), KIND, BusRole::Master);
     }
 
     /*!
@@ -271,7 +330,72 @@ protected:
     ~BusViewCore() = default;
 
 private:
-    static result_t<std::shared_ptr<IBus>> acquireError(error::error_t code, const char* hint)
+    friend struct detail::PoolBusAcquisition;
+
+    result_t<BusHandle> acquirePortable(const IBusConfig& cfg, bool* created)
+    {
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return acquireError(ensured.error(), "Check which bus providers are enabled");
+        }
+        const ResourceKey id = Traits::identityFromConfig(cfg);
+        result_t<BusHandleToken> acquired;
+        if (created) {
+            acquired = _backend->acquireBusPortableTracked(KIND, id, cfg, *created);
+        } else {
+            acquired = _backend->acquireBusPortable(KIND, id, cfg);
+        }
+        if (!acquired.has_value()) {
+            if constexpr (KIND == types::bus_kind_t::UART) {
+                if (_backend->localResourceDomain() != nullptr && acquired.error() == error::error_t::UNSUPPORTED) {
+                    return acquireError(
+                        acquired.error(),
+                        "On Arduino use acquire(cfg, native::borrowed(Serial1)); on POSIX use a managed NativePath");
+                }
+            }
+            return acquireError(acquired.error(), "Check the bus pins and the provider on the target");
+        }
+        return toHandle(acquired.value());
+    }
+
+    template <class Policy, class... Output>
+    result_t<BusHandle> acquireWithPolicy(const IBusConfig& cfg, Policy&& policy, Output... output)
+    {
+        using PolicyT = typename std::decay<Policy>::type;
+        static_assert(native::is_borrowed<PolicyT>::value || native::is_managed<PolicyT>::value,
+                      "the second acquire argument must be native::borrowed(...) or native::managed(...)");
+        if (_backend == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return acquireError(ensured.error(), "Check which bus providers are enabled");
+        }
+        auto acquired =
+            Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy), output...);
+        if (!acquired.has_value()) {
+            return acquireError(acquired.error(),
+                                "Check that the native resource is initialized and supported by the provider");
+        }
+        return toHandle(acquired.value());
+    }
+
+    // A backend publishes only buses of this view's kind and master role;
+    // anything else is a backend fault, reported instead of a handle that
+    // silently refuses every use.
+    static result_t<BusHandle> toHandle(const BusHandleToken& token)
+    {
+        BusHandle handle{token};
+        if (!handle.valid()) {
+            return acquireError(error::error_t::INVALID_STATE, "The backend returned a handle of another kind");
+        }
+        return handle;
+    }
+
+    static result_t<BusHandle> acquireError(error::error_t code, const char* hint)
     {
         switch (detail::acquireLogLevel(code)) {
             case log::Level::Warn:
@@ -297,6 +421,7 @@ private:
       (registrar OOM, registration mutex error) is propagated by the caller
       instead of degrading into `NOT_IMPLEMENTED` on an empty slot.
      */
+protected:
     result_t<void> ensureLocalKind(void) const
     {
         return _backend->ensureKindRegistered(KIND, &Traits::registerLocal);

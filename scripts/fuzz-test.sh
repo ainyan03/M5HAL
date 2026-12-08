@@ -56,6 +56,9 @@ mkdir -p "$build_dir/artifacts"
 
 common_sources=(
     "$repo_dir/src/M5HAL_v2.cpp"
+    "$repo_dir/src/M5HAL_v2_peripherals.cpp"
+    "$repo_dir/src/M5HAL_v2_bytecode.cpp"
+    "$repo_dir/src/M5HAL_v2_remote.cpp"
     "$utility_dir/src/m5_utility/button_status.cpp"
     "$utility_dir/src/m5_utility/base64.cpp"
     "$utility_dir/src/m5_utility/string.cpp"

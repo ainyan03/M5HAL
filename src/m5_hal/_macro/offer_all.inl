@@ -17,14 +17,16 @@
 //                                    stable id eligible to win that kind
 //
 // Winner binding (emitted by offer_kind.inl on the first hit per kind):
-//   facade bus kinds: selected portable factory + NativeProvider binding;
+//   facade bus kinds: selected portable factory;
 //   gpio:       using Port / GPIO aliases + getMCUGPIO() / getGPIO() wrappers
 //   runtime:    using namespace (time free functions only)
 //   runtime_mutex: using Mutex = Mutex_<variant>;
 //   runtime_task:  using Task  = Task_<variant>;
 // Variants define provider concrete types directly in m5::hal::v2::<kind>
 // with the `_<variant>` suffix. Public BusConfig remains the portable kind
-// config; winner selection binds only the factory/native provider.
+// config; winner selection binds only the portable factory. Native policies
+// are dispatched by the native type through each variant's own
+// `<kind>::NativeProvider` specializations, independent of the winner.
 //
 // The first eligible hit also burns the winner's identity into
 // M5HAL_V2_SELECTED_VARIANT_<KIND> — a plain integer macro usable in
@@ -239,9 +241,10 @@ using Event = ::m5::M5HAL_VARIANT_CURRENT_BASE_NS_::hal::v2::runtime::Event;
 // hal/i2c
 //
 // Variants define their provider concrete types directly in m5::hal::v2::i2c
-// (`Bus_<variant>` / `makePortableBackend_<variant>` /
-// `NativeProvider_<variant>`). `i2c::BusConfig` is always the portable kind
-// config; the winner binds providers only. `i2c::Bus` is the shared runtime
+// (`Bus_<variant>` / `makePortableBackend_<variant>`, plus `NativeProvider`
+// specializations for their native types). `i2c::BusConfig` is always the
+// portable kind config; the winner binds the portable factory only.
+// `i2c::Bus` is the shared runtime
 // facade. The shared bus base classes live in
 // m5::hal::v2::bus::*; the kind bases are i2c::IBus / i2c::IBusConfig.
 // ---------------------------------------------------------------------

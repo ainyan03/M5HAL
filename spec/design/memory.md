@@ -53,6 +53,12 @@ backendは生成時に`LocalResourceContext.memory`を受け取る。namespace-s
 
 `Allocator::isTempPoolAllocation(const void* ptr) const` は、`ptr` が現在有効な temp pool allocation の先頭 pointer である場合だけ `true` を返す。pool 内の interior pointer、解放済み pointer、fallback allocation は `false` とする。これは `usedBlocks()` の前後差から個別 allocation の帰属を推定できない共有 allocator の利用箇所で、取得した pointer 自体の帰属を確認するための低レベル API である。判定時点の snapshot であり、pointer の lifetime や所有権を延長しない。
 
+`Allocator::reallocateInTempPool(ptr, preserve_size, new_size)` は、temp pool の allocation を pool の中だけで伸縮する。その場で伸ばせなければ pool 内の別の run へ移し、pool で満たせなければ `nullptr` を返して `ptr` をそのまま残す。`reallocate()` と違い fallback へは移さないので、pool の残量を相手への credit として数える受信 queue が、確保済みの run を pool に留めたまま伸ばすのに使う。
+
+`Allocator::resizeTempInPlace(ptr, new_size)` は、temp pool の allocation を移動せずに伸縮する。直後の block が空いていれば (縮める場合は常に) 成功し、そうでなければ `false` を返して `ptr` をそのまま残す。`new_size == 0` は解放ではなく失敗 (`false`) とし、解放には `deallocate()` を使う。有効なまま残る pointer は、先頭から `min(旧サイズ, new_size)` bytes の範囲を指すものに限る。縮めた分の block は pool に戻るので、そこを指す pointer は無効になる。受信 queue は、`peek()` で貸し出した span がまだ有効な run をこちらで伸ばす。
+
+`Allocator::share()` が返す `AllocatorRef` は、その Allocator の allocation を Allocator の破棄後にも返却できる handle である。temp pool の記憶域と fallback hook は Allocator と `AllocatorRef` が共有して持ち、最後の保持者が手放したときに解放する。この共有状態は Allocator の構築時に heap から例外を投げない形で 1 回だけ確保する。確保できなかった Allocator は空の状態になり、`allocate()` は `nullptr`、使用量などの問い合わせは `0` / `false`、`share()` は空の `AllocatorRef` を返し、`deallocate()` は何もしない。DMA の backend は、driver がまだ読み書きしうる buffer の所有者より長く保持する必要があるときに、これを持つ (転送失敗で切り離した送信 run、未回収の descriptor を残して破棄したバスの bounce buffer)。
+
 `preserve_size` は意図的に旧確保サイズや旧 data size より小さくできる。`0` を渡せば旧内容を保持せず、容量変更だけを要求できる。これにより、呼び出し側は不要な copy / memmove を抑制できる。一方で、`preserve_size` が実際に読み取り可能な旧 buffer 範囲より大きい場合、fallback への copy で未定義の領域を読みうる。一般利用では `TempBuffer::reallocate()` を使い、低レベル API を直接使う場合だけこの責務を caller が負う。
 
 ## pool model
@@ -87,7 +93,7 @@ block countは最大32なので、bitmapは`uint32_t`一つで持つ。
 
 ## 内部データ構造
 
-pool の先頭は 64 byte 境界に揃える。ESP-IDF では Allocator を含むオブジェクトの配置にかかわらず、pool の領域を DMA 対応の内部 RAM に確保する。block サイズが 64 byte の倍数でない設定では、64 byte 境界から始まる run を使用する。
+pool の先頭は 64 byte 境界に揃える（全環境共通）。ESP-IDF では Allocator を含むオブジェクトの配置にかかわらず、pool の領域を DMA 対応の内部 RAM に確保する。block サイズが 64 byte の倍数でない設定で各 run の開始位置を 64 byte 境界に選別するのは ESP_PLATFORM のときだけであり、それ以外では run の整列は保証しない。
 
 実際の型定義 (`FixedBlockPool<BlockSize, BlockCount>`) は [pool.hpp](../../src/m5_hal/hal/v2/memory/pool.hpp) を正本とする。
 `bitmap_` は 1 bit = 1 block。`block_counts_[head]` は、その head block から何 blocks を確保したかを持つ。head 以外の `block_counts_` は 0 のまま。
@@ -134,7 +140,9 @@ fallback pointer の再確保は構築時の `FallbackOps` に `realloc_fn_t` �
 
 ## fallback
 
-`usage_t::Temp` は pool を優先し、失敗時に fallback する。ESP-IDF ではどちらの経路も、64 byte 境界に揃った DMA 対応の内部 RAM を返す。バスの寿命にわたり保持する DMA 領域は、短寿命の buffer が使う pool を避け、同じ capability と整列の heap から直接確保する。ESP-IDF の SPI master は最初の Access で DMA 領域を確保し、バスを閉じるまで再利用する。SPI slave は初期化時に同じ条件で確保する。
+`usage_t::Temp` は pool を優先し、失敗時に fallback する。ESP-IDF ではどちらの経路も、64 byte 境界に揃った DMA 対応の内部 RAM を返す。バスの寿命にわたり保持する DMA 領域は、短寿命の buffer が使う pool を避け、同じ capability と整列の heap から直接確保する。SPI slave は初期化時にこの条件で確保する。
+
+ESP-IDF の SPI master は常駐の DMA 領域を持たない。最初の Access で確保するのは transaction descriptor だけで、driver が ISR から参照するため `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA` の heap から確保し、バスを破棄するまで保持する。データの bounce buffer は、転送ごとにバスを生成した `ResourceDomain` の allocator から `usage_t::Temp` で、そのチャンクの長さだけ借り、driver が descriptor を返した時点で返却する。受信 stream の pool run のように DMA から直接読める TX データは、bounce を借りずに driver へ渡す。このため Access の開始が成功した後でも、転送が `OUT_OF_RESOURCE` で失敗しうる。先行するチャンクが driver にある間は、その返却を待って再試行する。driver が descriptor を返さないままバスを破棄した場合は、descriptor と bounce buffer を解放せずに残し、`AllocatorRef` で bounce buffer の pool を保持する。転送の失敗で Source から切り離した送信 run も、その Source の allocator の `AllocatorRef` と一緒に持つので、Source と allocator を先に破棄しても driver が読む領域は解放されない。
 
 `usage_t::Persistent` / `usage_t::PersistentSlow` は pool を使わず fallback へ直接回す。default fallbackは `std::malloc` / `std::free` とする。
 
@@ -154,17 +162,9 @@ custom fallback 実装のスレッドセーフ性は提供側に委ねる。ESP-
 
 ## lock / ISR
 
-pool metadata の更新は pool 内部の `std::atomic_flag` による短時間の spin lock で保護する。`Allocator` は temp pool 優先 / fallback への経路制御だけを担当し、pool の `bitmap_` / `block_counts_` は `FixedBlockPool` 自身が守る。pool storage 範囲の pointer 判定は不変な範囲を見るだけなので lock 不要だが、有効な allocation 先頭かを判定する `isTempPoolAllocation()` は `block_counts_` を pool lock 下で参照する。
+同一 domain の複数 task が共有する `bitmap_` と `block_counts_` は `FixedBlockPool` が保護する。ESP の FreeRTOS では `portMUX_TYPE` の critical section を用い、同一コアの高優先度 task が lock 保持者を横取りして空転することを防ぐ。RP2040 では現在のコアの割込制御で lock を取得・解放するため、pool は同一コア内で共有する。その他の対象では `std::atomic_flag` を使う。
 
-同一domainのAllocatorは複数taskから共有され得ることを前提にする。一方で、temp poolの更新範囲は非常に短く、
-ESP32実機ベンチでは`portMUX` / FreeRTOS mutexより`std::atomic_flag` spin lockの固定費が大幅に小さいことを
-確認した。このためlock方式は設定可能にせず、spin lock固定とする。
-
-採用しない方式:
-
-- `portMUX_TYPE`: 割り込みを含めた保護は強いが、短い pool 操作には固定費が重い
-- FreeRTOS mutex / `std::mutex`: 非競合時でも fixed-block temp pool には重い
-- no-op lock: benchmark 用としては有用だが、通常仕様にはしない
+lock 区間は最大 32 block の探索と metadata 操作に限る。再確保で領域を移すときは移動元と移動先の和集合を予約し、lock を解いてコピーする。完了後に lock を取り直し、旧領域だけに属する block を解放して新しい先頭を公開する。storage の範囲判定は lock 不要で、有効な allocation 先頭の判定は lock 内で行う。
 
 `M5_Hal.Memory.allocate()` / `deallocate()` / `TempBuffer` は task context 専用であり、ISR から呼んではいけない。ESP32 では ISR から呼ぶ関数は `IRAM_ATTR` で IRAM に置く必要があり、allocator 本体だけでなく fallback や関連 helper まで ISR-safe に設計する必要がある。M5HAL の通常 temp allocator はその責務を負わない。
 

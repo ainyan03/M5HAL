@@ -61,7 +61,9 @@ kindごとのwire効果は同じhook名の実装差として表す。
 | I2C / SPI slave | `beginAccess`で外部masterからの受付を開始し、`endAccess`で受付停止・進行中frameの有界cleanupを行う |
 
 **共有の単位 (契約)**: `Bus` はスレッド間で共有してよいが、**`Accessor` は共有してはならない**
-(スレッドごとにAccessorを作って同じBusへbindする)。UART/I2SのTXとRXは独立channel lockなので、
+(スレッドごとにAccessorを作って同じBusへbindする)。また、開いた Access を保持したまま `Accessor`
+を破棄する場合、終了・破棄は必ずその Access を取得したタスク上で行わなければならない（別タスクからの破棄は
+ロック所有タスク不一致で解放失敗となり、バスは `Stuck` / broken 扱いになる）。UART/I2SのTXとRXは独立channel lockなので、
 `TxAccessor` / `RxAccessor`は同時にAccessを持てる。
 
 ## 待ちの設定
@@ -74,10 +76,10 @@ master / stream の AccessConfig は既定値で構築できる。例えば `i2c
 | 待ち | 設定箇所 | 既定 | 満了 |
 | --- | --- | --- | --- |
 | 確保の待ち | master・stream の AccessConfig の `lock_wait`。I2C のバス単位の probe は呼び出し引数 | 無限 | 確保できず、通信は未着手。remote ではローカル要求キューに入れる前のみ未着手と判断できる |
-| slave 受付開始 | `beginAccess(bus::Wait)` の呼び出し引数 | ロックを即時試行。取得後の準備はバックエンドの有限予算 | [slave の開始結果](slave_queue.md#受付開始の結果)を参照 |
+| slave 受付開始 | `startListening()`（引数なし・非待機） | ロックを即時試行。取得後の準備はバックエンドの有限定数 | [slave の開始・停止結果](slave_queue.md#受付開始停止の結果)を参照 |
 | I/O の窓 | UART の `first_byte_timeout`・`inter_byte_timeout`・`write_timeout`、I2S の `read_timeout`・`write_timeout`、PDM の `read_timeout` | 各kindの既定の有限値 | 受信は0を含む短い成功。送信は受理済み量を返し、空でない書き込みでバッファ待ちが満了し受理が0なら `TIMEOUT_ERROR` |
 | 線の停止 | I2C AccessConfig の `stall_limit` | 連続35 ms (SMBus tTIMEOUT の上限、`M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US`) を実効上限までに制限して切上げ。固定タイマ・借用先は [I2C の規則](i2c.md) に従う | その取引を失敗として扱う |
-| slave受付終了の猶予 | SlaveBusConfig の `end_wait` | 1000 ms | 進行中の取引の中止と終了失敗 |
+| slave受付終了の猶予 | `stopListening(bus::Wait frame_grace)` の必須引数 | 既定値なし | 進行中の取引の中止と `bus::EndResult` 返却 |
 
 master / stream の `beginAccess()`、`ScopedAccess(acc)`、単発の通信は `lock_wait` を使う。
 `beginAccess(bus::Wait)`、`ScopedAccess(acc, bus::Wait)`、`probe(addr, wait, freq)` で確保だけを
@@ -104,8 +106,9 @@ I2C / SPI / UART / I2S / PDM の `transfer`、`read`、`write` などは `result
 データ取得後にSTOPだけが失敗した場合も、取得できた値を成功として返す。
 一時Accessの終了失敗を、直前の通信結果へ畳み込まない。
 
-全kindの `endAccess()` / `ScopedAccess::finish()` は `result_t<void>` を返す。
+master / stream kind の `endAccess()` / `ScopedAccess::finish()` は `result_t<void>` を返す。
 `has_value()` で終了の成功を確かめ、失敗時は `error()` で負のエラーコードを読む。
+slave の `stopListening(frame_grace)` は例外で、公開の `bus::EndResult`（operation と ending の二軸）を返す。読み方は [slave_queue.md](slave_queue.md#受付開始停止の結果)。
 公開の詳細状態照会は提供しない。
 取得した区間を保持しているかは `ScopedAccess::has_value()` で確認する。
 取得失敗の詳細は `error()` で負のエラーコードを読む。
@@ -115,8 +118,8 @@ I2C / SPI / UART / I2S / PDM の `transfer`、`read`、`write` などは `result
 1. 終了が担当する未完了I/O待ち・終了処理の操作エラー。
 2. 操作エラーがなければ後始末の負のエラーコード。
 3. コードのない `Stuck` は `UNKNOWN_ERROR`。
-4. コードのない `Unknown` は成功。終了の明確な成否を返す契約のもと、NACK後にSTOPを出して
-   線が戻っていてもbackendが成否を分離して申告できない間の扱いである。線の確認処理はまだ実装していない。
+4. コードのない `Unknown` は成功。ローカルbackendは線またはドライバ状態が観測できる範囲で
+   `Released` / `NotRun` / `Stuck` を確定して返し、未申告の最小スタブ等のみここで受け入れる。
 
 正の未完了状態は `UNKNOWN_ERROR` に正規化し、公開の失敗結果に正の値を出さない。
 `EndResult` / `EndState` はremote・bytecode・backend合成用の内部モデルとして保持する。
@@ -219,129 +222,42 @@ bus の入手・共有は **全 kind 共通の所有レジストリモデル**�
 HW 割当を持つ。UART / I2S / PDM は同じ `commitBuses(wait)` / `hardwareInUse()` / logical acquire
 surface を持つが、現時点では static-backend policy で運用する。
 
-### 全 kind = domain-local所有レジストリ — `hal.<KIND>`
+### レジストリとハンドル
 
-I2C / SPI / UART / I2S / PDM はすべて、**`Hal`の`ResourceDomain`が所有する共有
-`bus::BusRegistry`にbusをinternする**。`M5_Hal`はdefault domainを使う同じ仕組みの便利入口である。
-利用者は物理配線 (ピン) で `acquire(cfg)` し、所有権を持つ `shared_ptr` を取得する:
-
-```cpp
-auto i2c  = M5_Hal.I2C.acquire(m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
-auto spi  = M5_Hal.SPI.acquire(spi_cfg);    // identity = CLK / MOSI / MISO
-auto uart = M5_Hal.UART.acquire(m5hal::uart::BusConfig{}.setPinTx(17).setPinRx(16));
-auto i2s  = M5_Hal.I2S.acquire(i2s_cfg);    // identity = BCLK / WS / DOUT / DIN
-auto pdm  = M5_Hal.PDM.acquire(pdm_cfg);     // identity = CLK / DIN
-if (!i2c.has_value()) { /* Report i2c.error(). */ return; }
-m5hal::i2c::MasterAccessor dev{i2c.value(), acc_cfg};  // shared_ptr 直渡し = accessor が bus を co-own
-```
-
-- **identity = 全対応targetで32 B固定のtagged `ResourceKey`の完全一致**。keyは`Pins` / `Native` / `Path` / `Remote`を
-  表現し、domain IDはpayloadへ入れずregistry namespaceで分離する。portable
-  `acquire(config)`は`Pins` tagへ射影する (kind 別: I2C={SCL,SDA} / SPI={CLK,MOSI,MISO} / UART={TX,RX} /
-  I2S={BCLK,WS,DOUT,DIN} / PDM={CLK,DIN})。**同一配線 = 単一インスタンス** — ボード層とユーザコードが同じピンを acquire
-  すると**同じ bus (同じ lock) を共有**する (別々に作ると別 mutex になりバスが壊れる、を防ぐ correctness
-  要件)。どの backend / Wire / port が駆動するかは identity でなく「配線の駆動手段」で、**最初の acquire が
-  勝つ**。ただし、同一 identity の既存 bus に対して identity 外の bus-level config
-  (SPI `pin_dc` / quad data pins、UART RTS/CTS・buffer size、I2S MCLK・buffer size・role 等) が
-  食い違う acquire は `INVALID_STATE` を返す。これは first-config-wins によるサイレントな
-  設定取り違えを避ける診断であり、既存 bus の再構成はしない。通常取得は共通`BusConfig`による
-  `acquire(cfg)`であり、config型でproviderを選ばない。対応providerは同じ名前の
-  `acquire(cfg, native::borrowed(resource))` / `acquire(cfg, native::managed(resource))`を追加できる。
-  `Native` / `Path` tokenはそのnative identityを表す。未対応policyを全providerが受理するとは限らず、
-  bus取得用の`attach` / `open`は公開しない。
-  portable 取得では pin の `-1` も identity の値として比較し、各 provider が配線の可否を判定する。
-  init に失敗した bus は登録されない。ローカルの I2C / SPI 論理取得は identity を作る前に
-  固定配線の補完と検証を行い、必須ピンがなければ `INVALID_ARGUMENT` を返す。
-  remote keyはconnection ownerが発行するnonzero 64-bit session generationとexact targetを含み、
-  reconnect後の同じtargetを旧sessionと同一視しない。remoteはportable `BusConfig`だけをwireへ送り、
-  native ownership policyは送信前に`UNSUPPORTED`で拒否する。
-  *(リモートは実装済み: `Hal::initUart` / `initTcp` で接続した `Hal` インスタンスの
-  `hal.<KIND>.acquire` が同型でリモートプロキシを返す — [remote.md](remote.md) §Hal facade。
-  接続束縛は排他 = 1 `Hal` は 1 デバイスの窓。)*
-- **戻り値 = `result_t<shared_ptr<kind::IBus>>`** — 成功なら所有権を持つshared_ptr、失敗なら
-  原因を表すerrorを返す。
-- **寿命 = registry がweak intern、Busがdomain stateをco-own**。返した`shared_ptr`が最後まで保持されている間
-  busは生き、`Hal` / `ResourceDomain` facadeが先に破棄されても注入済みGPIO / Services / Memoryとregistryは
-  生存する。**最後の保持者が手放すと自然終了** (registry `Closing`予約 → bus dtor → backend close →
-  entry commit) される。`Live` entryのweak ownerが失効してからdestructorが`Closing`を予約するまでの隙間も
-  同一keyのacquireは`BUSY`とし、二つのBusを作らない。remoteのように外部資源の
-  解放確認が必要な bus は lifecycle tombstone を併用し、確認できた場合だけ identity / 外部 ID を
-  再利用する。確認不能なら tombstone を保持する (後述および [remote.md](remote.md) §動的バス生成)。
-  **accessor を
-  `shared_ptr` から直接構築すると accessor が bus を co-own する** (`MasterAccessor dev{i2c.value(), cfg}`) ので、
-  accessor が生きている間は bus も生き、利用者が別途 `shared_ptr` を保持し続けなくてよい (acquire の一時値から
-  直接渡しても安全)。`IBus&` を渡す構築 (`dev{*i2c.value(), cfg}`) は自前所有のエスケープ用で、その場合は
-  従来どおり bus を accessor より長く生かすのが利用者の契約。ボード層 (M5Unified) が ref を持ち続ければ内蔵
-  バスは生存する。
-  専用`BusHandle` wrapperは、現行`shared_ptr`より安全性、型サイズ、allocation、close error回収のいずれかで
-  測定可能な改善を示していないため導入しない。Accessorの転送hot pathは保持済みBusを参照し、`shared_ptr`
-  copyやrefcount操作を行わない。具体的な改善を実測できた場合だけ所有型を再検討する。
-- **明示 close = exact-instance の consuming close**。`hal.<KIND>.close(bus)` は non-const
-  `shared_ptr&` を取る (各 kind の宣言形は
-  `result_t<void> close(std::shared_ptr<IBus>& bus)`)。registry 内の実体がその pointer と一致し、
-  かつ caller が唯一の
-  strong owner のときだけ実行する。Accessor や別の `shared_ptr` が co-own 中なら `BUSY`、
-  backend未束ねなら`NOT_CONNECTED`、null handle・同一 identity の別実体・他 registry の busなら
-  `INVALID_ARGUMENT`。成功時は引数の
-  `shared_ptr` を reset する。close 中の同一 identity は acquire できず `BUSY` とする。
-  close 判定後に外部 `weak_ptr` が旧実体を復活させても、共有 lifecycle gate がRPC完了前に
-  旧実体を閉じるため、その操作は `CLOSED` となる。外部資源の自然終了を確認できない場合は
-  registry slotを `Quarantined` tombstoneとして保持し、同一identityの再取得を`BUSY`にする。
-  これにより、操作可能な旧 bus と新 bus が別 mutex で同じ配線を駆動する状態を作らない。
-
-  backend teardownはprotected `closeBackend()`へ閉じ、失敗を`NoMutation` / `PartialOrUnknown`に分類する。
-  前者は元の状態へ戻し、後者はregistry entryとBusを`Quarantined`にして、同じsole-owner handleからの
-  close再試行だけを許す。
-
-  `IBus`は操作対象であってregistry所有権を持たないため、public `close()`を持たない。取得handleを
-  `bus->close()`してregistryを迂回する形はcompile errorになる。終了はhandleを所有・消費できる
-  `hal.<KIND>.close(bus)`だけを使う。registryは全格納Busへbound状態も記録し、concrete型へdowncastして
-  direct-owner用wrapperへ到達した場合も`INVALID_STATE`で拒否する。
-
-明示 close の前に Accessor と alias を破棄する。成功時は `bus` 自体が空になるため、caller が
-追加の `reset()` を行う必要はない。失敗時は所有権を caller へ戻すので、原因を除いて同じ handle で
-再試行できる。
+`bus::GlobalBusRegistry` が全 kind・全 domain の bus 実体を単独所有する。
+`hal.<KIND>.acquire(cfg)` は `result_t<BusHandle>` を返す。各 kind の `BusHandle` は
+slot・種別・役割・世代を含む 8 バイトの値型で、コピーや破棄でバスの状態は変わらない。
+同じ domain の互換設定で同じ配線を取得すると、同じハンドルとロックを共有する。
 
 ```cpp
-auto bus = hal.I2C.acquire(cfg);
+auto bus = hal.I2C.acquire(m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
 if (!bus.has_value()) { /* Report bus.error(). */ return; }
-{
-    m5hal::i2c::MasterAccessor device{bus.value(), access_cfg};
-    // use device
-}  // Accessor の co-own を先に終える
+m5hal::i2c::MasterAccessor dev{bus.value(), acc_cfg};
+// Use dev and finish the Access before closing.
 auto closed = hal.I2C.close(bus.value());
 if (!closed.has_value()) { /* Report closed.error(). */ return; }
-// On success bus.value() == nullptr.
+// dev can still exist. Its next beginAccess() reports CLOSED.
 ```
 
-外部 identity を持つ bus は proxy と registry で同じ `BusLifecycle` を共有する。状態遷移は次の
-一方向を正本とする。
-
-```text
-Open --close開始--> Releasing --成功--> Closed
-  ^                      |
-  +--NoMutation rollback-+
-
-Releasing --PartialOrUnknown--> Quarantined
-
-Open --自然終了の確認不能--> Quarantined
-```
-
-operation は `Open` の間だけ開始でき、開始済み operation と close は同じ gate で直列化される。
-`Closed` / `Quarantined` から操作は再開せず `CLOSED`。`Releasing` 中は registry の同一 identity
-acquire と別 close を `BUSY` にする。`Quarantined` は接続/backend 全体の cleanup まで identity を
-占有し、確認していない外部 ID の ABA 再利用を防ぐ。
-
-直接構築した`Bus`はregistry identityを消費しないため、`close()`成功後に同じobjectへ`init()`して再利用できる。
-master/slave切替等の再構成はこの形を使う。registryから`acquire()`したBusのcloseはconsuming operationであり、
-成功後のhandleは空になるため再初期化しない。
-
-- **総数キャップ** (全 kind 合計の固定上限 `BusRegistry::kCapacity`) があり、満杯の acquire は `OUT_OF_RESOURCE`。
-- registry slotは`Empty / Constructing / Live / Closing / Quarantined`で管理する。missはgeneration付きslotを
-  `Constructing`予約してからfactoryをregistry mutex外で実行し、同一keyの並行acquireは`BUSY`。
-  factory失敗・例外はreservationをrollbackし、publish / closeはslot+generation+exact instanceを照合する。
-- local factoryとBusは`LocalResourceContext`を生成時に一度だけbindする。転送hot pathではdomain探索、
-  `shared_ptr` copy、registry/key比較を行わない。
+- **配線と native 資源の識別**。通常の取得では `ResourceKey` の `Pins` が主キーになる。
+  I2C は SCL/SDA、SPI は CLK/MOSI/MISO、UART は TX/RX、I2S は BCLK/WS/DOUT/DIN、PDM は CLK/DIN で照合する。
+  明示的な borrowed policy も配線を指定すれば同じ主キーを使う。配線を全省略した native object は
+  `Native` を使う。POSIX の fd / path は配線を省略する。必須配線の一部だけを指定すると
+  `INVALID_ARGUMENT`。同じキーで異なる binding や非互換設定を指定すると `INVALID_STATE` を返す。
+  `NativeClaim` は native 資源の占有を teardown 完了まで保持し、別の主キーでの二重取得を防ぐ。
+  remote は session generation と target を含むキーを使い、native policy を送信前に `UNSUPPORTED` で拒否する。
+- **寿命**。Accessor は Access の開始時に世代を検査し、ロック待ちから Access 終了まで bus を保護する。
+  この間と remote の wire ID 登録中は `close(handle)` が `BUSY` を返す。休眠中の Accessor は
+  close を妨げない。成功後は残っているすべてのコピーと Accessor の次の操作が `CLOSED` になる。
+  同じ配線を再取得すると新しい世代を得る。未束縛の view は `NOT_CONNECTED`、無効な値や別 domain の
+  live handle を渡した close は `INVALID_ARGUMENT`。最後のローカル束縛またはリモート束縛の
+  `Hal::end()` は domain の休眠 bus をまとめて閉じる。
+- **構築と終了の競合**。構築中・終了中の同じキーの取得は `BUSY`。
+  factory は registry の mutex 外で動作し、失敗時は予約を取り消す。close の
+  `NoMutation` は元の live 状態に戻り、`PartialOrUnknown` は枠を隔離する。
+  隔離後も同じ handle で close を再試行できる。
+- **容量**。`M5HAL_CONFIG_BUS_REGISTRY_CAPACITY` は全 domain・全 kind 合計の枠数であり、
+  満杯のとき新しいバスの取得は `OUT_OF_RESOURCE` を返す。
 - **直接構築も可**: `<kind>::Bus bus; bus.init(cfg);` も引き続き可能 (acquire はインターン共有が要るときの
   導線)。無印 `<kind>::Bus` はbuildで選ばれたproviderへのfacadeで、portable `BusConfig`を受ける。
   特定providerの固有初期化が必要な場合だけ`Bus_<variant>::init(...)`をadvanced escape hatchとして使う
@@ -383,7 +299,7 @@ Arduino と POSIX の UART には portable の取得経路がないため、ロ�
 | POSIX UART / `NativeFd` | `dup` 相当、取得時の `tcgetattr` / `F_GETFL`、`select`、`ioctl(FIONREAD)`、`read`、`write`、複製 fd の `close` | raw I/O、`VMIN=0` / `VTIME=0`、TX 可能な fd には `O_NONBLOCK` を設定する。読み出し専用 fd はブロッキングでもよい。条件外は `INVALID_STATE`。termios・速度・fd の状態フラグを変更しない |
 | Arduino I2C / `TwoWire` | ESP32 では開始状態と Wire の容量を取得時に照会。Access ごとに `setClock`、転送 API、照会可能な timeout の退避・設定・復元 | `begin`、`end`、`setBufferSize`。貸している間はバッファを変更しない。取得した容量か、照会できない core の保証下限を使う。Access 後は最後の周波数が残る |
 | Arduino SPI / `SPIClass` | `SPIClass::beginTransaction`、転送 API、`SPIClass::endTransaction` | `begin`、`end`、ピン設定。core の内部で周辺回路をどう再設定するかは core の契約による |
-| ESP-IDF gen5 I2C / `NativeMasterBus` | device handle の追加・削除、転送 API。障害時は `i2c_master_bus_reset` と線の状態確認を試みる | バス handle の生成・破棄。外部利用との排他を守る。classic ESP32 では線が復帰してもドライバの状態が残る場合があり、作り直しが必要になることがある |
+| ESP-IDF gen5 I2C / `NativeMasterBus` | device handle の追加・削除、転送 API。障害時は `i2c_master_bus_reset` と線の状態確認を試みる | バス handle の生成・破棄。外部利用との排他を守る。`trans_queue_depth=0` の同期 bus として作る。M5HAL は借用中、転送のたびに完了待ちをするが、非同期 bus では線上のエラーを取得できない。classic ESP32 では線が復帰してもドライバの状態が残る場合があり、作り直しが必要になることがある |
 | ESP-IDF console UART / USB Serial/JTAG | 入出力 API。既にドライバがある場合はそのまま使う | 既存コンソールの構成と、借用したドライバのアンインストール |
 
 取得時に未初期化と判定できる場合は `INVALID_STATE` を返す。ESP32 の `TwoWire` では
@@ -508,7 +424,7 @@ Accessorの`beginAccess` / `endAccess`だけがprotected seam
 
 - master / stream の `beginAccess()` は設定の `lock_wait`（既定無限）を使う。`beginAccess(bus::Wait)` は
   呼び出しごとに待ちを指定し、満了時は `TIMEOUT_ERROR`。`WaitFor::ms(0)` は即時試行、`WaitForever{}` は無限待ち。
-- slave の引数なし `beginAccess()` はロックを一度試行する。明示の待ちとの違いは [slave の開始結果](slave_queue.md#受付開始の結果)を参照。
+- slave の `startListening()` は引数なしでロックを一度試行し、競合時は即 `BUSY` を返す。停止は `stopListening(bus::Wait frame_grace)` で `bus::EndResult` を返す。詳細は [slave の開始・停止結果](slave_queue.md#受付開始停止の結果)を参照。
 - **非再帰・非nesting**: 同一Accessorの二重beginはlock前に`INVALID_STATE`。同一タスクが同じBus/channelを持つ別Accessorから確保しても即`INVALID_STATE`。
 - **task-context only**: ISR から呼ばない (runtime kind の契約に従う)
 - **timeout 粒度**: runtime variant 依存 (FreeRTOS 環境では tick = 既定 10 ms)

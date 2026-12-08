@@ -3,6 +3,7 @@
 #define M5_HAL_REMOTE_SERVER_CONNECTION_WIRING_INL_
 
 #include "server_connection_wiring.hpp"
+#include "runner_access.hpp"
 
 #include "../diag.hpp"
 
@@ -33,8 +34,8 @@ void wireConnection(Server& server, ServerBusPool& pool, RemoteServerHandler& ha
     handler.static_spi_acc    = cfg.static_spi_acc;
     handler.static_spi_bus_id = cfg.static_spi_bus_id;
 
-    server.runner().setGpioSubscribeHandler(&RemoteServerHandler::gpioSubscribe, &handler);
-    server.runner().setGpioModeHandler(&RemoteServerHandler::gpioModeSet, &handler);
+    detail::RunnerAccess::setGpioSubscribeHandler(server.runner(), &RemoteServerHandler::gpioSubscribe, &handler);
+    detail::RunnerAccess::setGpioModeHandler(server.runner(), &RemoteServerHandler::gpioModeSet, &handler);
 
     adapter.setHandler(&RemoteServerHandler::handler, &handler);
     adapter.setPollHandler(&RemoteServerHandler::poll, &handler);

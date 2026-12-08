@@ -15,7 +15,7 @@ result_t<void> Bus_remote::init(const IBusConfig& config)
     if (config.pin_clk < 0 || config.pin_din < 0 || config.rx_buffer_size == 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -24,7 +24,9 @@ result_t<void> Bus_remote::init(const IBusConfig& config)
 
 result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
+    context.runtime.ending = bus::EndState::NotRun;
+    remote::BusLifecycle::Operation operation{*_lifecycle,
+                                              bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -47,8 +49,13 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<AccessCon
     if (!lease) {
         return m5::stl::make_unexpected(lease.error());
     }
-    auto& session  = lease.session();
-    auto requested = session.request({script_buf, script.written()});
+    auto& session        = lease.session();
+    const auto now       = service::sharedNowUs();
+    const auto admission = bus::remainingWait(context.runtime, now);
+    if (remote::detail::admissionExpired(context.runtime, admission, now)) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    auto requested = session.request({script_buf, script.written()}, admission);
     if (session.lastRequestEnqueued()) context.runtime.noteRequestEnqueued();
     if (!requested.has_value()) {
         _config_cache.invalidate();
@@ -67,7 +74,7 @@ result_t<void> Bus_remote::recoverAccessBackend(const bus::OperationRuntime& run
 {
     // There is no distributed close for this Access. Verify the lifecycle
     // gate that closing failed to acquire. The peer guards its own wire.
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
+    remote::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
     if (!operation) return m5::stl::make_unexpected(operation.error());
     return {};
 }
@@ -76,7 +83,7 @@ result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<AccessConfi
 {
     auto result = [&]() -> result_t<void> {
         (void)context;
-        bus::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
+        remote::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
         if (!operation) {
             context.runtime.ending       = bus::EndState::Stuck;
             context.runtime.ending_error = operation.error();
@@ -95,7 +102,7 @@ result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<AccessConfi
 result_t<size_t> Bus_remote::readBackend(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -123,7 +130,7 @@ result_t<size_t> Bus_remote::readBackend(bus::OperationContext<AccessConfig>& co
 result_t<size_t> Bus_remote::readableBytesBackend(bus::OperationContext<AccessConfig>& context)
 {
     (void)context;
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }

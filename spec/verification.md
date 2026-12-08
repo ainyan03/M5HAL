@@ -103,7 +103,7 @@ CIは公開matrix全体のbackstopとして扱う。
 ## software I2C テストの読み方
 
 software I2Cのprotocol-level native testは`test/v2/native/bus/test_software_i2c/`にある。
-正準queue lifecycle (`SlaveAccessor::beginAccess/endAccess`) を`VirtualOpenDrainBus`で検証し、
+正準queue lifecycle (`SlaveAccessor::startListening/stopListening`) を`VirtualOpenDrainBus`で検証し、
 probe ACK、write、read-only、write-then-read、NACK、clock stretch、STOP、queue overflow、
 受付fenceを固定する。詳細は[design/i2c_slave.md](design/i2c_slave.md)。実機のwire品質
 (pull-up強度・配線長・接続device数) は[design/i2c.md](design/i2c.md) §timing と物理層の注意 を参照。

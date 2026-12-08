@@ -13,4 +13,3 @@
 #include "hal/uart/usb_cdc.inl"
 #include "hal/i2s/i2s.inl"
 #include "hal/pdm/pdm.inl"
-#include "hal/tcp/tcp.inl"

@@ -65,15 +65,16 @@ provider creates and initializes the backend:
 ```cpp
 #include <M5HAL_v2.hpp>
 
-#include <memory>
-
 namespace m5hal = m5::hal::v2;
 
-std::shared_ptr<m5hal::i2c::IBus> i2c_bus;
+m5hal::i2c::BusHandle i2c_bus;
 
 void setup()
 {
     m5hal::i2c::BusConfig bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+
+    // Bind M5_Hal to this device once; buses and pins are refused before this.
+    if (!m5hal::M5_Hal.begin().has_value()) return;
 
     auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
     if (!acquired.has_value()) return;
@@ -136,7 +137,7 @@ per file is clearer. The complete switching and namespace contract is in
 
 | Goal | Documentation |
 |---|---|
-| Run an example | [`v2 example index`](examples/v2/HowToUse/README.md) |
+| Run an example | [`v2 example index`](examples/v2/README.md) |
 | Understand the public specification | [`spec/README.md`](spec/README.md) |
 | Configure build-time behavior | [`configuration.md`](spec/design/configuration.md) |
 | Understand bus ownership and accessors | [`bus_accessor.md`](spec/design/bus_accessor.md) |

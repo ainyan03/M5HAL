@@ -12,7 +12,8 @@ v2 HAL の**失敗し得る設定・取得operation**は `result_t<T>`
 
 各バスの転送・sugarも `result_t<T>` でデータ授受の成否を返す。
 `has_value()` で成功を確認し、`value()` で値を読む。取得後にSTOPだけが失敗しても値は使える。
-全kindの終了も `result_t<void>` を返し、`has_value()` / `error()` で確認する。
+master / stream kind の終了 (`endAccess()` / `ScopedAccess::finish()`) も `result_t<void>` を返し、`has_value()` / `error()` で確認する。
+slave の受付停止 `stopListening(frame_grace)` だけは公開の `bus::EndResult`（operation と ending の二軸）を返す。読み方は [slave_queue.md](slave_queue.md#受付開始停止の結果)。
 終了の操作エラー、後始末エラーの順に優先し、コードのないStuckはUNKNOWN_ERROR、コードのないUnknownは成功とする。
 失敗時のerrorは必ず負であり、正の未完了状態はUNKNOWN_ERRORへ正規化する。
 明示のAccessでは終了結果で後始末の失敗を返す。一時Accessの後始末の失敗は報告しない。
@@ -25,7 +26,7 @@ Busが使用不能なら次の入口で回復または状態確認を試み、�
 
 要求を厳密に実現できない環境でも、データの意味を保てる場合は縮退して通信する。
 縮退を認める条件は、(1) `capabilities()` で事前に照会できる、(2) カウンタで観測できる、
-(3) 当該kindのdesign文書に挙動が書かれている、の3点。成功値には印を付けず、busごと・縮退の種類ごとに初回1回だけ警告する。
+(3) 当該kindのdesign文書に挙動が書かれている、の3点。成功値には印を付けず、busごと・縮退の種類ごとに初回1回だけ通知する。通知レベルは種類で異なり、I2C の completion 縮退は Debug、stall 縮退は Warn で初回通知する。そのため既定 (Info) では completion の縮退は出力されない。
 戻らない可能性のある呼出しでは、入る前にカウンタを増やす。
 
 次は `UNSUPPORTED` で断る。
@@ -46,16 +47,17 @@ error.hpp の doc コメントが正本で、ここは現場の確認手順を�
 | コード | まず疑うこと |
 |---|---|
 | `TIMEOUT_ERROR` | **確保・準備の期限**: 他タスクがバスを保持したまま有限の確保待ちが満了したか、slave の内部準備が期限に達した。**ワイヤ側**: I2C のクロックストレッチが SCL 停止許容を超過、リモートの応答遅延 |
-| `INVALID_ARGUMENT` | API 契約違反: unbound accessor の使用 (release ビルド)、必須ピンの未指定、範囲外の引数 (I2C の番地幅・負数や幅に収まらないレジスタ値、SPI の列挙子の範囲外など)。BusView の明示closeではnull、foreign bus、または同一identityの別実体 |
+| `INVALID_ARGUMENT` | API 契約違反: unbound accessor の使用 (release ビルド)、必須ピンの未指定、範囲外の引数 (I2C の番地幅・負数や幅に収まらないレジスタ値、SPI の列挙子の範囲外など)。BusView の明示 close では無効なハンドル、kind の合わないハンドル、または別ドメインのハンドル |
 | `INVALID_STATE` | 操作自体は有効だが現在のオブジェクト状態が許可しない: 同じタスクからのバスの再取得、アクセスウィンドウが開いたままの `setConfig`/`bind`、対応する `begin` のない `endAccess`、借用 native resource が未開始または取得条件外、Remote/Bytecode の登録可能 bus slot / GPIOGroup が未登録 |
-| `NOT_CONNECTED` | `Hal` が未束ね、未束ねBusViewでacquire / commit / closeした、または remote 専用操作に remote connection が無い。`connect()` / `init()` 後に再試行する |
+| `NOT_CONNECTED` | `Hal` が未束ね、未束ねBusViewでacquire / commit / closeした、または remote 専用操作に remote connection が無い。ローカルなら `Hal::begin()`、リモートなら `remote::connect(...)` で束縛してから再試行する |
 | `NOT_IMPLEMENTED` | 選択した build / variant に、その API を実行する実装経路自体が存在しない。選択 variant の確認は `M5HAL_V2_SELECTED_VARIANT_<KIND>` ([variants.md](variants.md) §診断) |
 | `UNSUPPORTED` | API と要求は有効だが、現在の instance / config / peer がその操作・mode・capability・limit を提供しない。`capabilities()` と構成を確認する |
 | `I2C_NO_ACK` | アドレス違い (7bit 表記か確認)・プルアップ欠落・配線・デバイス未給電。`bus.probe(addr, bus::WaitFor::ms(50))` でのスキャンが切り分けの最短 |
 | `I2C_BUS_ERROR` | アービトレーション喪失 (マルチマスタ)・SDA/SCL の張り付き (デバイスのリセットで解消することがある)・ノイズ |
-| `BUSY` | slave の引数なし `beginAccess()` では、他のタスクが確保しているロックを即時に取得できなかった。BusView の明示closeではAccessor/aliasがco-own中、同一identityがclose中、または自然終了を確認できずtombstone隔離中 |
+| `BUSY` | slave の `startListening()` では、他のタスクが確保しているロックを即時に取得できなかった。BusView の明示 close では Access の実行・ロック待ち、wire ID の登録、または終了処理が進行中。休眠中の Accessor やハンドルのコピーは close を妨げない |
+| `WOULD_BLOCK` | 非ブロッキングなキュー／ストリーム操作が今は進めない（満杯 queue への write、入力が揃っていない atomic 転送の初回など）。キューの空きや入力の到着など、状態が変わってから再試行する |
 | `IO_ERROR` | OS/ドライバ層の失敗: デバイスパス・権限 (posix)、ドライバの未初期化、USB シリアルの切断。I2C の固定幅レジスタ読み出しで値のバイト数が不足した場合も該当 |
-| `CLOSED` | ストリーム/接続の終端。リモートバスでは transport 切断 (peer hang-up 含む) に加え、reconnect/local 復帰で旧 session handle が失効した proxy 操作、close成功後にweakから復活した旧proxy操作を表す。新しい`Hal` bindingからacquireし直す (UART transportでは抜線は`IO_ERROR`・無応答は`TIMEOUT_ERROR`として現れる) |
+| `CLOSED` | ストリーム/接続の終端。バスでは close 済みのハンドルや、その世代を保持する Accessor の操作。リモートでは transport 切断や再接続で失効した proxy の操作も該当する。現在の `Hal` からバスを再取得する (UART transportでは抜線は`IO_ERROR`・無応答は`TIMEOUT_ERROR`として現れる) |
 | `DISCONNECTED` | **将来予約** — 現状は `CLOSED` が transport 切断の役割を担う。`DISCONNECTED` は peer が明示的に切断を通知する高水準プロトコル層向けに確保 |
 | `END_OF_STREAM` | ストリームの clean な終端。再データは来ない (フレームデコーダが基底ストリームの EOF を報告する場合など) |
 | `UNKNOWN_ERROR` | last-resort fallback。`data_io.md` の「可能な限り `UNKNOWN_ERROR` へ潰さず recoverable error の意味を保つ」指針の通り、原因が特定できない場合にのみ使う |

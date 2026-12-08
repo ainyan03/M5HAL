@@ -6,9 +6,8 @@
 
 namespace m5::hal::v2::spi {
 
-inline SpiSlaveAccessor::SpiSlaveAccessor(ISlaveBus& bus, slave::QueueStorage<> tx_storage,
-                                          slave::QueueStorage<> rx_storage, const SlaveAccessConfig& config)
-    : bus::IAccessor{bus}, context_{makeOperationContext(config)}
+inline void SpiSlaveAccessor::initQueues(slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
+                                         const SlaveAccessConfig& config)
 {
     auto tx_bound = tx_queue_.bind(tx_storage, config.tx_mode);
     if (!tx_bound.has_value()) {
@@ -23,6 +22,52 @@ inline SpiSlaveAccessor::SpiSlaveAccessor(ISlaveBus& bus, slave::QueueStorage<> 
     events_.setLevelProbe(&SpiSlaveAccessor::probeEventLevel, this);
 }
 
+inline SpiSlaveAccessor::SpiSlaveAccessor(ISlaveBus& bus, slave::QueueStorage<> tx_storage,
+                                          slave::QueueStorage<> rx_storage, const SlaveAccessConfig& config)
+    : bus::IAccessor{bus}, context_{makeOperationContext(config)}
+{
+    initQueues(tx_storage, rx_storage, config);
+}
+
+inline SpiSlaveAccessor::SpiSlaveAccessor(SlaveBusHandle bus, slave::QueueStorage<> tx_storage,
+                                          slave::QueueStorage<> rx_storage, const SlaveAccessConfig& config)
+    : bus::IAccessor{}, context_{makeOperationContext(config)}
+{
+    initQueues(tx_storage, rx_storage, config);
+    _bindHandle(bus.token());
+}
+
+inline SpiSlaveAccessor::~SpiSlaveAccessor()
+{
+    if (isListening()) {
+        (void)stopListening(bus::WaitFor::ms(0));
+    }
+}
+
+inline result_t<void> SpiSlaveAccessor::bind(SlaveBusHandle bus)
+{
+    if (isListening() || _access_unlock_failed) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (!bus.valid()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
+    _bindHandle(bus.token());
+    return {};
+}
+
+inline result_t<void> SpiSlaveAccessor::unbind()
+{
+    if (isListening() || _access_unlock_failed) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    return _unbindAny();
+}
+
 inline const SlaveAccessConfig& SpiSlaveAccessor::getConfig() const
 {
     return context_.config;
@@ -30,7 +75,7 @@ inline const SlaveAccessConfig& SpiSlaveAccessor::getConfig() const
 
 inline result_t<void> SpiSlaveAccessor::setConfig(const SlaveAccessConfig& config)
 {
-    if (inAccess() || tx_queue_.hasReservation()) {
+    if (isListening() || tx_queue_.hasReservation()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto tx_mode = tx_queue_.setMode(config.tx_mode);
@@ -51,17 +96,7 @@ inline ISlaveBus& SpiSlaveAccessor::getBus() const
     return static_cast<ISlaveBus&>(bus::IAccessor::getBus());
 }
 
-inline result_t<void> SpiSlaveAccessor::beginAccess()
-{
-    return _beginAccess(std::nullopt);
-}
-
-inline result_t<void> SpiSlaveAccessor::beginAccess(bus::Wait wait)
-{
-    return _beginAccess(wait);
-}
-
-inline result_t<void> SpiSlaveAccessor::_beginAccess(std::optional<bus::Wait> wait)
+inline result_t<void> SpiSlaveAccessor::startListening()
 {
     if (error::isError(queue_bind_error_)) {
         return m5::stl::make_unexpected(queue_bind_error_);
@@ -69,11 +104,21 @@ inline result_t<void> SpiSlaveAccessor::_beginAccess(std::optional<bus::Wait> wa
     if (context_.config.transaction_bytes == 0 || tx_queue_.hasReservation()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return _beginSlaveOperationAccess(context_, wait,
+    auto gate = _enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Slave);
+    if (!gate.has_value()) {
+        return gate;
+    }
+    auto result = _startListeningLocked();
+    if (!result.has_value()) {
+        _leaveHandleGateAfterAccess();
+    }
+    return result;
+}
+
+inline result_t<void> SpiSlaveAccessor::_startListeningLocked()
+{
+    return _beginSlaveOperationAccess(context_,
                                       [&](bus::OperationContext<SlaveAccessConfig>& context) -> result_t<void> {
-                                          if (!bus::detail::waitFitsMilliseconds(getBus().getConfig().end_wait)) {
-                                              return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-                                          }
                                           auto tx_generation = tx_queue_.setGeneration(context.runtime.generation);
                                           if (!tx_generation.has_value()) {
                                               return tx_generation;
@@ -94,42 +139,34 @@ inline result_t<void> SpiSlaveAccessor::_beginAccess(std::optional<bus::Wait> wa
                                       });
 }
 
-inline result_t<void> SpiSlaveAccessor::endAccess()
+inline bus::EndResult SpiSlaveAccessor::stopListening(bus::Wait frame_grace)
 {
-    return endAccess(getBus().getConfig().end_wait);
-}
-
-inline result_t<void> SpiSlaveAccessor::endAccess(bus::Wait wait)
-{
-    auto converted = bus::detail::checkedWaitMilliseconds(wait);
-    if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
-    const auto timeout_ms = *converted;  // Internal close-hook boundary, in milliseconds.
-
-    if (!inAccess()) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    if (!isListening()) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    }
+    if (!bus::detail::waitFitsMilliseconds(frame_grace)) {
+        return bus::EndResult::failure(error::error_t::UNSUPPORTED, bus::EndState::NotRun);
     }
     const bool leaked_reservation = tx_queue_.hasReservation();
     if (leaked_reservation) {
         (void)tx_queue_.cancelReservation();
         context_.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
     }
-    auto ended = _endOperationAccess(context_, timeout_ms,
-                                     [&](bus::OperationContext<SlaveAccessConfig>& context,
-                                         const bus::OperationRuntime& close_budget) -> result_t<void> {
-                                         auto backend = getBus().endOperation(context, close_budget);
-                                         events_.end(context.runtime.generation);
-                                         return backend;
-                                     });
-    if (!ended.has_value()) {
-        return ended;
+    auto ended = _endSlaveOperationAccess(context_, frame_grace,
+                                          [&](bus::OperationContext<SlaveAccessConfig>& context,
+                                              const bus::OperationRuntime& close_budget) -> bus::EndResult {
+                                              auto backend = getBus().endOperation(context, close_budget);
+                                              events_.end(context.runtime.generation);
+                                              return backend;
+                                          });
+    _leaveHandleGateAfterAccess();
+    if (leaked_reservation && ended.operation() == error::error_t::OK) {
+        return bus::detail::observedEnd(error::error_t::INVALID_STATE, ended.ending(), ended.endingError());
     }
-    if (leaked_reservation) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    return {};
+    return ended;
 }
 
-inline bool SpiSlaveAccessor::inAccess() const
+inline bool SpiSlaveAccessor::isListening() const
 {
     return _inOperationAccess();
 }
@@ -166,7 +203,7 @@ inline slave::FrameSourceView SpiSlaveAccessor::rxFrames()
 
 inline result_t<void> SpiSlaveAccessor::clearTx()
 {
-    if (inAccess()) {
+    if (isListening()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     tx_queue_.reset(tx_queue_.generation());
@@ -175,7 +212,7 @@ inline result_t<void> SpiSlaveAccessor::clearTx()
 
 inline result_t<void> SpiSlaveAccessor::clearRx()
 {
-    if (inAccess()) {
+    if (isListening()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     rx_queue_.reset(rx_queue_.generation());

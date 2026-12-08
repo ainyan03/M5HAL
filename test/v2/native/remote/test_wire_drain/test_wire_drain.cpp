@@ -22,7 +22,7 @@
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 #include <m5_hal/hal/v2/remote/wire_drain.hpp>
 
 #include <algorithm>

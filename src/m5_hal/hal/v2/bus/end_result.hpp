@@ -115,9 +115,10 @@ inline result_t<void> accessEndResult(const EndResult& ended)
     if (ended.ending() == EndState::Stuck) {
         return m5::stl::make_unexpected(error::error_t::UNKNOWN_ERROR);
     }
-    // Public Access completion promises a definite outcome. Existing NACK paths
-    // issue STOP even when they report Unknown; until backends verify termination
-    // explicitly, an unreported ending without a failure code is accepted.
+    // Public Access completion promises a definite outcome: backends verify or
+    // recover termination to Released/NotRun/Stuck wherever line or driver
+    // state is observable. An unreported Unknown without a failure code (e.g.
+    // minimal test stubs) is accepted here.
     return {};
 }
 inline result_t<void> accessEndResult(const result_t<void>& ended)

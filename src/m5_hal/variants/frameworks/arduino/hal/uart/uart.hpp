@@ -16,9 +16,6 @@
 
 namespace m5::hal::v2::uart {
 
-template <class Policy>
-struct NativeProvider_arduino;
-
 class Bus_arduino : public uart::Bus_streaming {
 public:
     ~Bus_arduino() override
@@ -37,6 +34,10 @@ public:
     types::backend_kind_t backendKind(void) const override
     {
         return _hw_serial ? types::backend_kind_t::Hardware : types::backend_kind_t::Software;
+    }
+    const char* backendName(void) const override
+    {
+        return "arduino";
     }
 
 protected:
@@ -65,14 +66,12 @@ protected:
 
 private:
     template <class Policy>
-    friend struct NativeProvider_arduino;
+    friend struct NativeProvider;
 
-    static result_t<std::shared_ptr<IBus>> acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& config,
-                                                           ::Stream& stream, bool hardware_serial, uint16_t provider);
+    static result_t<bus::BusHandleToken> acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& config,
+                                                         ::Stream& stream, bool hardware_serial, uint16_t provider);
     result_t<void> initBorrowedDirect(const IBusConfig& config, ::Stream& stream, bool hardware_serial);
-    result_t<void> adoptBorrowedNative(
-        ::Stream& stream, bool hardware_serial, const IBusConfig& config,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token);
+    result_t<void> adoptBorrowedNative(::Stream& stream, bool hardware_serial, const IBusConfig& config);
     result_t<void> teardown(void);
 
 protected:
@@ -82,8 +81,6 @@ private:
     ::Stream* _serial = nullptr;
     bool _hw_serial   = false;
     runtime::Mutex _state_mutex;
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
-    bus::NativeToken _native_token{};
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::LocalResourceContext&, const IBusConfig&)
@@ -91,23 +88,15 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 }
 
-template <class Policy>
-struct NativeProvider_arduino {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
+template <>
+struct NativeProvider<native::Borrowed<::HardwareSerial>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
+                                                 native::Borrowed<::HardwareSerial>);
 };
 
 template <>
-struct NativeProvider_arduino<native::Borrowed<::HardwareSerial>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                   native::Borrowed<::HardwareSerial>);
-};
-
-template <>
-struct NativeProvider_arduino<native::Borrowed<::Stream>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::Stream>);
+struct NativeProvider<native::Borrowed<::Stream>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::Stream>);
 };
 
 }  // namespace m5::hal::v2::uart

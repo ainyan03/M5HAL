@@ -34,6 +34,9 @@ struct DataChunk {
     size_t rx = 0;
     data::DataSpan rx_lend{};
     bool awaiting_tx = false;
+    // The chunk is sized but its staging buffers are unavailable. Nothing
+    // was consumed; prepare it again once memory is returned.
+    bool awaiting_buffers = false;
 };
 
 inline bool chunkUsesBothBuffers(const DataChunk& chunk)
@@ -69,9 +72,17 @@ inline size_t minSize(size_t a, size_t b)
   `BUFFER_UNDERFLOW`; a detached Source that ran dry ends the TX side
   naturally and the RX side continues single-sided. A zero Sink lend ends
   only the RX side before any corresponding clocks are emitted.
+
+  `acquire(tx_len, rx_len, tx_stage)` runs once the chunk's final TX and RX
+  lengths are known and before any byte is consumed. It provides the
+  staging buffers for exactly that pair (TX at `tx_stage`) or returns false,
+  which yields `awaiting_buffers` with the Source untouched. A chunk that
+  waits for input or ends the transfer never asks for buffers.
  */
-inline result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining, data::Sink* dst, size_t& rx_remaining,
-                                        uint8_t* dma_buf, size_t max_len, bool sequential)
+template <class AcquireBuffers>
+inline result_t<DataChunk> prepareChunkWith(data::Source* src, size_t& tx_remaining, data::Sink* dst,
+                                            size_t& rx_remaining, size_t max_len, bool sequential,
+                                            AcquireBuffers&& acquire)
 {
     data::ConstDataSpan tx_span{};
     bool can_tx = src != nullptr && tx_remaining > 0 && !src->eof();
@@ -132,6 +143,16 @@ inline result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining,
         rx_chunk = rx_lend.size;
     }
 
+    if (tx_chunk == 0 && rx_chunk == 0) {
+        return DataChunk{};
+    }
+    uint8_t* dma_buf = nullptr;
+    if (!acquire(tx_chunk, rx_chunk, dma_buf) || (tx_chunk > 0 && dma_buf == nullptr)) {
+        DataChunk waiting{};
+        waiting.awaiting_buffers = true;
+        return waiting;
+    }
+
     if (tx_chunk > 0) {
         std::memcpy(dma_buf, tx_span.data, tx_chunk);
         auto advanced = src->advance(tx_chunk);
@@ -144,6 +165,17 @@ inline result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining,
         rx_remaining -= rx_chunk;
     }
     return DataChunk{tx_chunk, rx_chunk, rx_lend.first(rx_chunk)};
+}
+
+/*! @brief prepareChunkWith() staging TX into a caller-owned `dma_buf` of `max_len` bytes. */
+inline result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining, data::Sink* dst, size_t& rx_remaining,
+                                        uint8_t* dma_buf, size_t max_len, bool sequential)
+{
+    return prepareChunkWith(src, tx_remaining, dst, rx_remaining, max_len, sequential,
+                            [dma_buf](size_t, size_t, uint8_t*& tx_stage) {
+                                tx_stage = dma_buf;
+                                return true;
+                            });
 }
 
 /*!

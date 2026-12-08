@@ -13,6 +13,9 @@
 
 enum spi_host_device_t : int { SPI1_HOST = 0, SPI2_HOST = 1, SPI3_HOST = 2 };
 
+#define SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE    1
+#define SPI_SLAVE_TRANS_DMA_BUFFER_ALIGN_AUTO (1u << 0)
+
 constexpr int SPI_DMA_CH_AUTO             = 0;
 constexpr uint32_t SPI_SLAVE_BIT_LSBFIRST = 1u;
 
@@ -26,6 +29,7 @@ struct spi_bus_config_t {
 };
 
 struct spi_slave_transaction_t {
+    uint32_t flags        = 0;
     size_t length         = 0;
     size_t trans_len      = 0;
     const void* tx_buffer = nullptr;
@@ -58,6 +62,7 @@ struct FakeSpiSlave {
     bool hold_queue                    = false;
     bool queue_entered                 = false;
     spi_slave_transaction_t* queued    = nullptr;
+    spi_slave_transaction_t* installed = nullptr;
     spi_slave_transaction_t* completed = nullptr;
     spi_slave_transaction_t* retired   = nullptr;
     spi_slave_cb_t callback            = nullptr;
@@ -90,6 +95,7 @@ inline void resetSpiSlave()
     state.hold_queue       = false;
     state.queue_entered    = false;
     state.queued           = nullptr;
+    state.installed        = nullptr;
     state.completed        = nullptr;
     state.retired          = nullptr;
     state.callback         = nullptr;
@@ -111,10 +117,11 @@ inline bool completeSpiTransaction(const uint8_t* rx, size_t bytes)
         std::lock_guard<std::mutex> lock(state.mutex);
         // Calling this helper represents a transaction that the master already
         // started. It may finish after the slave has fenced new acceptance.
-        if (!state.active || state.queued == nullptr) {
+        if (!state.active || (!state.installed && !state.queued)) {
             return false;
         }
-        transaction            = state.queued;
+        transaction            = state.installed ? state.installed : state.queued;
+        state.installed        = nullptr;
         state.queued           = nullptr;
         transaction->trans_len = bytes * 8;
         if (rx != nullptr && transaction->rx_buffer != nullptr) {
@@ -218,6 +225,7 @@ inline esp_err_t spi_slave_free(spi_host_device_t)
     state.active           = false;
     state.enabled          = false;
     state.queued           = nullptr;
+    state.installed        = nullptr;
     state.completed        = nullptr;
     state.callback         = nullptr;
     return ESP_OK;
@@ -234,6 +242,13 @@ inline esp_err_t spi_slave_queue_trans(spi_host_device_t, spi_slave_transaction_
     if (!state.active || state.queued != nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
+    // Model the L1 DMA checks. The harness requires the HAL to supply its
+    // own aligned buffers so queued and installed cancellation need no SDK copy.
+    if (transaction->flags != 0 ||
+        ((reinterpret_cast<uintptr_t>(transaction->tx_buffer) | reinterpret_cast<uintptr_t>(transaction->rx_buffer) |
+          ((transaction->length + 7) / 8)) &
+         63u) != 0)
+        return ESP_ERR_INVALID_ARG;
     if (state.timeout_queue) return ESP_ERR_TIMEOUT;
     state.queued = transaction;
     state.cv.notify_all();

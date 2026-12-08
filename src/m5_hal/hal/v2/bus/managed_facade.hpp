@@ -8,7 +8,6 @@
 #include "../types.hpp"
 #include "./bus.hpp"
 #include "./managed_bus.hpp"
-#include "./registry.hpp"
 
 #include <atomic>
 #include <memory>
@@ -44,6 +43,16 @@ namespace m5::hal::v2::bus {
 
 namespace detail {
 
+inline void backoffSnapshotReader(uint32_t& retries)
+{
+    // A yield alone cannot unblock a lower-priority writer on a single core.
+    if ((++retries & 0x3FFu) == 0) {
+        runtime::delayMs(1);
+    } else {
+        runtime::yield();
+    }
+}
+
 // Keep the sequence-lock reader out of FacadeCore<Traits>: the algorithm and
 // storage layout are identical for every bus kind, so one shared body avoids
 // emitting five copies in embedded builds.
@@ -58,22 +67,25 @@ snapshotFacadeCapabilities(const std::atomic<uint32_t>& sequence, const std::ato
                            const std::atomic<uint32_t>& generation)
 {
     BusCapabilitiesBuilder builder;
+    uint32_t retries = 0;
     for (;;) {
         const auto before = sequence.load(std::memory_order_acquire);
         if ((before & 1u) != 0) {
+            backoffSnapshotReader(retries);
             continue;
         }
         builder = BusCapabilitiesBuilder{};
-        builder.setRawFeatureMask(features.load(std::memory_order_relaxed));
-        const auto present = limit_present.load(std::memory_order_relaxed);
+        builder.setRawFeatureMask(features.load(std::memory_order_acquire));
+        const auto present = limit_present.load(std::memory_order_acquire);
         for (uint8_t i = 0; i < static_cast<uint8_t>(BusLimit::Count); ++i) {
-            builder.setRawLimit(i, (present & (uint32_t{1} << i)) != 0, limits[i].load(std::memory_order_relaxed));
+            builder.setRawLimit(i, (present & (uint32_t{1} << i)) != 0, limits[i].load(std::memory_order_acquire));
         }
-        builder.setGeneration(generation.load(std::memory_order_relaxed));
+        builder.setGeneration(generation.load(std::memory_order_acquire));
         const auto after = sequence.load(std::memory_order_acquire);
         if (before == after) {
             return builder.build();
         }
+        backoffSnapshotReader(retries);
     }
 }
 
@@ -157,41 +169,15 @@ struct FacadeCore : public Traits::IBus {
     FacadeCore(void) = default;
     ~FacadeCore(void) override
     {
-        const bool abandoning = _registry != nullptr &&
-                                _registry->beginAbandon(_registration, _resource_key, static_cast<const IBus*>(this));
-        bool teardown_confirmed = true;
         if (_backend) {
-            const auto outcome = this->closeOwnedBackend(*_backend);
-            teardown_confirmed = outcome.disposition == CloseDisposition::Success;
-        }
-        // Backend destructors remain a best-effort second line of cleanup.
-        // The observable close result above decides whether this identity
-        // may be reused; an unknown/failed teardown leaves a quarantine.
-        _backend.reset();
-        if (abandoning) {
-            _registry->finishAbandon(_registration, _resource_key, static_cast<const IBus*>(this), teardown_confirmed);
+            this->shareEffectiveFrequencyOn(*_backend, nullptr);
+            (void)this->closeOwnedBackend(*_backend);
+            _backend.reset();
         }
     }
 
     FacadeCore(const FacadeCore&)            = delete;
     FacadeCore& operator=(const FacadeCore&) = delete;
-
-    bool bindRegistryRegistration(BusRegistry& registry, const ResourceKey& key, uint16_t slot,
-                                  uint32_t generation) override
-    {
-        if (_registry != nullptr || !key.isValid() || generation == 0) {
-            return false;
-        }
-        _registry     = &registry;
-        _resource_key = key;
-        _registration = {slot, 0, generation};
-        return _registration.valid();
-    }
-
-    const ResourceKey* registryResourceKey(void) const override
-    {
-        return _registration.valid() ? &_resource_key : nullptr;
-    }
 
     /*!
       @brief Adopt a ready backend created from a portable configuration.
@@ -208,7 +194,7 @@ struct FacadeCore : public Traits::IBus {
         if (_backend) {
             return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
         }
-        const bool registry_bound = registryBound();
+        const bool registry_bound = this->registryBound();
         if (!this->initializationAllowed(registry_bound)) {
             return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
         }
@@ -254,6 +240,10 @@ public:
     {
         return _q_kind.load(std::memory_order_acquire);
     }
+    const char* backendName(void) const override
+    {
+        return _q_name.load(std::memory_order_acquire);
+    }
     int8_t controllerId(void) const override
     {
         return _q_controller.load(std::memory_order_acquire);
@@ -261,6 +251,10 @@ public:
     uint32_t maxFrequency(void) const override
     {
         return _q_maxfreq.load(std::memory_order_acquire);
+    }
+    uint32_t effectiveFrequency(void) const override
+    {
+        return _q_effective_freq.load(std::memory_order_acquire);
     }
     uint32_t backendGeneration(void) const override
     {
@@ -272,11 +266,6 @@ public:
     }
 
 protected:
-    bool registryBound(void) const
-    {
-        return _registration.valid();
-    }
-
     /*! @brief Live backend for kind-specific forwards (e.g. SPI begin/endOperation). */
     IBus* backend(void)
     {
@@ -329,24 +318,30 @@ protected:
         }
         caps = caps_builder.build();
 
-        _q_sequence.fetch_add(1, std::memory_order_acq_rel);  // odd: writer active
         if (_backend) {
             _q_kind.store(_backend->backendKind(), std::memory_order_release);
+            _q_name.store(_backend->backendName(), std::memory_order_release);
             _q_controller.store(_backend->controllerId(), std::memory_order_release);
             _q_maxfreq.store(_backend->maxFrequency(), std::memory_order_release);
+            this->shareEffectiveFrequencyOn(*_backend, &_q_effective_freq);
         } else {
             _q_kind.store(bus::IBus::backendKind(), std::memory_order_release);
+            _q_name.store(bus::IBus::backendName(), std::memory_order_release);
             _q_controller.store(bus::IBus::controllerId(), std::memory_order_release);
             _q_maxfreq.store(bus::IBus::maxFrequency(), std::memory_order_release);
+            _q_effective_freq.store(0, std::memory_order_release);
         }
         cacheKindBackendMetadata(_backend.get());
-        _q_features.store(detail::BusCapabilitiesBuilder::featureMask(caps), std::memory_order_relaxed);
-        _q_limit_present.store(detail::BusCapabilitiesBuilder::limitPresentMask(caps), std::memory_order_relaxed);
+        // Reading any new payload word acquires its store, so the reader's
+        // final sequence load must observe this odd mark or a later generation.
+        _q_sequence.fetch_add(1, std::memory_order_relaxed);
+        _q_features.store(detail::BusCapabilitiesBuilder::featureMask(caps), std::memory_order_release);
+        _q_limit_present.store(detail::BusCapabilitiesBuilder::limitPresentMask(caps), std::memory_order_release);
         for (uint8_t i = 0; i < static_cast<uint8_t>(BusLimit::Count); ++i) {
-            _q_limits[i].store(detail::BusCapabilitiesBuilder::limitValue(caps, i), std::memory_order_relaxed);
+            _q_limits[i].store(detail::BusCapabilitiesBuilder::limitValue(caps, i), std::memory_order_release);
         }
         if (bump_generation) {
-            _generation.fetch_add(1, std::memory_order_relaxed);
+            _generation.fetch_add(1, std::memory_order_release);
         }
         _q_sequence.fetch_add(1, std::memory_order_release);  // even: snapshot committed
     }
@@ -355,13 +350,12 @@ protected:
     std::atomic<uint32_t> _generation{0};  // bumped on every backend swap (poll baseline)
 
 private:
-    BusRegistry* _registry = nullptr;
-    ResourceKey _resource_key{};
-    RegistryEntryToken _registration{};
     // Query metadata mirror (read lock-free by the query API; written on swap).
     std::atomic<types::backend_kind_t> _q_kind{types::backend_kind_t::Software};
+    std::atomic<const char*> _q_name{"unknown"};
     std::atomic<int8_t> _q_controller{-1};
     std::atomic<uint32_t> _q_maxfreq{0};
+    std::atomic<uint32_t> _q_effective_freq{0};
     std::atomic<uint32_t> _q_sequence{0};
     std::atomic<uint32_t> _q_features{0};
     std::atomic<uint32_t> _q_limit_present{0};
@@ -550,6 +544,7 @@ public:
                         }
                         return m5::stl::make_unexpected(outcome.error_code);
                     }
+                    this->shareEffectiveFrequencyOn(*this->_backend, nullptr);
                     this->_backend.reset();
                 }
                 bus::IBus* raw = make();  // init() runs here, under the lock, old backend already gone

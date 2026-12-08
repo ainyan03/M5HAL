@@ -23,24 +23,6 @@ namespace impl_arduino {
 constexpr uint16_t kNativeStreamProvider         = 0x0301;
 constexpr uint16_t kNativeHardwareSerialProvider = 0x0302;
 
-struct PendingNativeToken {
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* interner = nullptr;
-    bus::NativeToken token{};
-
-    ~PendingNativeToken()
-    {
-        if (interner != nullptr && token.valid()) {
-            (void)interner->release(token);
-        }
-    }
-
-    void dismiss()
-    {
-        interner = nullptr;
-        token    = {};
-    }
-};
-
 bus::BindingDescriptor makeNativeBinding(const IBusConfig& cfg, bus::NativeToken token, uint16_t provider)
 {
     bus::BindingDescriptor binding;
@@ -109,16 +91,8 @@ result_t<void> Bus_arduino::teardown(void)
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
 
-    if (_native_interner != nullptr && _native_token.valid()) {
-        auto released = _native_interner->release(_native_token);
-        if (!released.has_value()) {
-            return released;
-        }
-    }
-    _native_interner = nullptr;
-    _native_token    = {};
-    _serial          = nullptr;
-    _hw_serial       = false;
+    _serial    = nullptr;
+    _hw_serial = false;
     resetReadDrainState();
     return {};
 }
@@ -137,24 +111,19 @@ uint32_t Bus_arduino::reconfigSkips()
     return 0;  // All Arduino UART resources are configured by their owners.
 }
 
-result_t<void> Bus_arduino::adoptBorrowedNative(
-    ::Stream& stream, bool hardware_serial, const IBusConfig& config,
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token)
+result_t<void> Bus_arduino::adoptBorrowedNative(::Stream& stream, bool hardware_serial, const IBusConfig& config)
 {
-    if (!token.valid()) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
     auto initialized = initBorrowedDirect(config, stream, hardware_serial);
     if (!initialized.has_value()) {
         return initialized;
     }
-    _native_interner = &interner;
-    _native_token    = token;
     return {};
 }
 
 result_t<void> Bus_arduino::initBorrowedDirect(const IBusConfig& config, ::Stream& stream, bool hardware_serial)
 {
+    // The borrowed stream was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -191,81 +160,62 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::St
     return initBorrowedDirect(config, policy.resource(), false);
 }
 
-result_t<std::shared_ptr<IBus>> Bus_arduino::acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& cfg,
-                                                             ::Stream& stream, bool hardware_serial, uint16_t provider)
+result_t<bus::BusHandleToken> Bus_arduino::acquireBorrowed(bus::IHalBackend& backend, const IBusConfig& cfg,
+                                                           ::Stream& stream, bool hardware_serial, uint16_t provider)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-
+    // One pin of a required pair (or a similar partial wiring) is a caller
+    // error; reject it before looking at the native object.
+    if (BusTraits::nativeWiring(cfg) == bus::NativeWiring::Invalid) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     if (!impl_arduino::borrowedSerialReady(stream, hardware_serial)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&stream));
-    auto identity          = bus::NativeIdentity::make(bus::NativeIdentityKind::ObjectAddress, {address});
-    if (!identity.has_value()) {
-        return m5::stl::make_unexpected(identity.error());
+    auto claimed = domain->claimNative(bus::NativeIdentity::single(
+        bus::NativeIdentityKind::ObjectAddress, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&stream))));
+    if (!claimed.has_value()) {
+        return m5::stl::make_unexpected(claimed.error());
     }
-    auto& interner = domain->nativeInterner();
-    auto token     = interner.intern(identity.value());
-    if (!token.has_value()) {
-        return m5::stl::make_unexpected(token.error());
-    }
-    impl_arduino::PendingNativeToken pending{&interner, token.value()};
-    auto key = bus::ResourceKey::makeToken(types::bus_kind_t::UART, bus::ResourceTag::Native, token.value(),
-                                           static_cast<uint32_t>(bus::NativeIdentityKind::ObjectAddress));
+    // Returned at scope exit unless the registry takes it for a new bus.
+    bus::NativeClaim claim = std::move(claimed.value());
+    auto key = bus::detail::nativePrimaryKey<BusTraits>(cfg, claim.token(), bus::NativeIdentityKind::ObjectAddress);
     if (!key.has_value()) {
         return m5::stl::make_unexpected(key.error());
     }
-    const auto binding = impl_arduino::makeNativeBinding(cfg, token.value(), provider);
-    auto acquired      = backend.busRegistry().acquireOrFind(
-        key.value(), binding,
-        [&cfg](const std::shared_ptr<bus::IBus>& existing) -> result_t<void> {
-            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing->getConfig()), cfg)) {
+    const auto binding = impl_arduino::makeNativeBinding(cfg, claim.token(), provider);
+    auto acquired      = bus::detail::acquireInBackendDomain(
+        backend, key.value(), binding, claim,
+        [&cfg](bus::IBus& existing) -> result_t<void> {
+            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing.getConfig()), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::shared_ptr<bus::IBus>> {
-            std::unique_ptr<Bus_arduino> concrete{new (std::nothrow) Bus_arduino()};
-            if (!concrete) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            concrete->bindLocalResources(backend.localResources());
-            auto adopted = concrete->adoptBorrowedNative(stream, hardware_serial, cfg, interner, token.value());
-            if (!adopted.has_value()) {
-                return m5::stl::make_unexpected(adopted.error());
-            }
-            pending.dismiss();
-
-            std::shared_ptr<Bus> facade{new (std::nothrow) Bus()};
-            if (!facade) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            facade->bindLocalResources(backend.localResources());
-            std::unique_ptr<IBus> selected{concrete.release()};
-            auto installed = facade->adoptPortableBackend(std::move(selected), cfg);
-            if (!installed.has_value()) {
-                return m5::stl::make_unexpected(installed.error());
-            }
-            return std::shared_ptr<bus::IBus>{std::move(facade)};
+        [&]() {
+            return bus::makeNativeFacade<Bus, Bus_arduino, IBus, IBusConfig>(
+                backend.localResources(), cfg,
+                [&](Bus_arduino& concrete) { return concrete.adoptBorrowedNative(stream, hardware_serial, cfg); });
         });
     if (!acquired.has_value()) {
         return m5::stl::make_unexpected(acquired.error());
     }
-    return std::static_pointer_cast<IBus>(acquired.value());
+    return acquired.value();
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::HardwareSerial>>::acquire(
+result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::HardwareSerial>>::acquire(
     bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::HardwareSerial> policy)
 {
     return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), true,
                                         impl_arduino::kNativeHardwareSerialProvider);
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::Stream>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::Stream> policy)
+result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::Stream>>::acquire(bus::IHalBackend& backend,
+                                                                                  const IBusConfig& cfg,
+                                                                                  native::Borrowed<::Stream> policy)
 {
     return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), false, impl_arduino::kNativeStreamProvider);
 }
@@ -287,18 +237,11 @@ result_t<void> Bus_arduino::endOperationBackend(bus::OperationContext<uart::Acce
         return {};
     }
 
-    auto result = [&]() -> result_t<void> {
-        if (context.runtime.mode == bus::OperationMode::Tx && _serial != nullptr) {
-            _serial->flush();
-        }
-        return {};
-    }();
-    if (result.has_value()) {
-        context.runtime.ending = bus::EndState::Released;
-    } else {
-        context.runtime.ending = bus::EndState::Unknown;
+    if (_serial != nullptr) {
+        _serial->flush();
     }
-    return result;
+    context.runtime.ending = bus::EndState::Released;
+    return {};
 }
 
 result_t<size_t> Bus_arduino::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)

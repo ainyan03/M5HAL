@@ -14,7 +14,7 @@ namespace m5::hal::v2::spi {
 
 result_t<void> Bus_remote::init(const IBusConfig& config)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -29,15 +29,18 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<spi::Mast
 {
     context.runtime.ending = bus::EndState::NotRun;
     const auto& cfg        = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
+    remote::BusLifecycle::Operation operation{*_lifecycle,
+                                              bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) return m5::stl::make_unexpected(operation.error());
     if (_session == nullptr) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     remote::RemoteSessionHandle::Lease lease{*_session, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!lease) return m5::stl::make_unexpected(lease.error());
-    auto& session = lease.session();
-    // The lock wait covers local acquisition only. Use the peer's internal
-    // admission ceiling for the existing BusWait frame.
-    const bus::Wait remaining{bus::WaitFor::ms(session.peerIntervalLimitMs())};
+    auto& session        = lease.session();
+    const auto now       = service::sharedNowUs();
+    const auto remaining = bus::remainingWait(context.runtime, now);
+    if (remote::detail::admissionExpired(context.runtime, remaining, now)) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
     auto response_timeout = remote::detail::remoteIntervalResponseTimeoutMs(remaining, session.peerIntervalLimitMs());
     if (!response_timeout.has_value()) return m5::stl::make_unexpected(response_timeout.error());
     uint8_t cfg_buf[bus::WireCodec<spi::MasterAccessConfig>::kSize];
@@ -46,8 +49,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<spi::Mast
     data::MemorySink script{script_buf, sizeof(script_buf)};
     bytecode::BytecodeEncoder enc{script};
     auto r = enc.configure(types::bus_kind_t::SPI, _bus_id, cfg_bytes);
-    if (r.has_value()) r = enc.busWait(types::bus_kind_t::SPI, _bus_id, remaining);
-    if (r.has_value()) r = enc.busBeginTransaction(types::bus_kind_t::SPI, _bus_id);
+    if (r.has_value()) r = enc.busAccessBegin(types::bus_kind_t::SPI, _bus_id);
     if (r.has_value()) r = enc.end();
     if (!r.has_value()) return m5::stl::make_unexpected(r.error());
     const auto saved                = session.getConfig();
@@ -55,7 +57,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<spi::Mast
     request_cfg.response_timeout_ms = *response_timeout;
     session.setConfig(request_cfg);
     context.runtime.ending = bus::EndState::Unknown;
-    auto requested         = session.request({script_buf, script.written()});
+    auto requested         = session.request({script_buf, script.written()}, remaining);
     session.setConfig(saved);
     if (session.lastRequestEnqueued()) context.runtime.noteRequestEnqueued();
     auto uncertain_begin = [&](error::error_t error) -> result_t<void> {
@@ -105,7 +107,7 @@ result_t<void> Bus_remote::endRemoteTransaction(bus::OperationRuntime& runtime, 
     if (_session == nullptr || !_in_transaction) return {};
     // CS remains owned until a response proves release. Bound both locks
     // before entering the distributed cleanup RPC.
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
+    remote::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
     if (!operation) {
         runtime.ending       = bus::EndState::Stuck;
         runtime.ending_error = operation.error();
@@ -120,7 +122,7 @@ result_t<void> Bus_remote::endRemoteTransaction(bus::OperationRuntime& runtime, 
     uint8_t script_buf[remote::kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
     bytecode::BytecodeEncoder enc{script};
-    auto encoded = enc.busEndTransaction(types::bus_kind_t::SPI, _bus_id);
+    auto encoded = enc.busAccessEnd(types::bus_kind_t::SPI, _bus_id);
     if (encoded.has_value()) encoded = enc.end();
     if (!encoded.has_value()) {
         runtime.ending       = bus::EndState::Stuck;
@@ -132,8 +134,9 @@ result_t<void> Bus_remote::endRemoteTransaction(bus::OperationRuntime& runtime, 
     auto request_cfg                = saved;
     request_cfg.response_timeout_ms = remote::kRemoteCleanupTimeoutMs;
     session.setConfig(request_cfg);
-    runtime.ending = bus::EndState::Unknown;
-    auto requested = session.request({script_buf, script.written()});
+    runtime.ending       = bus::EndState::Unknown;
+    const auto admission = bus::remainingWait(runtime, service::sharedNowUs());
+    auto requested       = session.request({script_buf, script.written()}, admission);
     session.setConfig(saved);
     auto retain_transaction = [&](error::error_t error) -> result_t<void> {
         _config_cache.invalidate();
@@ -170,7 +173,7 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<spi::MasterAcce
                                            data::Sink* dst, size_t rx_len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -187,7 +190,7 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<spi::MasterAcce
                                                                     desc.address_bytes, desc.dummy_cycles);
     result_t<bus::TransferTotals> r;
     if (rx_len == 0 && tx_len > remote::kMaxAtomicSPITx) {
-        uint8_t meta[15];
+        uint8_t meta[bytecode::detail::kSPIMetaSize];
         r = remote::remoteTransferWire(_session, types::bus_kind_t::SPI, _bus_id, cfg_bytes, encodeSpiMeta(meta, desc),
                                        src, tx_len, nullptr, 0, wire_ms, &_config_cache, &context.runtime);
         if (context.runtime.ending == bus::EndState::Released) {
@@ -214,7 +217,7 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<spi::MasterAcce
 
 result_t<bus::TransferTotals> Bus_remote::waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -226,7 +229,7 @@ result_t<bus::TransferTotals> Bus_remote::waitTransferBackend(bus::OperationCont
 
 bool Bus_remote::transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle, 0};
+    remote::BusLifecycle::Operation operation{*_lifecycle, 0};
     if (!operation) {
         return false;
     }
@@ -236,22 +239,10 @@ bool Bus_remote::transferBusyBackend(bus::OperationContext<spi::MasterAccessConf
 
 data::ConstDataSpan Bus_remote::encodeSpiMeta(uint8_t* buf, const spi::TransferDesc& desc)
 {
-    buf[0]  = static_cast<uint8_t>((desc.dc_level_valid ? 0x01 : 0x00) | (desc.dc_level ? 0x02 : 0x00));
-    buf[1]  = static_cast<uint8_t>(desc.command_dc_level);
-    buf[2]  = static_cast<uint8_t>(desc.address_dc_level);
-    buf[3]  = static_cast<uint8_t>(desc.data_dc_level);
-    buf[4]  = static_cast<uint8_t>(desc.command & 0xFF);
-    buf[5]  = static_cast<uint8_t>((desc.command >> 8) & 0xFF);
-    buf[6]  = static_cast<uint8_t>((desc.command >> 16) & 0xFF);
-    buf[7]  = static_cast<uint8_t>((desc.command >> 24) & 0xFF);
-    buf[8]  = static_cast<uint8_t>(desc.address & 0xFF);
-    buf[9]  = static_cast<uint8_t>((desc.address >> 8) & 0xFF);
-    buf[10] = static_cast<uint8_t>((desc.address >> 16) & 0xFF);
-    buf[11] = static_cast<uint8_t>((desc.address >> 24) & 0xFF);
-    buf[12] = desc.command_bytes;
-    buf[13] = desc.address_bytes;
-    buf[14] = desc.dummy_cycles;
-    return {buf, 15};
+    // The server decodes this with the BusTransfer meta decoder; share the
+    // encoder so the two transfer paths cannot drift apart.
+    bytecode::detail::encodeSpiMeta(buf, desc);
+    return {buf, bytecode::detail::kSPIMetaSize};
 }
 
 }  // namespace m5::hal::v2::spi

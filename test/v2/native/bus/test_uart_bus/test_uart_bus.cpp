@@ -4,6 +4,7 @@
 #include <M5HAL_v2.hpp>
 #include <m5_hal/hal/v2/bus/local_backend.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <memory>
@@ -115,7 +116,7 @@ TEST(UartBusView, SamePinsReturnSameInstance)
     ASSERT_TRUE(a.value());
     auto b = hal.UART.acquire(cfg);
     ASSERT_TRUE(b.has_value());
-    EXPECT_EQ(a.value().get(), b.value().get()) << "same wiring -> same interned instance";
+    EXPECT_EQ(a.value(), b.value()) << "same wiring -> same interned instance";
 }
 
 TEST(UartBusView, SameIdentityWithDifferentBufferConfigIsRejected)
@@ -151,7 +152,7 @@ TEST(UartBusView, DifferentTxReturnDistinctInstances)
     auto b = hal.UART.acquire(cfg_b);
     ASSERT_TRUE(a.has_value());
     ASSERT_TRUE(b.has_value());
-    EXPECT_NE(a.value().get(), b.value().get());
+    EXPECT_NE(a.value(), b.value());
 }
 
 TEST(UartBusView, UnsetPinRemainsPartOfIdentity)
@@ -162,8 +163,8 @@ TEST(UartBusView, UnsetPinRemainsPartOfIdentity)
     cfg.pin_rx = 5;
     auto r     = hal.UART.acquire(cfg);
     ASSERT_TRUE(r.has_value()) << "err=" << v2::error::toString(r.error());
-    EXPECT_EQ(r.value()->getConfig().pin_tx, -1);
-    EXPECT_EQ(r.value()->getConfig().pin_rx, 5);
+    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getConfig().pin_tx, -1);
+    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getConfig().pin_rx, 5);
 }
 
 TEST(UartBusView, StaticPolicyCommitIsNoop)
@@ -193,8 +194,8 @@ TEST(UartBusView, ChannelLocksAreIndependent)
     ASSERT_TRUE(bus.has_value());
 
     v2::uart::AccessConfig acc{};
-    v2::uart::TxAccessor tx{*bus.value(), acc};
-    v2::uart::RxAccessor rx{*bus.value(), acc};
+    v2::uart::TxAccessor tx{bus.value(), acc};
+    v2::uart::RxAccessor rx{bus.value(), acc};
 
     // Opening the TX window locks only the TX channel, so the RX window can be
     // opened concurrently -- the 2-mutex model survives through the facade.
@@ -204,11 +205,11 @@ TEST(UartBusView, ChannelLocksAreIndependent)
     ASSERT_TRUE(tx.endAccess().has_value());
 }
 
-// Co-own: a Tx/Rx accessor (and the bundling Accessor) built from the acquire
-// temporary keeps the bus alive after the temporary shared_ptr drops. The
-// 2-mutex / StreamWriter+Reader multiple-inheritance accessors must forward
-// the shared_ptr ctor to the base correctly.
-TEST(UartBusViewCoOwn, AccessorOutlivesAcquireTemporary)
+// A Tx accessor (and the bundling Accessor) built from the acquire temporary
+// keeps only the handle; the registry keeps the bus open. The 2-mutex /
+// StreamWriter+Reader multiple-inheritance accessors must forward the handle
+// ctor to the base correctly.
+TEST(UartBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 {
     v2::uart::FakeHal hal;
     v2::uart::FakeBusConfig cfg;
@@ -216,28 +217,28 @@ TEST(UartBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_rx = 17;
     v2::uart::AccessConfig acc{};
 
-    // Co-own straight from the acquire temporary (no `*value()` deref).
     v2::uart::TxAccessor tx{hal.UART.acquire(cfg).value(), acc};
-    // Reading the bus config goes through the live bus object; an open/close
-    // window exercises the facade lock. Both prove the bus survived.
+    // The bus is resolved through the handle only while an Access is open.
+    ASSERT_TRUE(tx.beginAccess().has_value());
     EXPECT_EQ(tx.getBusConfig().getBusKind(), v2::types::bus_kind_t::UART);
-    EXPECT_TRUE(tx.beginAccess().has_value());
     EXPECT_TRUE(tx.endAccess().has_value());
 
-    // The bundling Accessor co-owns through both channels. Use a DISTINCT
-    // wiring so this instance's only strong owner is `both` (not `tx` above,
-    // which would otherwise keep the same interned instance alive and confound
-    // the test).
+    // The bundling Accessor binds both channels to the same handle.
     v2::uart::FakeBusConfig cfg2;
     cfg2.pin_tx = 20;
     cfg2.pin_rx = 21;
     v2::uart::Accessor both{hal.UART.acquire(cfg2).value(), acc};
+    EXPECT_TRUE(both.handle().valid());
+    ASSERT_TRUE(both.tx().beginAccess().has_value());
     EXPECT_EQ(both.getBus().getBusKind(), v2::types::bus_kind_t::UART);
+    EXPECT_TRUE(both.tx().endAccess().has_value());
+    EXPECT_TRUE(hal.UART.close(both.handle()).has_value());
 }
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

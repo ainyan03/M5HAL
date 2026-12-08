@@ -3,12 +3,16 @@
 #define M5_HAL_DATA_HPP_
 
 #include "./error.hpp"
+#include "./memory/allocator.hpp"
 #include "./types.hpp"
 
 #include <M5Utility.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <utility>
 
 // ============================================================================
 // Source / Sink I/O model.
@@ -29,7 +33,106 @@ namespace m5::hal::v2::data {
 
 namespace detail {
 struct SourceReadiness;
-}
+struct SourceZeroCopy;
+
+// Bytes of a Source handed to DMA until the backend releases them.
+// The Source keeps ownership; the pointer is valid only until release.
+// Leases form a prefix of the unread bytes: they are committed in the
+// order they were acquired, and only the latest one can be returned
+// uncommitted.
+struct DmaLease {
+    const uint8_t* ptr = nullptr;
+    size_t len         = 0;
+};
+
+// A run that a Source and a detached lease both hold: DMA may still read
+// its head while the Source keeps unread bytes after it. Whichever side
+// lets go last returns the run to its allocator. Created with nothrow new
+// so that running out of memory is a result the caller handles.
+class SharedDmaRun {
+public:
+    static SharedDmaRun* create(void* base, memory::AllocatorRef owner)
+    {
+        return new (std::nothrow) SharedDmaRun{base, std::move(owner)};
+    }
+
+    void retain()
+    {
+        _refs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    //! Drops one holder. Returns true when this call returned the run.
+    bool release()
+    {
+        if (_refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            return false;
+        }
+        _owner.deallocate(_base);
+        delete this;
+        return true;
+    }
+
+private:
+    SharedDmaRun(void* base, memory::AllocatorRef owner) : _base{base}, _owner{std::move(owner)}
+    {
+    }
+
+    void* _base;
+    memory::AllocatorRef _owner;
+    std::atomic<uint32_t> _refs{1};
+};
+
+// Storage that a Source gave up while DMA may still read it. A backend
+// that cannot get a descriptor back detaches its leases so the Source can
+// be destroyed. The backend then calls reclaim() once the driver returns
+// the descriptor, or keeps the storage forever if it never does. `owner`
+// keeps the allocator's pool storage alive for as long as the backend
+// holds this, even after the Source and its Allocator are destroyed. When
+// the Source still reads the same run, `shared` holds it instead and the
+// run is returned once both sides are done.
+struct DetachedDmaStorage {
+    void* base = nullptr;
+    memory::AllocatorRef owner;
+    SharedDmaRun* shared = nullptr;
+
+    DetachedDmaStorage() = default;
+    DetachedDmaStorage(void* run, memory::AllocatorRef run_owner, SharedDmaRun* run_share = nullptr)
+        : base{run}, owner{std::move(run_owner)}, shared{run_share}
+    {
+    }
+    DetachedDmaStorage(const DetachedDmaStorage&)            = delete;
+    DetachedDmaStorage& operator=(const DetachedDmaStorage&) = delete;
+    DetachedDmaStorage(DetachedDmaStorage&& other) noexcept
+        : base{other.base}, owner{std::move(other.owner)}, shared{other.shared}
+    {
+        other.base   = nullptr;
+        other.shared = nullptr;
+    }
+    // The target must be empty: overwriting a held run would keep it
+    // allocated for good.
+    DetachedDmaStorage& operator=(DetachedDmaStorage&& other) noexcept
+    {
+        if (this != &other) {
+            base         = other.base;
+            owner        = std::move(other.owner);
+            shared       = other.shared;
+            other.base   = nullptr;
+            other.shared = nullptr;
+        }
+        return *this;
+    }
+
+    void reclaim()
+    {
+        if (shared != nullptr) {
+            shared->release();
+        } else if (base != nullptr) {
+            owner.deallocate(base);
+        }
+        *this = DetachedDmaStorage{};
+    }
+};
+}  // namespace detail
 
 /*!
   @brief Non-owning, read-only `(ptr, size)` wrapper.
@@ -183,9 +286,28 @@ public:
 private:
     // An internal producer can opt into re-polling by a compatible backend.
     friend struct detail::SourceReadiness;
+    // An internal producer can lend its unread bytes to DMA. The default
+    // Source has no such storage and the backend copies instead.
+    friend struct detail::SourceZeroCopy;
     virtual bool awaitsRefill() const
     {
         return false;
+    }
+    virtual detail::DmaLease acquireDmaLease(size_t)
+    {
+        return {};
+    }
+    virtual void releaseDmaLease(detail::DmaLease, bool)
+    {
+    }
+    // Hand the lease's storage to the caller and forget the lease. Unread
+    // bytes that were never lent stay readable from this Source. When the
+    // same storage backs several leases, detach the most recent one first:
+    // that call returns the storage, and the earlier ones return nothing
+    // because their DMA finishes first.
+    virtual detail::DetachedDmaStorage detachDmaLease(detail::DmaLease)
+    {
+        return {};
     }
 };
 
@@ -194,6 +316,21 @@ struct SourceReadiness {
     static bool awaitsRefill(const Source& source)
     {
         return source.awaitsRefill();
+    }
+};
+
+struct SourceZeroCopy {
+    static DmaLease acquireDmaLease(Source& source, size_t max_len)
+    {
+        return source.acquireDmaLease(max_len);
+    }
+    static void releaseDmaLease(Source& source, DmaLease lease, bool committed)
+    {
+        source.releaseDmaLease(lease, committed);
+    }
+    static DetachedDmaStorage detachDmaLease(Source& source, DmaLease lease)
+    {
+        return source.detachDmaLease(lease);
     }
 };
 }  // namespace detail

@@ -24,20 +24,21 @@ I2C slaveは`ISlaveBus` (抽象基底) / `SlaveBus_<variant>` (具象backend) /
 wire-frame窓面は削除済み — 移行対応は[legacy_v2_migration.md](../style/legacy_v2_migration.md))。
 
 - caller-owned SPSC queueを持つ`SlaveAccessor`、またはregister fileを直接公開する
-  `SlaveRegMapAccessor`。どちらも`beginAccess()`でaddress受付とslave engineを開始し、
-  `endAccess()`で受付停止・進行中frameの有界cleanup・lock解放を行う。Access外はaddress
-  comparatorをparkし、wireに一切応答しない。`SlaveAccessor`のTXはAccess前にpreloadでき、
-  RXはAccess終了後にもdrainできる。`SlaveRegMapAccessor`ではbackingとhookがdata pathになり、
+  `SlaveRegMapAccessor`。どちらも`startListening()`でaddress受付とslave engineを開始し、
+  `stopListening(frame_grace)`で受付停止・進行中frameの有界cleanup・lock解放を行い
+  `bus::EndResult`を返す。受付外はaddress
+  comparatorをparkし、wireに一切応答しない。`SlaveAccessor`のTXは受付前にpreloadでき、
+  RXは受付終了後にもdrainできる。`SlaveRegMapAccessor`ではbackingとhookがdata pathになり、
   ESP-IDF LL / BEは共有ISR engineから直接給仕する。
 
-正準`SlaveAccessor`のlocal queue I/OはAccess外でも利用でき、wire発生時刻とapplication taskを
+正準`SlaveAccessor`のlocal queue I/Oは受付外でも利用でき、wire発生時刻とapplication taskを
 分離する。byte modeでは`write`でTX enqueue、`read`でRX dequeueし、満杯・空のnon-zero操作は
 `WOULD_BLOCK`。frame modeでは最大2 spanのview/reservationを使うが、backendがframe境界やI2C
-segmentを正確に観測できない場合は`beginAccess`を`UNSUPPORTED`で拒否する。既定はportableな
+segmentを正確に観測できない場合は`startListening`を`UNSUPPORTED`で拒否する。既定はportableな
 Byte/Byteである。
 
-待ちループを組む場合の通知seamは`ISlaveBus::waitForActivity(owner, timeout_ms)`
-(backendのRX/STOP/TX活動で起きるblocking wait。ISR backendは通知で起こし、既定は1ms poll。
+待ちループを組む場合の通知seamは`SlaveAccessor::waitForActivity(bus::Wait)`
+(backendのRX/STOP/TX活動で起きるblocking wait。ISR backendは通知で起こし、既定はadvisoryな1ms poll。
 level型のqueuedイベント (`setEventCallback`/`dispatchEvents`) はtask文脈のpoll配送でこの
 blocking起床を運べないため、seamはbusに置く)。
 **Bus 型は master と分離** — 実装実態 (ESP-IDF は master/slave が
@@ -51,18 +52,21 @@ namespace m5::hal::v2::i2c {
 
 enum class TxUnderrun : uint8_t { Fill, Stretch };
 
+struct TxUnderrunPolicy {
+    TxUnderrun mode            = TxUnderrun::Fill;
+    uint8_t fill_byte          = 0xFF;
+    bus::WaitFor stretch_limit = bus::WaitFor::ms(0);
+    static constexpr TxUnderrunPolicy fill(uint8_t fill_byte = 0xFF);
+    static constexpr TxUnderrunPolicy stretchThenFill(bus::WaitFor stretch_limit, uint8_t fill_byte = 0xFF);
+};
+
 struct SlaveBusConfig : public bus::IBusConfig {
-    bus::Wait end_wait = bus::detail::kDefaultSlaveEndWait;
     types::gpio_number_t pin_scl = -1;
     types::gpio_number_t pin_sda = -1;
     uint16_t address             = 0;      // 7-bit address 値
     bool address_is_10bit        = false;  // 形 parity 用。現 backend は true / >0x7F を INVALID_ARGUMENT で reject
-    TxUnderrun tx_underrun       = TxUnderrun::Fill;
-    uint8_t tx_fill_byte         = 0xFF;
-    uint32_t stretch_timeout_ms  = 100;    // TxUnderrun::Stretch の応答待ち上限 (超過で TxUnderrun::Fill へ)
+    TxUnderrunPolicy tx_underrun = TxUnderrunPolicy::fill();
     int8_t controller            = -1;     // 占有するハードウェアコントローラ (§コントローラの占有)
-    constexpr SlaveBusConfig& setEndWait(bus::Wait value) &;
-    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&;
 };
 
 struct SlaveAccessConfig : public bus::IAccessConfig {
@@ -72,12 +76,16 @@ struct SlaveAccessConfig : public bus::IAccessConfig {
 
 class SlaveAccessor : public bus::IAccessor {
 public:
+    SlaveAccessor(SlaveBusHandle, slave::QueueStorage<> tx, slave::QueueStorage<> rx,
+                  I2cSegmentStorage, const SlaveAccessConfig& = {});
     SlaveAccessor(ISlaveBus&, slave::QueueStorage<> tx, slave::QueueStorage<> rx,
                   I2cSegmentStorage, const SlaveAccessConfig& = {});
-    result_t<void> beginAccess();
-    result_t<void> beginAccess(bus::Wait wait);
-    result_t<void> endAccess();
-    result_t<void> endAccess(bus::Wait wait);
+    result_t<void> bind(SlaveBusHandle);
+    result_t<void> unbind();
+    result_t<void> startListening();
+    bus::EndResult stopListening(bus::Wait frame_grace);
+    bool isListening() const;
+    result_t<bool> waitForActivity(bus::Wait wait);
     result_t<size_t> write(data::ConstDataSpan); // local TX enqueue
     [[nodiscard]] result_t<size_t> read(data::DataSpan);       // local RX dequeue
     slave::FrameSinkView txFrames();
@@ -92,18 +100,18 @@ public:
     using OnReadFn  = RegMapOnReadFn;
     using OnWriteFn = RegMapOnWriteFn;
 
+    SlaveRegMapAccessor(SlaveBusHandle bus, data::DataSpan reg_file);
     SlaveRegMapAccessor(ISlaveBus& bus, data::DataSpan reg_file);
+    result_t<void> bind(SlaveBusHandle bus);
+    result_t<void> unbind(void);
 
-    // 正準 lifecycle: beginAccess が ISR エンジンを checked bind (外来 binding /
-    // byte-queue Access 稼働中は拒否) してから受付を arm し、endAccess が park・
-    // 有界 quiesce の後 binding を必ず解放する。fast path を提供しない backend
-    // では beginAccess が UNSUPPORTED を返す (暗黙の縮退はしない)。byte queue
-    // I/O・イベント・queue 診断は公開しない — reg_file と hook が観測面の全て。
-    result_t<void> beginAccess();
-    result_t<void> beginAccess(bus::Wait wait);
-    result_t<void> endAccess();
-    result_t<void> endAccess(bus::Wait wait);
-    bool inAccess(void) const;
+    // 正準 lifecycle: startListening が ISR エンジンを checked bind (外来 binding /
+    // byte-queue 受付稼働中は拒否) してから受付を arm し、stopListening(frame_grace) が
+    // park・有界 quiesce の後 binding を必ず解放して bus::EndResult を返す。
+    // fast path を提供しない backend では startListening が UNSUPPORTED を返す。
+    result_t<void> startListening(void);
+    bus::EndResult stopListening(bus::Wait frame_grace);
+    bool isListening(void) const;
 
     // アプリ側レジスタアクセス (ワイヤ非依存、hook を発火しない)
     uint8_t getRegister(uint8_t reg) const;
@@ -114,7 +122,7 @@ public:
 
     // hook (関数ポインタ + void* ctx、std::function 不使用)。交換は inactive 時
     // のみ — Access 中は INVALID_STATE (ISR が binding から hook 対を直接読む)。
-    // 溜めた hook 対は次の beginAccess で binding へ同期される
+    // 溜めた hook 対は次の `startListening()` で binding へ同期される
     [[nodiscard]] result_t<void> setOnRead(OnReadFn cb, void* ctx);
     [[nodiscard]] result_t<void> setOnWrite(OnWriteFn cb, void* ctx);
 
@@ -142,7 +150,7 @@ public:
 **コントローラの占有 (`SlaveBusConfig::controller`)**: 実機の I2C ハードウェアコントローラは
 master 体系と同じ有限プールを共有する物理資源であり、 台帳を経ずに固定ポートへ直書きすると
 同じポートを使う master バスのレジスタを破壊しうる。 `SlaveBusConfig::controller` はどの
-コントローラを占有するかを指定する欄で、 正しい値は `bus::BusView::claimController(intent)`
+コントローラを占有するかを指定する欄で、 正しい値は `i2c::BusView::claimController(intent)`
 (既定 = Auto、 最小空きコントローラ) で取得する:
 
 claim / release はI2CのAccess (master / slaveいずれも) を一つも保持していない箇所で呼ぶ。commitは
@@ -183,7 +191,7 @@ HIL ベンチなど、 プールを経由しない生成経路との互換のた
 **どちらのアクセサを使うか**:
 - レジスタアドレス + auto-increment + ポインタ保持の I2C 定番デバイス (センサ / PMIC / 設定
   レジスタ) を作る → **`SlaveRegMapAccessor`**。hookを`setOnRead` / `setOnWrite`で登録してから
-  長寿命の`beginAccess()`を1回開き、停止時に`endAccess()`する。`onRead`でlive値、
+  長寿命の受付を`startListening()`で1回開始し、停止時に`stopListening(frame_grace)`する。`onRead`でlive値、
   `onWrite`でコマンド副作用を挿す。wire意味論とhookの注意は
   [RegMap利用者契約](#regmap-利用者契約)、ring/stretch/SoC差は
   [RegMap backend制約と診断](#regmap-backend-制約と診断)を参照する。
@@ -205,11 +213,11 @@ best-effortのpre-composeで給仕する。queued `SlaveAccessor`のTXは、LL�
 `TxUnderrun::Fill` / `TxUnderrun::Stretch`、BEでは`Fill`のみを受理する。ESP-IDFのqueued backendは、
 HW FIFO占有と取引境界から送出済みと確定したTX byteを取引中にもcaller queueへ返す。producerが
 `waitForActivity`で起床してrefillを続ける限り、queue容量は未送出backlogの上限であって一取引の
-上限ではない。`Stretch`では実dataが届くまでwireを保持し、`stretch_timeout_ms`を超えた場合だけ
+上限ではない。`Stretch`では実dataが届くまでwireを保持し、`tx_underrun.stretch_limit`を超えた場合だけ
 fillへfallbackする。`Fill`ではrefillがwireに間に合わなければ直ちにfill byteを送り、いずれの
 fill送出もunderrun counterへ計上する。RX側はLLの
 `SlaveRxBackPressure`が次のwrite addressまたは取引途中でwireを保持し、最大HW FIFO tail用の
-内部reserveによってSTOP境界と通常の`endAccess`最終drainも含めてoverrunを防ぐ。consumerがdrainを
+内部reserveによってSTOP境界と通常の`stopListening`最終drainも含めてoverrunを防ぐ。consumerがdrainを
 再開すれば取引は継続するため、queue容量は一取引の上限にならない。方向ごとの成立条件は
 [slave_queue.md §queue容量を超えるstreaming](slave_queue.md#queue容量を超えるstreaming)。
 
@@ -239,9 +247,9 @@ RegMap readの取引長にAPI上限はない — engineはmasterが読み続け�
 
 給仕方法は二つある:
 
-- **正準 lifecycle (`beginAccess` / `endAccess`)**: hook設定後に長寿命のAccessを開く。
+- **正準 lifecycle (`startListening` / `stopListening`)**: hook設定後に長寿命のAccessを開く。
   Access中はbackendのISR engineがwireを給仕するため、アプリtaskが取引ごとにpollする必要はない。
-  engineを提供しないbackendでは`beginAccess`を`UNSUPPORTED`で拒否する (暗黙の縮退はしない)。
+  engineを提供しないbackendでは`startListening`を`UNSUPPORTED`で拒否する (暗黙の縮退はしない)。
 - **step API** (`beginExchange` / `ingest` / `composeReply`): wire I/Oから分離した同じRegMapロジック。
   wire非依存の自作loopと、native決定論testに使う。
 
@@ -261,12 +269,12 @@ uint8_t IRAM_ATTR onRead(uint8_t reg, void* ctx) {
 
 SlaveRegMapAccessor regs{bus, data::DataSpan{state.regs, sizeof(state.regs)}};
 if (!regs.setOnRead(onRead, &state)) { /* Access 中のみ INVALID_STATE — ここでは到達しない */ }
-auto begun = regs.beginAccess();
+auto begun = regs.startListening();
 if (!begun) { /* backend非対応または受付開始失敗 */ }
 while (running) {
     __atomic_store_n(&state.temperature, readSensorByte(), __ATOMIC_RELAXED);
 }
-auto ended = regs.endAccess();
+auto ended = regs.stopListening(bus::WaitFor::ms(50));
 ```
 
 ### RegMap backend 制約と診断
@@ -285,8 +293,8 @@ lifecycleを提供せず、wire非依存のstep APIをnativeの決定論testやs
 **ISR regmap fast path (`bindIsrRegMap`)**: タスク文脈の組成は write-then-read
 (repeated start) の間合い (400kHz で数十 µs) に原理的に間に合わないため、レジスタマップの
 給仕自体を backend の ISR へ委譲する。espidf の LL / BE 両 flavor が単一の共有エンジンで
-これを提供し、`SlaveRegMapAccessor` の正準 lifecycle (`beginAccess` が bind → arm、
-`endAccess` が park → 解放) がこの経路に乗る。**応答の compose 順序は全 flavor 共通**:
+これを提供し、`SlaveRegMapAccessor` の正準 lifecycle (`startListening` が bind → arm、
+`stopListening` が park → 解放) がこの経路に乗る。**応答の compose 順序は全 flavor 共通**:
 pointer byte を受けた時点で応答を再構成し (pre-write compose — RegMap 利用者契約の
 「応答は data write 適用前に compose」を ISR レベルで保証)、以降の data byte は backing への
 適用のみで応答を再構成しない。flavor 差は「取引間の応答の持ち方」だけ:
@@ -324,17 +332,18 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
 リセットする (`pointer` 自体は触らない — 持ち越し SPLIT read の契約)。null binding =
 `INVALID_ARGUMENT`、byte-queue Access 稼働中 = `INVALID_STATE`、fast path の無い backend =
 `UNSUPPORTED`。unbind は渡された `binding` が現在のスロットと一致するときだけ解除する
-(所有権照合。一致しなければ no-op)。bind は `SlaveRegMapAccessor::beginAccess` の内部
+(所有権照合。一致しなければ no-op)。bind は `SlaveRegMapAccessor::startListening` の内部
 (comparator が park された状態) からのみ到達し、live な wire と競合する bind 経路は存在しない。
 
-正準経路は `SlaveRegMapAccessor::beginAccess` が bind → `beginOperation` (backend が park 状態
-から arm する) の順で組み、begin 失敗時は bind を巻き戻す。`endAccess` は `endOperation`
+正準経路は `SlaveRegMapAccessor::startListening` が bind → `beginOperation` (backend が park 状態
+から arm する) の順で組み、開始失敗時は bind を巻き戻す。`stopListening` は `endOperation`
 (park → 有界 quiesce) の後、成否に関わらず binding を解放する。成立した backend では受信の解釈
 (先頭 byte = ポインタ、以降 = レジスタ書込み + `onWrite`) と読出し応答の充填 (`onRead` /
 `reg_file` から TX FIFO を再構成) を **ISR が直接**行う。制約:
 
 - **hook は ISR 文脈で呼ばれる**: `onRead`/`onWrite` は IRAM 配置 (`IRAM_ATTR`)・非ブロッキング・
   短時間で返ることが**アプリの責務**になる (全 flavor 共通の契約)
+- IRAM ISR が有効な構成(`M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR`、既定で有効)では、割込登録前に `SlaveBus_espidf` 本体の内部 RAM 配置を確認し、外部 RAM なら init が `INVALID_STATE` を返す。`SlaveRegMapAccessor` 本体(binding)と `reg_file` を内部 RAM に置く。満たさなければ bind が `INVALID_STATE` で拒否される。
 - `reg_file` へのアプリ直接アクセス (`getRegister`/`setRegister`) は byte 単位アトミック前提
   (複数 byte のスナップショット一貫性は保証しない)
 - **`pointer()` の観測契約 = 最良努力の観測**: Access 中の wire 側 pointer は ISR が進める。
@@ -356,15 +365,19 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
   `VirtualOpenDrainBus` と組み合わせ、 probe ACK、 write、 read-only、 write-then-read、
   address NACK、 data NACK、 clock stretch timeout、 STOP 時 SDA stuck-low、 read 末尾
   master NACK 観測、 queued lifecycle の受付スコープと underrun fill を固定している。
-  **RegMap の正準 lifecycle (`SlaveRegMapAccessor::beginAccess`) は申告しない**
+  **RegMap の正準 lifecycle (`SlaveRegMapAccessor::startListening`) は申告しない**
   (`UNSUPPORTED`): fast path を持たず、 queued byte 面のイベントは level 型で取引境界の
   ordered facts (どの byte がどの取引に属すか) を運べないため、 近似給仕を作らない
   (callback driver と同じ判断)。 RegMap の取引ステップ API は wire 非依存の純ロジックとして
   native 決定論テストで使う。
 - 実機向け ESP-IDF backend (`SlaveBus_espidf`) は2 flavorをコンパイル時に自動選択する:
-  ESP-IDF 5.0付属の`hal/i2c_ll.h`はC++からincludeできないためslave backendを公開せず、
-  ESP-IDF 5.1以降で以下のflavorを提供する (M5HALの他backendとI2C masterは5.0でも利用可能)。
-  queue駆動`SlaveAccessor`のcapabilityは次のとおり。要求を近似できない場合は`beginAccess()`または
+  slave backend を提供する ESP-IDF の下限はターゲットで異なる: ESP32 無印 (BE flavor) は 5.2 以降、
+  それ以外 (LL flavor) は 5.4 以降。下限より古い IDF ではどちらの flavor もビルドできないため
+  (5.0 / 5.1 は `hal/i2c_ll.h` が C++ から include できず必要な `i2c_ll_*` も欠け、5.2 / 5.3 は
+  stretch-cause SoC の capability macro と LL helper が未整備)、slave backend を公開しない
+  (各ターゲットで対応する I2C master や他 backend は引き続き利用できる。ターゲットごとの対応 IDF 版は [goals.md](../goals.md) と各 bus 仕様を参照)。下限は各 release branch の最新 patch で
+  component build を実測して決めた。下限以上では以下の flavor を提供する。
+  queue駆動`SlaveAccessor`のcapabilityは次のとおり。要求を近似できない場合は`startListening()`または
   `init()`で`UNSUPPORTED`を返し、異なるframe境界や消費量を申告しない。
 
   | flavor | queue lifecycle | frame / segment |
@@ -384,17 +397,19 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
   early NACK時の受入基準を含む) は
   [slave_tx_ledger.hpp](../../src/m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp) の
   `SlaveTxLedger` doc comment (`observeFifoOccupancy()` / `confirmBoundaryAndDiscard()`) を正本とする。
-  `beginAccess/endAccess`で動的にslave addressを切り替えるLL backendは、shadow register書込み後に
+  `startListening/stopListening`で動的にslave addressを切り替えるLL backendは、shadow register書込み後に
   `i2c_ll_update()`を発行してから受付状態を変更する。inactive fenceにはconfigured 7-bit addressと重ならない
   10-bit `0x3FF`を使うため、通常の7-bit masterに対する受付停止は保証するが、共有bus上のmasterが10-bit
-  `0x3FF`をtargetにする構成は非対応である。`endAccess(timeout)`はaddress/interrupt受付を先にfenceし、worker停止を
-  有界待機する。退去しないworkerはhard-abortし、ISR/task producerを停止してからcaller pointerをdetachする。
-  timeout/abort後はBusをpersistent brokenとし、`close()`後の再initまで後続Accessを拒否する。終了APIが返った後に
-  backendがcaller-owned storageへ触れてはならない。
+  `0x3FF`をtargetにする構成は非対応である。`stopListening(frame_grace)`はaddress/interrupt受付を先にfenceし、worker停止を
+  有界待機する。終了決定権はバス側に一本化しており、responder taskは自己削除せず停止後にparkする。期限内に停止確認できない
+  場合は`vTaskDelete()`による強制終了を行わずタスクハンドルを保持したまま`TIMEOUT_ERROR`で隔離し（`close()`は
+  `PartialOrUnknown`を返して再試行で回収、デストラクタは停止完了まで待機）、進行中のworker借用が抜けるのを待ってから
+  caller pointerをdetachする。timeout/abort後はBusをpersistent brokenとし、`close()`後の再initまで後続Accessを拒否する。
+  終了APIが返った後にbackendがcaller-owned storageへ触れてはならない。
 
   **LL flavor** (stretch-cause SoC: S2/S3/C3/C6/H2/P4 等) は HW clock stretch で上記
   プリミティブを提供し、 write-then-read を HW 保証する。 RX back-pressure (address / RX_FULL
-  stretchとHW FIFO tail用reserveにより、通常のSTOP / `endAccess`境界を含むoverrunを防ぐ) を
+  stretchとHW FIFO tail用reserveにより、通常のSTOP / `stopListening`境界を含むoverrunを防ぐ) を
   `BusFeature::SlaveRxBackPressure` として宣言する (BE / software は宣言しない — 品質差は
   capabilityで読む)。 **BE (best-effort) flavor** (ESP32 無印) は同じ
   `i2c_ll_*` 直叩き構造 (IDF driver / Kconfig 非依存)。 **ISR regmap fast path
@@ -406,7 +421,7 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
     ベンダヘッダの `__has_include` の積で、ヘッダの綴りは IDF 世代で動く (例: ESP-IDF 6.0 は
     `soc/i2c_periph.h` を `hal/i2c_periph.h` へ、 `SOC_I2C_FIFO_LEN` を `I2C_LL_FIFO_LEN` へ
     移した)。 積の 1 項が黙って false になると **ビルドは通ったまま slave role だけが消える**ため、
-    次の 2 段で表明する。 ①「SoC が `SOC_I2C_SUPPORT_SLAVE` を申告し ESP-IDF が 5.1 以降なら
+    次の 2 段で表明する。 ①「SoC が `SOC_I2C_SUPPORT_SLAVE` を申告し ESP-IDF が上記の下限以上なら
     LL / BE のどちらかが必ず選ばれている」を `#error` で表明する。 I2C slave を使わない
     プロジェクトは `M5HAL_CONFIG_ESPIDF_I2C_SLAVE_ALLOW_NO_BACKEND=1` で明示的に backend 無しビルドを
     許可する ([configuration.md](configuration.md))。 ②**選ばれた flavor が正しいか**を、
@@ -451,10 +466,10 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
 
 ## 受付の待ち
 
-byte queue と regmap の `beginAccess()` はロックを一度だけ試み、競合時は `BUSY` を返す。
-`beginAccess(bus::Wait)` はその呼び出しの確保待ちを指定する。
-`endAccess()` は `SlaveBusConfig::end_wait`（既定1000 ms）で片付ける。
-終了猶予は確保の待ちと `stretch_timeout_ms` から独立する。
-`bus::ScopedAccess{slave}` は引数なしと同じ即時試行で開く。`finish()` で終了結果を確かめる。開始結果の詳細は [slave の開始結果](slave_queue.md#受付開始の結果)を参照。
-`endAccess(bus::Wait)` に表現できない有限値を渡すと `UNSUPPORTED` を返し、受付を継続する。
+byte queue と regmap の `startListening()` は引数なし・非待機でロックを一度だけ試み、競合時は即 `BUSY` を返す。
+`stopListening(bus::Wait frame_grace)` は進行中フレームの猶予を必須引数で取り、`bus::EndResult` を返す。
+終了猶予は `TxUnderrunPolicy::stretch_limit` および backend の worker 退去定数から独立する。
+slave Accessor は `bus::ScopedAccess` の対象外とする。開始・停止結果の詳細は [slave の開始・停止結果](slave_queue.md#受付開始停止の結果)を参照。
+`stopListening(bus::Wait)` に表現できない有限値を渡すと `EndResult::failure(UNSUPPORTED, EndState::NotRun)` を返し、受付を継続する。
+stretch 非対応の backend で `TxUnderrunPolicy::stretchThenFill(...)` を指定した `init()` は `UNSUPPORTED` を返す。
 `SlaveAccessConfig` のqueue mode設定へ待ちは追加しない。

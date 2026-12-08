@@ -19,7 +19,7 @@ namespace m5::hal::v2::bus {
   @brief Fixed-size lease pool for a kind's hardware controllers.
 
   The "silicon budget", distinct from the registry's RAM budget (total live
-  bus count, `BusRegistry::kCapacity`). A bus driven in hardware leases one
+  bus count, `GlobalBusRegistry::kCapacity`). A bus driven in hardware leases one
   controller index here; a software (bit-bang) bus leases nothing. The intent
   resolver (`commitBuses`) hands out leases highest-priority-first and the
   pool just tracks which indices are free with a bitmask. Lease ids are

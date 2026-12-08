@@ -4,6 +4,7 @@
 #include <M5HAL_v2.hpp>
 #include <m5_hal/hal/v2/bus/local_backend.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <algorithm>
@@ -270,7 +271,7 @@ TEST(I2sBusView, SamePinsReturnSameInstance)
 
     auto b = hal.I2S.acquire(cfg);
     ASSERT_TRUE(b.has_value()) << "second acquire with same pins should succeed";
-    EXPECT_EQ(a.value().get(), b.value().get()) << "same wiring -> same interned instance";
+    EXPECT_EQ(a.value(), b.value()) << "same wiring -> same interned instance";
 }
 
 TEST(I2sBusView, SameIdentityWithDifferentRoleIsRejected)
@@ -315,7 +316,7 @@ TEST(I2sBusView, DifferentBclkPinsReturnDistinctInstances)
     auto b = hal.I2S.acquire(cfg_b);
     ASSERT_TRUE(a.has_value());
     ASSERT_TRUE(b.has_value());
-    EXPECT_NE(a.value().get(), b.value().get()) << "different BCLK -> distinct instances";
+    EXPECT_NE(a.value(), b.value()) << "different BCLK -> distinct instances";
 }
 
 TEST(I2sBusView, TypedAcquireRejectsIncompleteStandardWiring)
@@ -357,7 +358,7 @@ TEST(I2sBusView, AcquiredBusReturnsKindI2S)
 
     auto r = hal.I2S.acquire(cfg);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value()->getBusKind(), v2::types::bus_kind_t::I2S);
+    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getBusKind(), v2::types::bus_kind_t::I2S);
 }
 
 TEST(I2sBusView, StaticPolicyCommitIsNoop)
@@ -405,10 +406,10 @@ TEST(I2sAccessor, InvalidFormatIsRejectedBeforeStartingEitherChannel)
     EXPECT_EQ(dev.getConfig().channels, 1u);
 }
 
-// Co-own: a TxAccessor built from the acquire temporary keeps the bus alive
-// after the temporary shared_ptr drops (i2s TxAccessor is also a StreamWriter,
-// so the shared_ptr ctor must forward through the multiple-inheritance base).
-TEST(I2sBusViewCoOwn, AccessorOutlivesAcquireTemporary)
+// A TxAccessor built from the acquire temporary reaches the bus through the
+// handle (i2s TxAccessor is also a StreamWriter, so the handle ctor must
+// forward through the multiple-inheritance base).
+TEST(I2sBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 {
     v2::i2s::FakeHal hal;
     v2::i2s::FakeBusConfig cfg;
@@ -417,11 +418,12 @@ TEST(I2sBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_dout = 10;
     v2::i2s::AccessConfig acc{};
 
-    // Co-own straight from the acquire temporary (no `*value()` deref).
+    // The accessor keeps only the handle; the registry keeps the bus open,
+    // and the bus is resolved only while an Access is open.
     v2::i2s::TxAccessor tx{hal.I2S.acquire(cfg).value(), acc};
-    // Reading the bus config goes through the live bus object: the only strong
-    // reference now is the accessor's, so this proves co-own kept it alive.
+    ASSERT_TRUE(tx.beginAccess().has_value());
     EXPECT_EQ(tx.getBusConfig().getBusKind(), v2::types::bus_kind_t::I2S);
+    EXPECT_TRUE(tx.endAccess().has_value());
 }
 
 // ---- i2s::Bus facade RX forward ------------------------------------
@@ -582,10 +584,10 @@ TEST(I2sRxAccessor, ReadableBytesReportsBuffered)
     EXPECT_EQ(buffered.value(), sizeof(payload));
 }
 
-// Co-own: an RxAccessor built from the acquire temporary keeps the bus alive
-// after the temporary shared_ptr drops (the shared_ptr ctor must forward
-// through the StreamReader multiple-inheritance base, like the TX co-own test).
-TEST(I2sRxBusViewCoOwn, AccessorOutlivesAcquireTemporary)
+// An RxAccessor built from the acquire temporary reaches the bus through the
+// handle (the handle ctor must forward through the StreamReader
+// multiple-inheritance base, like the TX test).
+TEST(I2sRxBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 {
     v2::i2s::FakeHal hal;
     v2::i2s::FakeBusConfig cfg;
@@ -595,7 +597,9 @@ TEST(I2sRxBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     v2::i2s::AccessConfig acc{};
 
     v2::i2s::RxAccessor rx{hal.I2S.acquire(cfg).value(), acc};
+    ASSERT_TRUE(rx.beginAccess().has_value());
     EXPECT_EQ(rx.getBusConfig().getBusKind(), v2::types::bus_kind_t::I2S);
+    EXPECT_TRUE(rx.endAccess().has_value());
 }
 
 // ---- Full duplex: independent TX / RX channel locks --------------------------
@@ -673,7 +677,7 @@ TEST(I2sRole, RoleRidesOnAcquiredBusConfig)
     ASSERT_TRUE(r.has_value());
     // The acquired bus exposes the role that was set on the config (getConfig()
     // is covariant on i2s::IBus, so role survives the facade's slice to _config).
-    EXPECT_EQ(r.value()->getConfig().role, v2::i2s::IBusConfig::Role::Slave);
+    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getConfig().role, v2::i2s::IBusConfig::Role::Slave);
 }
 
 TEST(I2sRole, DefaultRoleIsMaster)
@@ -687,5 +691,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 
 // pool header is not yet wired into the M5_Hal umbrella (that lands
@@ -192,5 +193,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

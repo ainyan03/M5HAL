@@ -53,7 +53,7 @@ constexpr uint32_t kTaskStackBytes = 8192;
 #define M5HAL_HIL_NACK_STOP_LABEL "unknown"
 #endif
 
-std::shared_ptr<m5hal::i2c::IBus> g_bus;
+m5hal::i2c::BusHandle g_bus;
 uint32_t g_cycle = 0;
 
 void sleepMs(uint32_t ms)
@@ -76,20 +76,35 @@ void reportEnd(const char* scenario, const m5hal::result_t<void>& ended)
     const int sda = gpio_get_level(static_cast<gpio_num_t>(kPinSda));
     const int scl = gpio_get_level(static_cast<gpio_num_t>(kPinScl));
     std::printf("cycle=%lu backend=%s scenario=%s end=%s sda=%d scl=%d\n", static_cast<unsigned long>(g_cycle),
-                M5HAL_HIL_NACK_STOP_LABEL, scenario, (ended.has_value() ? "OK" : m5hal::error::toString(ended.error())), sda, scl);
+                M5HAL_HIL_NACK_STOP_LABEL, scenario, (ended.has_value() ? "OK" : m5hal::error::toString(ended.error())),
+                sda, scl);
 }
 
 bool setupBus()
 {
+    auto hal_begun = m5hal::M5_Hal.begin();
+    if (!hal_begun.has_value()) {
+        std::printf("M5_Hal.begin failed: %s\n", m5hal::error::toString(hal_begun.error()));
+        return false;
+    }
     m5hal::i2c::BusConfig bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(kPinScl).setPinSda(kPinSda);
-    auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
+    auto acquired                 = m5hal::M5_Hal.I2C.acquire(bus_cfg);
     if (!acquired.has_value()) {
         std::printf("acquire failed: %s\n", m5hal::error::toString(acquired.error()));
         return false;
     }
     g_bus = acquired.value();
-    std::printf("backend=%s kind=%s\n", M5HAL_HIL_NACK_STOP_LABEL,
-                g_bus->backendKind() == m5hal::types::backend_kind_t::Hardware ? "Hardware" : "Software");
+    // The bus is reachable only inside an Access; open a short one to report
+    // which backend the acquire selected.
+    const char* kind = "unknown";
+    {
+        m5hal::i2c::MasterAccessor dev{g_bus, m5hal::i2c::MasterAccessConfig{}};
+        if (dev.beginAccess().has_value()) {
+            kind = dev.getBus().backendKind() == m5hal::types::backend_kind_t::Hardware ? "Hardware" : "Software";
+            (void)dev.endAccess();
+        }
+    }
+    std::printf("backend=%s kind=%s\n", M5HAL_HIL_NACK_STOP_LABEL, kind);
     return true;
 }
 
@@ -155,8 +170,8 @@ void measureDepth(const char* name, void (*op)())
 m5hal::i2c::MasterAccessConfig makeConfig(uint16_t addr)
 {
     m5hal::i2c::MasterAccessConfig cfg{};
-    cfg.address  = addr;
-    cfg.freq     = kFreqHz;
+    cfg.address = addr;
+    cfg.freq    = kFreqHz;
     return cfg;
 }
 
@@ -197,15 +212,15 @@ void runForever()
         for (;;) sleepMs(1000);
     }
     m5hal::i2c::MasterAccessConfig cfg{};
-    cfg.address  = kAbsentAddr;
-    cfg.freq     = kFreqHz;
+    cfg.address = kAbsentAddr;
+    cfg.freq    = kFreqHz;
     measureAll();
     m5hal::i2c::MasterAccessor dev{g_bus, cfg};
 
     {
         m5hal::i2c::MasterAccessConfig present_cfg{};
-        present_cfg.address  = kPresentAddr;
-        present_cfg.freq     = kFreqHz;
+        present_cfg.address = kPresentAddr;
+        present_cfg.freq    = kFreqHz;
         m5hal::i2c::MasterAccessor present{g_bus, present_cfg};
         auto value = present.readRegister8(kPresentReg);
         report("P_readRegister_present", value.has_value() ? m5hal::error::error_t::OK : value.error());
@@ -218,9 +233,8 @@ void runForever()
     }
     // Bytes of this task's stack never touched, so the depth the transfer
     // path needs is (task stack size - this value).
-    std::printf("NACK_STOP done backend=%s cycles=%lu stack_size=%lu stack_unused_min=%lu\n",
-                M5HAL_HIL_NACK_STOP_LABEL, static_cast<unsigned long>(g_cycle),
-                static_cast<unsigned long>(kTaskStackBytes),
+    std::printf("NACK_STOP done backend=%s cycles=%lu stack_size=%lu stack_unused_min=%lu\n", M5HAL_HIL_NACK_STOP_LABEL,
+                static_cast<unsigned long>(g_cycle), static_cast<unsigned long>(kTaskStackBytes),
                 static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
     for (;;) sleepMs(1000);
 }

@@ -48,8 +48,9 @@ bool Bus_espidf::onRecvCallback(i2s_chan_handle_t, i2s_event_data_t* event, void
 
 result_t<void> Bus_espidf::init(const IBusConfig& config)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     if (config.pin_clk < 0 || config.pin_din < 0 || config.rx_buffer_size == 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -86,16 +87,8 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<AccessCon
 
 result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<AccessConfig>& context)
 {
-    auto result = [&]() -> result_t<void> {
-        (void)context;
-        return {};
-    }();
-    if (result.has_value()) {
-        context.runtime.ending = bus::EndState::NotRun;
-    } else {
-        context.runtime.ending = bus::EndState::Unknown;
-    }
-    return result;
+    context.runtime.ending = bus::EndState::NotRun;
+    return {};
 }
 
 bus::CloseOutcome Bus_espidf::teardownBackend(void)

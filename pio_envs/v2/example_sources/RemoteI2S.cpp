@@ -1,1 +1,1 @@
-#include "../../../examples/v2/HowToUse/RemoteI2S/RemoteI2S.cpp"
+#include "../../../examples/v2/Remote/RemoteI2S/RemoteI2S.cpp"

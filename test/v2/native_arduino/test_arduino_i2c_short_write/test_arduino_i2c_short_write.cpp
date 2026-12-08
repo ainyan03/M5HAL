@@ -3,7 +3,10 @@
 // Host regression harness for the unmodified Arduino TwoWire I2C backend.
 
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
+#include "support/no_local_domain_backend.hpp"
 
 // Keep the native product TU and this TU on the same POSIX runtime/layout.
 // Arduino is enabled only after the public native types have been declared;
@@ -38,6 +41,7 @@
 #include <chrono>
 #include <thread>
 #include <functional>
+#include <vector>
 
 namespace {
 
@@ -93,6 +97,8 @@ enum class ShortWriteCall : uint8_t { None, First, Second };
 struct WireTrace {
     ShortWriteCall short_write = ShortWriteCall::None;
     size_t begin_transmission_calls{};
+    size_t wire_begin_calls{};
+    size_t wire_end_calls{};
     size_t write_calls{};
     size_t end_transmission_calls{};
     size_t set_clock_calls{};
@@ -109,6 +115,7 @@ struct WireTrace {
     uint32_t clock_hz{};
     uint16_t timeout_ms{};
     std::array<size_t, 2> write_sizes{};
+    uint8_t end_transmission_result = 0;
 };
 
 WireTrace trace;
@@ -406,26 +413,32 @@ TEST(ArduinoI2CTimeout, FixedOwnedTimerAcceptsEqualityCountsTighterRequestAndRej
 }
 #endif
 
-// Select the same native provider that an Arduino build's BusView selects;
-// the host product runtime remains POSIX. Registry, facade and provider are real.
-struct ArduinoTraits : i2c::BusTraits {
-    template <class Policy>
-    using NativeProvider = i2c::NativeProvider_arduino<Policy>;
-};
-struct ArduinoView : ::m5::hal::v2::bus::BusViewCore<ArduinoTraits> {
-    using ::m5::hal::v2::bus::BusViewCore<ArduinoTraits>::BusViewCore;
-    ~ArduinoView() = default;
-};
+// The host product runtime is POSIX and its portable I2C provider is not the
+// Arduino one. A native policy is dispatched by the native type alone, so the
+// ordinary BusView reaches the Arduino provider for a TwoWire all the same.
+// Registry, facade and provider are real.
 TEST(ArduinoI2CTimeout, AcquireFacadeExposesCounterBeforeNativeCallOncePerTransaction)
 {
     namespace bus = ::m5::hal::v2::bus;
     Harness h;
     ::m5::hal::v2::ResourceDomain domain;
+    m5hal_test_support::LocallyBoundDomain bound{domain};
     bus::LocalBackend local{domain};
-    ArduinoView view{&local};
+    // The bus borrows h.wire: close it before the harness goes away.
+    struct CloseDomainAtExit {
+        uint8_t domain;
+        ~CloseDomainAtExit()
+        {
+            // The fake Wire callbacks observe the facade only while it is live.
+            trace.observed_bus = nullptr;
+            m5hal_test_support::closeDomainBuses(domain);
+        }
+    } close_at_exit{local.ownerDomainId()};
+    i2c::BusView view{&local};
     auto acquired = view.acquire(h.bus_config, native::borrowed(h.wire));
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
-    i2c::IBus* facade  = acquired->get();
+    i2c::IBus* facade = m5hal_test_support::peekBus(acquired.value());
+    ASSERT_NE(facade, nullptr);
     trace.observed_bus = facade;
     InspectableMasterAccessor accessor{*facade, h.access_config};
     uint8_t received = 0;
@@ -434,6 +447,232 @@ TEST(ArduinoI2CTimeout, AcquireFacadeExposesCounterBeforeNativeCallOncePerTransa
     EXPECT_EQ(facade->timeoutDegradations(), 1u);
     EXPECT_EQ(trace.degradations_at_wire, 1u);
     EXPECT_FALSE(trace.pending_nonstop);
+}
+
+// A local backend whose buses borrow native objects of the test: they are
+// closed before those objects go away.
+struct NativeAcquireFixture {
+    ::m5::hal::v2::ResourceDomain domain;
+    m5hal_test_support::LocallyBoundDomain bound{domain};
+    ::m5::hal::v2::bus::LocalBackend local{domain};
+    i2c::BusView view{&local};
+
+    ~NativeAcquireFixture()
+    {
+        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
+    }
+    size_t occupied() const
+    {
+        return ::m5::hal::v2::bus::GlobalBusRegistry::instance().occupiedCount(local.ownerDomainId());
+    }
+};
+
+i2c::BusConfig wiring(int scl, int sda)
+{
+    i2c::BusConfig cfg;
+    cfg.pin_scl = static_cast<::m5::hal::v2::types::gpio_number_t>(scl);
+    cfg.pin_sda = static_cast<::m5::hal::v2::types::gpio_number_t>(sda);
+    return cfg;
+}
+
+template <class T>
+error::error_t errorOf(const ::m5::hal::v2::result_t<T>& result)
+{
+    return result.has_value() ? error::error_t::OK : result.error();
+}
+
+// With pins the borrowed bus takes the pin identity: it is the one bus of
+// those pins, whichever way they are asked for next.
+TEST(ArduinoI2CNative, BorrowedWithPinsIsKeyedByThePins)
+{
+    TwoWire wire;
+    TwoWire other_wire;
+    NativeAcquireFixture f;
+    auto acquired = f.view.acquire(wiring(22, 21), native::borrowed(wire));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+
+    // The same wire and pins: the same bus.
+    auto again = f.view.acquire(wiring(22, 21), native::borrowed(wire));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), acquired.value());
+    EXPECT_EQ(f.occupied(), 1u);
+
+    // The same pins through the portable and the logical path, and through
+    // another native object: one bus per wiring.
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, 21))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, 21), native::borrowed(other_wire))), error::error_t::INVALID_STATE);
+
+    // The same wire with other pins or with none: one bus per native object.
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(32, 33), native::borrowed(wire))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(i2c::BusConfig{}, native::borrowed(wire))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(f.occupied(), 1u);
+
+    // Closed, both the pins and the wire are free again.
+    ASSERT_TRUE(f.view.close(acquired.value()).has_value());
+    auto moved = f.view.acquire(wiring(32, 33), native::borrowed(wire));
+    ASSERT_TRUE(moved.has_value()) << error::toString(moved.error());
+    auto reused_pins = f.view.acquire(wiring(22, 21), native::borrowed(other_wire));
+    ASSERT_TRUE(reused_pins.has_value()) << error::toString(reused_pins.error());
+    EXPECT_EQ(f.occupied(), 2u);
+}
+
+// Without pins the bus is keyed by the native object; the wiring is whatever
+// the lender configured.
+TEST(ArduinoI2CNative, BorrowedWithoutPinsIsKeyedByTheNativeObject)
+{
+    TwoWire wire;
+    TwoWire other_wire;
+    NativeAcquireFixture f;
+    auto acquired = f.view.acquire(i2c::BusConfig{}, native::borrowed(wire));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+    auto again = f.view.acquire(i2c::BusConfig{}, native::borrowed(wire));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), acquired.value());
+
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, 21), native::borrowed(wire))), error::error_t::INVALID_STATE);
+    // Another object is another bus, with or without pins.
+    auto other = f.view.acquire(i2c::BusConfig{}, native::borrowed(other_wire));
+    ASSERT_TRUE(other.has_value()) << error::toString(other.error());
+    EXPECT_NE(other.value(), acquired.value());
+    EXPECT_EQ(f.occupied(), 2u);
+
+    i2c::IBus* facade = m5hal_test_support::peekBus(acquired.value());
+    ASSERT_NE(facade, nullptr);
+    i2c::MasterAccessConfig access{};
+    access.address = 0x3C;
+    access.freq    = 400000;
+    i2c::MasterAccessor accessor{acquired.value(), access};
+    uint8_t received = 0;
+    auto result      = accessor.readRegister(0x12, &received, 1);
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(result)) << m5hal_test_support::resultDescription(result);
+}
+
+TEST(ArduinoI2CNative, OnePinOfThePairIsRejectedBeforeTheWireIsLookedAt)
+{
+    TwoWire wire;
+    NativeAcquireFixture f;
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, -1), native::borrowed(wire))), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(-1, 21), native::borrowed(wire))), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(f.occupied(), 0u);
+}
+
+// Every refused or closed acquisition returns the identity it interned: a
+// leak would fill the domain's table and fail the last acquisition here.
+TEST(ArduinoI2CNative, RefusedAndClosedAcquisitionsReturnTheirNativeIdentity)
+{
+    constexpr size_t kRounds = ::m5::hal::v2::bus::GlobalBusRegistry::kCapacity + 2;
+    TwoWire holder;
+    std::vector<TwoWire> wires(kRounds);
+    NativeAcquireFixture f;
+    auto held = f.view.acquire(wiring(22, 21), native::borrowed(holder));
+    ASSERT_TRUE(held.has_value()) << error::toString(held.error());
+    for (auto& wire : wires) {
+        // Refused on the pins held by another object.
+        ASSERT_EQ(errorOf(f.view.acquire(wiring(22, 21), native::borrowed(wire))), error::error_t::INVALID_STATE);
+        // Acquired and closed again.
+        auto acquired = f.view.acquire(wiring(32, 33), native::borrowed(wire));
+        ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+        ASSERT_TRUE(f.view.close(acquired.value()).has_value());
+    }
+    EXPECT_EQ(f.occupied(), 1u);
+}
+
+// A backend without a local domain (a remote one) cannot adopt a native
+// object: refused before the backend or the object is used.
+// ---- The default Wire through the portable path -----------------------------
+// The portable Arduino I2C bus always begins the default Wire. The host's own
+// portable provider is another framework, so the Arduino one is registered
+// here the way the library registers the winner: its factory together with
+// the native resource its buses use.
+static_assert(::m5::hal::v2::bus::detail::HasPortableNativeIdentity<i2c::Bus_arduino, i2c::IBusConfig>::value,
+              "the Arduino I2C backend must name the default Wire, or its portable bus is invisible to borrowed(Wire)");
+
+::m5::hal::v2::bus::NativeIdentity defaultWireIdentity(const i2c::IBusConfig& cfg)
+{
+    return ::m5::hal::v2::bus::portableNativeIdentity<i2c::Bus_arduino, i2c::IBusConfig>(cfg);
+}
+
+struct PortableWireFixture {
+    ::m5::hal::v2::bus::LocalPortableProvider<i2c::BusTraits> arduino{&i2c::makePortableBackend_arduino,
+                                                                      &defaultWireIdentity};
+    ::m5::hal::v2::ResourceDomain domain;
+    m5hal_test_support::LocallyBoundDomain bound{domain};
+    ::m5::hal::v2::bus::LocalBackend local{domain};
+    i2c::BusView view{&local};
+
+    PortableWireFixture()
+    {
+        local.registerPortableProvider(arduino);
+        resetTrace();
+    }
+    ~PortableWireFixture()
+    {
+        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
+    }
+    size_t occupied() const
+    {
+        return ::m5::hal::v2::bus::GlobalBusRegistry::instance().occupiedCount(local.ownerDomainId());
+    }
+};
+
+// acquire(cfg) and acquire(cfg, native::borrowed(Wire)) reach the same Wire.
+// Whichever comes second is refused, so closing one never ends the Wire
+// under the other.
+TEST(ArduinoI2CNative, DefaultWireBelongsToOneBusWhicheverPathComesFirst)
+{
+    PortableWireFixture f;
+    auto portable = f.view.acquire(wiring(22, 21));
+    ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
+    EXPECT_EQ(m5hal_test_support::peekBus(portable.value())->backendKind(),
+              ::m5::hal::v2::types::backend_kind_t::Hardware);
+    EXPECT_EQ(trace.wire_begin_calls, 1u);
+
+    // The borrowed path: without pins, with other pins, with the same pins.
+    EXPECT_EQ(errorOf(f.view.acquire(i2c::BusConfig{}, native::borrowed(Wire))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(32, 33), native::borrowed(Wire))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, 21), native::borrowed(Wire))), error::error_t::INVALID_STATE);
+    // The same request is still the same bus; another TwoWire is another resource.
+    auto again = f.view.acquire(wiring(22, 21));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), portable.value());
+    TwoWire other;
+    auto second = f.view.acquire(i2c::BusConfig{}, native::borrowed(other));
+    ASSERT_TRUE(second.has_value()) << error::toString(second.error());
+    EXPECT_EQ(f.occupied(), 2u);
+    EXPECT_EQ(trace.wire_begin_calls, 1u);
+    EXPECT_EQ(trace.wire_end_calls, 0u);
+
+    ASSERT_TRUE(f.view.close(portable.value()).has_value());
+    EXPECT_EQ(trace.wire_end_calls, 1u);
+
+    // The other order: the borrowed bus holds the Wire, the portable path is refused
+    // before it begins the Wire again.
+    auto borrowed = f.view.acquire(i2c::BusConfig{}, native::borrowed(Wire));
+    ASSERT_TRUE(borrowed.has_value()) << error::toString(borrowed.error());
+    EXPECT_EQ(errorOf(f.view.acquire(wiring(22, 21))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(trace.wire_begin_calls, 1u);
+    EXPECT_EQ(f.occupied(), 2u);
+    // A borrowed Wire is the lender's to end.
+    ASSERT_TRUE(f.view.close(borrowed.value()).has_value());
+    EXPECT_EQ(trace.wire_end_calls, 1u);
+
+    auto reopened = f.view.acquire(wiring(22, 21));
+    ASSERT_TRUE(reopened.has_value()) << error::toString(reopened.error());
+    EXPECT_EQ(trace.wire_begin_calls, 2u);
+}
+
+TEST(ArduinoI2CNative, BackendWithoutALocalDomainIsUnsupported)
+{
+    TwoWire wire;
+    resetTrace();
+    m5hal_test_support::NoLocalDomainBackend remote_like;
+    auto acquired =
+        i2c::NativeProvider<native::Borrowed<TwoWire>>::acquire(remote_like, wiring(22, 21), native::borrowed(wire));
+    EXPECT_EQ(errorOf(acquired), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(remote_like.calls, 0u);
+    EXPECT_EQ(trace.begin_transmission_calls, 0u);
 }
 
 TEST(ArduinoI2CShortWrite, PrefixShortReturnsBufferOverflowWithoutEndTransmission)
@@ -521,22 +760,98 @@ TEST(ArduinoI2CShortWrite, SuccessEndsOnceAndReportsPayloadTotalsAndConfig)
     ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << m5hal_test_support::resultDescription(ended);
 }
 
+TEST(ArduinoI2cShortWrite, UnobservableBorrowedFaultDoesNotQuarantinePermanently)
+{
+    resetTrace();
+    TwoWire wire;
+    i2c::Bus_arduino bus;
+    i2c::IBusConfig cfg{};
+    cfg.pin_sda = -1;
+    cfg.pin_scl = -1;
+    ASSERT_TRUE(bus.init(cfg, native::borrowed(wire)).has_value());
+
+    InspectableMasterAccessor accessor;
+    ASSERT_TRUE(accessor.bind(bus).has_value());
+    i2c::MasterAccessConfig acfg{};
+    acfg.address = 0x3C;
+    acfg.freq    = 100000;
+    ASSERT_TRUE(accessor.setConfig(acfg).has_value());
+
+    const uint8_t tx[1] = {0xAA};
+    ASSERT_TRUE(accessor.beginAccess().has_value());
+    trace.end_transmission_result = 5;  // TIMEOUT_ERROR
+    auto failed                   = accessor.write(tx, sizeof(tx));
+    EXPECT_EQ(m5hal_test_support::resultOperation(failed), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(accessor.accessEnding().ending(), ::m5::hal::v2::bus::EndState::Released);
+    ASSERT_TRUE(accessor.endAccess().has_value());
+
+    trace.end_transmission_result = 0;
+    ASSERT_TRUE(accessor.beginAccess().has_value());
+    auto ok = accessor.write(tx, sizeof(tx));
+    EXPECT_TRUE(ok.has_value());
+    ASSERT_TRUE(accessor.endAccess().has_value());
+}
+
+#if defined(ESP_PLATFORM)
+TEST(ArduinoI2cShortWrite, ObservableOwnedFaultWithLowLinesStucksAndRecovers)
+{
+    resetTrace();
+    m5hal_hostharness::i2cLineLevel = 1;
+    i2c::Bus_arduino bus;
+    i2c::IBusConfig cfg{};
+    cfg.pin_sda = 21;
+    cfg.pin_scl = 22;
+    ASSERT_TRUE(bus.init(cfg).has_value());
+
+    InspectableMasterAccessor accessor;
+    ASSERT_TRUE(accessor.bind(bus).has_value());
+    i2c::MasterAccessConfig acfg{};
+    acfg.address = 0x3C;
+    acfg.freq    = 100000;
+    ASSERT_TRUE(accessor.setConfig(acfg).has_value());
+
+    const uint8_t tx[1]             = {0x55};
+    m5hal_hostharness::i2cLineLevel = 0;
+    trace.end_transmission_result   = 4;  // I2C_BUS_ERROR
+    ASSERT_TRUE(accessor.beginAccess().has_value());
+    auto stuck = accessor.write(tx, sizeof(tx));
+    EXPECT_EQ(m5hal_test_support::resultOperation(stuck), error::error_t::I2C_BUS_ERROR);
+    EXPECT_EQ(accessor.accessEnding().ending(), ::m5::hal::v2::bus::EndState::Stuck);
+    EXPECT_EQ(accessor.accessEnding().endingError(), error::error_t::TIMEOUT_ERROR);
+    auto ended = accessor.endAccess();
+    EXPECT_FALSE(ended.has_value());
+
+    auto blocked = accessor.beginAccess();
+    EXPECT_FALSE(blocked.has_value());
+
+    m5hal_hostharness::i2cLineLevel = 1;
+    trace.end_transmission_result   = 0;
+    ASSERT_TRUE(accessor.beginAccess().has_value());
+    auto ok = accessor.write(tx, sizeof(tx));
+    EXPECT_TRUE(ok.has_value());
+    ASSERT_TRUE(accessor.endAccess().has_value());
+}
+#endif
+
 }  // namespace
 
 TwoWire Wire;
 
 bool TwoWire::begin()
 {
+    ++trace.wire_begin_calls;
     return true;
 }
 
 bool TwoWire::begin(int, int, uint32_t)
 {
+    ++trace.wire_begin_calls;
     return true;
 }
 
 bool TwoWire::end()
 {
+    ++trace.wire_end_calls;
     return true;
 }
 
@@ -590,7 +905,7 @@ uint8_t TwoWire::endTransmission(bool send_stop)
     if (trace.observed_bus) trace.degradations_at_wire = trace.observed_bus->timeoutDegradations();
     if (trace.end_hook) trace.end_hook();
     trace.send_stop = send_stop;
-    return 0;
+    return trace.end_transmission_result;
 }
 
 size_t TwoWire::requestFrom(uint8_t, size_t size, bool send_stop)
@@ -610,5 +925,7 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

@@ -22,8 +22,14 @@ static_assert(oneAxisEnd<hal::i2s::TxAccessor>);
 static_assert(oneAxisEnd<hal::i2s::RxAccessor>);
 static_assert(oneAxisEnd<hal::i2s::Accessor>);
 static_assert(oneAxisEnd<hal::pdm::RxAccessor>);
-static_assert(oneAxisEnd<hal::i2c::SlaveAccessor>);
-static_assert(oneAxisEnd<hal::spi::SpiSlaveAccessor>);
+template <class SlaveAcc>
+constexpr bool twoAxisSlaveStop =
+    std::is_same_v<decltype(std::declval<SlaveAcc&>().startListening()), hal::result_t<void>> &&
+    std::is_same_v<decltype(std::declval<SlaveAcc&>().stopListening(std::declval<bus::Wait>())), bus::EndResult> &&
+    !std::is_constructible_v<bus::ScopedAccess<SlaveAcc>, SlaveAcc&>;
+static_assert(twoAxisSlaveStop<hal::i2c::SlaveAccessor>);
+static_assert(twoAxisSlaveStop<hal::i2c::SlaveRegMapAccessor>);
+static_assert(twoAxisSlaveStop<hal::spi::SpiSlaveAccessor>);
 
 struct RejectedAccessor {
     E failure;
@@ -165,6 +171,131 @@ TEST(AccessEndResult, ACodeFreeStuckStillFencesOwnershipBeforeProjection)
     auto next = accessor.beginAccess(bus::WaitFor::ms(0));
     ASSERT_FALSE(next.has_value());
     EXPECT_EQ(next.error(), E::INVALID_STATE);
+}
+
+class ReleasedSpiBus : public hal::spi::IBus {
+protected:
+    hal::result_t<void> endOperationBackend(bus::OperationContext<hal::spi::MasterAccessConfig>& context) override
+    {
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+};
+
+class ReleasedUartBus : public hal::uart::IBus {
+protected:
+    hal::result_t<void> endOperationBackend(bus::OperationContext<hal::uart::AccessConfig>& context) override
+    {
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+};
+
+class ReleasedI2sBus : public hal::i2s::IBus {
+protected:
+    hal::result_t<void> endOperationBackend(bus::OperationContext<hal::i2s::AccessConfig>& context) override
+    {
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+};
+
+class ReleasedPdmBus : public hal::pdm::IBus {
+protected:
+    hal::result_t<void> endOperationBackend(bus::OperationContext<hal::pdm::AccessConfig>& context) override
+    {
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+};
+
+// Destroying an accessor bound directly (IBus& / shared_ptr, no registry
+// handle) in the middle of an Access must still close the Access and
+// release the bus lock, exactly as a handle-bound accessor does.
+TEST(AccessorDestroy, I2cReferenceBoundDestroyReleasesAccess)
+{
+    EndingBus backend;
+    backend.ending = bus::EndState::Released;
+    {
+        hal::i2c::MasterAccessor accessor{backend, hal::i2c::MasterAccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::i2c::MasterAccessor next{backend, hal::i2c::MasterAccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
+}
+
+TEST(AccessorDestroy, I2cSharedPtrBoundDestroyReleasesAccess)
+{
+    auto backend   = std::make_shared<EndingBus>();
+    backend->ending = bus::EndState::Released;
+    {
+        hal::i2c::MasterAccessor accessor{backend, hal::i2c::MasterAccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::i2c::MasterAccessor next{backend, hal::i2c::MasterAccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
+}
+
+TEST(AccessorDestroy, SpiReferenceBoundDestroyReleasesAccess)
+{
+    ReleasedSpiBus backend;
+    {
+        hal::spi::MasterAccessor accessor{backend, hal::spi::MasterAccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::spi::MasterAccessor next{backend, hal::spi::MasterAccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
+}
+
+TEST(AccessorDestroy, UartReferenceBoundDestroyReleasesAccess)
+{
+    ReleasedUartBus backend;
+    {
+        hal::uart::TxAccessor accessor{backend, hal::uart::AccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::uart::TxAccessor next{backend, hal::uart::AccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
+}
+
+TEST(AccessorDestroy, I2sReferenceBoundDestroyReleasesAccess)
+{
+    ReleasedI2sBus backend;
+    {
+        hal::i2s::TxAccessor accessor{backend, hal::i2s::AccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::i2s::TxAccessor next{backend, hal::i2s::AccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
+}
+
+TEST(AccessorDestroy, PdmReferenceBoundDestroyReleasesAccess)
+{
+    ReleasedPdmBus backend;
+    {
+        hal::pdm::RxAccessor accessor{backend, hal::pdm::AccessConfig{}};
+        auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    }
+    hal::pdm::RxAccessor next{backend, hal::pdm::AccessConfig{}};
+    auto begun = next.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << hal::error::toString(begun.error());
+    (void)next.endAccess();
 }
 
 TEST(AccessEndResult, FinishWithBusyErrorAfterCloseReleasesGuard)

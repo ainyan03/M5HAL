@@ -146,6 +146,34 @@ enum class BusKind : uint8_t {
 };
 using bus_kind_t = BusKind;
 
+/*! @brief Return a stable string name for a BusKind enumerator. */
+constexpr const char* toString(BusKind kind) noexcept
+{
+    switch (kind) {
+        case BusKind::I2C:
+            return "I2C";
+        case BusKind::SPI:
+            return "SPI";
+        case BusKind::I2S:
+            return "I2S";
+        case BusKind::UART:
+            return "UART";
+        case BusKind::Pwm:
+            return "Pwm";
+        case BusKind::Gpio:
+            return "Gpio";
+        case BusKind::Adc:
+            return "Adc";
+        case BusKind::Dac:
+            return "Dac";
+        case BusKind::PDM:
+            return "PDM";
+        case BusKind::Unknown:
+        default:
+            return "Unknown";
+    }
+}
+
 /*!
   @brief Whether a bus is driven by a dedicated hardware controller or a
          software (bit-bang) implementation.
@@ -159,6 +187,19 @@ enum class BackendKind : uint8_t {
     Hardware,      ///< Backed by a dedicated peripheral controller.
 };
 using backend_kind_t = BackendKind;
+
+/*! @brief Return a stable string name for a BackendKind enumerator. */
+constexpr const char* toString(BackendKind kind) noexcept
+{
+    switch (kind) {
+        case BackendKind::Software:
+            return "Software";
+        case BackendKind::Hardware:
+            return "Hardware";
+        default:
+            return "Unknown";
+    }
+}
 
 /*!
   @brief Capability bitmask requested of / offered by a backend.

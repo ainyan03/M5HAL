@@ -5,12 +5,12 @@
 #include "../bus/wire_codec.hpp"
 #include "../assert.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/hal_backend.hpp"
 #include "../bus/hw_pool.hpp"
 #include "../bus/managed_bus.hpp"
 #include "../bus/managed_facade.hpp"
-#include "../bus/registry.hpp"
 #include "../data.hpp"
 #include "../data/memory.hpp"
 #include "../gpio/gpio.hpp"
@@ -49,19 +49,22 @@ static_assert(static_cast<unsigned long long>(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAU
 
   Buses are obtained from a `Hal` facade instance — `M5_Hal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
-  backend type yourself. Remote instances are connected via
-  `Hal::connect(endpoint)`; see m5_hal.hpp.
+  backend type yourself. A `Hal` hands out buses once it is bound:
+  `begin()` binds it to the local device, `begin(endpoint)` to a remote
+  one; see m5_hal.hpp.
 
   @code
+  auto begun = m5hal::M5_Hal.begin();  // once, before the first acquire
   m5hal::i2c::BusConfig cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
-  auto bus = m5hal::M5_Hal.I2C.acquire(cfg);  // result_t<shared_ptr<IBus>>
+  auto bus = m5hal::M5_Hal.I2C.acquire(cfg);  // result_t<BusHandle>
   if (!bus.has_value()) {
       // handle bus.error()
   }
   @endcode
 
-  Acquiring the same wiring twice returns the same instance (identity
-  acquire; see spec/design/bus_accessor.md). The concrete backend is
+  Acquiring the same wiring twice returns a handle to the same bus (identity
+  acquire; see spec/design/bus_accessor.md). The bus stays open until
+  `M5_Hal.I2C.close(handle)`. The concrete backend is
   selected by the build variant for portable acquisition. Direct
   construction (`i2c::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
@@ -69,7 +72,9 @@ namespace m5::hal::v2::i2c {
 
 namespace detail {
 struct TransferOutcomeObserver;
-}
+enum class StreamTxPollState : uint8_t { Active, WaitingForInput, Drained };
+struct StreamTx;
+}  // namespace detail
 
 /*!
   @brief Bus-level configuration for I2C.
@@ -575,6 +580,36 @@ private:
 struct IBus;
 
 /*!
+  @brief Opaque 8-byte handle to an I2C master bus owned by the global bus registry.
+
+  Copying or destroying a handle never changes the bus. Bus-wide operations
+  (`probe`) pass through the registry's lifetime gate: after the bus is
+  closed they return `CLOSED` instead of touching freed state.
+ */
+class BusHandle : public bus::TypedBusHandle<types::bus_kind_t::I2C, bus::BusRole::Master> {
+public:
+    using bus::TypedBusHandle<types::bus_kind_t::I2C, bus::BusRole::Master>::TypedBusHandle;
+
+    /*!
+      @brief Probe one address at 100 kHz with an unbounded acquisition wait.
+      @return Address ACK success, `CLOSED` when the bus has been closed, or the operation error.
+     */
+    m5::hal::v2::result_t<void> probe(uint16_t address) const;
+    /*!
+      @brief Probe one address using the supplied acquisition wait.
+      @param address Target address.
+      @param wait Bus acquisition wait.
+      @param freq SCL frequency in Hz. Defaults to 100 kHz.
+     */
+    m5::hal::v2::result_t<void> probe(uint16_t address, bus::Wait wait, uint32_t freq = 100000) const;
+};
+static_assert(sizeof(BusHandle) == 8u, "i2c::BusHandle must remain an 8-byte value");
+static_assert(std::is_trivially_copyable<BusHandle>::value, "i2c::BusHandle must remain trivially copyable");
+
+/*! @brief Handle type reserved for an I2C slave bus owned by the global bus registry. */
+using SlaveBusHandle = bus::TypedBusHandle<types::bus_kind_t::I2C, bus::BusRole::Slave>;
+
+/*!
   @brief Master-side accessor for an I2C bus.
 
   Holds per-target configuration (slave address, frequency, timeout)
@@ -584,6 +619,7 @@ struct IBus;
  */
 struct MasterAccessor : public bus::IAccessor {
     friend struct detail::TransferOutcomeObserver;
+    friend struct detail::StreamTx;
     /*!
       @brief Construct an accessor bound to an I2C bus.
 
@@ -594,15 +630,33 @@ struct MasterAccessor : public bus::IAccessor {
     MasterAccessor(IBus& bus, const MasterAccessConfig& access_config);
 
     /*!
-      @brief Co-owning construction from an acquired shared bus.
+      @brief Co-owning construction from a shared bus the caller owns.
 
-      The canonical path: `M5_Hal.I2C.acquire(cfg)` returns a
-      `shared_ptr<IBus>`; constructing the accessor from it shares
-      ownership so the bus outlives the accessor even if the caller does
-      not separately retain the pointer. Kind-typed (`i2c::IBus`) so a
-      non-I2C bus is a compile error.
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.I2C.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+      Kind-typed (`i2c::IBus`) so a non-I2C bus is a compile error.
      */
     MasterAccessor(std::shared_ptr<IBus> bus, const MasterAccessConfig& access_config);
+
+    /*!
+      @brief Construct an accessor bound to a registry-owned bus through its handle.
+
+      The accessor keeps only the handle. Each Access enters the registry's
+      lifetime gate before taking the bus lock and leaves it after releasing
+      the lock, so a dormant accessor never pins or dangles the bus: once the
+      bus is closed, `beginAccess()` and every one-shot sugar return `CLOSED`.
+     */
+    MasterAccessor(const BusHandle& bus, const MasterAccessConfig& access_config);
+
+    /*!
+      @brief Ends an Access still open on a handle-bound accessor.
+
+      Without this, the registry would keep counting the Access and refuse to
+      close the bus forever. Reference-bound accessors keep their previous
+      behavior.
+     */
+    ~MasterAccessor() override;
 
     /*!
       @name Unbound construction + typed bind.
@@ -637,6 +691,27 @@ struct MasterAccessor : public bus::IAccessor {
       (the window holds the previous bus's lock).
      */
     [[nodiscard]] m5::hal::v2::result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) the accessor to a registry-owned bus through its handle.
+
+      Only the handle is stored; the bus is looked up through the registry's
+      lifetime gate at every `beginAccess()`. Binding does not check whether
+      the bus is still open (a closed bus is reported as `CLOSED` at the next
+      Access). Returns `INVALID_ARGUMENT` for an invalid handle and
+      `INVALID_STATE` while an access window is open.
+     */
+    [[nodiscard]] m5::hal::v2::result_t<void> bind(const BusHandle& bus);
+    /*!
+      @brief Drop the binding (handle or reference) without touching the bus.
+
+      Returns `INVALID_STATE` while an access window is open.
+     */
+    [[nodiscard]] m5::hal::v2::result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     /*! @brief Covariant override: every accessor returns its concrete config. */
@@ -649,6 +724,7 @@ struct MasterAccessor : public bus::IAccessor {
 
       The kind is fixed at ctor time, so the static_cast is safe. This
       replaces ad-hoc `static_cast<IBus*>(&getBus())` at call sites.
+      A handle-bound accessor has a bus only while an Access is open.
      */
     IBus& getBus(void) const;
 
@@ -1195,6 +1271,20 @@ protected:
     virtual m5::hal::v2::result_t<bus::TransferTotals> waitTransferBackend(
         bus::OperationContext<MasterAccessConfig>& context);
     virtual bool transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context);
+    virtual bool supportsStreamTx(void) const
+    {
+        return false;
+    }
+    virtual m5::hal::v2::result_t<void> startStreamTxBackend(bus::OperationContext<MasterAccessConfig>&,
+                                                             const TransferDesc&, data::Source*, size_t)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    virtual m5::hal::v2::result_t<detail::StreamTxPollState> streamTxPollBackend(
+        bus::OperationContext<MasterAccessConfig>&)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
 
     static result_t<void> beginOperationOn(IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
     {
@@ -1218,6 +1308,21 @@ protected:
     static bool transferBusyOn(IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
     {
         return backend.transferBusyBackend(context);
+    }
+    static bool supportsStreamTxOn(const IBus& backend)
+    {
+        return backend.supportsStreamTx();
+    }
+    static m5::hal::v2::result_t<void> startStreamTxOn(IBus& backend,
+                                                       bus::OperationContext<MasterAccessConfig>& context,
+                                                       const TransferDesc& desc, data::Source* src, size_t tx_len)
+    {
+        return backend.startStreamTxBackend(context, desc, src, tx_len);
+    }
+    static m5::hal::v2::result_t<detail::StreamTxPollState> streamTxPollOn(
+        IBus& backend, bus::OperationContext<MasterAccessConfig>& context)
+    {
+        return backend.streamTxPollBackend(context);
     }
 
     void rememberTermination(const bus::OperationRuntime& runtime);
@@ -1274,6 +1379,7 @@ private:
 
 private:
     friend struct Bus;
+    friend struct detail::StreamTx;
     struct TimeoutDiagnostics {
         std::atomic<uint32_t> count{0};
         std::atomic<uint32_t> warnings{0};
@@ -1289,14 +1395,50 @@ private:
         }
         facade._timeout_diagnostics->count.fetch_add(_timeout_diagnostics->count.load(std::memory_order_relaxed),
                                                      std::memory_order_relaxed);
-        facade._timeout_diagnostics->warnings.fetch_or(_timeout_diagnostics->warnings.load(std::memory_order_relaxed),
-                                                       std::memory_order_relaxed);
+        const uint32_t merged_warnings = _timeout_diagnostics->warnings.load(std::memory_order_relaxed);
+        auto current_warnings          = facade._timeout_diagnostics->warnings.load(std::memory_order_relaxed);
+        while (!facade._timeout_diagnostics->warnings.compare_exchange_weak(
+            current_warnings, current_warnings | merged_warnings, std::memory_order_relaxed,
+            std::memory_order_relaxed)) {
+        }
         _timeout_diagnostics = facade._timeout_diagnostics;
     }
 };
 
+namespace detail {
+struct StreamTx {
+    static bool supported(const IBus& bus)
+    {
+        return bus.supportsStreamTx();
+    }
+    static result_t<void> requireSupport(MasterAccessor& accessor);
+    static result_t<void> start(MasterAccessor& accessor, const TransferDesc& desc, data::Source& source,
+                                size_t tx_len);
+    static result_t<StreamTxPollState> poll(MasterAccessor& accessor);
+    static void finishTransfer(MasterAccessor& accessor);
+};
+}  // namespace detail
+
+/*!
+  @brief Provider behind `BusView::acquire(cfg, native::borrowed(...))` and
+         `BusView::acquire(cfg, native::managed(...))`.
+
+  Chosen by the type of the native resource alone, not by the provider that
+  serves the portable `acquire(cfg)`. Every framework header enabled in the
+  build specializes this template for the native types it accepts, so the
+  native resources of several frameworks can be acquired in one build. A
+  policy that no enabled framework accepts uses this definition and returns
+  `UNSUPPORTED`.
+ */
 template <class Policy>
-struct NativeProvider;
+struct NativeProvider {
+    /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
+    using primary_template = void;
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+};
 
 /*!
   @brief Per-kind Traits for the shared facade and local backend adapter.
@@ -1311,6 +1453,7 @@ struct Bus;  // the facade, defined just below
 
 struct BusTraits {
     using IBus               = i2c::IBus;
+    using BusHandle          = i2c::BusHandle;
     using IBusConfig         = i2c::IBusConfig;
     using LogicalBusConfig   = i2c::LogicalBusConfig;
     using MasterAccessConfig = i2c::MasterAccessConfig;
@@ -1345,6 +1488,21 @@ struct BusTraits {
     {
         return bus::ResourceKey::fromPins(KIND, {req.pin_scl, req.pin_sda});
     }
+    /*! @brief Wiring rule for native policies: SCL and SDA are given
+               together or not at all (`-1`); a pin below `-1` is invalid. */
+    static bus::NativeWiring nativeWiring(const IBusConfig& cfg)
+    {
+        if (bus::detail::anyPinBelowUnset({cfg.pin_scl, cfg.pin_sda})) {
+            return bus::NativeWiring::Invalid;
+        }
+        if (cfg.pin_scl >= 0 && cfg.pin_sda >= 0) {
+            return bus::NativeWiring::Pins;
+        }
+        if (cfg.pin_scl < 0 && cfg.pin_sda < 0) {
+            return bus::NativeWiring::Omitted;
+        }
+        return bus::NativeWiring::Invalid;
+    }
     static bool configCompatible(const IBusConfig& current, const IBusConfig& requested)
     {
         return current.pin_scl == requested.pin_scl && current.pin_sda == requested.pin_sda;
@@ -1370,16 +1528,19 @@ struct Bus : public bus::ManagedBusFacade<BusTraits> {
 
     result_t<bus::WaitFor> maxStallLimit() const override
     {
+        uint32_t retries = 0;
         for (;;) {
             const auto before = _stall_sequence.load(std::memory_order_acquire);
             if ((before & 1u) != 0) {
+                bus::detail::backoffSnapshotReader(retries);
                 continue;
             }
-            const auto query  = _stall_query.load(std::memory_order_relaxed);
-            const auto known  = _stall_known.load(std::memory_order_relaxed);
-            const uint64_t us = static_cast<uint64_t>(_stall_high.load(std::memory_order_relaxed)) << 32 |
-                                _stall_low.load(std::memory_order_relaxed);
+            const auto query  = _stall_query.load(std::memory_order_acquire);
+            const auto known  = _stall_known.load(std::memory_order_acquire);
+            const uint64_t us = static_cast<uint64_t>(_stall_high.load(std::memory_order_acquire)) << 32 |
+                                _stall_low.load(std::memory_order_acquire);
             if (before != _stall_sequence.load(std::memory_order_acquire)) {
+                bus::detail::backoffSnapshotReader(retries);
                 continue;
             }
             if (query != nullptr) {
@@ -1395,7 +1556,6 @@ struct Bus : public bus::ManagedBusFacade<BusTraits> {
 protected:
     void cacheKindBackendMetadata(IBus* backend) override
     {
-        _stall_sequence.fetch_add(1, std::memory_order_acq_rel);
         uint64_t us           = 0;
         bool known            = false;
         StallLimitQuery query = nullptr;
@@ -1408,10 +1568,12 @@ protected:
                 known = true;
             }
         }
-        _stall_query.store(query, std::memory_order_relaxed);
-        _stall_known.store(known, std::memory_order_relaxed);
-        _stall_low.store(static_cast<uint32_t>(us), std::memory_order_relaxed);
-        _stall_high.store(static_cast<uint32_t>(us >> 32), std::memory_order_relaxed);
+        _stall_sequence.fetch_add(1, std::memory_order_release);
+        _stall_query.store(query, std::memory_order_release);
+        _stall_known.store(known, std::memory_order_release);
+        _stall_low.store(static_cast<uint32_t>(us), std::memory_order_release);
+        _stall_high.store(static_cast<uint32_t>(us >> 32), std::memory_order_release);
+        _supports_stream_tx.store(backend != nullptr && supportsStreamTxOn(*backend), std::memory_order_release);
         _stall_sequence.fetch_add(1, std::memory_order_release);
     }
 
@@ -1443,12 +1605,32 @@ protected:
         return backend != nullptr && transferBusyOn(*backend, context);
     }
 
+    bool supportsStreamTx(void) const override
+    {
+        return _supports_stream_tx.load(std::memory_order_acquire);
+    }
+
+    m5::hal::v2::result_t<void> startStreamTxBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                     const TransferDesc& desc, data::Source* src,
+                                                     size_t tx_len) override
+    {
+        return this->forwardBackend(
+            [&](IBus& backend) { return startStreamTxOn(backend, context, desc, src, tx_len); });
+    }
+
+    m5::hal::v2::result_t<detail::StreamTxPollState> streamTxPollBackend(
+        bus::OperationContext<MasterAccessConfig>& context) override
+    {
+        return this->forwardBackend([&](IBus& backend) { return streamTxPollOn(backend, context); });
+    }
+
 private:
     std::atomic<uint32_t> _stall_sequence{0};
     std::atomic<uint32_t> _stall_low{0};
     std::atomic<uint32_t> _stall_high{0};
     std::atomic<bool> _stall_known{false};
     std::atomic<StallLimitQuery> _stall_query{nullptr};
+    std::atomic<bool> _supports_stream_tx{false};
 };
 
 //-------------------------------------------------------------------------
@@ -1457,8 +1639,11 @@ private:
 // derived-to-base conversion _bindBus needs is not visible yet.
 inline m5::hal::v2::result_t<void> MasterAccessor::bind(IBus& bus)
 {
-    if (inAccess()) {
-        return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
+    // Same refusal as the handle paths, including a handle-bound Access that
+    // is still being opened (a backend begin hook re-entering this accessor).
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
     }
     _bindBus(bus);
     return {};
@@ -1474,9 +1659,30 @@ inline m5::hal::v2::result_t<void> MasterAccessor::bind(IBus& bus)
   allowing the same BusView surface to point at local or future remote
   backends.
  */
+struct SlaveBusConfig;
+
 class BusView : public bus::BusViewCore<BusTraits> {
 public:
     using bus::BusViewCore<BusTraits>::BusViewCore;
+    using bus::BusViewCore<BusTraits>::close;
+    using bus::BusViewCore<BusTraits>::isBroken;
+    using bus::BusViewCore<BusTraits>::backendName;
+    using bus::BusViewCore<BusTraits>::backendKind;
+
+    /*! @brief Acquire a registry-owned I2C slave bus handle. */
+    result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
+
+    /*! @brief Close a slave bus acquired via acquireSlave(). */
+    [[nodiscard]] result_t<void> close(SlaveBusHandle handle);
+
+    /*! @brief Query whether a slave bus is quarantined as broken. */
+    [[nodiscard]] result_t<bool> isBroken(SlaveBusHandle handle) const;
+
+    /*! @brief Return the backend identifier for a slave bus handle. */
+    [[nodiscard]] result_t<const char*> backendName(SlaveBusHandle handle) const;
+
+    /*! @brief Return the backend category for a slave bus handle. */
+    [[nodiscard]] result_t<types::BackendKind> backendKind(SlaveBusHandle handle) const;
 };
 
 }  // namespace m5::hal::v2::i2c

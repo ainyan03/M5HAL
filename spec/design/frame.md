@@ -27,6 +27,7 @@ Delimiter     : [0x00][0x55]
 - **フレーム最大長 = 256 byte** (header 4 + payload 252)。これは TempBuffer 1 ブロックにちょうど収まる寸法 (= 設計上の上限根拠)
 - **Padding** `0x00` 1 byte は読み飛ばし対象 (アイドルフィルやアライメント用)
 - **Delimiter** `[0x00][0x55]` は check を持たない 2 byte の区切りマーカー。破損からの **resync 境界**として機能する
+  - 受信側は、`0x00` と `0x55` が別々の読み取りに分かれて届いても Delimiter として扱う。待たずに読む transport では、先頭の `0x00` だけが届いた時点で pump が呼ばれうるため
 - 定数: `kHeaderSize=4` (LEN/KIND/CHECK8/B3) / `kCheckSize=1` / `kMaxPayload=252` (3 でも 4 でも割り切れる) / `kMaxFrameSize=256`
 
 ### CHECK8 (CRC-8 ATM)
@@ -42,7 +43,7 @@ Delimiter     : [0x00][0x55]
 |---|---|---|---|
 | `Padding` | 0x00 | — | 読み飛ばし (`LEN=0`、後続が 0x55 でなければ 1 byte 消費) |
 | `Data` | 0x01 | `stream_id` | 汎用 data frame。payload はストリーム本体 |
-| `Credit` | 0x03 | 受け入れ可能 Data frame 数 (絶対値・255 飽和) | flow control (mux 層)。意味論は [remote.md](remote.md) §フロー制御 |
+| `Credit` | 0x03 | 受信側の空き Data frame 数 (絶対値・255 飽和) | flow control (mux 層)。payload は空 (旧形式) か、先頭 2 byte が受信側の累積消費 `Data` frame 数の下位 16 bit (little-endian、`ack`)。拡張形式では `ack` の後に `[count:u8]([stream_id:u8][queued_blocks:u8])*count` が続く。codec は透過運搬のみ。[remote.md のフロー制御](remote.md#transport-層--frame-mux-多重化) を参照 |
 | `Checkpoint` | 0x05 | kind 固有 | payload 完全性検査点 (上位層) |
 | `Control` | 0x07 | kind 固有 | 制御 |
 | `Request` | 0x09 | `seq` | リクエスト |

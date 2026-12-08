@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <atomic>
+#include <memory>
 
 namespace m5 {
 namespace hal {
@@ -48,6 +49,69 @@ M5HAL_INLINE_V2 namespace v2
         free_fn_t free_fn       = nullptr;
     };
 
+    namespace detail {
+    // Everything an allocation needs to be returned: the temp pool, its
+    // release counter and the fallback hooks. Allocator shares it with
+    // AllocatorRef so pool storage outlives the Allocator while a holder
+    // still has bytes in it. Counted in place, not by std::shared_ptr: the
+    // state and its count are one nothrow allocation, so running out of
+    // heap leaves the Allocator empty instead of aborting without
+    // exceptions.
+    struct AllocatorState {
+        explicit AllocatorState(FallbackOps fallback_ops) : fallback{fallback_ops}
+        {
+        }
+        AllocatorState(const AllocatorState&)            = delete;
+        AllocatorState& operator=(const AllocatorState&) = delete;
+
+        void* mallocFallback(size_t size, usage_t usage);
+        void freeFallback(void* ptr);
+        void deallocate(void* ptr);
+
+        // Null when the heap had no room for the state.
+        static AllocatorState* create(FallbackOps fallback_ops);
+        static void retain(AllocatorState* state);
+        static void release(AllocatorState* state);
+
+        FixedBlockPool<M5HAL_CONFIG_MEMORY_TEMP_BLOCK_SIZE_BYTES, M5HAL_CONFIG_MEMORY_TEMP_BLOCK_COUNT> temp_pool;
+        std::atomic<size_t> temp_release_count{0};
+        const FallbackOps fallback;
+        std::atomic<uint32_t> refs{1};
+    };
+    }  // namespace detail
+
+    /// Returns allocations of an Allocator that may already be destroyed.
+    ///
+    /// A copy keeps that allocator's temp pool storage allocated, so bytes
+    /// a DMA driver may still read or write are never freed under it. A
+    /// backend that has to keep such bytes past their owner's lifetime
+    /// holds one and calls deallocate() once the driver is done, or keeps
+    /// the bytes forever when the driver never returns them.
+    class AllocatorRef {
+    public:
+        AllocatorRef() = default;
+        AllocatorRef(const AllocatorRef& other);
+        AllocatorRef(AllocatorRef&& other) noexcept;
+        AllocatorRef& operator=(const AllocatorRef& other);
+        AllocatorRef& operator=(AllocatorRef&& other) noexcept;
+        ~AllocatorRef();
+
+        /// Same as Allocator::deallocate() on the allocator it came from.
+        void deallocate(void* ptr) const;
+
+        explicit operator bool() const
+        {
+            return _state != nullptr;
+        }
+
+    private:
+        friend class Allocator;
+        // Takes a new hold on `state`.
+        explicit AllocatorRef(detail::AllocatorState* state);
+
+        detail::AllocatorState* _state = nullptr;
+    };
+
     class Allocator {
     public:
         using malloc_fn_t = FallbackOps::malloc_fn_t;
@@ -60,8 +124,15 @@ M5HAL_INLINE_V2 namespace v2
         using realloc_fn_t = FallbackOps::realloc_fn_t;
         using free_fn_t    = FallbackOps::free_fn_t;
 
+        /// When the heap has no room for the allocator's own state, the
+        /// Allocator is empty: allocate() returns nullptr, the queries
+        /// return 0 or false, deallocate() ignores its argument and share()
+        /// returns an empty AllocatorRef.
         Allocator();
         explicit Allocator(FallbackOps fallback);
+        ~Allocator();
+        Allocator(const Allocator&)            = delete;
+        Allocator& operator=(const Allocator&) = delete;
 
         /// Allocates a buffer.
         ///
@@ -88,8 +159,32 @@ M5HAL_INLINE_V2 namespace v2
         /// and leaves ownership and contents of `ptr` unchanged.
         void* reallocate(void* ptr, size_t preserve_size, size_t new_size, usage_t usage = usage_t::Temp);
 
+        /// Resizes a temp-pool allocation without leaving the pool.
+        ///
+        /// Grows in place or moves within the pool, preserving
+        /// `min(preserve_size, new_size)` bytes clamped to the old run. When
+        /// the pool cannot satisfy `new_size`, or `ptr` is not a live pool
+        /// allocation, returns `nullptr` and leaves `ptr` unchanged. Unlike
+        /// reallocate(), never moves the bytes to the fallback allocator.
+        void* reallocateInTempPool(void* ptr, size_t preserve_size, size_t new_size);
+
+        /// Resizes a temp-pool allocation without moving it.
+        ///
+        /// Succeeds only when the pool blocks right after the allocation
+        /// are free (or when shrinking). On failure, or when `ptr` is not a
+        /// live pool allocation, returns false and leaves `ptr` unchanged.
+        /// `new_size == 0` is a failure, not a release: use deallocate().
+        /// Pointers into the first `min(old size, new size)` bytes stay
+        /// valid. Shrinking returns the blocks past the new size to the
+        /// pool, so pointers into them are not.
+        bool resizeTempInPlace(void* ptr, size_t new_size);
+
         /// Deallocates a buffer returned by this allocator.
         void deallocate(void* ptr);
+
+        /// A handle that can return this allocator's allocations after the
+        /// Allocator is destroyed. See AllocatorRef.
+        AllocatorRef share() const;
 
         size_t usedBlocks() const;
         /// Free pool blocks that can each be allocated as an independent buffer.
@@ -121,14 +216,11 @@ M5HAL_INLINE_V2 namespace v2
         }
 
     private:
-        void* mallocFallback(size_t size, usage_t usage);
         void* reallocFallback(void* ptr, size_t preserve_size, size_t new_size, usage_t usage);
-        void freeFallback(void* ptr);
 
-        detail::FixedBlockPool<M5HAL_CONFIG_MEMORY_TEMP_BLOCK_SIZE_BYTES, M5HAL_CONFIG_MEMORY_TEMP_BLOCK_COUNT>
-            _temp_pool;
-        std::atomic<size_t> _temp_release_count{0};
-        const FallbackOps _fallback;
+        // Shared with AllocatorRef holders. Null only when the state could
+        // not be allocated.
+        detail::AllocatorState* const _state;
     };
 
     class TempBuffer {

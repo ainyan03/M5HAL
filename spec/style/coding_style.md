@@ -54,7 +54,7 @@ using namespace ::m5::hal::v2;  // resolve unqualified types::/bus:: refs
 | 機能・設定マクロ | `M5HAL_` プレフィックス (アンダースコアなし) + UPPER_SNAKE_CASE。 世代間で値が異なり得るものは `M5HAL_V2_` で世代分離 | `M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID`, `M5HAL_ASSERT` |
 | ヘッダガード | `M5_HAL_<PATH>_HPP` (`M5_HAL_` = アンダースコアあり、 パスベース) | `M5_HAL_TYPES_HPP`, `M5_HAL_GPIO_GROUP_HPP_` |
 
-> **enum 値の補足 (acronym の扱い)**: UpperCamelCase 化では一般的な略語は **語として扱う** (`Gpio` / `Io` / `Dc` / `Tx` / `Rx` → 例 `SpiDataMode::DualIo`, `Channel::Tx`, `SpiDataMode::HalfDuplexWithPinDc`)。 一方、 確立したプロトコル名 / 業界表記は **大文字を保つ** (`BusKind::I2C` / `SPI` / `I2S` / `UART` / `PDM`)。
+> **enum 値の補足 (acronym の扱い)**: UpperCamelCase 化では一般的な略語は **語として扱う** (`Gpio` / `Io` / `Dc` / `Tx` / `Rx` → 例 `DcMode::Pin`, `Channel::Tx`, `DataPath::HalfDuplexSharedMosi`)。 一方、 確立したプロトコル名 / 業界表記は **大文字を保つ** (`BusKind::I2C` / `SPI` / `I2S` / `UART` / `PDM`)。
 >
 > **UPPER_SNAKE を enum 値の基本にしない理由**: `INPUT` / `OUTPUT` / `HIGH` / `LOW` 等は Arduino がマクロ定義しており、 enum 値名に使うとプリプロセッサ衝突でビルドが壊れる (これが `GpioMode` を `Input` / `Output` にしている理由)。 全 enum を安全に統一できるのは UpperCamelCase だけ。 error code 群のみ errno / ESP_ERR 慣習で UPPER_SNAKE を例外許容する (`error_t`)。
 
@@ -123,7 +123,7 @@ RAII 型:
 
 以下は v2 では使用を **禁止** する:
 
-- `start*` / `stop*` (例: `startWrite`, `startRead`, `stop`) — chain 中間状態を持つ旧設計の遺物、 atomic な `transfer` で代替
+- `start*` / `stop*` (例: `startWrite`, `startRead`, `stop`) — chain 中間状態を持つ旧設計の遺物、 atomic な `transfer` で代替（例外: slave の受付期間の開始・停止を表す `startListening()` / `stopListening(frame_grace)` に限り許可し、連鎖の I/O には使わない）
 - `Bus::beginAccess(AccessConfig&)` / `endAccess(Accessor*)` — 旧 factory + lock 混在 API、 利用者が Accessor を直接構築する方式に変更
 - bus lifecycleとしての`release` / `attach` / `open` — portable `acquire`、native ownership policy、`close`へ統一
 
@@ -153,15 +153,13 @@ RAII 型:
 
 ### .hpp / .inl の分離基準
 
-`.inl` は `src/M5HAL_v2.cpp` (variant 側は各 `hal.inl` hub 経由) から**単一 TU で 1 回だけ
-コンパイル**される実装ファイルであり、ヘッダに実装を置くことは「全 includer での再コンパイル +
-inline 展開」を意味する。基準:
+`.inl` は `src/M5HAL_v2*.cpp` の 4 TU (`M5HAL_v2.cpp` コア / `M5HAL_v2_peripherals.cpp` ローカルペリフェラル・variant / `M5HAL_v2_bytecode.cpp` / `M5HAL_v2_remote.cpp`) のうち担当する 1 TU (variant 側は各 `hal.inl` hub 経由) から**1 回だけコンパイル**される実装ファイルであり、ヘッダに実装を置くことは「全 includer での再コンパイル + inline 展開」を意味する。基準:
 
 - **`.hpp` に置いてよい実装**: ①テンプレート本体 (定義可視性が必要) ②おおむね 10 行以下の
   trivial なアクセサ・constexpr ヘルパ ③inline 化に性能上の実利がある明示的なホットパス
   (例: GPIO レジスタ直叩き層)
-- **それ以外の関数本体は `.inl` へ**。`.inl` 側の定義は非 `inline` (単一 TU 前提)
-- **新設 `.inl` は `M5HAL_v2.cpp` (または該当 variant の `hal.inl`) への include 登録が必須**
+- **それ以外の関数本体は `.inl` へ**。`.inl` 側の定義は非 `inline` (担当 TU で 1 回だけコンパイルする前提)
+- **新設 `.inl` は担当する `M5HAL_v2*.cpp` (または該当 variant の `hal.inl`) への include 登録が必須**
   (登録漏れはリンクエラーになる)
 - 後方互換の forwarding ヘッダは作らない。ファイル移動時は includer を全書き換えする
 
@@ -219,7 +217,7 @@ variant 機構の実装に関する規則。 全体像は [../design/variants.md
 
 ### variant 名前空間
 
-- variant の**公開provider symbol** (`Bus_<variant>` / `makePortableBackend_<variant>` / `NativeProvider_<variant>`、gpio の `Port_<variant>` 等) は `m5::hal::v2::<kind>` 直下に variant suffix 付きで定義する。facade bus kindの公開`BusConfig`はsuffix無しのportable型である ([../design/variants.md](../design/variants.md) §offer 要件。ディレクトリ階層1:1規約の明示的例外 — [../architecture.md](../architecture.md) §namespaceと配置)
+- variant の**公開provider symbol** (`Bus_<variant>` / `makePortableBackend_<variant>`、gpio の `Port_<variant>` 等) は `m5::hal::v2::<kind>` 直下に variant suffix 付きで定義する。native policy は同じ namespace の `NativeProvider<Policy>` を明示特殊化する。facade bus kindの公開`BusConfig`はsuffix無しのportable型である ([../design/variants.md](../design/variants.md) §offer 要件。ディレクトリ階層1:1規約の明示的例外 — [../architecture.md](../architecture.md) §namespaceと配置)
 - variant の**内部構造** (service 群・レジスタ層・固有ユーティリティ) は `m5::variants::{frameworks,platforms}::<name>[::<chip>]::hal::v2::*` 配下でディレクトリ階層と一致させる (例: `software/hal/i2c/i2c.hpp` の detail 群は `m5::variants::frameworks::software::hal::v2::i2c::detail::*`)
 - **`m5::hal::v2::<kind>` namespace 内** (= variant 公開型の定義場所) では `::m5::hal::v2::` を省略し、 親・sibling namespace を短い相対名で参照する (`result_t<T>` / `bus::IAccessor` / `data::Source` / `types::backend_kind_t` 等)。 ただし **`detail::`** は sibling kind の `detail` namespace が include 経由で見えて曖昧になるため、 `::m5::hal::v2::detail::` のフル修飾を維持する
 - **`m5::variants::...` namespace 内** (= variant 内部構造) では `::m5::hal::v2::` は名前探索の経路にないためフル修飾が必要。 `using namespace ::m5::hal::v2;` を置いて省略することもできる

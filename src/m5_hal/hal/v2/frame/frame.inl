@@ -206,11 +206,15 @@ result_t<DecodeResult> FrameReader::next(View& view)
             full_size = kPrefixSize + len_byte;
         }
 
-        auto peeked = _source->peek(full_size);
+        // An oversize LEN can never be satisfied by a max-frame-sized
+        // scratch: peek only the prefix and let decode() reject it as
+        // InvalidSize instead of waiting for 257 bytes forever.
+        const size_t want = len_byte > kMaxLen ? kPrefixSize : full_size;
+        auto peeked       = _source->peek(want);
         if (!peeked.has_value()) {
             return m5::stl::make_unexpected(peeked.error());
         }
-        if (peeked.value().size < full_size) {
+        if (peeked.value().size < want) {
             if (_source->closed()) {
                 return m5::stl::make_unexpected(error_t::END_OF_STREAM);
             }

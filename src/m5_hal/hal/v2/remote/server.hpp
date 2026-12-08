@@ -23,12 +23,12 @@ namespace m5::hal::v2::remote {
   Execution policy (spec §server execution model): scripts are executed
   only from complete, CHECK8-verified frames; before running, the script
   is scanned once. The server rejects excess DelayMs and explicit stream
-  I/O waits with ReportError. BusWait is capped at the server's interval
-  limit when executed. Once a transfer starts, its backend controls the
-  time spent on I/O completion and stall detection.
+  I/O waits with a response error. The request access-wait budget is capped
+  at the server's interval limit. Once a transfer starts, its backend controls
+  the time spent on I/O completion and stall detection.
 
   `response_scratch` (>= kMaxScriptSize) is caller-provided and holds
-  one outgoing response script.
+  one outgoing response record.
   Accessors registered with the Server and the decoder for a pending stream
   must outlive it. Destroy the Server on its service task so it can finish
   a pending Access before releasing that stream's source.
@@ -36,7 +36,7 @@ namespace m5::hal::v2::remote {
 class Server {
 public:
     struct Config {
-        uint32_t max_delay_ms = 100;  ///< Total DelayMs budget per script.
+        uint32_t max_delay_ms = 50;  ///< Total DelayMs budget per script.
         uint32_t max_bus_timeout_ms =
             1000;  ///< Server interval cap and maximum configured I/O window, in milliseconds.
         /*!
@@ -49,22 +49,32 @@ public:
           for larger discard reads while staying allocation-safe.
          */
         uint32_t max_transfer_rx = 4096;
+        /*!
+          @brief Upper bound for server-side buffering of a non-streamable I2C TX stream.
+
+          Streamable backends (such as software I2C) pull directly from the receive
+          source without buffering; non-streamable backends buffer up to the lesser
+          of this ceiling and the backend's `MaxAtomicTxBytes` before issuing one
+          atomic wire transaction.
+         */
+        uint32_t max_i2c_stream_tx = 4096;
     };
 
-    explicit Server(data::DataSpan response_scratch) : _runner{memory::defaultAllocator()}, _scratch{response_scratch}
+    explicit Server(data::DataSpan response_scratch)
+        : _runner{memory::defaultAllocator()}, _allocator{&memory::defaultAllocator()}, _scratch{response_scratch}
     {
         initRunnerHooks();
         checkScratch();
     }
     Server(data::DataSpan response_scratch, const Config& config, memory::Allocator& alloc = memory::defaultAllocator())
-        : _runner{alloc}, _scratch{response_scratch}, _config{config}
+        : _runner{alloc}, _allocator{&alloc}, _scratch{response_scratch}, _config{config}
     {
         initRunnerHooks();
         checkScratch();
     }
     ~Server();
 
-    /*! @brief Return the server operator's maximum interval applied to BusWait metadata. */
+    /*! @brief Return the server operator's maximum request access-wait interval. */
     bus::WaitFor accessWaitLimit() const
     {
         return bus::WaitFor::ms(_config.max_bus_timeout_ms);
@@ -125,18 +135,65 @@ public:
     }
 
     /*!
-      @brief Level 1: execute one script and write the response script into `out`.
+      @brief Level 1: execute one script and write the response record into `dst`.
 
       Returns the status the response reports (`OK` or the failing
       instruction's error). Sink errors while writing the response come
       back through the expected error path.
      */
     m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScript(data::ConstDataSpan script, data::Sink& dst);
+    m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScript(data::ConstDataSpan script, data::Sink& dst,
+                                                                     bus::Wait request_wait);
+    m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScript(data::ConstDataSpan script, data::Sink& dst,
+                                                                     bus::Wait request_wait,
+                                                                     uint64_t request_received_us);
+    m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScriptConcurrent(data::ConstDataSpan script,
+                                                                               data::Sink& dst);
+    m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScriptConcurrent(data::ConstDataSpan script,
+                                                                               data::Sink& dst, bus::Wait request_wait);
+    m5::hal::v2::result_t<m5::hal::v2::error::error_t> processScriptConcurrent(data::ConstDataSpan script,
+                                                                               data::Sink& dst, bus::Wait request_wait,
+                                                                               uint64_t request_received_us);
+    // Exclusive lock waiting for all concurrent worker executions to drain.
+    // Used by wire-thread synchronous paths (stream/GPIO/poll/reset) so they
+    // never race with concurrent workers borrowing bus bindings.
+    result_t<void> lockExclusive();
+    void unlockExclusive();
+    static bool scriptUsesStream(data::ConstDataSpan script);
+    static bool scriptRequiresWireSync(data::ConstDataSpan script);
+    bool shouldRunOnWireThread(data::ConstDataSpan script) const;
+    /*! @brief FIFO order key (canonical sharing-slot index + 1, 0 = unordered) for worker dispatch. */
+    uint32_t scriptOrderKey(data::ConstDataSpan script) const;
     void beginFrameRequest(uint8_t seq, data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec);
     void endFrameRequest();
+    static constexpr size_t kMaxPendingStreams = 3;
+
     bool responseDeferred() const
     {
         return _defer_current_response;
+    }
+    bool hasPendingStreams() const
+    {
+        for (size_t i = 0; i < kMaxPendingStreams; ++i) {
+            if (_pending_streams[i].active) return true;
+        }
+        return false;
+    }
+    bool hasCompletedDeferredSeq() const
+    {
+        return _completed_deferred_count != 0;
+    }
+    bool takeCompletedDeferredSeq(uint8_t& out_seq)
+    {
+        if (_completed_deferred_count == 0) {
+            return false;
+        }
+        out_seq = _completed_deferred_seqs[0];
+        for (size_t i = 1; i < _completed_deferred_count; ++i) {
+            _completed_deferred_seqs[i - 1] = _completed_deferred_seqs[i];
+        }
+        --_completed_deferred_count;
+        return true;
     }
     void abortPendingStream();
     void setPendingStreamTimeout(uint32_t ms)
@@ -147,9 +204,13 @@ public:
 
 private:
     friend struct RemoteServerHandler;
+    friend struct ServerBusPool;
 
     struct PendingStreamTransfer {
+        enum class Mode : uint8_t { Chunked, SpiStream, I2cStream, I2cBuffered };
+
         bool active                = false;
+        Mode mode                  = Mode::Chunked;
         uint8_t seq                = 0;
         types::bus_kind_t kind     = types::bus_kind_t::Unknown;
         uint8_t bus_id             = 0;
@@ -158,16 +219,27 @@ private:
         uint32_t rx_len            = 0;
         uint8_t meta[255]          = {};
         size_t meta_size           = 0;
+        size_t script_offset       = 0;
         data::Source* rx_src       = nullptr;
         data::MuxFrameDecoder* dec = nullptr;
-        std::optional<detail::StreamReceiveSource> spi_source;
-        spi::MasterAccessor* spi_accessor  = nullptr;
-        bool owns_spi_access               = false;
+        std::optional<detail::StreamReceiveSource> receive_source;
+        spi::MasterAccessor* spi_accessor = nullptr;
+        i2c::MasterAccessor* i2c_accessor = nullptr;
+        bool owns_access                  = false;
+        uint8_t* buffered_tx              = nullptr;
+        size_t buffered_tx_size           = 0;
+        bus::OperationRuntime admission_runtime{};
+        bool has_admission_receipt         = false;
+        bool admission_wait_immediate      = false;
         size_t tx_consumed                 = 0;
         size_t rx_produced                 = 0;
+        size_t spi_handed_over             = 0;
         uint32_t last_progress_ms          = 0;
+        bus::Wait i2s_write_timeout        = bus::WaitForever{};
+        uint32_t i2s_stall_start_ms        = 0;
+        bool has_i2s_stall_start           = false;
         bool response_pending              = false;
-        bool spi_draining                  = false;
+        bool draining                      = false;
         bus::TransferResult<void> outcome  = bus::TransferResult<void>::success(bus::EndState::NotRun);
         bool has_progress_time             = false;
         m5::hal::v2::error::error_t status = m5::hal::v2::error::error_t::OK;
@@ -185,23 +257,30 @@ private:
     m5::hal::v2::result_t<void> handleBusCreate(bool create, types::bus_kind_t kind, uint8_t bus_id,
                                                 data::ConstDataSpan pin_config);
 
-    static m5::hal::v2::result_t<void> gpioAllowlistThunk(void* ctx, const uint8_t* pins, size_t count);
-    m5::hal::v2::result_t<void> handleGpioAllowlist(const uint8_t* pins, size_t count);
+    static m5::hal::v2::result_t<void> gpioAllowlistThunk(void* ctx, const types::gpio_number_t* pins, size_t count);
+    m5::hal::v2::result_t<void> handleGpioAllowlist(const types::gpio_number_t* pins, size_t count);
     static m5::hal::v2::result_t<void> streamTransferThunk(void* ctx,
                                                            const bytecode::BytecodeRunner::StreamTransferDesc& desc);
     m5::hal::v2::result_t<void> handleStreamTransfer(const bytecode::BytecodeRunner::StreamTransferDesc& desc);
-    void cancelPendingSpiInput();
-    void finishPendingSpi(error::error_t status, error::error_t drain_error = error::error_t::OK);
-    result_t<void> completePendingStream(data::MuxFrameEncoder& enc, error::error_t status,
-                                         error::error_t drain_error = error::error_t::OK);
-    m5::hal::v2::result_t<void> flushPendingStreamResponse(data::MuxFrameEncoder& enc);
+    uint32_t i2cBufferedTxLimit(uint8_t bus_id) const;
+    void releasePendingBuffer(PendingStreamTransfer& stream);
+    void cancelPendingSpiInput(PendingStreamTransfer& stream);
+    void finishPendingSpi(PendingStreamTransfer& stream, error::error_t status,
+                          error::error_t drain_error = error::error_t::OK);
+    void finishPendingI2c(PendingStreamTransfer& stream, error::error_t status);
+    result_t<void> completePendingStream(PendingStreamTransfer& stream, data::MuxFrameEncoder& enc,
+                                         error::error_t status, error::error_t drain_error = error::error_t::OK);
+    m5::hal::v2::result_t<void> flushPendingStreamResponse(PendingStreamTransfer& stream, data::MuxFrameEncoder& enc);
+    void abortPendingStreamSlot(PendingStreamTransfer& stream);
+    m5::hal::v2::result_t<void> pollPendingStreamSlot(PendingStreamTransfer& stream, data::MuxFrameEncoder& enc,
+                                                      uint32_t now_ms, bool multiple_active);
     m5::hal::v2::result_t<void> writeDeferredResponse(data::MuxFrameEncoder& enc, const PendingStreamTransfer& stream);
-    data::ConstDataSpan pendingMeta() const
+    static data::ConstDataSpan pendingMeta(const PendingStreamTransfer& stream)
     {
-        return data::ConstDataSpan{_pending_stream.meta, _pending_stream.meta_size};
+        return data::ConstDataSpan{stream.meta, stream.meta_size};
     }
 
-    ExecOutcome execute(data::ConstDataSpan script);
+    ExecOutcome execute(data::ConstDataSpan script, bus::Wait request_wait, uint64_t request_received_us);
     m5::hal::v2::error::error_t prescan(data::ConstDataSpan script, size_t& offset) const;
     m5::hal::v2::result_t<void> recordCapability(types::bus_kind_t kind, uint8_t bus_id);
     void removeCapability(types::bus_kind_t kind, uint8_t bus_id);
@@ -213,6 +292,7 @@ private:
     void checkScratch();
 
     bytecode::BytecodeRunner _runner;
+    memory::Allocator* _allocator = &memory::defaultAllocator();
     data::DataSpan _scratch;
     Config _config;
 
@@ -223,8 +303,16 @@ private:
     bus_create_app_fn_t _bus_create_app_fn = nullptr;
     void* _bus_create_app_ctx              = nullptr;
     gpio::GPIOGroup* _gpio_group           = nullptr;
-    PendingStreamTransfer _pending_stream;
-    uint32_t _pending_stream_timeout_ms = 5000;
+    PendingStreamTransfer _pending_streams[kMaxPendingStreams];
+    uint8_t _completed_deferred_seqs[kMaxPendingStreams] = {};
+    size_t _completed_deferred_count                     = 0;
+    size_t _last_deferred_slot                           = kMaxPendingStreams;
+    size_t _pending_poll_cursor                          = 0;
+    uint32_t _pending_stream_timeout_ms                  = 5000;
+    runtime::Mutex _server_mutex;
+    std::atomic<uint32_t> _active_concurrent_execs{0};
+    std::atomic<uint32_t> _exclusive_waiters{0};
+    runtime::Mutex _bus_slot_mutexes[bytecode::BytecodeRunner::kMaxBindingSlots];
     data::MuxFrameEncoder* _current_enc = nullptr;
     data::MuxFrameDecoder* _current_dec = nullptr;
     uint8_t _current_seq                = 0;

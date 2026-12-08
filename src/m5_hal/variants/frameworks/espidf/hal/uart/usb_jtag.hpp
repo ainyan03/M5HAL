@@ -51,6 +51,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf-usb-jtag";
+    }
 
 protected:
     result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;

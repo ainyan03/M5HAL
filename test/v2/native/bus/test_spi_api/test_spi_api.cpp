@@ -2,6 +2,7 @@
 #include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <algorithm>
@@ -284,13 +285,13 @@ TEST(SPICheckedFacade, OneShotDoesNotReportCleanupError)
     const uint8_t payload[] = {0x42};
 
     backend.fail_end_operation = true;
-    auto written = first.write(data::ConstDataSpan{payload, sizeof(payload)});
+    auto written               = first.write(data::ConstDataSpan{payload, sizeof(payload)});
     ASSERT_TRUE(written.has_value()) << error::toString(written.error());
     EXPECT_EQ(*written, sizeof(payload));
     EXPECT_EQ(backend.begin_transaction_count, 1u);
 
     backend.fail_end_operation = false;
-    auto retried = next.write(data::ConstDataSpan{payload, sizeof(payload)});
+    auto retried               = next.write(data::ConstDataSpan{payload, sizeof(payload)});
     ASSERT_TRUE(retried.has_value()) << error::toString(retried.error());
     EXPECT_EQ(*retried, sizeof(payload));
     EXPECT_EQ(backend.begin_transaction_count, 2u);
@@ -481,7 +482,10 @@ TEST(MasterAccessConfig, SetupWithDCPinSelectsPinModeAndCommandLength)
     cfg.setupWithPinDc(27).pin_cs = 5;
 
     EXPECT_EQ(cfg.pin_dc, 27);
-    EXPECT_EQ(cfg.spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithPinDc);
+    EXPECT_EQ(cfg.dc_mode, spi::DcMode::Pin);
+    // Receive stays on MISO; a MOSI-shared panel opts in explicitly.
+    EXPECT_EQ(cfg.data_path, spi::DataPath::HalfDuplex);
+    EXPECT_TRUE(cfg.line_widths.allSingle());
     EXPECT_EQ(cfg.command_bits, 8);
     EXPECT_EQ(cfg.pin_cs, 5);  // the preset chains into further assignments
 }
@@ -493,7 +497,8 @@ TEST(MasterAccessConfig, SetupWithDCBitSelectsBitModeAndClearsPin)
     cfg.setupWithDcBit();
 
     EXPECT_EQ(cfg.pin_dc, -1);
-    EXPECT_EQ(cfg.spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithDcBit);
+    EXPECT_EQ(cfg.dc_mode, spi::DcMode::Bit);
+    EXPECT_EQ(cfg.data_path, spi::DataPath::HalfDuplex);
     EXPECT_EQ(cfg.command_bits, 8);
 }
 
@@ -628,6 +633,105 @@ TEST(MasterAccessor, InvalidModeAndOrderAreRejectedBeforeStartingBusOperation)
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     auto ended = accessor.endAccess();
     ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+}
+
+TEST(MasterAccessor, StructurallyInvalidDataShapesAreRejectedBeforeStartingBusOperation)
+{
+    StubIBus bus;
+    ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
+
+    const spi::MasterAccessConfig valid{};
+    const auto quad                         = spi::LaneWidth::Quad;
+    const auto one                          = spi::LaneWidth::Single;
+    const spi::MasterAccessConfig invalid[] = {
+        // Multi-lane phases need the sequential HalfDuplex path.
+        spi::MasterAccessConfig{}.setLineWidths(one, one, quad),
+        spi::MasterAccessConfig{}
+            .setDataPath(spi::DataPath::HalfDuplexSharedMosi)
+            .setLineWidths(spi::LaneWidth::Dual, one, one),
+        // The in-band D/C bit is a single-lane framing.
+        spi::MasterAccessConfig{}.setupWithDcBit().setLineWidths(one, quad, quad),
+        // Values outside each enum.
+        spi::MasterAccessConfig{}.setDataPath(static_cast<spi::DataPath>(3)),
+        spi::MasterAccessConfig{}.setDcMode(static_cast<spi::DcMode>(3)),
+        spi::MasterAccessConfig{}
+            .setDataPath(spi::DataPath::HalfDuplex)
+            .setLineWidths(one, one, static_cast<spi::LaneWidth>(4)),
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        SCOPED_TRACE(i);
+        spi::MasterAccessor accessor{bus, valid};
+        auto set = accessor.setConfig(invalid[i]);
+        ASSERT_FALSE(set.has_value());
+        EXPECT_EQ(set.error(), error::error_t::INVALID_ARGUMENT);
+        EXPECT_EQ(accessor.getConfig().data_path, valid.data_path);
+        EXPECT_TRUE(accessor.getConfig().line_widths.allSingle());
+
+        spi::MasterAccessor constructed{bus, invalid[i]};
+        const auto begun = constructed.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_FALSE(begun.has_value());
+        EXPECT_EQ(begun.error(), error::error_t::INVALID_ARGUMENT);
+        EXPECT_EQ(bus.begin_transaction_count, 0u);
+    }
+
+    // A multi-lane shape on HalfDuplex is structurally valid; whether a
+    // backend drives it is that backend's UNSUPPORTED.
+    spi::MasterAccessor accessor{bus, valid};
+    auto set = accessor.setConfig(spi::MasterAccessConfig{}
+                                      .setDataPath(spi::DataPath::HalfDuplex)
+                                      .setDcMode(spi::DcMode::Pin)
+                                      .setLineWidths(one, quad, quad));
+    EXPECT_TRUE(set.has_value()) << error::toString(set.error());
+}
+
+TEST(MasterAccessor, TransferLineWidthOverrideIsCheckedAgainstTheAccessor)
+{
+    StubIBus bus;
+    ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
+    const uint8_t tx[] = {0x5A};
+
+    spi::MasterAccessor full{bus, spi::MasterAccessConfig{}};
+    ASSERT_TRUE(full.beginAccess(bus::WaitFor::ms(0)).has_value());
+    spi::TransferDesc quad;
+    quad.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+    auto rejected = full.transfer(quad, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_TRUE(bus.calls.empty());
+    ASSERT_TRUE(full.endAccess().has_value());
+
+    // The same override on a HalfDuplex accessor reaches the backend intact.
+    spi::MasterAccessor half{bus, spi::MasterAccessConfig{}.setDataPath(spi::DataPath::HalfDuplex)};
+    ASSERT_TRUE(half.beginAccess(bus::WaitFor::ms(0)).has_value());
+    auto accepted = half.transfer(quad, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{});
+    ASSERT_TRUE(accepted.has_value()) << error::toString(accepted.error());
+    ASSERT_TRUE(half.endAccess().has_value());
+    ASSERT_EQ(bus.calls.size(), 1u);
+    EXPECT_TRUE(bus.calls[0].desc.override_line_widths);
+    EXPECT_EQ(bus.calls[0].desc.line_widths.data, spi::LaneWidth::Quad);
+}
+
+TEST(TransferDesc, LineWidthsInheritOrOverrideAsOneSet)
+{
+    const auto cfg = spi::MasterAccessConfig{}
+                         .setDataPath(spi::DataPath::HalfDuplex)
+                         .setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Quad, spi::LaneWidth::Quad);
+
+    spi::TransferDesc inherit;
+    EXPECT_FALSE(inherit.override_line_widths);
+    EXPECT_EQ(spi::detail::effectiveLineWidths(cfg, inherit), cfg.line_widths);
+
+    spi::TransferDesc single;
+    single.setLineWidths(spi::PhaseWidths{});
+    EXPECT_TRUE(single.override_line_widths);
+    // Overriding with all Single replaces the whole set, not just unset phases.
+    EXPECT_TRUE(spi::detail::effectiveLineWidths(cfg, single).allSingle());
+
+    spi::TransferDesc mixed;
+    mixed.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Octal);
+    const spi::PhaseWidths expected{spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Octal};
+    EXPECT_EQ(spi::detail::effectiveLineWidths(cfg, mixed), expected);
+    EXPECT_NE(spi::detail::effectiveLineWidths(cfg, mixed), cfg.line_widths);
 }
 
 TEST(MasterAccessor, TransferWrapsTransaction)
@@ -992,7 +1096,8 @@ TEST(IBus, DefaultTransferReturnsUnsupported)
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), error::error_t::UNSUPPORTED);
     auto ended = accessor.endAccess();
-    ASSERT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::OK) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::OK)
+        << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
 }
 
 // ---- ScopedAccess (operation + CS scope RAII) ---------------------------
@@ -1058,9 +1163,10 @@ TEST(SoftwareIBus, WriteDrivesCsDcClockAndMosi)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
     spi::MasterAccessConfig cfg{};
-    cfg.pin_cs             = softPin(3);
-    cfg.freq               = 20000000;
-    cfg.command_bits       = 8;
+    cfg.pin_cs       = softPin(3);
+    cfg.freq         = 20000000;
+    cfg.command_bits = 8;
+    cfg.dc_mode      = spi::DcMode::Pin;
     spi::MasterAccessor accessor{bus, cfg};
     port.clear();
 
@@ -1106,7 +1212,8 @@ TEST(SoftwareIBus, CapabilitiesFollowConfiguredDataPins)
     EXPECT_TRUE(full.supports(bus::BusFeature::Transmit));
     EXPECT_TRUE(full.supports(bus::BusFeature::Receive));
     EXPECT_TRUE(full.supports(bus::BusFeature::FullDuplex));
-    EXPECT_FALSE(full.supports(bus::BusFeature::MosiSharedRx));
+    // HalfDuplexSharedMosi is a per-device choice, so wiring MISO does not withdraw it.
+    EXPECT_TRUE(full.supports(bus::BusFeature::MosiSharedRx));
 
     m5::hal::v2::spi::Bus_software receive_only_bus;
     spi::BusConfig receive_only_cfg;
@@ -1136,10 +1243,11 @@ TEST(SoftwareIBus, AccessorPinDcOverridesBusPinDc)
     port.clear();
 
     spi::MasterAccessConfig cfg{};
-    cfg.pin_cs             = softPin(3);
-    cfg.pin_dc             = softPin(4);  // device-level override
-    cfg.freq               = 20000000;
-    cfg.command_bits       = 8;
+    cfg.pin_cs       = softPin(3);
+    cfg.pin_dc       = softPin(4);  // device-level override
+    cfg.dc_mode      = spi::DcMode::Pin;
+    cfg.freq         = 20000000;
+    cfg.command_bits = 8;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0xA5, 0x5A};
@@ -1173,8 +1281,18 @@ TEST(SoftwareIBus, UnimplementedDataModesAreRejected)
     // Multi-lane: rejected even for a one-directional write.
     {
         spi::MasterAccessConfig cfg{};
-        cfg.freq          = 20000000;
-        cfg.spi_data_mode = spi::spi_data_mode_t::QuadOutput;
+        cfg.freq      = 20000000;
+        cfg.data_path = spi::DataPath::HalfDuplex;
+        cfg.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+        spi::MasterAccessor accessor{bus, cfg};
+        auto result = accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), error::error_t::UNSUPPORTED);
+    }
+
+    // In-band D/C bit: a valid shape this variant does not drive yet.
+    {
+        auto cfg = spi::MasterAccessConfig{}.setupWithDcBit().setFreq(20000000);
         spi::MasterAccessor accessor{bus, cfg};
         auto result = accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
         ASSERT_FALSE(result.has_value());
@@ -1185,8 +1303,8 @@ TEST(SoftwareIBus, UnimplementedDataModesAreRejected)
     {
         gpio._port.setReadValue(true);
         spi::MasterAccessConfig cfg{};
-        cfg.freq          = 20000000;
-        cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplex;
+        cfg.freq      = 20000000;
+        cfg.data_path = spi::DataPath::HalfDuplex;
         spi::MasterAccessor accessor{bus, cfg};
         ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
         auto result =
@@ -1200,15 +1318,15 @@ TEST(SoftwareIBus, UnimplementedDataModesAreRejected)
     // Half-duplex one-directional write: still works.
     {
         spi::MasterAccessConfig cfg{};
-        cfg.freq          = 20000000;
-        cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplexWithPinDc;
+        cfg.freq      = 20000000;
+        cfg.data_path = spi::DataPath::HalfDuplex;
         spi::MasterAccessor accessor{bus, cfg};
         auto result = accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
         EXPECT_TRUE(result.has_value());
     }
 }
 
-TEST(SoftwareIBus, MisoLessReadRequiresAndUsesHalfDuplexMosi)
+TEST(SoftwareIBus, MisoLessReadRequiresAndUsesSharedMosi)
 {
     auto& gpio = softwareSpiGPIO();
     auto& port = gpio._port;
@@ -1234,8 +1352,8 @@ TEST(SoftwareIBus, MisoLessReadRequiresAndUsesHalfDuplexMosi)
     EXPECT_TRUE(full.endAccess().has_value());
 
     spi::MasterAccessConfig half_cfg{};
-    half_cfg.freq          = 20000000;
-    half_cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplex;
+    half_cfg.freq      = 20000000;
+    half_cfg.data_path = spi::DataPath::HalfDuplexSharedMosi;
     spi::MasterAccessor half{bus, half_cfg};
     port.setReadValue(true);
     ASSERT_TRUE(half.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
@@ -1262,6 +1380,114 @@ TEST(SoftwareIBus, MisoLessReadRequiresAndUsesHalfDuplexMosi)
     EXPECT_TRUE(std::any_of(input_mode, output_mode, [](const auto& event) {
         return event.gpio_num == 2 && event.kind == RecordingPort::Kind::Read;
     }));
+}
+
+TEST(SoftwareIBus, SharedMosiReceivesOnMosiEvenWhenTheBusWiresMiso)
+{
+    auto& gpio = softwareSpiGPIO();
+    auto& port = gpio._port;
+    m5::hal::v2::spi::Bus_software bus;
+    spi::BusConfig bus_cfg;
+    bus_cfg.pin_clk  = softPin(0);
+    bus_cfg.pin_miso = softPin(1);
+    bus_cfg.pin_mosi = softPin(2);
+    ASSERT_TRUE(bus.init(bus_cfg).has_value());
+
+    spi::MasterAccessConfig cfg{};
+    cfg.freq      = 20000000;
+    cfg.data_path = spi::DataPath::HalfDuplexSharedMosi;
+    spi::MasterAccessor accessor{bus, cfg};
+    port.setReadValue(true);
+    port.clear();
+    uint8_t rx[1] = {};
+    auto read     = accessor.read(rx, sizeof(rx));
+    ASSERT_TRUE(read.has_value()) << "err=" << error::toString(read.error());
+    EXPECT_EQ(rx[0], 0xFF);
+
+    const auto mosi_input = std::any_of(port.events.begin(), port.events.end(), [](const auto& event) {
+        return event.gpio_num == 2 && event.kind == RecordingPort::Kind::SetMode &&
+               event.mode == types::gpio_mode_t::Input;
+    });
+    EXPECT_TRUE(mosi_input);
+    const auto mosi_reads = std::count_if(port.events.begin(), port.events.end(), [](const auto& event) {
+        return event.gpio_num == 2 && event.kind == RecordingPort::Kind::Read;
+    });
+    EXPECT_EQ(mosi_reads, 8);
+    EXPECT_TRUE(std::none_of(port.events.begin(), port.events.end(), [](const auto& event) {
+        return event.gpio_num == 1 && event.kind == RecordingPort::Kind::Read;
+    }));
+}
+
+TEST(SoftwareIBus, PlainHalfDuplexDoesNotFallBackToMosiWithoutMiso)
+{
+    auto& gpio = softwareSpiGPIO();
+    auto& port = gpio._port;
+    m5::hal::v2::spi::Bus_software bus;
+    spi::BusConfig bus_cfg;
+    bus_cfg.pin_clk  = softPin(0);
+    bus_cfg.pin_mosi = softPin(2);
+    ASSERT_TRUE(bus.init(bus_cfg).has_value());
+
+    spi::MasterAccessConfig cfg{};
+    cfg.freq      = 20000000;
+    cfg.data_path = spi::DataPath::HalfDuplex;
+    spi::MasterAccessor accessor{bus, cfg};
+    port.clear();
+    uint8_t rx[1] = {};
+    auto read     = accessor.read(rx, sizeof(rx));
+    ASSERT_FALSE(read.has_value());
+    EXPECT_EQ(read.error(), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(countWrites(port.events, softPin(0), true), 0u);
+}
+
+TEST(SoftwareIBus, DcModeNoneLeavesTheBusDcPinAlone)
+{
+    auto& gpio = softwareSpiGPIO();
+    auto& port = gpio._port;
+    m5::hal::v2::spi::Bus_software bus;
+    spi::BusConfig bus_cfg;
+    bus_cfg.pin_clk  = softPin(0);
+    bus_cfg.pin_dc   = softPin(1);
+    bus_cfg.pin_mosi = softPin(2);
+    ASSERT_TRUE(bus.init(bus_cfg).has_value());
+
+    // A device without D/C (DcMode::None, the default) shares the bus with a
+    // display: its command/data split must not move the display's D/C line.
+    spi::MasterAccessConfig cfg{};
+    cfg.pin_cs       = softPin(3);
+    cfg.freq         = 20000000;
+    cfg.command_bits = 8;
+    spi::MasterAccessor accessor{bus, cfg};
+    port.clear();
+    const uint8_t tx[] = {0xA5, 0x5A};
+    auto result        = accessor.writeCommandData(data::ConstDataSpan{tx, sizeof(tx)});
+    ASSERT_TRUE(result.has_value()) << "err=" << error::toString(result.error());
+    EXPECT_GT(countWrites(port.events, softPin(0), true), 0u);
+    EXPECT_EQ(countWrites(port.events, softPin(1), false), 0u);
+    EXPECT_EQ(countWrites(port.events, softPin(1), true), 0u);
+}
+
+TEST(SoftwareIBus, DcModePinWithoutAnyDcPinIsUnsupportedBeforeClocking)
+{
+    auto& gpio = softwareSpiGPIO();
+    auto& port = gpio._port;
+    m5::hal::v2::spi::Bus_software bus;
+    spi::BusConfig bus_cfg;
+    bus_cfg.pin_clk  = softPin(0);
+    bus_cfg.pin_mosi = softPin(2);
+    ASSERT_TRUE(bus.init(bus_cfg).has_value());
+
+    spi::MasterAccessConfig cfg{};
+    cfg.freq         = 20000000;
+    cfg.command_bits = 8;
+    cfg.dc_mode      = spi::DcMode::Pin;
+    spi::MasterAccessor accessor{bus, cfg};
+    port.clear();
+    const uint8_t tx[] = {0xA5};
+    auto result        = accessor.writeCommandData(data::ConstDataSpan{tx, sizeof(tx)});
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(countWrites(port.events, softPin(0), true), 0u);
 }
 
 TEST(SoftwareIBus, ReadSamplesMiso)
@@ -1363,11 +1589,11 @@ TEST(SoftwareIBus, CommandAddressDataClockCountMatchesWireContract)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
     spi::MasterAccessConfig cfg{};
-    cfg.pin_cs                = softPin(3);
-    cfg.freq                  = 20000000;
-    cfg.command_bits          = 8;
-    cfg.address_bits          = 24;
-    cfg.write_dummy_cycles    = 4;
+    cfg.pin_cs             = softPin(3);
+    cfg.freq               = 20000000;
+    cfg.command_bits       = 8;
+    cfg.address_bits       = 24;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
     port.clear();
 
@@ -1638,5 +1864,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

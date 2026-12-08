@@ -127,30 +127,20 @@ static_assert(M5HAL_CONFIG_VARIANT_UART == M5HAL_CONFIG_VARIANT_UART,
 #include "./m5_hal/hal/v2/pdm/pdm.hpp"
 
 #include "./m5_hal/hal/v2/bus/bus.hpp"
+#include "./m5_hal/hal/v2/bus/bus_handle.hpp"
+#include "./m5_hal/hal/v2/bus/global_registry.hpp"
 #include "./m5_hal/hal/v2/gpio/gpio.hpp"
 #include "./m5_hal/hal/v2/gpio/group.hpp"
 #include "./m5_hal/hal/v2/service/service.hpp"
 #include "./m5_hal/hal/v2/memory/allocator.hpp"
 #include "./m5_hal/hal/v2/data.hpp"
 #include "./m5_hal/hal/v2/data/memory.hpp"
-#include "./m5_hal/hal/v2/data/limited.hpp"
 #include "./m5_hal/hal/v2/data/stream.hpp"
-#include "./m5_hal/hal/v2/data/tap.hpp"
-#include "./m5_hal/hal/v2/data/ring.hpp"
 #include "./m5_hal/hal/v2/data/block.hpp"
-#include "./m5_hal/hal/v2/data/mux.hpp"
 #include "./m5_hal/hal/v2/frame/frame.hpp"
 #include "./m5_hal/hal/v2/slave/event.hpp"
 #include "./m5_hal/hal/v2/slave/queue.hpp"
 #include "./m5_hal/hal/v2/bytecode/bytecode.hpp"
-#include "./m5_hal/hal/v2/remote/remote.hpp"
-#include "./m5_hal/hal/v2/remote/server.hpp"
-#include "./m5_hal/variants/frameworks/remote/session.hpp"
-#include "./m5_hal/variants/frameworks/remote/backend.hpp"
-#include "./m5_hal/hal/v2/remote/server_adapter.hpp"
-#if M5HAL_FRAMEWORK_HAS_BSD_SOCKET
-#include "./m5_hal/variants/frameworks/bsd/hal/remote/tcp_server.hpp"
-#endif
 
 #define M5HAL_STATIC_MACRO_STRING(x) #x
 // clang-format off
@@ -215,6 +205,8 @@ static_assert(M5HAL_CONFIG_VARIANT_UART == M5HAL_CONFIG_VARIANT_UART,
 // otherwise only the offer whose stable variant id matches that input.
 
 #include "./m5_hal/variants/frameworks/stub/hal.hpp"
+// offer_kind.inl binds the winner's portable factory and its fixed native identity.
+#include "./m5_hal/hal/v2/bus/portable_factory.hpp"
 
 // 1. platform _offer.hpp scan
 #define M5HAL_STATIC_MACRO_PATH_OFFER M5HAL_STATIC_MACRO_CONCAT(M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH, _offer.hpp)

@@ -5,17 +5,20 @@
 // LenVar boundaries, encode -> run roundtrips for every core opcode
 // against capture buses and a recording GPIO, store-slot semantics,
 // forward compatibility (skippable unknown opcodes, critical-bit
-// abort), truncation diagnostics, the symmetric response pipeline
-// (writeResponse -> run on the host side), and streaming execution
-// through a StreamSource with chunked arrival.
+// abort), truncation diagnostics, and streaming execution through a
+// StreamSource with chunked arrival.
 
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include "../../../../../examples/v2/HowToUse/Bytecode/scripts.hpp"
+#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
+#include <m5_hal/hal/v2/remote/runner_access.hpp>
+#include "../../../../../examples/v2/Advanced/BytecodeAsync/scripts.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -31,6 +34,7 @@ namespace bytecode = ::m5::hal::v2::bytecode;
 namespace bus      = ::m5::hal::v2::bus;
 namespace data     = ::m5::hal::v2::data;
 namespace error    = ::m5::hal::v2::error;
+using RunnerAccess = ::m5::hal::v2::remote::detail::RunnerAccess;
 namespace gpio     = ::m5::hal::v2::gpio;
 namespace i2c      = ::m5::hal::v2::i2c;
 namespace spi      = ::m5::hal::v2::spi;
@@ -115,6 +119,10 @@ protected:
             last_addr     = cfg.address;
             last_freq     = cfg.freq;
             prefix.assign(desc.prefix, desc.prefix + desc.prefix_len);
+            if (nack_remaining != 0) {
+                --nack_remaining;
+                return m5::stl::make_unexpected(error_t::I2C_NO_ACK);
+            }
             auto tx_before = tx_bytes.size();
             auto drained   = drainAndFeed(tx, rx, tx_bytes, rx_script);
             if (!drained.has_value()) {
@@ -124,8 +132,7 @@ protected:
             last_totals.rx = *drained - last_totals.tx;
             return {};
         }();
-        context.runtime.ending =
-            result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
+        context.runtime.ending       = result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
         context.runtime.ending_error = reported_ending_error;
         return result;
     }
@@ -139,8 +146,7 @@ protected:
             }
             return totals;
         }();
-        context.runtime.ending =
-            result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
+        context.runtime.ending       = result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
         context.runtime.ending_error = reported_ending_error;
         return result;
     }
@@ -153,6 +159,7 @@ public:
     uint16_t last_addr        = 0;
     uint32_t last_freq        = 0;
     size_t rx_report_override = 0;
+    size_t nack_remaining     = 0;
     std::vector<uint8_t> prefix;
     std::vector<uint8_t> tx_bytes;
     std::vector<uint8_t> rx_script;
@@ -419,6 +426,32 @@ TEST(BytecodeLenVar, ShortInputAndReservedMarker)
     EXPECT_FALSE(bad.valid);
 }
 
+TEST(BytecodeWireV2, OpcodeAssignments)
+{
+    using O = bytecode::OpCode;
+    EXPECT_EQ(static_cast<uint8_t>(O::DelayMs), 0x81);
+    EXPECT_EQ(static_cast<uint8_t>(O::DelayUs), 0x82);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusConfigure), 0x90);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusTransfer), 0x91);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusAccessBegin), 0x92);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusAccessEnd), 0x93);
+    EXPECT_EQ(static_cast<uint8_t>(O::I2cMaskedWrite), 0x94);
+    EXPECT_EQ(static_cast<uint8_t>(O::I2cWaitReady), 0x95);
+    EXPECT_EQ(static_cast<uint8_t>(O::SpiWriteCmdList), 0x96);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioSetMode), 0xA0);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioWriteHigh), 0xA1);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioWriteLow), 0xA2);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioRead), 0xA3);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioPortRead), 0xA4);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioPortWrite), 0xA5);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusCreate), 0xC0);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusRelease), 0xC1);
+    EXPECT_EQ(static_cast<uint8_t>(O::BusStreamTransfer), 0xC2);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioSubscribe), 0xC8);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioUnsubscribe), 0xC9);
+    EXPECT_EQ(static_cast<uint8_t>(O::GpioAllowlist), 0x4A);
+}
+
 TEST(BytecodeReceiveProperty, SeededInputsAreDeterministicWithoutActuation)
 {
     uint32_t state = 0xB17EC0DEu;
@@ -483,8 +516,8 @@ TEST(BytecodeExample, RunsTheArduinoSketchScripts)
 {
     Rig rig;
     rig.gpio_dev.pin_count = 64;
-    rig.i2c_bus.rx_script = {0xA5};
-    auto run = [&](auto build) {
+    rig.i2c_bus.rx_script  = {0xA5};
+    auto run               = [&](auto build) {
         uint8_t script[192];
         data::MemorySink sink{script, sizeof(script)};
         bytecode::BytecodeEncoder encoder{sink};
@@ -509,7 +542,8 @@ TEST(BytecodeExample, RunsTheArduinoSketchScripts)
     EXPECT_EQ(rig.spi_acc.getConfig().pin_cs, bytecode_example::kLcdCs);
     EXPECT_EQ(rig.spi_acc.getConfig().pin_dc, bytecode_example::kLcdDc);
     EXPECT_EQ(rig.spi_acc.getConfig().freq, 10000000u);
-    EXPECT_EQ(rig.spi_acc.getConfig().spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithPinDc);
+    EXPECT_EQ(rig.spi_acc.getConfig().dc_mode, spi::DcMode::Pin);
+    EXPECT_EQ(rig.spi_acc.getConfig().data_path, spi::DataPath::HalfDuplex);
     EXPECT_EQ(rig.spi_bus.last_desc.command, 0x21u);
     run([](auto& encoder) { return bytecode_example::encodeLcdInversion(encoder, false); });
     EXPECT_EQ(rig.spi_bus.last_desc.command, 0x20u);
@@ -525,7 +559,7 @@ TEST(BytecodeRunner, I2sConfigurePreservesEachDirectionConfiguredStateAndWait)
         ASSERT_TRUE(bound.has_value()) << error::toString(bound.error());
         i2s::AccessConfig finite{};
         finite.lock_wait = bus::WaitFor::ms(37);
-        auto configured = configure_tx ? acc.tx().setConfig(finite) : acc.rx().setConfig(finite);
+        auto configured  = configure_tx ? acc.tx().setConfig(finite) : acc.rx().setConfig(finite);
         ASSERT_TRUE(configured.has_value()) << error::toString(configured.error());
         bytecode::BytecodeRunner runner;
         auto registered = runner.registerI2S(0, acc);
@@ -568,17 +602,14 @@ TEST(BytecodeRunner, DelayDispatchesToInjectedFn)
     EXPECT_EQ(g_delay_total, 42u);
 }
 
-TEST(BytecodeRunner, BusWaitStartsAtReceiptCapsLongAndInfiniteIntervalsAndNeverInventsStall)
+TEST(BytecodeRunner, RequestWaitCapsAccessAcquisition)
 {
-    for (bus::Wait wait :
-         {bus::Wait{bus::WaitForever{}}, bus::Wait{bus::WaitFor::ms(5000)}, bus::Wait{bus::WaitFor::ms(500)}}) {
+    for (bus::Wait wait : {bus::Wait{bus::WaitFor::ms(1000)}, bus::Wait{bus::WaitFor::ms(500)}}) {
         Rig rig;
-        rig.runner.setIntervalCap(bus::WaitFor::ms(1000));
+        RunnerAccess::setRequestWait(rig.runner, wait);
         uint8_t script[128]{};
         data::MemorySink sink{script, sizeof(script)};
         bytecode::BytecodeEncoder encoder{sink};
-        auto w = encoder.busWait(types::bus_kind_t::I2C, 0, wait);
-        ASSERT_TRUE(w.has_value()) << error::toString(w.error());
         auto t = encoder.transfer(0, i2c::TransferDesc{}, {}, 0);
         ASSERT_TRUE(t.has_value()) << error::toString(t.error());
         auto e = encoder.end();
@@ -587,90 +618,38 @@ TEST(BytecodeRunner, BusWaitStartsAtReceiptCapsLongAndInfiniteIntervalsAndNeverI
         ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
         EXPECT_EQ(rig.i2c_bus.transfer_count, 1u);
         EXPECT_FALSE(rig.i2c_bus.last_interval.forever());
-        EXPECT_LE(rig.i2c_bus.last_interval.microseconds(),
-                  wait.forever() ? 1000000u : std::min<uint64_t>(wait.microseconds(), 1000000u));
+        EXPECT_LE(rig.i2c_bus.last_interval.microseconds(), wait.microseconds());
         EXPECT_FALSE(rig.i2c_acc.getConfig().stall_limit.has_value());
     }
 }
 
-TEST(BytecodeRunner, RequiredBusWaitCannotBeOmittedOrStartWireWithZeroRemainder)
-{
-    for (bool include_wait : {false, true}) {
-        Rig rig;
-        rig.runner.setIntervalCap(bus::WaitFor::ms(1000));
-        uint8_t script[128]{};
-        data::MemorySink sink{script, sizeof(script)};
-        bytecode::BytecodeEncoder encoder{sink};
-        if (include_wait) {
-            auto w = encoder.busWait(types::bus_kind_t::I2C, 0, bus::WaitFor::us(0));
-            ASSERT_TRUE(w.has_value()) << error::toString(w.error());
-        }
-        auto t = encoder.transfer(0, i2c::TransferDesc{}, {}, 0);
-        ASSERT_TRUE(t.has_value()) << error::toString(t.error());
-        auto e = encoder.end();
-        ASSERT_TRUE(e.has_value()) << error::toString(e.error());
-        auto ran = rig.runner.run({script, sink.written()});
-        ASSERT_FALSE(ran.has_value());
-        EXPECT_EQ(ran.error(), include_wait ? error_t::TIMEOUT_ERROR : error_t::PROTOCOL_ERROR);
-        EXPECT_EQ(rig.i2c_bus.transfer_count, 0u);
-    }
-}
-
-TEST(BytecodeRunner, ActiveSpiTransferUsesItsOwnReceiptWait)
+TEST(BytecodeRunner, ZeroRequestWaitIsAnImmediateAcquisitionAttempt)
 {
     Rig rig;
-    rig.runner.setIntervalCap(bus::WaitFor::ms(1000));
-    const auto kind = types::bus_kind_t::SPI;
-    auto run = [&](auto build) -> result_t<size_t> {
-        uint8_t script[128];
-        data::MemorySink sink{script, sizeof(script)};
-        bytecode::BytecodeEncoder encoder{sink};
-        auto encoded = build(encoder);
-        if (encoded.has_value()) encoded = encoder.end();
-        if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
-        return rig.runner.run({script, sink.written()});
-    };
-    auto opened = run([&](auto& encoder) {
-        auto encoded = encoder.busWait(kind, 0, bus::WaitFor::ms(1000));
-        if (!encoded.has_value()) return encoded;
-        return encoder.busBeginTransaction(kind, 0);
-    });
-    ASSERT_TRUE(opened.has_value()) << error::toString(opened.error());
-    const auto transfer = [](auto& encoder) { return encoder.transfer(0, spi::TransferDesc{}, {}, 0); };
-    auto omitted = run(transfer);
-    ASSERT_FALSE(omitted.has_value());
-    EXPECT_EQ(omitted.error(), error_t::PROTOCOL_ERROR);
-
-    auto timed = [&](bus::Wait wait) {
-        return run([&](auto& encoder) {
-            auto encoded = encoder.busWait(kind, 0, wait);
-            if (!encoded.has_value()) return encoded;
-            return transfer(encoder);
-        });
-    };
-    auto expired = timed(bus::WaitFor::ms(0));
-    ASSERT_FALSE(expired.has_value());
-    EXPECT_EQ(expired.error(), error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(rig.spi_bus.transfer_count, 0u);
-    auto on_time = timed(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(on_time.has_value()) << error::toString(on_time.error());
-    EXPECT_EQ(rig.spi_bus.transfer_count, 1u);
-    auto closed = run([&](auto& encoder) { return encoder.busEndTransaction(kind, 0); });
-    ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
+    RunnerAccess::setRequestWait(rig.runner, bus::WaitFor::us(0));
+    rig.i2c_bus.lock_delay_ms = 1;
+    uint8_t script[128]{};
+    data::MemorySink sink{script, sizeof(script)};
+    bytecode::BytecodeEncoder encoder{sink};
+    ASSERT_TRUE(encoder.transfer(0, i2c::TransferDesc{}, {}, 0).has_value());
+    ASSERT_TRUE(encoder.end().has_value());
+    auto ran = rig.runner.run({script, sink.written()});
+    ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
+    EXPECT_EQ(rig.i2c_bus.last_lock_ms, 0u);
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 1u);
 }
 
 TEST(BytecodeRunner, InlineSpiTxCollectsActualTotalsBeforeReturningWithBorrowedAccess)
 {
     Rig rig;
+    RunnerAccess::setRequestWait(rig.runner, bus::WaitFor::ms(1000));
     rig.spi_bus.deferred_tx_limit = 2;
     const auto kind               = types::bus_kind_t::SPI;
     const uint8_t payload[]{0x12, 0x34, 0x56};
     uint8_t script[128];
     data::MemorySink sink{script, sizeof(script)};
     bytecode::BytecodeEncoder encoder{sink};
-    ASSERT_TRUE(encoder.busWait(kind, 0, bus::WaitFor::ms(1000)).has_value());
-    ASSERT_TRUE(encoder.busBeginTransaction(kind, 0).has_value());
-    ASSERT_TRUE(encoder.busWait(kind, 0, bus::WaitFor::ms(1000)).has_value());
+    ASSERT_TRUE(encoder.busAccessBegin(kind, 0).has_value());
     ASSERT_TRUE(encoder.transfer(0, spi::TransferDesc{}, {payload, sizeof(payload)}, 0).has_value());
     ASSERT_TRUE(encoder.end().has_value());
 
@@ -684,62 +663,6 @@ TEST(BytecodeRunner, InlineSpiTxCollectsActualTotalsBeforeReturningWithBorrowedA
     EXPECT_EQ(status->completion, bus::CompletionLevel::Complete);
     EXPECT_EQ(status->totals.tx, 2u);
     EXPECT_TRUE(rig.spi_acc.endAccess().has_value());
-}
-
-TEST(BytecodeRunner, BusWaitConsumesDelayBeforeAccessorBegin)
-{
-    Rig rig;
-    rig.runner.setIntervalCap(bus::WaitFor::ms(20));
-    rig.runner.setDelayFn([](uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
-    uint8_t script[128]{};
-    data::MemorySink sink{script, sizeof(script)};
-    bytecode::BytecodeEncoder encoder{sink};
-    auto w = encoder.busWait(types::bus_kind_t::I2C, 0, bus::WaitForever{});
-    ASSERT_TRUE(w.has_value()) << error::toString(w.error());
-    auto d = encoder.delayMs(40);
-    ASSERT_TRUE(d.has_value()) << error::toString(d.error());
-    auto t = encoder.transfer(0, i2c::TransferDesc{}, {}, 0);
-    ASSERT_TRUE(t.has_value()) << error::toString(t.error());
-    auto e = encoder.end();
-    ASSERT_TRUE(e.has_value()) << error::toString(e.error());
-    auto ran = rig.runner.run({script, sink.written()});
-    ASSERT_FALSE(ran.has_value());
-    EXPECT_EQ(ran.error(), error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(rig.i2c_bus.transfer_count, 0u);
-}
-
-TEST(BytecodeRunner, OutcomeRoundTripsBothAxesAndRejectsOutOfTableWireErrors)
-{
-    for (auto ending : {bus::EndState::NotRun, bus::EndState::Released, bus::EndState::Unknown, bus::EndState::Stuck}) {
-        uint8_t script[32]{};
-        data::MemorySink sink{script, sizeof(script)};
-        bytecode::BytecodeEncoder encoder{sink};
-        const auto ending_error = ending == bus::EndState::Stuck ? error_t::IO_ERROR : error_t::OK;
-        auto out     = bus::TransferResult<void>::failure(error_t::TIMEOUT_ERROR, ending, bus::TransferStage::Recover,
-                                                          ending_error);
-        auto encoded = encoder.reportOutcome(out);
-        ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
-        auto end = encoder.end();
-        ASSERT_TRUE(end.has_value()) << error::toString(end.error());
-        bytecode::BytecodeRunner response;
-        response.setReceiveOnly(true);
-        auto run = response.run({script, sink.written()});
-        ASSERT_TRUE(run.has_value()) << error::toString(run.error());
-        ASSERT_TRUE(response.outcomeReported());
-        EXPECT_EQ(response.reportedOutcome().operation(), error_t::TIMEOUT_ERROR);
-        EXPECT_EQ(response.reportedOutcome().ending(), ending);
-        EXPECT_EQ(response.reportedOutcome().endingError(), ending_error);
-        EXPECT_EQ(response.reportedOutcome().stage(), bus::TransferStage::Recover);
-    }
-    for (size_t bad_field : {0u, 2u}) {
-        uint8_t script[]      = {5, static_cast<uint8_t>(bytecode::OpCode::ReportOutcome), 0, 2, 0, 0, 0};
-        script[2 + bad_field] = 0x7f;
-        bytecode::BytecodeRunner response;
-        auto run = response.run({script, sizeof(script)});
-        ASSERT_FALSE(run.has_value());
-        EXPECT_EQ(run.error(), error_t::PROTOCOL_ERROR);
-        EXPECT_FALSE(response.outcomeReported());
-    }
 }
 
 TEST(BytecodeRunner, I2cWireConfigPreservesAbsentZeroAndMicrosecondsAboveU32)
@@ -959,6 +882,81 @@ TEST(BytecodeRunner, SPITransferCarriesDescriptor)
     EXPECT_EQ(rig.runner.storedData(2).size, 1u);
 }
 
+TEST(BytecodeRunner, SPITransferCarriesLineWidthOverride)
+{
+    Rig rig;
+    // Multi-lane phases are structurally valid only on the HalfDuplex path.
+    auto cfg      = rig.spi_acc.getConfig();
+    cfg.data_path = spi::DataPath::HalfDuplex;
+    ASSERT_TRUE(rig.spi_acc.setConfig(cfg).has_value());
+    const spi::PhaseWidths widths{spi::LaneWidth::Octal, spi::LaneWidth::Quad, spi::LaneWidth::Dual};
+    for (const bool override_widths : {true, false}) {
+        SCOPED_TRACE(override_widths);
+        spi::TransferDesc desc;
+        desc.command       = 0xEB;
+        desc.command_bytes = 1;
+        desc.line_widths   = widths;
+        // The flag travels on its own: widths alone do not turn the override on.
+        desc.override_line_widths = override_widths;
+
+        uint8_t buf[64] = {};
+        data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+        bytecode::BytecodeEncoder enc{sink};
+        ASSERT_TRUE(enc.transfer(0, desc, data::ConstDataSpan{}, 0, bytecode::kDiscardStoreId).has_value());
+        ASSERT_TRUE(enc.end().has_value());
+
+        ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)}).has_value());
+        EXPECT_EQ(rig.spi_bus.last_desc.command, 0xEBu);
+        EXPECT_EQ(rig.spi_bus.last_desc.override_line_widths, override_widths);
+        EXPECT_EQ(rig.spi_bus.last_desc.line_widths, widths);
+    }
+}
+
+TEST(BytecodeEncoder, SPIConfigureRejectsStructurallyInvalidDataShape)
+{
+    uint8_t buf[64] = {};
+    data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+    bytecode::BytecodeEncoder enc{sink};
+    const auto full_duplex_quad =
+        spi::MasterAccessConfig{}.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+    auto rejected = enc.configure(0, full_duplex_quad);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(sink.written(), 0u);
+}
+
+TEST(BytecodeEncoder, SPITransferRejectsOutOfRangeLineWidthOverride)
+{
+    // The meta packs each width into 2 bits, so an out-of-range width must be
+    // rejected before encoding instead of being masked into a valid one.
+    for (int phase = 0; phase < 3; ++phase) {
+        SCOPED_TRACE(phase);
+        spi::TransferDesc desc;
+        desc.override_line_widths = true;
+        const auto bad            = static_cast<spi::LaneWidth>(4);
+        if (phase == 0) desc.line_widths.command = bad;
+        if (phase == 1) desc.line_widths.address = bad;
+        if (phase == 2) desc.line_widths.data = bad;
+
+        uint8_t buf[64] = {};
+        data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+        bytecode::BytecodeEncoder enc{sink};
+        auto rejected = enc.transfer(0, desc, data::ConstDataSpan{}, 0, bytecode::kDiscardStoreId);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
+        EXPECT_EQ(sink.written(), 0u);
+    }
+
+    // Without the override flag the receiver inherits the accessor's widths and
+    // ignores the width bits in meta, so the encoder skips range-checking them.
+    spi::TransferDesc inherited;
+    inherited.line_widths.data = static_cast<spi::LaneWidth>(4);
+    uint8_t buf[64]            = {};
+    data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+    bytecode::BytecodeEncoder enc{sink};
+    EXPECT_TRUE(enc.transfer(0, inherited, data::ConstDataSpan{}, 0, bytecode::kDiscardStoreId).has_value());
+}
+
 TEST(BytecodeRunner, SPIExplicitWireScopeBorrowsOnePhysicalAccess)
 {
     Rig rig;
@@ -968,9 +966,9 @@ TEST(BytecodeRunner, SPIExplicitWireScopeBorrowsOnePhysicalAccess)
     uint8_t buf[96] = {};
     data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
     bytecode::BytecodeEncoder enc{sink};
-    ASSERT_TRUE(enc.busBeginTransaction(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessBegin(types::bus_kind_t::SPI, 0).has_value());
     ASSERT_TRUE(enc.transfer(0, desc, data::ConstDataSpan{}, 1, 3).has_value());
-    ASSERT_TRUE(enc.busEndTransaction(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessEnd(types::bus_kind_t::SPI, 0).has_value());
     ASSERT_TRUE(enc.end().has_value());
 
     ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)}).has_value());
@@ -980,8 +978,8 @@ TEST(BytecodeRunner, SPIExplicitWireScopeBorrowsOnePhysicalAccess)
     EXPECT_TRUE(rig.spi_bus.transfer_saw_active);
     EXPECT_FALSE(rig.spi_bus.operation_active);
     EXPECT_EQ(rig.runner.storedData(3).size, 1u);
-    EXPECT_EQ(static_cast<uint8_t>(bytecode::OpCode::BusBeginTransaction), 0xB4u);
-    EXPECT_EQ(static_cast<uint8_t>(bytecode::OpCode::BusEndTransaction), 0xB5u);
+    EXPECT_EQ(static_cast<uint8_t>(bytecode::OpCode::BusAccessBegin), 0x92u);
+    EXPECT_EQ(static_cast<uint8_t>(bytecode::OpCode::BusAccessEnd), 0x93u);
 }
 
 TEST(BytecodeRunner, SPILegacyNestedWireDepthIsAbsorbedByAdapter)
@@ -990,10 +988,10 @@ TEST(BytecodeRunner, SPILegacyNestedWireDepthIsAbsorbedByAdapter)
     uint8_t buf[96] = {};
     data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
     bytecode::BytecodeEncoder enc{sink};
-    ASSERT_TRUE(enc.busBeginTransaction(types::bus_kind_t::SPI, 0).has_value());
-    ASSERT_TRUE(enc.busBeginTransaction(types::bus_kind_t::SPI, 0).has_value());
-    ASSERT_TRUE(enc.busEndTransaction(types::bus_kind_t::SPI, 0).has_value());
-    ASSERT_TRUE(enc.busEndTransaction(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessBegin(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessBegin(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessEnd(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessEnd(types::bus_kind_t::SPI, 0).has_value());
     ASSERT_TRUE(enc.end().has_value());
 
     ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)}).has_value());
@@ -1008,7 +1006,7 @@ TEST(BytecodeRunner, SPIUnregisterClosesAnOpenLegacyWireScope)
     uint8_t buf[32] = {};
     data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
     bytecode::BytecodeEncoder enc{sink};
-    ASSERT_TRUE(enc.busBeginTransaction(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.busAccessBegin(types::bus_kind_t::SPI, 0).has_value());
     ASSERT_TRUE(enc.end().has_value());
     ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)}).has_value());
     ASSERT_TRUE(rig.spi_bus.operation_active);
@@ -1016,7 +1014,7 @@ TEST(BytecodeRunner, SPIUnregisterClosesAnOpenLegacyWireScope)
     rig.runner.unregisterSPI(0);
     EXPECT_EQ(rig.spi_bus.end_count, 1u);
     EXPECT_FALSE(rig.spi_bus.operation_active);
-    EXPECT_FALSE(rig.runner.hasBinding(types::bus_kind_t::SPI, 0));
+    EXPECT_FALSE(RunnerAccess::hasBinding(rig.runner, types::bus_kind_t::SPI, 0));
 }
 
 TEST(BytecodeRunner, UARTTransferTracksActualReadCount)
@@ -1045,16 +1043,16 @@ TEST(BytecodeRunner, UARTStreamTransferChunkReportsShortWriteForCarry)
     const uint8_t tx[] = {0x10, 0x11, 0x12, 0x13, 0x14};
     size_t actual_tx   = 0;
     size_t actual_rx   = 0;
-    auto first = rig.runner.streamTransferChunk(types::bus_kind_t::UART, 0, data::ConstDataSpan{}, {tx, sizeof(tx)},
-                                                data::DataSpan{}, actual_tx, actual_rx);
+    auto first = RunnerAccess::streamTransferChunk(rig.runner, types::bus_kind_t::UART, 0, data::ConstDataSpan{},
+                                                   {tx, sizeof(tx)}, data::DataSpan{}, actual_tx, actual_rx);
     ASSERT_TRUE(first.has_value()) << "err=" << error::toString(first.error());
     EXPECT_EQ(actual_tx, 3u);
     EXPECT_EQ(actual_rx, 0u);
     ASSERT_EQ(rig.uart_bus.tx_bytes.size(), 3u);
     EXPECT_EQ(std::memcmp(rig.uart_bus.tx_bytes.data(), tx, 3), 0);
 
-    auto second = rig.runner.streamTransferChunk(types::bus_kind_t::UART, 0, data::ConstDataSpan{}, {tx + actual_tx, 2},
-                                                 data::DataSpan{}, actual_tx, actual_rx);
+    auto second = RunnerAccess::streamTransferChunk(rig.runner, types::bus_kind_t::UART, 0, data::ConstDataSpan{},
+                                                    {tx + actual_tx, 2}, data::DataSpan{}, actual_tx, actual_rx);
     ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
     EXPECT_EQ(actual_tx, 2u);
     EXPECT_EQ(actual_rx, 0u);
@@ -1098,6 +1096,46 @@ TEST(BytecodeRunner, GpioOpsReachThePins)
     EXPECT_EQ(stored.data[0], 0b101);  // pins 0,2 high, pin 1 low (LSB first)
 }
 
+TEST(BytecodeRunner, GpioReadWithNoPinsStoresAnEmptyResult)
+{
+    Rig rig;
+    uint8_t buf[16]{};
+    data::MemorySink sink{buf, sizeof(buf)};
+    bytecode::BytecodeEncoder enc{sink};
+    auto read = enc.gpioRead(5, nullptr, 0);
+    ASSERT_TRUE(read.has_value()) << error::toString(read.error());
+    auto run = rig.runner.run({buf, sink.written()});
+    ASSERT_TRUE(run.has_value()) << error::toString(run.error());
+    ASSERT_EQ(rig.runner.storedCount(), 1u);
+    EXPECT_EQ(rig.runner.storedIdAt(0), 5u);
+    EXPECT_EQ(rig.runner.storedData(5).size, 0u);
+}
+
+TEST(BytecodeRunner, BusCreateStoresEmptyCapabilityRecord)
+{
+    Rig rig;
+    // The application's callback publishes its existing I2C binding.
+    RunnerAccess::setBusCreateHandler(
+        rig.runner, [](void*, bool, types::bus_kind_t, uint8_t, data::ConstDataSpan) -> result_t<void> { return {}; },
+        nullptr);
+    RunnerAccess::setBusCapabilitiesEncoder(
+        rig.runner,
+        [](void*, const bus::BusCapabilities&, data::DataSpan, std::optional<bus::WaitFor>) -> result_t<size_t> {
+            return size_t{0};
+        },
+        nullptr);
+    uint8_t buf[16]{};
+    data::MemorySink sink{buf, sizeof(buf)};
+    bytecode::BytecodeEncoder enc{sink};
+    auto encoded = enc.busCreate(types::bus_kind_t::I2C, 0, 7, {});
+    ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
+    auto run = rig.runner.run({buf, sink.written()});
+    ASSERT_TRUE(run.has_value()) << error::toString(run.error());
+    ASSERT_EQ(rig.runner.storedCount(), 1u);
+    EXPECT_EQ(rig.runner.storedIdAt(0), 7u);
+    EXPECT_EQ(rig.runner.storedData(7).size, 0u);
+}
+
 TEST(BytecodeRunner, GpioOpsWithoutGroupIsInvalidState)
 {
     bytecode::BytecodeRunner runner;
@@ -1121,38 +1159,41 @@ TEST(BytecodeRunner, GpioOpsWithoutGroupIsInvalidState)
 TEST(BytecodeRunner, StoreSlotsOverwriteAndExhaust)
 {
     Rig rig;
-    uint8_t buf[256] = {};
-    data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
-    bytecode::BytecodeEncoder enc{sink};
-    const uint8_t a[] = {0x01};
-    const uint8_t b[] = {0x02, 0x03};
-    ASSERT_TRUE(enc.storeData(9, {a, sizeof(a)}).has_value());
-    ASSERT_TRUE(enc.storeData(9, {b, sizeof(b)}).has_value());  // same id: overwrite
-    ASSERT_TRUE(enc.end().has_value());
-
-    ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)}).has_value());
-    EXPECT_EQ(rig.runner.storedCount(), 1u);
+    rig.i2c_bus.rx_script = {0x01};
+    rig.spi_bus.rx_script = {0x02, 0x03};
+    uint8_t script[256]{};
+    data::MemorySink sink{script, sizeof(script)};
+    bytecode::BytecodeEncoder encoder{sink};
+    ASSERT_TRUE(encoder.transfer(0, i2c::TransferDesc{}, {}, 1, 9).has_value());
+    ASSERT_TRUE(encoder.transfer(0, spi::TransferDesc{}, {}, 2, 9).has_value());
+    ASSERT_TRUE(encoder.end().has_value());
+    ASSERT_TRUE(rig.runner.run({script, sink.written()}).has_value());
     auto stored = rig.runner.storedData(9);
     ASSERT_EQ(stored.size, 2u);
     EXPECT_EQ(stored.data[1], 0x03);
 
-    // 9 distinct ids exceed the 8 slots.
-    data::MemorySink sink2{data::DataSpan{buf, sizeof(buf)}};
-    bytecode::BytecodeEncoder enc2{sink2};
-    for (uint8_t id = 0; id < 9; ++id) {
-        ASSERT_TRUE(enc2.storeData(id, {a, sizeof(a)}).has_value());
+    data::MemorySink full_sink{script, sizeof(script)};
+    bytecode::BytecodeEncoder full{full_sink};
+    for (uint8_t id = 0; id <= bytecode::kMaxStoreSlots; ++id) {
+        ASSERT_TRUE(full.transfer(0, i2c::TransferDesc{}, {}, 1, id).has_value());
     }
-    ASSERT_TRUE(enc2.end().has_value());
-    auto result = rig.runner.run(data::ConstDataSpan{buf, sizeof(buf)});
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), error_t::OUT_OF_RESOURCE);
+    ASSERT_TRUE(full.end().has_value());
+    auto overflow = rig.runner.run({script, full_sink.written()});
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), error_t::OUT_OF_RESOURCE);
 }
 
 TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPrioritizesReleaseFailure)
 {
     CaptureI2cBus bus;
-    i2c::MasterAccessor accessor{bus, i2c::MasterAccessConfig{}};
+    bus.rx_script = {0xA5};
+    i2c::MasterAccessConfig access_config{};
+    access_config.address = 0x3C;
+    i2c::MasterAccessor prefill_accessor{bus, access_config};
+    i2c::MasterAccessor created_accessor{bus, access_config};
     bytecode::BytecodeRunner runner;
+    RunnerAccess::setRequestWait(runner, bus::WaitFor::ms(100));
+    ASSERT_TRUE(runner.registerI2C(0, prefill_accessor).has_value());
     struct Handler {
         bytecode::BytecodeRunner* runner;
         i2c::MasterAccessor* accessor;
@@ -1163,29 +1204,35 @@ TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPr
         static result_t<void> call(void* ctx, bool create, types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan)
         {
             auto& self = *static_cast<Handler*>(ctx);
-            if (kind != types::bus_kind_t::I2C) {
-                return m5::stl::make_unexpected(error_t::UNSUPPORTED);
-            }
+            if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error_t::UNSUPPORTED);
             if (create) {
                 ++self.creates;
                 return self.runner->registerI2C(bus_id, *self.accessor);
             }
             ++self.releases;
-            if (self.fail_release) {
-                return m5::stl::make_unexpected(error_t::IO_ERROR);
-            }
+            if (self.fail_release) return m5::stl::make_unexpected(error_t::IO_ERROR);
             self.runner->unregisterI2C(bus_id);
             return {};
         }
-    } handler{&runner, &accessor};
-    runner.setBusCreateHandler(&Handler::call, &handler);
+    } handler{&runner, &created_accessor};
+    RunnerAccess::setBusCreateHandler(runner, &Handler::call, &handler);
+    RunnerAccess::setBusCapabilitiesEncoder(
+        runner,
+        [](void*, const bus::BusCapabilities&, data::DataSpan out, std::optional<bus::WaitFor>) -> result_t<size_t> {
+            if (out.size < 4) return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+            out.data[0] = 1;
+            out.data[1] = 2;
+            out.data[2] = 3;
+            out.data[3] = 4;
+            return size_t{4};
+        },
+        nullptr);
 
-    uint8_t buf[256] = {};
-    data::MemorySink sink{data::DataSpan{buf, sizeof(buf)}};
+    uint8_t buf[256]{};
+    data::MemorySink sink{buf, sizeof(buf)};
     bytecode::BytecodeEncoder enc{sink};
-    const uint8_t value = 0xA5;
-    for (uint8_t id = 0; id < 8; ++id) {
-        ASSERT_TRUE(enc.storeData(id, {&value, 1}).has_value());
+    for (uint8_t id = 0; id < bytecode::kMaxStoreSlots; ++id) {
+        ASSERT_TRUE(enc.transfer(0, i2c::TransferDesc{}, {}, 1, id).has_value());
     }
     ASSERT_TRUE(enc.busCreate(types::bus_kind_t::I2C, 1, 9, {}).has_value());
     ASSERT_TRUE(enc.end().has_value());
@@ -1195,7 +1242,7 @@ TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPr
     EXPECT_EQ(result.error(), error_t::OUT_OF_RESOURCE);
     EXPECT_EQ(handler.creates, 1u);
     EXPECT_EQ(handler.releases, 1u);
-    EXPECT_FALSE(runner.hasBinding(types::bus_kind_t::I2C, 1));
+    EXPECT_FALSE(RunnerAccess::hasBinding(runner, types::bus_kind_t::I2C, 1));
 
     handler.fail_release = true;
     result               = runner.run({buf, sink.written()});
@@ -1203,7 +1250,7 @@ TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPr
     EXPECT_EQ(result.error(), error_t::IO_ERROR);
     EXPECT_EQ(handler.creates, 2u);
     EXPECT_EQ(handler.releases, 2u);
-    EXPECT_TRUE(runner.hasBinding(types::bus_kind_t::I2C, 1));
+    EXPECT_TRUE(RunnerAccess::hasBinding(runner, types::bus_kind_t::I2C, 1));
     runner.unregisterI2C(1);
 }
 
@@ -1217,18 +1264,18 @@ TEST(BytecodeRunner, UnknownOpcodeSkipsOrAborts)
     g_delay_total = 0;
     // [size 3][opcode 0x30 unknown, non-critical][2 payload bytes],
     // then a known delay instruction.
-    const uint8_t script[] = {3, 0x30, 0xAA, 0xBB, 5, 0x01, 7, 0, 0, 0, 0};
+    const uint8_t script[] = {3, 0x30, 0xAA, 0xBB, 2, 0x81, 7, 0};
     auto consumed          = rig.runner.run(data::ConstDataSpan{script, sizeof(script)});
     ASSERT_TRUE(consumed.has_value());
     EXPECT_EQ(rig.runner.unknownSkipped(), 1u);
     EXPECT_EQ(g_delay_total, 7u);
 
     // Critical bit set -> abort with PROTOCOL_ERROR at that offset.
-    const uint8_t critical[] = {5, 0x01, 1, 0, 0, 0, 3, 0x90, 0xAA, 0xBB};
+    const uint8_t critical[] = {2, 0x81, 1, 3, 0xBF, 0xAA, 0xBB};
     auto aborted             = rig.runner.run(data::ConstDataSpan{critical, sizeof(critical)});
     ASSERT_FALSE(aborted.has_value());
     EXPECT_EQ(aborted.error(), error_t::PROTOCOL_ERROR);
-    EXPECT_EQ(rig.runner.lastOffset(), 6u);
+    EXPECT_EQ(rig.runner.lastOffset(), 3u);
 }
 
 TEST(BytecodeRunner, HostileLenVarDoesNotWrap)
@@ -1280,16 +1327,6 @@ TEST(BytecodeEncoder, RejectsPayloadSizeOverflowBeforeReserve)
     ASSERT_FALSE(create_overflow.has_value());
     EXPECT_EQ(create_overflow.error(), error_t::INVALID_ARGUMENT);
 
-    auto store_overflow = enc.storeData(0, data::ConstDataSpan{&byte, static_cast<size_t>(-1)});
-    ASSERT_FALSE(store_overflow.has_value());
-    EXPECT_EQ(store_overflow.error(), error_t::INVALID_ARGUMENT);
-
-    // Exact wire boundary: instruction length is a u32 and includes the
-    // opcode, so a UINT32_MAX-byte payload is one byte too large.
-    auto store_wire_overflow = enc.storeData(0, data::ConstDataSpan{&byte, static_cast<size_t>(UINT32_MAX) - 1});
-    ASSERT_FALSE(store_wire_overflow.has_value());
-    EXPECT_EQ(store_wire_overflow.error(), error_t::INVALID_ARGUMENT);
-
     auto create_null =
         enc.busCreate(types::bus_kind_t::I2C, 0, bytecode::kDiscardStoreId, data::ConstDataSpan{nullptr, 1});
     ASSERT_FALSE(create_null.has_value());
@@ -1311,10 +1348,6 @@ TEST(BytecodeEncoderDeathTest, RejectsWireLengthNarrowing)
     const size_t too_wide = static_cast<size_t>(UINT32_MAX) + 1u;
 
     EXPECT_DEATH({ (void)enc.uartTransfer(0, {}, too_wide, bytecode::kDiscardStoreId); }, "rx_len exceeds the u32");
-    EXPECT_DEATH({ (void)enc.reportError(error_t::IO_ERROR, too_wide); }, "offset exceeds the u32");
-    EXPECT_DEATH(
-        { (void)enc.storeData(0, data::ConstDataSpan{&byte, static_cast<size_t>(UINT32_MAX) - 1u}); },
-        "instruction length exceeds the u32");
 }
 #endif
 
@@ -1346,17 +1379,17 @@ TEST(BytecodeRunner, TruncationAndTerminator)
 {
     Rig rig;
     // Instruction claims 5 bytes of body but the script ends early.
-    const uint8_t truncated[] = {5, 0x01, 1, 0};
+    const uint8_t truncated[] = {5, 0x81, 1, 0};
     auto result               = rig.runner.run(data::ConstDataSpan{truncated, sizeof(truncated)});
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), error_t::BUFFER_UNDERFLOW);
 
     // Terminator stops execution before trailing garbage.
     g_delay_total          = 0;
-    const uint8_t script[] = {5, 0x01, 3, 0, 0, 0, 0x00, 0xFF, 0xFF};
+    const uint8_t script[] = {2, 0x81, 3, 0x00, 0xFF, 0xFF};
     auto consumed          = rig.runner.run(data::ConstDataSpan{script, sizeof(script)});
     ASSERT_TRUE(consumed.has_value());
-    EXPECT_EQ(consumed.value(), 7u);  // delay (6) + terminator (1)
+    EXPECT_EQ(consumed.value(), 4u);  // delay (3) + terminator (1)
     EXPECT_EQ(g_delay_total, 3u);
 
     // An empty script is a clean no-op.
@@ -1420,54 +1453,6 @@ TEST(BytecodeRunner, StreamTransferWithoutHandlerIsUnsupported)
 // Symmetric response pipeline
 // ============================================================================
 
-TEST(BytecodeRunner, ResponseRoundtripDeviceToHost)
-{
-    Rig device;
-    device.i2c_bus.rx_script = {0x11, 0x22};
-
-    // Device executes a command script with one read.
-    uint8_t cmd[64] = {};
-    data::MemorySink cmd_sink{data::DataSpan{cmd, sizeof(cmd)}};
-    bytecode::BytecodeEncoder enc{cmd_sink};
-    ASSERT_TRUE(enc.transfer(0, i2c::TransferDesc{uint8_t{0x04}}, data::ConstDataSpan{}, 2, 42).has_value());
-    ASSERT_TRUE(enc.end().has_value());
-    ASSERT_TRUE(device.runner.run(data::ConstDataSpan{cmd, sizeof(cmd)}).has_value());
-
-    // Device encodes its slots as a response script.
-    uint8_t resp[64] = {};
-    data::MemorySink resp_sink{data::DataSpan{resp, sizeof(resp)}};
-    ASSERT_TRUE(device.runner.writeResponse(resp_sink, error_t::OK).has_value());
-
-    // Host executes the response: slots fill, status is recorded.
-    bytecode::BytecodeRunner host;
-    ASSERT_TRUE(host.run(data::ConstDataSpan{resp, sizeof(resp)}).has_value());
-    auto stored = host.storedData(42);
-    ASSERT_EQ(stored.size, 2u);
-    EXPECT_EQ(stored.data[0], 0x11);
-    EXPECT_EQ(stored.data[1], 0x22);
-    EXPECT_TRUE(host.statusReported());
-    EXPECT_EQ(host.reportedStatus(), error_t::OK);
-}
-
-TEST(BytecodeRunner, ReportErrorCarriesOffset)
-{
-    uint8_t resp[32] = {};
-    data::MemorySink sink{data::DataSpan{resp, sizeof(resp)}};
-    bytecode::BytecodeEncoder enc{sink};
-    ASSERT_TRUE(enc.reportError(error_t::I2C_NO_ACK, 0x1234).has_value());
-    ASSERT_TRUE(enc.end().has_value());
-
-    bytecode::BytecodeRunner host;
-    ASSERT_TRUE(host.run(data::ConstDataSpan{resp, sizeof(resp)}).has_value());
-    EXPECT_TRUE(host.statusReported());
-    EXPECT_EQ(host.reportedStatus(), error_t::I2C_NO_ACK);
-    EXPECT_EQ(host.reportedOffset(), 0x1234u);
-}
-
-// ============================================================================
-// Streaming execution (StreamSource)
-// ============================================================================
-
 TEST(BytecodeRunner, BufferedScriptRunsWithoutExtraBlockingReads)
 {
     // Latency regression guard: a fully buffered script must execute
@@ -1481,7 +1466,7 @@ TEST(BytecodeRunner, BufferedScriptRunsWithoutExtraBlockingReads)
     ASSERT_TRUE(enc.delayMs(1).has_value());
     ASSERT_TRUE(enc.delayMs(2).has_value());
     ASSERT_TRUE(enc.end().has_value());
-    const size_t script_len = 6 + 6 + 1;
+    const size_t script_len = sink.written();
 
     FakeStreamReader stream;
     stream.feed(script, script_len);
@@ -1531,80 +1516,13 @@ TEST(BytecodeRunner, RunsFromChunkedStream)
 
 // ---- Symmetric trust boundary -----------------------------------------
 
-TEST(BytecodeRunner, ReceiveOnlyRejectsExecutableOpcodes)
-{
-    // A receive-only runner (the host session's) must reject every
-    // executable opcode: a peer's script fills data and reports status,
-    // it never drives local buses, pins, or the clock.
-    Rig rig;
-    rig.runner.setReceiveOnly(true);
-
-    uint8_t script[32] = {};
-    data::MemorySink sink{data::DataSpan{script, sizeof(script)}};
-    bytecode::BytecodeEncoder enc{sink};
-    ASSERT_TRUE(enc.delayMs(0xFFFFFFFFu).has_value());  // 49-day stall if executed
-    ASSERT_TRUE(enc.end().has_value());
-
-    g_delay_total = 0;
-    auto r        = rig.runner.run(data::ConstDataSpan{script, sink.written()});
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), error_t::PROTOCOL_ERROR);
-    EXPECT_EQ(g_delay_total, 0u);  // the delay handler never ran
-
-    // Receive-side opcodes still execute.
-    uint8_t resp[32] = {};
-    data::MemorySink resp_sink{data::DataSpan{resp, sizeof(resp)}};
-    bytecode::BytecodeEncoder resp_enc{resp_sink};
-    const uint8_t payload[] = {0xAA};
-    ASSERT_TRUE(resp_enc.storeData(7, {payload, sizeof(payload)}).has_value());
-    ASSERT_TRUE(resp_enc.reportComplete(error_t::OK).has_value());
-    ASSERT_TRUE(resp_enc.end().has_value());
-    ASSERT_TRUE(rig.runner.run(data::ConstDataSpan{resp, resp_sink.written()}).has_value());
-    EXPECT_EQ(rig.runner.storedData(7).size, 1u);
-    EXPECT_TRUE(rig.runner.statusReported());
-}
-
-TEST(BytecodeRunner, RunEventPreservesRequestState)
-{
-    // An event script executed via runEvent must not clobber the stored
-    // slots or report state of the previous response — even when it
-    // (out of contract) carries store_data / report_* instructions.
-    bytecode::BytecodeRunner host;
-
-    uint8_t resp[32] = {};
-    data::MemorySink resp_sink{data::DataSpan{resp, sizeof(resp)}};
-    bytecode::BytecodeEncoder resp_enc{resp_sink};
-    const uint8_t payload[] = {0x11, 0x22};
-    ASSERT_TRUE(resp_enc.storeData(5, {payload, sizeof(payload)}).has_value());
-    ASSERT_TRUE(resp_enc.reportComplete(error_t::OK).has_value());
-    ASSERT_TRUE(resp_enc.end().has_value());
-    ASSERT_TRUE(host.run(data::ConstDataSpan{resp, resp_sink.written()}).has_value());
-    ASSERT_EQ(host.storedData(5).size, 2u);
-    ASSERT_TRUE(host.statusReported());
-
-    uint8_t evt[32] = {};
-    data::MemorySink evt_sink{data::DataSpan{evt, sizeof(evt)}};
-    bytecode::BytecodeEncoder evt_enc{evt_sink};
-    const uint8_t junk[] = {0xEE};
-    ASSERT_TRUE(evt_enc.storeData(5, {junk, sizeof(junk)}).has_value());
-    ASSERT_TRUE(evt_enc.reportError(error_t::UNKNOWN_ERROR, 9).has_value());
-    ASSERT_TRUE(evt_enc.end().has_value());
-    ASSERT_TRUE(host.runEvent(data::ConstDataSpan{evt, evt_sink.written()}).has_value());
-
-    // The request state survives untouched.
-    auto stored = host.storedData(5);
-    ASSERT_EQ(stored.size, 2u);
-    EXPECT_EQ(stored.data[0], 0x11);
-    EXPECT_TRUE(host.statusReported());
-    EXPECT_EQ(host.reportedStatus(), error_t::OK);
-}
-
 }  // namespace
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }
 
@@ -1638,16 +1556,14 @@ TEST(BytecodeEncoder, TypedIoWaitsRoundUpAndRejectUnrepresentableFiniteValuesBef
     EXPECT_EQ(sink.written(), written);
 }
 
-TEST(BytecodeRunner, ReceiptIntervalStillExpiresDuringAcquisition)
+TEST(BytecodeRunner, RequestWaitStillExpiresDuringAcquisition)
 {
     Rig rig;
-    rig.runner.setIntervalCap(bus::WaitFor::ms(20));
+    RunnerAccess::setRequestWait(rig.runner, bus::WaitFor::ms(20));
     rig.i2c_bus.lock_delay_ms = 40;
     uint8_t script[128]{};
     data::MemorySink sink{script, sizeof(script)};
     bytecode::BytecodeEncoder encoder{sink};
-    auto w = encoder.busWait(types::bus_kind_t::I2C, 0, bus::WaitForever{});
-    ASSERT_TRUE(w.has_value()) << error::toString(w.error());
     auto t = encoder.transfer(0, i2c::TransferDesc{}, {}, 0);
     ASSERT_TRUE(t.has_value()) << error::toString(t.error());
     auto e = encoder.end();
@@ -1709,7 +1625,7 @@ TEST(BytecodeRunner, I2cDataSuccessPreservesEndingForTemporaryAndBorrowedAccess)
             ASSERT_TRUE(encoded.has_value()) << error::toString(encoded.error());
             auto ran = rig.runner.run({script, sink.written()});
             ASSERT_TRUE(ran.has_value()) << error::toString(ran.error());
-            auto outcome = rig.runner.executionOutcome(error::error_t::OK);
+            auto outcome = RunnerAccess::executionOutcome(rig.runner, error::error_t::OK);
             EXPECT_EQ(outcome.operation(), error::error_t::OK);
             EXPECT_EQ(outcome.ending(), ending);
             EXPECT_EQ(outcome.endingError(), rig.i2c_bus.reported_ending_error);
@@ -1721,4 +1637,367 @@ TEST(BytecodeRunner, I2cDataSuccessPreservesEndingForTemporaryAndBorrowedAccess)
             }
         }
     }
+}
+
+TEST(BytecodeRunner, PhysicalBusIdentityIsStableWhileDifferentHandleAccessesRun)
+{
+    auto& hal         = m5::hal::v2::getM5_Hal();
+    auto first_handle = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(first_handle.has_value()) << "err=" << error::toString(first_handle.error());
+    auto second_handle = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(19).setPinSda(18));
+    ASSERT_TRUE(second_handle.has_value()) << "err=" << error::toString(second_handle.error());
+
+    {
+        i2c::MasterAccessConfig config{};
+        config.address = 0x48;
+        config.freq    = 100000;
+        i2c::MasterAccessor first{*first_handle, config};
+        i2c::MasterAccessor second{*second_handle, config};
+        bytecode::BytecodeRunner runner;
+        ASSERT_TRUE(runner.registerI2C(0, first).has_value());
+        ASSERT_TRUE(runner.registerI2C(1, second).has_value());
+        const int first_slot  = RunnerAccess::findBindingSlot(runner, types::bus_kind_t::I2C, 0);
+        const int second_slot = RunnerAccess::findBindingSlot(runner, types::bus_kind_t::I2C, 1);
+        ASSERT_GE(first_slot, 0);
+        ASSERT_GE(second_slot, 0);
+
+        std::atomic<bool> stop{false};
+        std::atomic<bool> access_ok{true};
+        std::atomic<unsigned> started{0};
+        auto exercise = [&](i2c::MasterAccessor& accessor) {
+            started.fetch_add(1, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+                auto begun = accessor.beginAccess(bus::WaitFor::ms(100));
+                if (!begun.has_value()) {
+                    access_ok.store(false, std::memory_order_release);
+                    return;
+                }
+                auto ended = accessor.endAccess();
+                if (!ended.has_value()) {
+                    access_ok.store(false, std::memory_order_release);
+                    return;
+                }
+            }
+        };
+        std::thread first_access{exercise, std::ref(first)};
+        std::thread second_access{exercise, std::ref(second)};
+        while (started.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+        for (size_t i = 0; i < 10000; ++i) {
+            const uint32_t mask = RunnerAccess::sharingSlotMask(runner, types::bus_kind_t::I2C, 0);
+            EXPECT_NE(mask & (uint32_t{1} << static_cast<size_t>(first_slot)), 0u);
+            EXPECT_EQ(mask & (uint32_t{1} << static_cast<size_t>(second_slot)), 0u);
+        }
+        stop.store(true, std::memory_order_release);
+        first_access.join();
+        second_access.join();
+        EXPECT_TRUE(access_ok.load(std::memory_order_acquire));
+    }
+
+    auto first_closed = hal.I2C.close(*first_handle);
+    EXPECT_TRUE(first_closed.has_value()) << "err=" << error::toString(first_closed.error());
+    auto second_closed = hal.I2C.close(*second_handle);
+    EXPECT_TRUE(second_closed.has_value()) << "err=" << error::toString(second_closed.error());
+}
+
+TEST(BytecodeExtension, ExtensionHandlerDispatchesAndFallsBack)
+{
+    struct ExtState {
+        uint8_t last_opcode = 0;
+        size_t last_len     = 0;
+        size_t handled      = 0;
+    } state{};
+
+    auto handler = [](void* ctx, uint8_t opcode,
+                      data::ConstDataSpan payload) -> m5::hal::v2::result_t<bytecode::BytecodeRunner::ExtensionStatus> {
+        auto& s = *static_cast<ExtState*>(ctx);
+        if (opcode == 0x7Au) {
+            s.last_opcode = opcode;
+            s.last_len    = payload.size;
+            ++s.handled;
+            return bytecode::BytecodeRunner::ExtensionStatus::Handled;
+        }
+        if (opcode == 0xFAu) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return bytecode::BytecodeRunner::ExtensionStatus::Unhandled;
+    };
+
+    bytecode::BytecodeRunner runner;
+    runner.setExtensionHandler(handler, &state);
+
+    // 1. Handled custom opcode (0x7A, 2-byte payload) + unhandled non-critical (0x7B, 0-byte payload)
+    const uint8_t script_ok[] = {
+        0x03, 0x7A, 0x11, 0x22, 0x01, 0x7B, 0x00,
+    };
+    auto r1 = runner.run(data::ConstDataSpan{script_ok, sizeof(script_ok)});
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(state.handled, 1u);
+    EXPECT_EQ(state.last_opcode, 0x7Au);
+    EXPECT_EQ(state.last_len, 2u);
+    EXPECT_EQ(runner.unknownSkipped(), 1u);
+
+    // 2. Unhandled critical opcode still aborts with PROTOCOL_ERROR.
+    const uint8_t script_crit[] = {0x01, 0xFB, 0x00};
+    auto r2                     = runner.run(data::ConstDataSpan{script_crit, sizeof(script_crit)});
+    ASSERT_FALSE(r2.has_value());
+    EXPECT_EQ(r2.error(), error::error_t::PROTOCOL_ERROR);
+
+    // 3. Extension error propagates directly.
+    const uint8_t script_err[] = {0x01, 0xFA, 0x00};
+    auto r3                    = runner.run(data::ConstDataSpan{script_err, sizeof(script_err)});
+    ASSERT_FALSE(r3.has_value());
+    EXPECT_EQ(r3.error(), error::error_t::INVALID_ARGUMENT);
+}
+
+TEST(BytecodeLocalExt, DelayUsAndVariableDelayMs)
+{
+    uint8_t encoded_delay[16]{};
+    data::MemorySink encoded_sink{encoded_delay, sizeof(encoded_delay)};
+    bytecode::BytecodeEncoder encoded{encoded_sink};
+    ASSERT_TRUE(encoded.delayMs(130).has_value());
+    ASSERT_EQ(encoded_sink.written(), 3u);
+    EXPECT_EQ(encoded_delay[0], 2u);
+    EXPECT_EQ(encoded_delay[1], static_cast<uint8_t>(bytecode::OpCode::DelayMs));
+    EXPECT_EQ(encoded_delay[2], 130u);
+
+    namespace bc                  = bytecode::cx;
+    static constexpr auto kScript = bc::makeScript(bc::delayUs<10>(), bc::delayUs<500>(), bc::delayMs<130>());
+    // [2,0x82,10] (3B) + [3,0x82,0xF4,0x01] (4B) + [2,0x81,130] (3B) + [0] (1B) = 11B
+    static_assert(kScript.size() == 11, "variable-width LE delay encoding must be exact size");
+
+    static std::vector<uint32_t> us_log;
+    static std::vector<uint32_t> ms_log;
+    us_log.clear();
+    ms_log.clear();
+
+    bytecode::BytecodeRunner runner;
+    runner.setDelayUsFn([](uint32_t us) { us_log.push_back(us); });
+    runner.setDelayFn([](uint32_t ms) { ms_log.push_back(ms); });
+
+    auto r = runner.run(kScript.span());
+    ASSERT_TRUE(r.has_value()) << error::toString(r.error());
+    ASSERT_EQ(us_log.size(), 2u);
+    EXPECT_EQ(us_log[0], 10u);
+    EXPECT_EQ(us_log[1], 500u);
+    ASSERT_EQ(ms_log.size(), 1u);
+    EXPECT_EQ(ms_log[0], 130u);
+
+    // Invalid 0-byte or 5-byte DelayUs payload is rejected.
+    const uint8_t bad_empty[] = {0x01, static_cast<uint8_t>(bytecode::OpCode::DelayUs), 0x00};
+    EXPECT_EQ(runner.run({bad_empty, sizeof(bad_empty)}).error(), error_t::PROTOCOL_ERROR);
+    const uint8_t bad_wide[] = {0x06, static_cast<uint8_t>(bytecode::OpCode::DelayUs), 1, 2, 3, 4, 5, 0x00};
+    EXPECT_EQ(runner.run({bad_wide, sizeof(bad_wide)}).error(), error_t::PROTOCOL_ERROR);
+}
+
+TEST(BytecodeLocalExt, I2cMaskedWriteRmw1BAnd2B)
+{
+    namespace bc = bytecode::cx;
+    Rig rig;
+    rig.i2c_bus.rx_script = {0x5Au};
+
+    static constexpr auto kRmw1 = bc::makeScript(bc::i2cMaskedWrite8(0, 0x16, 0x0F, 0x03));
+    auto r1                     = rig.runner.run(kRmw1.span());
+    ASSERT_TRUE(r1.has_value()) << error::toString(r1.error());
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 2u);  // 1 read + 1 write
+    ASSERT_EQ(rig.i2c_bus.prefix.size(), 1u);
+    EXPECT_EQ(rig.i2c_bus.prefix[0], 0x16u);
+    ASSERT_EQ(rig.i2c_bus.tx_bytes.size(), 1u);
+    EXPECT_EQ(rig.i2c_bus.tx_bytes[0], 0x53u);  // (0x5A & ~0x0F) | (0x03 & 0x0F)
+
+    // 2-byte register address RMW
+    rig.i2c_bus.tx_bytes.clear();
+    rig.i2c_bus.rx_script       = {0xF0u};
+    static constexpr auto kRmw2 = bc::makeScript(bc::i2cMaskedWrite16(0, 0x01, 0x23, 0x0F, 0x05));
+    auto r2                     = rig.runner.run(kRmw2.span());
+    ASSERT_TRUE(r2.has_value()) << error::toString(r2.error());
+    ASSERT_EQ(rig.i2c_bus.prefix.size(), 2u);
+    EXPECT_EQ(rig.i2c_bus.prefix[0], 0x01u);
+    EXPECT_EQ(rig.i2c_bus.prefix[1], 0x23u);
+    ASSERT_EQ(rig.i2c_bus.tx_bytes.size(), 1u);
+    EXPECT_EQ(rig.i2c_bus.tx_bytes[0], 0xF5u);
+
+    // mask == 0 must fail with PROTOCOL_ERROR.
+    const uint8_t bad_mask[] = {0x06, static_cast<uint8_t>(bytecode::OpCode::I2cMaskedWrite), 0, 1, 0x10, 0x00, 0xFF,
+                                0x00};
+    EXPECT_EQ(rig.runner.run({bad_mask, sizeof(bad_mask)}).error(), error_t::PROTOCOL_ERROR);
+}
+
+TEST(BytecodeLocalExt, I2cWaitReadyStepNonBlockingAndTransactionGuard)
+{
+    namespace bc = bytecode::cx;
+    Rig rig;
+    rig.i2c_bus.nack_remaining = 2;
+
+    static constexpr auto kWait = bc::makeScript(bc::i2cWaitReady(0, 5000, 1000));
+    bytecode::BytecodeExecution exec;
+    rig.runner.start(exec, kWait.span());
+
+    // t=0: probe #1 -> NACK, yields Pending(1000us) with I2C access released.
+    auto s1 = rig.runner.step(exec, 0);
+    ASSERT_EQ(s1.state, bytecode::StepState::Pending);
+    EXPECT_EQ(s1.wait_us, 1000u);
+    EXPECT_FALSE(rig.i2c_acc.inAccess());
+
+    // t=500: not yet next probe -> still Pending(500us), no extra probe.
+    auto s2 = rig.runner.step(exec, 500);
+    ASSERT_EQ(s2.state, bytecode::StepState::Pending);
+    EXPECT_EQ(s2.wait_us, 500u);
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 1u);
+
+    // t=1000: probe #2 -> NACK, yields Pending(1000us).
+    auto s3 = rig.runner.step(exec, 1000);
+    ASSERT_EQ(s3.state, bytecode::StepState::Pending);
+    EXPECT_EQ(s3.wait_us, 1000u);
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 2u);
+
+    // t=2000: probe #3 -> ACK -> Done!
+    auto s4 = rig.runner.step(exec, 2000);
+    ASSERT_EQ(s4.state, bytecode::StepState::Done);
+    EXPECT_EQ(rig.i2c_bus.transfer_count, 3u);
+
+    // Timeout case: NACK until deadline.
+    rig.i2c_bus.nack_remaining = 10;
+    bytecode::BytecodeExecution exec_to;
+    rig.runner.start(exec_to, kWait.span());
+    EXPECT_EQ(rig.runner.step(exec_to, 0).state, bytecode::StepState::Pending);
+    auto st = rig.runner.step(exec_to, 5000);
+    ASSERT_EQ(st.state, bytecode::StepState::Error);
+    EXPECT_EQ(st.error, error_t::TIMEOUT_ERROR);
+
+    // Pending inside an open SPI protocol transaction is rejected with INVALID_STATE.
+    uint8_t tx_buf[32]{};
+    data::MemorySink sink{tx_buf, sizeof(tx_buf)};
+    bytecode::BytecodeEncoder enc{sink};
+    ASSERT_TRUE(enc.busAccessBegin(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.delayUs(100).has_value());
+    ASSERT_TRUE(enc.busAccessEnd(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(enc.end().has_value());
+    bytecode::BytecodeExecution exec_cs;
+    rig.runner.start(exec_cs, {tx_buf, sink.written()});
+    auto scs = rig.runner.step(exec_cs, 0);
+    ASSERT_EQ(scs.state, bytecode::StepState::Error);
+    EXPECT_EQ(scs.error, error_t::INVALID_STATE);
+    // Clean up open transaction left by the aborted script.
+    uint8_t end_buf[8]{};
+    data::MemorySink end_sink{end_buf, sizeof(end_buf)};
+    bytecode::BytecodeEncoder end_enc{end_sink};
+    ASSERT_TRUE(end_enc.busAccessEnd(types::bus_kind_t::SPI, 0).has_value());
+    ASSERT_TRUE(end_enc.end().has_value());
+    ASSERT_TRUE(rig.runner.run({end_buf, end_sink.written()}).has_value());
+}
+
+TEST(BytecodeLocalExt, ConstexprSt7789InitAutoGroupedAndStep)
+{
+    namespace bc = bytecode::cx;
+    // Exact ST7789 list0 (13 commands + 130ms delay after SLPOUT).
+    static constexpr auto kSt7789Init = bc::makeScript(bc::spiSeq(
+        0, bc::cmd(0xB7, 0x35), bc::cmd(0xBB, 0x28), bc::cmd(0xC0, 0x0C), bc::cmd(0xC2, 0x01, 0xFF),
+        bc::cmd(0xC3, 0x10), bc::cmd(0xC4, 0x20), bc::cmd(0xD0, 0xA4, 0xA1), bc::cmd(0xB0, 0x00, 0xC0),
+        bc::cmd(0xE0, 0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32, 0x44, 0x42, 0x06, 0x0E, 0x12, 0x14, 0x17),
+        bc::cmd(0xE1, 0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x31, 0x54, 0x47, 0x0E, 0x1C, 0x17, 0x1B, 0x1E),
+        bc::cmd(0x11),  // SLPOUT
+        bc::delayMs<130>(),
+        bc::cmd(0x38),  // IDMOFF
+        bc::cmd(0x29)   // DISPON
+        ));
+    // Batch1: 4B hdr + 61B entries + 1B term = 66B; DelayMs<130>: 3B; Batch2: 4B hdr + 4B entries + 1B term = 9B; end:
+    // 1B => 79B
+    static_assert(kSt7789Init.size() == 79, "ST7789 init bytecode must be compact (79B vs M5GFX 76B)");
+
+    Rig rig;
+    bytecode::BytecodeExecution exec;
+    rig.runner.start(exec, kSt7789Init.span());
+
+    // Step 1 at t=0: executes first 11 SPI commands, then yields Pending(130000us) for DelayMs<130>.
+    auto s1 = rig.runner.step(exec, 0);
+    ASSERT_EQ(s1.state, bytecode::StepState::Pending);
+    EXPECT_EQ(s1.wait_us, 130000u);
+    EXPECT_EQ(rig.spi_bus.transfer_count, 11u);
+    EXPECT_EQ(rig.spi_bus.last_desc.command, 0x11u);
+    EXPECT_EQ(rig.spi_bus.last_desc.command_bytes, 1u);
+    EXPECT_EQ(rig.spi_bus.last_desc.command_dc_level, 0);
+    EXPECT_EQ(rig.spi_bus.last_desc.data_dc_level, 1);
+    EXPECT_FALSE(rig.spi_acc.inAccess());
+
+    // Step 2 at t=130000: executes remaining 2 SPI commands (IDMOFF, DISPON) and finishes.
+    auto s2 = rig.runner.step(exec, 130000);
+    ASSERT_EQ(s2.state, bytecode::StepState::Done);
+    EXPECT_EQ(rig.spi_bus.transfer_count, 13u);
+    EXPECT_EQ(rig.spi_bus.last_desc.command, 0x29u);
+    EXPECT_EQ(rig.spi_bus.begin_count, 13u);
+    EXPECT_EQ(rig.spi_bus.end_count, 13u);
+}
+
+TEST(BytecodeLocalExt, ConstexprPmicStopwatchPowerOnAndStep)
+{
+    namespace bc = bytecode::cx;
+    // M5GFX pmic_ops::stopwatch_power_on equivalent (19 ops: 2 I2C devices on bus_id 0 & 1, GPIO39, wait_ready, 3
+    // delays).
+    static constexpr auto kPowerOn =
+        bc::makeScript(bc::i2cWrite8(0, 0x09, 0x00), bc::i2cWrite8(0, 0x0A, 0x00), bc::i2cBitOn(0, 0x06, 0x17),
+                       bc::gpioSetMode(types::gpio_mode_t::Output, 5), bc::gpioWriteHigh(5),
+                       bc::i2cWaitReady(1, 500000, 1000), bc::i2cWrite8(1, 0x23, 0x00), bc::i2cBitOff(1, 0x13, 0x9C),
+                       bc::i2cBitOn(1, 0x03, 0x9C), bc::i2cBitOn(1, 0x05, 0x98), bc::delayMs<10>(),
+                       bc::i2cBitOff(1, 0x05, 0x18), bc::delayMs<8>(), bc::i2cBitOn(1, 0x05, 0x18), bc::delayMs<2>(),
+                       bc::i2cBitOff(1, 0x14, 0x02), bc::i2cBitOn(1, 0x04, 0x02), bc::i2cBitOff(1, 0x06, 0x02));
+    // Compact ROM table: 123B (vs M5GFX ops::op_t 228B).
+    static_assert(kPowerOn.size() == 123, "stopwatch_power_on bytecode must be exact 123B");
+
+    Rig rig;
+    // Register second I2C device (IOE1) on bus_id=1 sharing the same capture bus.
+    i2c::MasterAccessConfig ioe1_cfg{};
+    ioe1_cfg.address = 0x4F;
+    ioe1_cfg.freq    = 100000;
+    i2c::MasterAccessor ioe1_acc{rig.i2c_bus, ioe1_cfg};
+    ASSERT_TRUE(rig.runner.registerI2C(1, ioe1_acc).has_value());
+    rig.i2c_bus.rx_script = {0x00u};
+
+    bytecode::BytecodeExecution exec;
+    rig.runner.start(exec, kPowerOn.span());
+
+    uint64_t now  = 0;
+    size_t yields = 0;
+    for (;;) {
+        auto sr = rig.runner.step(exec, now);
+        if (sr.state == bytecode::StepState::Done) {
+            break;
+        }
+        ASSERT_EQ(sr.state, bytecode::StepState::Pending) << error::toString(sr.error);
+        now += sr.wait_us;
+        ++yields;
+        ASSERT_LE(yields, 10u);
+    }
+    EXPECT_EQ(yields, 3u);   // 3 delays (10ms + 8ms + 2ms); wait_ready ACKed immediately
+    EXPECT_EQ(now, 20000u);  // 20ms total simulated wait
+}
+
+TEST(BytecodeLocalExt, BorrowBindingsCopiesDelayUsFn)
+{
+    static uint32_t captured_us = 0;
+    captured_us                 = 0;
+
+    bytecode::BytecodeRunner primary;
+    primary.setDelayUsFn([](uint32_t us) { captured_us += us; });
+
+    bytecode::BytecodeRunner worker;
+    RunnerAccess::borrowBindingsFrom(worker, primary);
+
+    namespace bc                 = bytecode::cx;
+    static constexpr auto kDelay = bc::makeScript(bc::delayUs<42>());
+    auto res                     = worker.run(kDelay.span());
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(captured_us, 42u);
+}
+
+TEST(BytecodeLocalExt, StepRejectsOverflowingLenVar)
+{
+    bytecode::BytecodeRunner runner;
+    // FE FF FF FF FF encodes LenVar value = 0xFFFFFFFF (would wrap consumed+value on 32-bit size_t).
+    static constexpr uint8_t kHostile[] = {0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0x01};
+    bytecode::BytecodeExecution exec;
+    runner.start(exec, data::ConstDataSpan{kHostile, sizeof(kHostile)});
+    auto sr = runner.step(exec, 0);
+    ASSERT_EQ(sr.state, bytecode::StepState::Error);
+    EXPECT_TRUE(sr.error == error::error_t::PROTOCOL_ERROR || sr.error == error::error_t::BUFFER_UNDERFLOW);
+    EXPECT_FALSE(exec.active());
 }

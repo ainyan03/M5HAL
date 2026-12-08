@@ -14,7 +14,22 @@ namespace m5::hal::v2::remote {
 
 result_t<void> RemoteServerHandler::resetConnection()
 {
+    if (_workers != nullptr && _workers->running()) {
+        _epoch = _workers->advanceEpoch();
+    }
+    clearActiveSeqs();
     if (server != nullptr) {
+        const bool need_lock = _workers != nullptr && _workers->running();
+        if (need_lock) {
+            auto locked = lockWireExclusive();
+            if (!locked.has_value()) {
+                return m5::stl::make_unexpected(locked.error());
+            }
+            server->abortPendingStream();
+            result_t<void> released = pool != nullptr ? pool->releaseAll() : result_t<void>{};
+            server->unlockExclusive();
+            return released;
+        }
         server->abortPendingStream();
     }
     if (pool != nullptr) {
@@ -34,7 +49,14 @@ result_t<void>
 RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
 {
     M5HAL_DIAG("hello reset gpio=%d pool=%d", gpio != nullptr, pool != nullptr);
-    (void)resetConnection();
+    if (!workerWorkOutstanding()) {
+        _pending_reset_after_epoch = false;
+        (void)resetConnection();
+    } else {
+        // Defer pool->releaseAll() until queued and active work from the old
+        // epoch returns so we never free a bus before it observes cancellation.
+        _pending_reset_after_epoch = true;
+    }
     clearGpioSubscriptions();
     clearGpioMonitorMasks();
     clearGpioSnapshot();
@@ -80,7 +102,7 @@ RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
         hello_len += 3;
     }
 
-    // Protocol 2 always carries the server interval ceiling. Keep
+    // Protocol 3 always carries the server interval ceiling. Keep
     // this required TLV even if optional instance records do not fit.
     const size_t envelope_len_pos = hello_len++;
     if (server != nullptr) {
@@ -90,6 +112,20 @@ RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
                                                 bus::detail::waitMilliseconds(server->accessWaitLimit()));
         hello_len += 4;
         flags |= kHelloFlagWaitAndOutcome;
+    }
+    if ((worker_count >= 1 || advertise_liveness) && hello_len + 5 <= sizeof(hello_body) &&
+        hello_len + 5 - envelope_len_pos - 1 <= 255) {
+        const uint8_t reported_workers  = worker_count >= 1 ? worker_count : uint8_t{1};
+        const uint8_t reported_inflight = max_inflight >= 1 ? max_inflight : uint8_t{1};
+        uint8_t liveness_flags          = kLivenessFlagSeqList;
+        if (reported_workers >= 2 || reported_inflight >= 2) {
+            liveness_flags |= kLivenessFlagConcurrent;
+        }
+        hello_body[hello_len++] = kHelloExtensionLiveness;
+        hello_body[hello_len++] = 3;
+        hello_body[hello_len++] = liveness_flags;
+        hello_body[hello_len++] = reported_workers;
+        hello_body[hello_len++] = reported_inflight;
     }
     const size_t capability_start = hello_len;
     if (cap_count != 0 && hello_len + 3 <= sizeof(hello_body)) {
@@ -161,31 +197,129 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
 #endif
             return {};
 
-        case frame::Kind::Ping:
-            if (auto queued = enc.writeFrame(frame::Kind::Pong, seq, {}); !queued.has_value()) {
+        case frame::Kind::Ping: {
+            uint8_t active_seqs[128];
+            const size_t n = h->encodeActiveSeqs(active_seqs, sizeof(active_seqs));
+            if (auto queued = enc.writeFrame(frame::Kind::Pong, seq, {active_seqs, n}); !queued.has_value()) {
                 M5HAL_DIAG("pong dropped, encoder full seq=%u", static_cast<unsigned>(seq));
                 return m5::stl::make_unexpected(queued.error());
             }
             return {};
+        }
 
         case frame::Kind::HelloReq:
+            if (h->_workers != nullptr && h->_workers->running()) {
+                h->_epoch = h->_workers->advanceEpoch();
+            } else {
+                ++h->_epoch;
+            }
+            h->clearActiveSeqs();
             return h->handleHello(seq, enc);
 
         case frame::Kind::Request: {
             if (h->server == nullptr) {
                 return writeError(enc, seq, error::error_t::INVALID_STATE);
             }
+            const bool wants_response = (seq & 0x80) == 0;
+            auto rejectRequest        = [&](error::error_t code) -> result_t<void> {
+                if (!wants_response) {
+                    return {};
+                }
+                const auto response = h->server->_scratch.first(frame::kMaxPayload);
+                data::MemorySink sink{response};
+                ResponseEncoder response_encoder;
+                const auto outcome = bus::TransferResult<void>::failure(code, bus::EndState::NotRun);
+                auto encoded       = response_encoder.encode(sink, code, 0, &outcome);
+                if (!encoded.has_value()) {
+                    return m5::stl::make_unexpected(encoded.error());
+                }
+                return enc.writeFrame(frame::Kind::Response, seq, {response.data, sink.written()});
+            };
+            if (payload.size < 1 || payload.data == nullptr) {
+                return rejectRequest(error::error_t::PROTOCOL_ERROR);
+            }
+            const uint8_t request_flags = payload.data[0];
+            if ((request_flags & static_cast<uint8_t>(~kReqFlagHasWait)) != 0) {
+                return rejectRequest(error::error_t::PROTOCOL_ERROR);
+            }
+            size_t envelope_size = 1;
+            bus::Wait request_wait{h->server->accessWaitLimit()};
+            if ((request_flags & kReqFlagHasWait) != 0) {
+                if (payload.size < 5) {
+                    return rejectRequest(error::error_t::PROTOCOL_ERROR);
+                }
+                uint32_t wait_us =
+                    static_cast<uint32_t>(payload.data[1]) | (static_cast<uint32_t>(payload.data[2]) << 8) |
+                    (static_cast<uint32_t>(payload.data[3]) << 16) | (static_cast<uint32_t>(payload.data[4]) << 24);
+                const uint64_t limit_us = h->server->accessWaitLimit().microseconds();
+                if (wait_us > limit_us) {
+                    wait_us = static_cast<uint32_t>(limit_us);
+                }
+                request_wait  = bus::Wait{bus::WaitFor::us(wait_us)};
+                envelope_size = 5;
+            }
+            const data::ConstDataSpan script{payload.data + envelope_size, payload.size - envelope_size};
+            const uint64_t request_received_us = service::sharedNowUs();
+            // A reset deferred by Hello must land before this session's
+            // first request registers its seq, enqueues worker work, or
+            // creates a bus: resetConnection() releases every dynamic bus
+            // and clears active seqs, so running it later (from poll)
+            // would destroy resources this session already owns.
+            if (auto reset = h->applyPendingReset(); !reset.has_value()) {
+                if (wants_response) {
+                    return writeError(enc, seq, reset.error());
+                }
+                return {};
+            }
+            if (wants_response) {
+                h->registerActiveSeq(seq);
+            }
+            if (h->_workers != nullptr && h->_workers->running() && !h->server->shouldRunOnWireThread(script)) {
+                auto queued =
+                    h->_workers->enqueuePayload(h->_epoch, seq, wants_response, script, request_wait.microseconds(),
+                                                request_received_us, h->server->scriptOrderKey(script));
+                if (!queued.has_value()) {
+                    if (wants_response) {
+                        auto err_sent = writeError(enc, seq, queued.error());
+                        // Unregister regardless: the work item was never
+                        // accepted, so keeping seq active would stall host.
+                        h->unregisterActiveSeq(seq);
+                        return err_sent;
+                    }
+                    return {};
+                }
+                return {};
+            }
+            const bool need_server_lock = h->_workers != nullptr && h->_workers->running();
+            if (need_server_lock) {
+                auto locked = h->lockWireExclusive();
+                if (!locked.has_value()) {
+                    if (wants_response) {
+                        h->unregisterActiveSeq(seq);
+                        return writeError(enc, seq, locked.error());
+                    }
+                    return {};
+                }
+            }
+            struct ServerUnlockGuard {
+                Server* srv;
+                bool active;
+                ~ServerUnlockGuard()
+                {
+                    if (active) srv->unlockExclusive();
+                }
+            } server_unlock{h->server, need_server_lock};
             h->clearGpioSnapshot();
             h->server->beginFrameRequest(seq, enc, dec);
             // The caller provides response storage so the bus runs without
             // a frame-sized buffer on its task stack.
             const auto scratch = h->server->_scratch.first(frame::kMaxPayload);
             data::MemorySink resp_sink{scratch};
-            auto status         = h->server->processScript(payload, resp_sink);
+            auto status         = h->server->processScript(script, resp_sink, request_wait, request_received_us);
             const bool deferred = h->server->responseDeferred();
             h->server->endFrameRequest();
 
-            if (status.has_value() && (deferred || (seq & 0x80) != 0)) {
+            if (status.has_value() && (deferred || !wants_response)) {
                 // A deferred terminal Response owns the final encoder slot.
                 // Its snapshot remains best-effort and must not consume that
                 // reservation. Fire-and-forget requests have no such frame.
@@ -193,9 +327,12 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
                 auto snapshot =
                     (!deferred || response_slot_available) ? h->writeGpioSnapshotEvent(enc) : result_t<void>{};
                 h->clearGpioSnapshot();
-                if (!snapshot.has_value() && !deferred) {
-                    return m5::stl::make_unexpected(snapshot.error());
-                }
+                // Best-effort in this branch too: whether the response
+                // is deferred or was never requested (NORESP), failing
+                // the whole handler for a snapshot write would let the
+                // adapter latch the error and suppress the rest of the
+                // pump batch even though the script itself succeeded.
+                (void)snapshot;
             } else if (!status.has_value()) {
                 h->clearGpioSnapshot();
             }
@@ -203,14 +340,21 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             if (deferred) {
                 return {};
             }
-            if ((seq & 0x80) != 0) {
+            if (!wants_response) {
                 return {};
             }
             if (!status.has_value()) {
-                return writeError(enc, seq, status.error());
+                auto err_sent = writeError(enc, seq, status.error());
+                // Unregister even when the error frame could not be
+                // written: this synchronous attempt is the only one, and
+                // keeping the seq active would make every later Pong
+                // vouch for a response that will never arrive.
+                h->unregisterActiveSeq(seq);
+                return err_sent;
             }
             auto response = h->writeGpioSnapshotThenResponse(enc, seq, {scratch.data, resp_sink.written()});
             h->clearGpioSnapshot();
+            h->unregisterActiveSeq(seq);
             return response;
         }
 
@@ -363,18 +507,175 @@ void RemoteServerHandler::gpioPinsClaimed(void* ctx, const types::gpio_number_t*
     }
 }
 
+result_t<void> RemoteServerHandler::startWorkers(uint8_t count, uint8_t inflight, uint32_t stack_bytes)
+{
+    if (count == 0) {
+        stopWorkers();
+        return {};
+    }
+    if (!RemoteServerWorkerPool::isSupported()) {
+        worker_count = 0;
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    if (_workers == nullptr) {
+        _workers = std::make_unique<RemoteServerWorkerPool>();
+    }
+    auto started = _workers->start(count, &RemoteServerHandler::executeWorkThunk, this, stack_bytes);
+    if (!started.has_value()) {
+        _workers.reset();
+        worker_count = 0;
+        return started;
+    }
+    worker_count = count;
+    max_inflight = inflight >= 1 ? inflight : uint8_t{1};
+    _epoch       = _workers->epoch();
+    return {};
+}
+
+void RemoteServerHandler::stopWorkers()
+{
+    if (_workers != nullptr) {
+        _workers->stop();
+        _workers.reset();
+    }
+    worker_count               = 0;
+    _pending_reset_after_epoch = false;
+    clearActiveSeqs();
+}
+
+bool RemoteServerHandler::workerWorkOutstanding() const
+{
+    return _workers != nullptr && _workers->running() && _workers->outstandingWorkCount() != 0;
+}
+
+result_t<void> RemoteServerHandler::applyPendingReset()
+{
+    if (!_pending_reset_after_epoch) {
+        return {};
+    }
+    // Clear first: resetConnection() already advanced the epoch and cleared
+    // active seqs even if taking the wire lock then fails, so retrying on
+    // the next request could not restore the old session either way.
+    _pending_reset_after_epoch = false;
+    return resetConnection();
+}
+
+result_t<void> RemoteServerHandler::lockWireExclusive()
+{
+    if (server == nullptr) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    // Do not hold Server::_server_mutex here. A queued worker may need that
+    // mutex in processScriptConcurrent's serialized fallback before it can
+    // finish and leave this fence.
+    while (workerWorkOutstanding()) {
+        runtime::delayMs(1);
+    }
+    // The adapter dispatches frame handlers serially on its wire task, which
+    // is the only enqueue producer. No new worker item can enter between the
+    // zero observation above and acquiring the Server lock here.
+    return server->lockExclusive();
+}
+
+void RemoteServerHandler::executeWorkThunk(void* ctx, uint8_t, const RemoteServerWorkerPool::WorkItem& work,
+                                           RemoteServerWorkerPool::DoneItem& done)
+{
+    auto* h = static_cast<RemoteServerHandler*>(ctx);
+    if (h == nullptr || h->server == nullptr || h->_workers == nullptr) {
+        done.status = error::error_t::INVALID_STATE;
+        return;
+    }
+    if (work.epoch != h->_workers->epoch()) {
+        done.wants_response = false;
+        return;
+    }
+    data::MemorySink resp_sink{done.resp, sizeof(done.resp)};
+    auto status = h->server->processScriptConcurrent({work.payload, work.payload_len}, resp_sink,
+                                                     bus::Wait{bus::WaitFor::us(work.wait_us)}, work.received_us);
+    if (work.epoch != h->_workers->epoch()) {
+        done.wants_response = false;
+        return;
+    }
+    if (!status.has_value()) {
+        done.status = status.error();
+    } else {
+        done.status   = error::error_t::OK;
+        done.resp_len = resp_sink.written();
+    }
+}
+
+result_t<void> RemoteServerHandler::drainWorkerCompletions(data::MuxFrameEncoder& enc)
+{
+    if (_workers == nullptr || !_workers->running()) {
+        return {};
+    }
+    while (const auto* done = _workers->peekDone()) {
+        if (done->epoch != _epoch || !done->wants_response) {
+            _workers->consumeDone();
+            continue;
+        }
+        if (enc.output().blockCount() + 1 >= data::BlockSource::kMaxBlocks) {
+            break;
+        }
+        result_t<void> sent;
+        if (error::isError(done->status)) {
+            sent = writeError(enc, done->seq, done->status);
+        } else {
+            sent = enc.writeFrame(frame::Kind::Response, done->seq, {done->resp, done->resp_len});
+        }
+        if (!sent.has_value()) {
+            return sent;
+        }
+        const uint8_t seq = done->seq;
+        _workers->consumeDone();
+        unregisterActiveSeq(seq);
+    }
+    return {};
+}
+
 result_t<void> RemoteServerHandler::poll(void* ctx, data::MuxFrameEncoder& enc)
 {
     auto* h = static_cast<RemoteServerHandler*>(ctx);
     if (h == nullptr) {
         return {};
     }
-    if (h->server != nullptr) {
-        auto stream = h->server->poll(enc, static_cast<uint32_t>(m5::utility::millis()));
+    if (h->_pending_reset_after_epoch && !h->workerWorkOutstanding()) {
+        (void)h->applyPendingReset();
+    }
+    auto drained = h->drainWorkerCompletions(enc);
+    if (!drained.has_value()) {
+        return m5::stl::make_unexpected(drained.error());
+    }
+    const bool workers_on = h->_workers != nullptr && h->_workers->running();
+    // While a Hello reset is still deferred, pending streams belong to the
+    // old session: do not service them, or their deferred Response would
+    // be emitted into the new session. New streams cannot exist yet
+    // because the Request path applies the pending reset first.
+    if (h->server != nullptr && !h->_pending_reset_after_epoch &&
+        (!workers_on || h->server->hasPendingStreams() || h->server->hasCompletedDeferredSeq())) {
+        if (workers_on) {
+            auto locked = h->server->lockExclusive();
+            if (!locked.has_value()) {
+                return m5::stl::make_unexpected(locked.error());
+            }
+        }
+        struct PollUnlockGuard {
+            Server* srv;
+            bool active;
+            ~PollUnlockGuard()
+            {
+                if (active) srv->unlockExclusive();
+            }
+        } poll_unlock{h->server, workers_on};
+        auto stream      = h->server->poll(enc, static_cast<uint32_t>(m5::utility::millis()));
+        uint8_t done_seq = 0;
+        while (h->server->takeCompletedDeferredSeq(done_seq)) {
+            h->unregisterActiveSeq(done_seq);
+        }
         if (!stream.has_value()) {
             return m5::stl::make_unexpected(stream.error());
         }
-        if (h->server->responseDeferred()) {
+        if (h->server->hasPendingStreams()) {
             // Best-effort GPIO events yield while a request still owes its
             // terminal Response.
             return {};
@@ -439,11 +740,7 @@ result_t<void> RemoteServerHandler::poll(void* ctx, data::MuxFrameEncoder& enc)
 
     uint8_t script_buf[kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder script_enc{script};
-    auto r = script_enc.evtGpioState(changed_pins, changed_levels, changed_count);
-    if (r.has_value()) {
-        r = script_enc.end();
-    }
+    auto r = EventEncoder::gpioState(script, changed_pins, changed_levels, changed_count);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -502,11 +799,7 @@ result_t<void> RemoteServerHandler::writeGpioSnapshotEvent(data::MuxFrameEncoder
     }
     uint8_t script_buf[kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder script_enc{script};
-    auto r = script_enc.evtGpioState(gpio_snapshot_pins, gpio_snapshot_levels, gpio_snapshot_count);
-    if (r.has_value()) {
-        r = script_enc.end();
-    }
+    auto r = EventEncoder::gpioState(script, gpio_snapshot_pins, gpio_snapshot_levels, gpio_snapshot_count);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -530,11 +823,7 @@ result_t<void> RemoteServerHandler::writeGpioSnapshotThenResponse(data::MuxFrame
 
     uint8_t script_buf[kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder script_enc{script};
-    auto r = script_enc.evtGpioState(gpio_snapshot_pins, gpio_snapshot_levels, gpio_snapshot_count);
-    if (r.has_value()) {
-        r = script_enc.end();
-    }
+    auto r = EventEncoder::gpioState(script, gpio_snapshot_pins, gpio_snapshot_levels, gpio_snapshot_count);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }

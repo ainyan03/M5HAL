@@ -4,6 +4,7 @@
 
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 
 namespace m5::hal::v2::test::bus_contract {
 
@@ -22,34 +23,34 @@ void expectThreeBusAllocationThenThirdPromotion(View& view, MakeReq make_req)
     ASSERT_TRUE(internal.has_value());
     ASSERT_TRUE(middle.has_value());
     ASSERT_TRUE(third.has_value());
-    EXPECT_EQ(internal.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(middle.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(third.value()->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(middle.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(third.value())->backendKind(), kManagedSw);
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(internal.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(internal.value()->controllerId(), 0);
-    EXPECT_EQ(middle.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(middle.value()->controllerId(), 1);
-    EXPECT_EQ(third.value()->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->controllerId(), 0);
+    EXPECT_EQ(m5hal_test_support::peekBus(middle.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(middle.value())->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(third.value())->backendKind(), kManagedSw);
     EXPECT_EQ(view.hardwareInUse(), 2u);
 
-    const uint32_t internal_gen = internal.value()->backendGeneration();
-    const uint32_t middle_gen   = middle.value()->backendGeneration();
+    const uint32_t internal_gen = m5hal_test_support::peekBus(internal.value())->backendGeneration();
+    const uint32_t middle_gen   = m5hal_test_support::peekBus(middle.value())->backendGeneration();
 
     auto third_again = view.acquire(make_req(2, kManagedRequire));
     ASSERT_TRUE(third_again.has_value());
-    EXPECT_EQ(third_again.value().get(), third.value().get());
+    EXPECT_EQ(third_again.value(), third.value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(third.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(middle.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(internal.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(internal.value()->controllerId(), 0);
+    EXPECT_EQ(m5hal_test_support::peekBus(third.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(middle.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->controllerId(), 0);
     EXPECT_EQ(view.hardwareInUse(), 2u);
-    EXPECT_EQ(internal.value()->backendGeneration(), internal_gen);
-    EXPECT_EQ(middle.value()->backendGeneration(), middle_gen + 1);
-    EXPECT_EQ(third.value()->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(internal.value())->backendGeneration(), internal_gen);
+    EXPECT_EQ(m5hal_test_support::peekBus(middle.value())->backendGeneration(), middle_gen + 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(third.value())->controllerId(), 1);
 }
 
 template <class View, class MakeReq>
@@ -65,9 +66,9 @@ void expectRequireOverSubscriptionFailsWithoutHalfChange(View& view, MakeReq mak
     auto r = view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), error::error_t::OUT_OF_RESOURCE);
-    EXPECT_EQ(a.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(b.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(c.value()->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(a.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(b.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(c.value())->backendKind(), kManagedSw);
     EXPECT_EQ(view.hardwareInUse(), 0u);
 }
 
@@ -77,7 +78,7 @@ void expectNoHardwareFactoryKeepsEverythingSoftware(View& view, MakeReq make_req
     auto prefer = view.acquire(make_req(0, kManagedPrefer));
     ASSERT_TRUE(prefer.has_value());
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(prefer.value()->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(prefer.value())->backendKind(), kManagedSw);
 
     auto require = view.acquire(make_req(1, kManagedRequire));
     ASSERT_TRUE(require.has_value());
@@ -93,8 +94,8 @@ void expectRequireControllerClaimsSpecificController(View& view, MakeReq make_re
     ASSERT_TRUE(a.has_value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(a.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(a.value()->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(a.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(a.value())->controllerId(), 1);
 }
 
 template <class View, class MakeReq>
@@ -106,8 +107,8 @@ void expectSoftwareForbidKeepsHardwareOff(View& view, MakeReq make_req)
     ASSERT_TRUE(needs.has_value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(forced.value()->backendKind(), kManagedSw);
-    EXPECT_EQ(needs.value()->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(forced.value())->backendKind(), kManagedSw);
+    EXPECT_EQ(m5hal_test_support::peekBus(needs.value())->backendKind(), kManagedHw);
     EXPECT_EQ(view.hardwareInUse(), 1u);
 }
 
@@ -118,8 +119,8 @@ void expectPreferControllerTakesRequestedWhenFree(View& view, MakeReq make_req)
     ASSERT_TRUE(a.has_value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(a.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(a.value()->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(a.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(a.value())->controllerId(), 1);
 }
 
 template <class View, class MakeReq>
@@ -131,9 +132,9 @@ void expectPreferControllerFallsBackWhenTaken(View& view, MakeReq make_req)
     ASSERT_TRUE(pref.has_value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(pinned.value()->controllerId(), 1);
-    EXPECT_EQ(pref.value()->backendKind(), kManagedHw);
-    EXPECT_EQ(pref.value()->controllerId(), 0);
+    EXPECT_EQ(m5hal_test_support::peekBus(pinned.value())->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(pref.value())->backendKind(), kManagedHw);
+    EXPECT_EQ(m5hal_test_support::peekBus(pref.value())->controllerId(), 0);
 }
 
 template <class View, class MakeReq>
@@ -187,8 +188,8 @@ void expectDeterministicTieBreakLowestController(View& view, MakeReq make_req)
     ASSERT_TRUE(second.has_value());
 
     ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(first.value()->controllerId(), 0);
-    EXPECT_EQ(second.value()->controllerId(), 1);
+    EXPECT_EQ(m5hal_test_support::peekBus(first.value())->controllerId(), 0);
+    EXPECT_EQ(m5hal_test_support::peekBus(second.value())->controllerId(), 1);
 }
 
 }  // namespace m5::hal::v2::test::bus_contract

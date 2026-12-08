@@ -82,9 +82,9 @@ struct HostTask {
     bool start_released    = true;
 };
 
-inline thread_local HostTask* currentTask      = nullptr;
-inline thread_local bool forceNullTaskIdentity = false;
-inline bool holdNewTasks                       = false;
+inline thread_local HostTask* currentTask       = nullptr;
+inline thread_local bool forceNullTaskIdentity  = false;
+inline bool holdNewTasks                        = false;
 inline thread_local bool releaseNextTaskOnYield = false;
 
 inline void holdNextCreatedTask()
@@ -121,7 +121,7 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
                                             },
                                                      task};
     }
-    task->thread                    = std::thread([task, function, arg] {
+    task->thread = std::thread([task, function, arg] {
         m5hal_hostharness::currentTask = task;
         try {
             {
@@ -247,6 +247,8 @@ inline TaskHandle_t xTaskGetCurrentTaskHandle()
 
 namespace m5hal_hostharness {
 
+inline void (*onNotifyWait)(TickType_t) = nullptr;
+
 struct CapturedTask {
     TaskFunction_t function = nullptr;
     void* arg               = nullptr;
@@ -332,8 +334,9 @@ inline void vTaskNotifyGiveFromISR(TaskHandle_t, BaseType_t* higher_priority_tas
 inline void xTaskNotifyGive(TaskHandle_t)
 {
 }
-inline uint32_t ulTaskNotifyTake(BaseType_t, TickType_t)
+inline uint32_t ulTaskNotifyTake(BaseType_t, TickType_t ticks)
 {
+    if (m5hal_hostharness::onNotifyWait) m5hal_hostharness::onNotifyWait(ticks);
     return 0;
 }
 

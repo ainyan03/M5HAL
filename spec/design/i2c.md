@@ -64,13 +64,15 @@ Framework依存のnative handle / portはportable `IBusConfig`へ置かない。
   open-drain 単独で設定する。両方の線に外付け pull-up を用意する。専用 open-drain mode がない Arduino core は
   GPIO を High のとき入力へ切り替え、Low のときだけ出力にする。open-drain を実現できないピンは `UNSUPPORTED`。
 - ESP-IDF variant: 現行native取得はgen5 driverの`native::borrowed(NativeMasterBus)`だけ。共有 registry の native 取得でも SCL / SDA の配線メタデータを両方指定する。
-  gen5のportable取得はdriverのport自動選択 (`i2c_port=-1`)を使い、空いているHP controllerを選ぶ。特定controllerを
+  gen5のportable取得はHAL が HP controller を番号順に予約し、SDK の確保が競合したら次候補を試す。所有中の HP controller の再設定は同じ port を使う。特定controllerを
   必須・優先指定する場合はportable configへfieldを足さず、logical allocation APIを使う。gen4 backendはlegacy
   driver制約によりcontroller 0を既定とする。
 - software variant: native resource policyを提供せず、portable configだけを受ける。
 
 provider固有初期化が必要な実装者は`Bus_<variant>::init(...)`を直接使えるが、variant configを
 公開acquireのselectorにはしない。
+
+software master の同期 `read(Sink&)` は、open な Sink が空きを返さなければ STOP して終了する。既に受理した byte があればその件数を返し、0 件なら `WOULD_BLOCK` を返す。明示 Access の `transfer()` は ServiceRunner で空きが戻るまで待機する。
 
 ### 通信成功と終端失敗
 
@@ -195,8 +197,9 @@ STOP
   明示要求と省略時の既定をgen4と同じくSCLタイマーへ設定する。新ドライバの非空取引はIDF既定2000 usを
   SoCの表現へ直した固定値 (40 MHz指数型では3276 us)。借用WireのHW設定は不明なので明示値を拒否する。
   softwareのHは `service::kMaxComparableDelayTicks × 1000000 / fastTickFrequencyHz()` (240 MHzなら8947848 us) であり、
-  クロックに依存する。固定タイマを使う SDK・Wire ではその固定値を使う。設定を把握できない借用ハンドルや
-  SCL 停止の設定 API がない Wire ではベンダ既定を使う。リモートではサーバ側の backend が省略時の値を決める。
+  クロックに依存する。固定タイマを使う SDK・Wire ではその固定値を使う。設定を把握できない借用ハンドル
+  （ESP-IDF gen5 借用ハンドルを含む）や SCL 停止の設定 API がない Wire では省略時にベンダ既定を使い、
+  明示値は `UNSUPPORTED` で拒否する。リモートではサーバ側の backend が省略時の値を決める。
   ESP8266 の所有 Wire は省略時と独立 probe に既定の 35 ms を設定し、明示値は `UNSUPPORTED` を返す。
   Wire は SCL の待ちが期限に達しても、取引の失敗として返さないことがある。
 - Arduinoは設定可能な `TwoWire` に65535 msのベンダ期限を設定する。ベンダが時間切れを報告した場合は
@@ -211,10 +214,13 @@ STOP
   からエラーを返す契約とする。slave 側はこれを in-band で正確に判定する手段を持たないため、
   master 異常を推測しない (任意長の mid-transaction 静止は合法であり、推測はヒューリス
   ティクスにしかならない)。ESP-IDF gen5 driver は自身の回復を次の取引開始まで遅延させるため、
-  backend は `TIMEOUT_ERROR` / `I2C_BUS_ERROR` を返す直前に `i2c_master_bus_reset()` を
-  挟んで即時化する (NACK による `I2C_NO_ACK` は driver が既に STOP まで面倒を見るため対象外)。
-  legacy (gen4) driver は `i2c_master_cmd_begin` 内部で同型の回復を同期的に行うため追加対応
-  不要。software (bit-bang) backend は個別フェーズ・全体デッドラインの両方のエラー経路で
+  backend は `TIMEOUT_ERROR` / `I2C_BUS_ERROR` を返す直前に `i2c_master_bus_reset()` と
+  所有バスの再構築・線アイドル確認を行い、それ以外のエラーでもピンが既知なら SDA/SCL の
+  解放を確認して Low のままなら強制回復を走らせる。legacy (gen4) driver もエラー直後に
+  SDA/SCL の解放を確認し、戻らなければ FIFO リセット・ドライバ再構築を試みる。Arduino
+  backend は ESP32 でピンが既知なら SDA/SCL の解放を確認して所有 Wire を再初期化する
+  (ピンを観測できない Arduino 構成では線レベル確認は行わず、借用 Wire は再初期化もしない)。
+  software (bit-bang) backend は個別フェーズ・全体デッドラインの両方のエラー経路で
   STOP を試みる。他社製 master と共存する M5HAL slave にはこの契約の外側 (M5HAL 以外の
   master がこの契約を守らない場合) の暴露が残ることは既知の限界とする。espidf gen5 driver
   自体の ISR/timeout レース (upstream の既知バグと同系統) に起因して slave 側 SoC が
@@ -339,14 +345,13 @@ remote proxy) は streaming 性を保ったまま従来どおり動作する。
 - **facade と直接構築**: 無印 `i2c::Bus` は `IBus` を継承するruntime facadeで、`init(cfg)`は
   buildで選ばれたprovider backendを作る。`i2c::Bus bus; bus.init(cfg);`の直接構築は引き続き可。
 - **portable acquireのidentity projection = `Pins` tagのコアピン`{scl, sda}`**。freqはaccessor設定なので含めず、
-  backend/Wire/port も「駆動手段」なので identity ではない。同一ピンを異なる取得policyで
-  再 acquire しても**最初の backend が勝つ** (差し替えは下記 §intent 駆動の HW 割当 の `commitBuses(m5::hal::v2::bus::WaitForever{})`
-  経由)。
+  同一ドメインで同じ配線・互換設定・同じ binding を再取得すると同じ世代の `i2c::BusHandle` が返る。
+  同じ配線を異なる native binding で要求すると `INVALID_STATE` を返す。
 
 ```cpp
-auto sp = m5::hal::v2::M5_Hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
-if (!sp) { /* INVALID_ARGUMENT (pin 未設定) / backend init 失敗 / OUT_OF_RESOURCE (満杯) */ }
-i2c::MasterAccessor dev{sp.value(), acc_cfg};  // shared_ptr直渡しでaccessorがbusをco-own
+auto bus = m5::hal::v2::M5_Hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
+if (!bus.has_value()) { /* bus.error() を処理 */ return; }
+i2c::MasterAccessor dev{bus.value(), acc_cfg};  // Access 中はレジストリがバスの寿命を保護する
 ```
 
 ### intent 駆動の HW 割当
@@ -360,7 +365,7 @@ portable `acquire(cfg)`はbuildで選ばれたproviderを使う。これとは�
 
 ```cpp
 i2c::LogicalBusConfig req = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21).setIntent(i2c::requireHardware());  // 配線 + 意図を同時宣言
-auto sp = M5_Hal.I2C.acquire(req);                    // commit 前は software で即利用可
+auto bus = M5_Hal.I2C.acquire(req);                    // commit 前は software で即利用可
 // ... 他の配線も acquire(intent) ...
 auto r = M5_Hal.I2C.commitBuses(m5::hal::v2::bus::WaitForever{});                    // 一括解決: HW を優先度順に配り、残りは software
 ```

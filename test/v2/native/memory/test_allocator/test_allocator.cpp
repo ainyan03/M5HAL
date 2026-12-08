@@ -2,18 +2,41 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
+#include "m5_hal/hal/v2/memory/pool.inl"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <new>
+#include <thread>
+#include <unordered_set>
 #include <utility>
+#include <vector>
+
+namespace {
+// Set to make the next nothrow new fail, as on a device with no heap left.
+bool fail_nothrow_new = false;
+}  // namespace
+
+// Replaces the global nothrow form only; the throwing forms stay as they
+// are, and both kinds of memory go back through the same free().
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    if (fail_nothrow_new) {
+        return nullptr;
+    }
+    return std::malloc(size == 0 ? 1 : size);
+}
 
 namespace {
 
 using m5::hal::v2::getM5_Hal;
 using m5::hal::v2::memory::Allocator;
+using m5::hal::v2::memory::AllocatorRef;
 using m5::hal::v2::memory::FallbackOps;
 using m5::hal::v2::memory::TempBuffer;
 using m5::hal::v2::memory::usage_t;
@@ -69,6 +92,60 @@ struct FallbackCounters {
 };
 
 }  // namespace
+
+TEST(MemoryAllocator, NoHeapForTheStateLeavesAnEmptyAllocator)
+{
+    FallbackCounters::reset();
+    fail_nothrow_new = true;
+    Allocator alloc{FallbackOps{&FallbackCounters::mallocFn, &FallbackCounters::reallocFn, &FallbackCounters::freeFn}};
+    fail_nothrow_new = false;
+
+    EXPECT_EQ(alloc.allocate(16, usage_t::Temp), nullptr);
+    EXPECT_EQ(alloc.allocate(16, usage_t::Persistent), nullptr);
+    EXPECT_EQ(alloc.reallocate(nullptr, 0, 16, usage_t::Temp), nullptr);
+    alloc.deallocate(nullptr);
+    EXPECT_EQ(FallbackCounters::malloc_count, 0u);
+    EXPECT_EQ(FallbackCounters::realloc_count, 0u);
+    EXPECT_EQ(FallbackCounters::free_count, 0u);
+
+    int outside = 0;
+    EXPECT_EQ(alloc.reallocateInTempPool(&outside, 0, 16), nullptr);
+    EXPECT_FALSE(alloc.resizeTempInPlace(&outside, 16));
+    EXPECT_FALSE(alloc.isTempPoolAllocation(&outside));
+    EXPECT_EQ(alloc.usedBlocks(), 0u);
+    EXPECT_EQ(alloc.freeTempBlocks(), 0u);
+    EXPECT_FALSE(alloc.hasTempPool());
+    EXPECT_EQ(alloc.largestFreeRun(), 0u);
+    EXPECT_EQ(alloc.tempReleaseCount(), 0u);
+
+    AllocatorRef ref = alloc.share();
+    EXPECT_FALSE(static_cast<bool>(ref));
+    ref.deallocate(nullptr);
+
+    TempBuffer buffer{alloc, 16};
+    EXPECT_EQ(buffer.data(), nullptr);
+    EXPECT_EQ(buffer.size(), 0u);
+}
+
+TEST(MemoryAllocator, SharedStateOutlivesTheAllocatorWhileARefHoldsIt)
+{
+    void* block = nullptr;
+    AllocatorRef kept;
+    {
+        Allocator alloc;
+        block = alloc.allocate(1, usage_t::Temp);
+        ASSERT_NE(block, nullptr);
+        ASSERT_TRUE(alloc.isTempPoolAllocation(block));
+        AllocatorRef first = alloc.share();
+        AllocatorRef copy{first};
+        kept = std::move(copy);
+        EXPECT_TRUE(static_cast<bool>(first));
+        EXPECT_FALSE(static_cast<bool>(copy));
+    }
+    ASSERT_TRUE(static_cast<bool>(kept));
+    std::memset(block, 0x5a, Allocator::tempBlockSize());
+    kept.deallocate(block);
+}
 
 TEST(MemoryAllocator, ZeroSizeReturnsNull)
 {
@@ -584,6 +661,28 @@ TEST(MemoryAllocator, ReallocateMovesPoolBlockWhenTailIsOccupied)
     EXPECT_EQ(FallbackCounters::free_count, 0u);
 }
 
+TEST(MemoryAllocator, OverlappingPoolMovePreservesPayloadAndAdjacentAllocation)
+{
+    m5::hal::v2::memory::detail::FixedBlockPool<64, 4> pool;
+    auto* head = static_cast<unsigned char*>(pool.allocate(64));
+    auto* tail = static_cast<unsigned char*>(pool.allocate(64));
+    auto* src  = static_cast<unsigned char*>(pool.allocate(128));
+    ASSERT_NE(head, nullptr);
+    ASSERT_EQ(src, head + 64);
+    ASSERT_EQ(tail, src + 128);
+    for (size_t i = 0; i < 128; ++i) src[i] = static_cast<unsigned char>(i);
+    *tail = 0xa5;
+    ASSERT_TRUE(pool.deallocate(head));
+    ASSERT_EQ(pool.reallocate(src, 128, 192), head);
+    for (size_t i = 0; i < 128; ++i) EXPECT_EQ(head[i], i);
+    EXPECT_EQ(*tail, 0xa5);
+    EXPECT_EQ(pool.usedBlocks(), 4u);
+    EXPECT_FALSE(pool.deallocate(src));
+    EXPECT_TRUE(pool.deallocate(head));
+    EXPECT_TRUE(pool.deallocate(tail));
+    EXPECT_EQ(pool.usedBlocks(), 0u);
+}
+
 TEST(MemoryAllocator, ReallocateShrinksPoolBlockInPlace)
 {
     Allocator alloc;
@@ -690,6 +789,72 @@ TEST(MemoryAllocator, TempBufferReleaseGivesUpOwnership)
 TEST(MemoryAllocator, DefaultAllocatorIsM5HALCoreMemory)
 {
     EXPECT_EQ(&m5::hal::v2::memory::defaultAllocator(), &getM5_Hal().Memory);
+}
+
+// Lock-property test for the temp pool: with every thread hammering the
+// pool at once, no live allocation may be handed out twice, contents must
+// survive until free, and every contender must finish (a waiter never
+// prevents the lock holder from progressing). The single-core
+// fixed-priority inversion this guards on ESP targets cannot be staged
+// on a hosted OS, which timeslices spinning threads; there the pool lock
+// is a FreeRTOS critical section (see pool.hpp).
+TEST(MemoryAllocator, ConcurrentTempAllocationsNeverOverlapAndAllFinish)
+{
+    Allocator alloc;
+    ASSERT_TRUE(alloc.hasTempPool());
+    constexpr int kThreads    = 8;
+    constexpr int kIterations = 2000;
+    std::mutex live_mutex;
+    std::unordered_set<void*> live;
+    std::atomic<size_t> overlaps{0};
+    std::atomic<size_t> corrupted{0};
+    std::atomic<size_t> finished{0};
+
+    auto run = [&](int thread_index) {
+        const auto pattern = static_cast<uint8_t>(0xA0 + thread_index);
+        uint32_t state     = 0x9E3779B9u * static_cast<uint32_t>(thread_index + 1);
+        for (int i = 0; i < kIterations; ++i) {
+            state          = state * 1664525u + 1013904223u;
+            const size_t n = 16 + ((state >> 16) % 496);
+            void* ptr      = alloc.allocate(n, usage_t::Temp);
+            if (ptr == nullptr) {
+                continue;  // pool and fallback may both decline under pressure
+            }
+            {
+                std::lock_guard<std::mutex> guard{live_mutex};
+                if (!live.insert(ptr).second) {
+                    overlaps.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            std::memset(ptr, pattern, n);
+            const auto* bytes = static_cast<const uint8_t*>(ptr);
+            for (size_t j = 0; j < n; ++j) {
+                if (bytes[j] != pattern) {
+                    corrupted.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> guard{live_mutex};
+                live.erase(ptr);
+            }
+            alloc.deallocate(ptr);
+        }
+        finished.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(run, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(finished.load(), static_cast<size_t>(kThreads));
+    EXPECT_EQ(overlaps.load(), 0u);
+    EXPECT_EQ(corrupted.load(), 0u);
+    EXPECT_EQ(alloc.usedBlocks(), 0u);
 }
 
 int main(int argc, char** argv)

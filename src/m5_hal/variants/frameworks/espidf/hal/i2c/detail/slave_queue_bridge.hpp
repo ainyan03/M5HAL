@@ -660,7 +660,7 @@ private:
     {
         return static_cast<uint32_t>(value);
     }
-    static SlaveQueueBridgeState decode(uint32_t value) noexcept
+    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ static SlaveQueueBridgeState decode(uint32_t value) noexcept
     {
         return static_cast<SlaveQueueBridgeState>(value);
     }

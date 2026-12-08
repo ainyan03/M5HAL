@@ -1,1 +1,1 @@
-#include "../../../examples/v2/HowToUse/I2CRegistry/I2CRegistry.ino"
+#include "../../../examples/v2/Advanced/I2CRegistry/I2CRegistry.ino"

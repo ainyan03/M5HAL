@@ -26,12 +26,21 @@ namespace m5::hal::v2::i2c {
 
 result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+#if M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR
+    // The ISR dereferences this bus while the flash cache may be disabled.
+    if (!::esp_ptr_internal(this)) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+#endif
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     if (cfg.pin_scl < 0 || cfg.pin_sda < 0 || cfg.address_is_10bit || cfg.address > 0x7Fu ||
-        (cfg.tx_underrun != i2c::TxUnderrun::Fill && cfg.tx_underrun != i2c::TxUnderrun::Stretch)) {
+        (cfg.tx_underrun.mode != i2c::TxUnderrun::Fill && cfg.tx_underrun.mode != i2c::TxUnderrun::Stretch)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (cfg.tx_underrun.mode == i2c::TxUnderrun::Stretch &&
+        !bus::detail::waitFitsMilliseconds(cfg.tx_underrun.stretch_limit)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 #if !defined(SOC_I2C_SUPPORT_SLAVE) || !SOC_I2C_SUPPORT_SLAVE
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
@@ -47,6 +56,10 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
             return reset;
         }
     }
+    auto claimed_port = impl_espidf_slave::acquireSlavePort(port_r.value());
+    if (!claimed_port.has_value()) {
+        return claimed_port;
+    }
     _config  = cfg;
     _pin_scl = cfg.pin_scl;
     _pin_sda = cfg.pin_sda;
@@ -60,6 +73,8 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
         _baseline_intrs              = 0;
         _rx_hold_reserve_tail        = false;
         _queued_tx_boundary_required = false;
+        _task_notify_inflight        = 0;
+        _queued_worker_inflight      = 0;
         _task_stop                   = false;
         _task_running                = true;
         _queued_active               = false;
@@ -71,6 +86,7 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
         portEXIT_CRITICAL_SAFE(&_mux);
     }
     if (!initStartResponderTask()) {
+        detail_espidf_i2c_slave::releasePort(port_r.value());
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
 
@@ -118,34 +134,34 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
     return {};
 }
 
-bus::CloseOutcome SlaveBus_espidf::teardownBackend(void)
+bus::CloseOutcome SlaveBus_espidf::teardownBackend(bool wait_task_forever)
 {
     if (_queued_active && _queued_accessor != nullptr && _queued_context != nullptr) {
-        (void)endOperationBackend(*_queued_context, _queued_context->runtime);
+        bus::OperationRuntime zero_budget;
+        zero_budget.begin(service::sharedNowUs(), bus::WaitFor::ms(0), bus::OperationMode::Slave);
+        zero_budget.beginClose();
+        (void)endOperationBackend(*_queued_context, zero_budget);
     }
+    bool intr_free_failed = false;
     if (_intr != nullptr) {
         if (_hw != nullptr) {
             ::i2c_ll_disable_intr_mask(_hw, I2C_LL_INTR_MASK);
             ::i2c_ll_clear_intr_mask(_hw, I2C_LL_INTR_MASK);
         }
         if (::esp_intr_free(_intr) != ESP_OK) {
-            return bus::CloseOutcome::partialOrUnknown(error::error_t::I2C_BUS_ERROR);
+            intr_free_failed = true;
+        } else {
+            _intr = nullptr;
         }
-        _intr = nullptr;
     }
 
-    if (_task != nullptr) {
-        portENTER_CRITICAL_SAFE(&_mux);
-        _task_stop = true;
-        portEXIT_CRITICAL_SAFE(&_mux);
-        notifyTaskFromTask();
-        if (!impl_espidf_slave::waitTaskStopped(&_mux, _task_running)) {
-            ::vTaskDelete(_task);
-            portENTER_CRITICAL_SAFE(&_mux);
-            _task_running = false;
-            portEXIT_CRITICAL_SAFE(&_mux);
-        }
-        _task = nullptr;
+    if (!stopResponderTask(wait_task_forever)) {
+        __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
+        markAccessBroken();
+        return bus::CloseOutcome::partialOrUnknown(error::error_t::TIMEOUT_ERROR);
+    }
+    if (intr_free_failed) {
+        return bus::CloseOutcome::partialOrUnknown(error::error_t::I2C_BUS_ERROR);
     }
 
     _queued_bridge.workerRecoverAfterAllProducersStopped();
@@ -176,6 +192,9 @@ bus::CloseOutcome SlaveBus_espidf::teardownBackend(void)
         }
 #endif
     }
+    if (_port >= 0) {
+        detail_espidf_i2c_slave::releasePort(_port);
+    }
     _port = -1;
     _hw   = nullptr;
 
@@ -187,6 +206,8 @@ bus::CloseOutcome SlaveBus_espidf::teardownBackend(void)
     _baseline_intrs              = 0;
     _rx_hold_reserve_tail        = false;
     _queued_tx_boundary_required = false;
+    _task_notify_inflight        = 0;
+    _queued_worker_inflight      = 0;
     _task_stop                   = false;
     _task_running                = false;
     _queued_active               = false;
@@ -233,7 +254,7 @@ result_t<void> SlaveBus_espidf::beginOperationBackend(bus::OperationContext<i2c:
         portEXIT_CRITICAL_SAFE(&_mux);
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    if (!_queued_bridge.workerBegin(context.runtime.generation, _config.tx_fill_byte)) {
+    if (!_queued_bridge.workerBegin(context.runtime.generation, _config.tx_underrun.fill_byte)) {
         portEXIT_CRITICAL_SAFE(&_mux);
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -265,15 +286,10 @@ result_t<void> SlaveBus_espidf::beginOperationBackend(bus::OperationContext<i2c:
         portEXIT_CRITICAL_SAFE(&_mux);
         (void)_queued_bridge.workerRequestClose(context.runtime.generation);
         const auto aborted = stopQueuedProducerAndQuiesce(context.runtime.generation);
-        portENTER_CRITICAL_SAFE(&_mux);
-        _queued_active     = false;
-        _queued_accessor   = nullptr;
-        _queued_context    = nullptr;
-        _queued_generation = 0;
-        portEXIT_CRITICAL_SAFE(&_mux);
+        detachQueuedEndpoints();
+        if (!aborted.has_value()) return m5::stl::make_unexpected(aborted.error());
         const bool reset = _queued_bridge.workerReset();
         if (!reset) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-        if (!aborted.has_value()) return m5::stl::make_unexpected(aborted.error());
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     ::i2c_ll_set_slave_addr(_hw, _config.address, false);
@@ -314,18 +330,16 @@ result_t<void> SlaveBus_espidf::beginRegMapOperationBackend(bus::OperationContex
     return {};
 }
 
-result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+bus::EndResult SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
                                                           const bus::OperationRuntime& close_budget)
 {
+    (void)context;
     bool hard_stopped = false;
     portENTER_CRITICAL_SAFE(&_mux);
     if (!_regmap_active || _hw == nullptr) {
         portEXIT_CRITICAL_SAFE(&_mux);
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
     }
-    // Same park-first fence as the byte-queue end: a 10-bit address cannot
-    // match this bus's 7-bit address, while a wire transaction already in
-    // flight no longer consults the comparator -- wait it out below.
     ::i2c_ll_set_slave_addr(_hw, 0x3FFu, true);
     ::i2c_ll_update(_hw);
     portEXIT_CRITICAL_SAFE(&_mux);
@@ -346,18 +360,19 @@ result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<
     portEXIT_CRITICAL_SAFE(&_mux);
     if (hard_stopped) {
         restorePins();
-        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck,
+                                       error::error_t::TIMEOUT_ERROR);
     }
-    return {};
+    return bus::EndResult::released();
 }
 
-result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+bus::EndResult SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
                                                     const bus::OperationRuntime& close_budget)
 {
     auto& accessor = operationOwner(context);
     if (_regmap_active) {
         if (_isr_binding_owner != &accessor) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
         }
         return endRegMapOperationBackend(context, close_budget);
     }
@@ -367,7 +382,7 @@ result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::S
     portENTER_CRITICAL_SAFE(&_mux);
     if (!_queued_active || _queued_accessor != &accessor || _queued_context != &context || _hw == nullptr) {
         portEXIT_CRITICAL_SAFE(&_mux);
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
     }
     // Fence new address matches before waiting for an already accepted wire
     // transaction to reach STOP. A 10-bit address cannot match this bus's
@@ -457,36 +472,58 @@ result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::S
     processQueuedWorker();
 #endif
 
-    bool forced      = false;
-    bool abort_error = false;
+    bool forced                   = false;
+    bool abort_error              = false;
+    error::error_t abort_err_code = error::error_t::INVALID_STATE;
+    bus::OperationRuntime worker_budget;
+    worker_budget.begin(service::sharedNowUs(), bus::WaitFor::ms(100), bus::OperationMode::Slave);
+    worker_budget.beginClose();
     for (;;) {
         if (_queued_bridge.workerTryQuiesce(generation)) break;
-        const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
+        const uint32_t remaining = bus::remainingTimeout(worker_budget, service::sharedNowUs());
         if (remaining == 0) {
-            forced      = true;
-            abort_error = !stopQueuedProducerAndQuiesce(generation).has_value();
+            forced             = true;
+            const auto aborted = stopQueuedProducerAndQuiesce(generation);
+            if (!aborted.has_value()) {
+                abort_error    = true;
+                abort_err_code = aborted.error();
+            }
             break;
         }
         notifyTaskFromTask();
         ::vTaskDelay(1);
     }
 
+    detachQueuedEndpoints();
     portENTER_CRITICAL_SAFE(&_mux);
-    _queued_active     = false;
-    _queued_accessor   = nullptr;
-    _queued_context    = nullptr;
-    _queued_generation = 0;
-    __atomic_store_n(&_queued_broken,
-                     (__atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) != 0 || _queued_bridge.broken()) ? 1u : 0u,
-                     __ATOMIC_RELEASE);
+    const bool any_broken = __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) != 0 || _queued_bridge.broken();
+    __atomic_store_n(&_queued_broken, any_broken ? 1u : 0u, __ATOMIC_RELEASE);
     portEXIT_CRITICAL_SAFE(&_mux);
+    if (any_broken) {
+        markAccessBroken();
+    }
+    if (abort_error) {
+        markAccessBroken();
+        return bus::EndResult::failure(hard_stopped ? error::error_t::TIMEOUT_ERROR : error::error_t::OK,
+                                       bus::EndState::Stuck, abort_err_code);
+    }
     const bool reset = _queued_bridge.workerReset();
-    if (!reset) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    const bool broken = __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) != 0;
-    if (abort_error) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    if (hard_stopped || forced) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
-    if (broken) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    return {};
+    if (!reset) {
+        markAccessBroken();
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, error::error_t::INVALID_STATE);
+    }
+    if (hard_stopped) {
+        return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck,
+                                       error::error_t::TIMEOUT_ERROR);
+    }
+    if (forced) {
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, error::error_t::TIMEOUT_ERROR);
+    }
+    if (any_broken) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::Stuck,
+                                       error::error_t::INVALID_STATE);
+    }
+    return bus::EndResult::released();
 }
 
 void SlaveBus_espidf::notifyOperationActivity(bus::IAccessor* owner)
@@ -556,9 +593,10 @@ void SlaveBus_espidf::resumeQueuedHardwareFromTask()
         uint32_t free = 0;
         ::i2c_ll_get_txfifo_len(_hw, &free);
         uint8_t local[M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_];
-        bool allow_fill = _config.tx_underrun == i2c::TxUnderrun::Fill;
+        bool allow_fill = _config.tx_underrun.mode == i2c::TxUnderrun::Fill;
         if (!allow_fill) {
-            const ::TickType_t budget  = impl_espidf_slave::ticks(_config.stretch_timeout_ms);
+            const auto ms              = bus::detail::checkedWaitMilliseconds(_config.tx_underrun.stretch_limit);
+            const ::TickType_t budget  = impl_espidf_slave::ticks(ms.has_value() ? *ms : 0u);
             const ::TickType_t elapsed = ::xTaskGetTickCount() - _tx_hold_started;
             allow_fill                 = elapsed >= budget;
         }
@@ -610,10 +648,11 @@ void SlaveBus_espidf::enterRxHoldFromIsrLocked(bool reserve_tail)
     // Mask BOTH the stretch and the RX water mark: the HW already holds SCL low
     // (RX_FULL) and the FIFO stays at/over the mark while the ring is full, so an
     // unmasked ISR would spin re-entering here. Do NOT clear the stretch -- that is
-    // the back-pressure. read() re-enables these (masked & baseline) and clears the
-    // stretch once it drains the ring. No task notify / stretch budget: unlike a TX
-    // underrun there is no fill fallback for RX (fabricating received bytes would
-    // lose data); the consumer's read() is what lifts the hold.
+    // the back-pressure. Once read() drains the ring and notifies the responder
+    // task, resumeQueuedHardwareFromTask() re-enables these (masked & baseline)
+    // and clears the stretch. No stretch budget: unlike a TX underrun there is
+    // no fill fallback for RX (fabricating received bytes would lose data); the
+    // consumer's read() progress is what lifts the hold.
     const uint32_t bits = (I2C_SLAVE_STRETCH_INT_ENA_M | I2C_RXFIFO_WM_INT_ENA_M) & ~_masked_intrs;
     if (bits != 0) {
         _masked_intrs |= bits;
@@ -858,26 +897,27 @@ bool SlaveBus_espidf::handleQueuedIsrLocked(::i2c_dev_t* hw, uint32_t ints, uint
     // a stale rx_full hold when the second drain succeeds.
     const bool address_read_snapshot = has_stretch && is_read && stretch_cause == I2C_SLAVE_STRETCH_CAUSE_ADDRESS_MATCH;
 
+    enum class Drain { Done, Held, Failed };
     auto drain_rx = [&](uint32_t count, bool reserve_tail) __attribute__((always_inline))
     {
-        if (count == 0) return true;
+        if (count == 0) return Drain::Done;
         const size_t reserve_bytes    = reserve_tail ? M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_ : 0;
         const uint32_t reserve_events = reserve_tail ? 1u : 0u;
         auto prepared                 = _queued_bridge.prepareRx(session, count, reserve_bytes, reserve_events);
         if (prepared.status == detail::SlaveQueueBridgeResult::NoSpace) {
             enterRxHoldFromIsrLocked(reserve_tail);
-            return false;
+            return Drain::Held;
         }
-        if (prepared.status != detail::SlaveQueueBridgeResult::Accepted) return false;
+        if (prepared.status != detail::SlaveQueueBridgeResult::Accepted) return Drain::Failed;
         if (prepared.first.size != 0) {
             ::i2c_ll_read_rxfifo(hw, prepared.first.data, static_cast<uint8_t>(prepared.first.size));
         }
         if (prepared.second.size != 0) {
             ::i2c_ll_read_rxfifo(hw, prepared.second.data, static_cast<uint8_t>(prepared.second.size));
         }
-        if (_queued_bridge.commitRx(session) != detail::SlaveQueueBridgeResult::Accepted) return false;
+        if (_queued_bridge.commitRx(session) != detail::SlaveQueueBridgeResult::Accepted) return Drain::Failed;
         activity = true;
-        return true;
+        return Drain::Done;
     };
     auto admit_write = [&]() __attribute__((always_inline))
     {
@@ -888,13 +928,22 @@ bool SlaveBus_espidf::handleQueuedIsrLocked(::i2c_dev_t* hw, uint32_t ints, uint
         }
         return accepted == detail::SlaveQueueBridgeResult::Accepted;
     };
-    auto load_tx = [&](bool address_read) __attribute__((always_inline))
+    auto load_tx = [&](bool address_read, bool record_occupancy) __attribute__((always_inline))
     {
         uint32_t free = 0;
         ::i2c_ll_get_txfifo_len(hw, &free);
+        if (record_occupancy) {
+            const uint32_t occupancy =
+                free >= M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_ ? 0 : M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_ - free;
+            if (_queued_bridge.observeFifo(session, occupancy) != detail::SlaveQueueBridgeResult::Accepted) {
+                if (address_read) enterTxHoldFromIsrLocked(task_woken, true);
+                return false;
+            }
+            activity = true;
+        }
         if (free == 0) return true;
         uint8_t local[M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_];
-        const bool allow_fill = _config.tx_underrun == i2c::TxUnderrun::Fill;
+        const bool allow_fill = _config.tx_underrun.mode == i2c::TxUnderrun::Fill;
         auto prepared = _queued_bridge.prepareTx(session, local, std::min<size_t>(free, sizeof(local)), allow_fill);
         if (prepared.status != detail::SlaveQueueBridgeResult::Accepted) {
             // A preceding STOP may still have the bridge paused until the
@@ -915,30 +964,20 @@ bool SlaveBus_espidf::handleQueuedIsrLocked(::i2c_dev_t* hw, uint32_t ints, uint
         return true;
     };
 
-    if ((ints & I2C_RXFIFO_WM_INT_ENA_M) && rx && !address_read_snapshot) {
-        if (drain_rx(rx, true)) rx = 0;
+    const bool rx_full = has_stretch && stretch_cause == I2C_SLAVE_STRETCH_CAUSE_RX_FULL;
+    if ((ints & I2C_RXFIFO_WM_INT_ENA_M) && rx && !address_read_snapshot && !rx_full) {
+        if (drain_rx(rx, true) == Drain::Done) rx = 0;
     }
 
 #if M5HAL_DETAIL_I2C_SLAVE_TX_WATERMARK_
-    if (ints & I2C_TXFIFO_WM_INT_ENA_M) {
-        if (is_read) {
-            uint32_t free = 0;
-            ::i2c_ll_get_txfifo_len(hw, &free);
-            const uint32_t occupancy =
-                free >= M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_ ? 0 : M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_ - free;
-            if (_queued_bridge.observeFifo(session, occupancy) == detail::SlaveQueueBridgeResult::Accepted) {
-                activity = true;
-            }
-            if (!load_tx(false)) ::i2c_ll_disable_intr_mask(hw, I2C_TXFIFO_WM_INT_ENA_M);
-        } else {
-            ::i2c_ll_disable_intr_mask(hw, I2C_TXFIFO_WM_INT_ENA_M);
-        }
+    if ((ints & I2C_TXFIFO_WM_INT_ENA_M) && !address_read_snapshot) {
+        if (!is_read || !load_tx(false, true)) ::i2c_ll_disable_intr_mask(hw, I2C_TXFIFO_WM_INT_ENA_M);
     }
 #endif
 
     if (ints & I2C_TRANS_COMPLETE_INT_ENA_M) {
         if (rx) {
-            if (!drain_rx(rx, false)) {
+            if (drain_rx(rx, false) != Drain::Done) {
                 uint8_t scratch[M5HAL_DETAIL_I2C_SLAVE_FIFO_LEN_];
                 uint32_t remaining = rx;
                 while (remaining != 0) {
@@ -977,20 +1016,20 @@ bool SlaveBus_espidf::handleQueuedIsrLocked(::i2c_dev_t* hw, uint32_t ints, uint
         ::i2c_ll_txfifo_rst(hw);
         const uint32_t masked = clearHoldLocked();
         if (masked != 0 && __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) == 0) {
-            ::i2c_ll_slave_clear_stretch(hw);
+            if (!rx_full) ::i2c_ll_slave_clear_stretch(hw);
             enableMaskedInterrupts(masked);
         }
     }
 
     if (has_stretch) {
         if (stretch_cause == I2C_SLAVE_STRETCH_CAUSE_ADDRESS_MATCH) {
-            const bool rx_ready = rx == 0 || drain_rx(rx, !is_read);
+            const bool rx_ready = rx == 0 || drain_rx(rx, !is_read) == Drain::Done;
             if (rx_ready) rx = 0;
             if (!rx_ready) {
                 // The address-match stretch is the physical hold. The worker
                 // releases it after the previous segment's tail is staged.
             } else if (is_read) {
-                if (load_tx(true)) {
+                if (load_tx(true, (ints & I2C_TXFIFO_WM_INT_ENA_M) != 0)) {
                     ::i2c_ll_slave_clear_stretch(hw);
 #if M5HAL_DETAIL_I2C_SLAVE_TX_WATERMARK_
                     ::i2c_ll_enable_intr_mask(hw, I2C_TXFIFO_WM_INT_ENA_M);
@@ -1000,15 +1039,30 @@ bool SlaveBus_espidf::handleQueuedIsrLocked(::i2c_dev_t* hw, uint32_t ints, uint
                 ::i2c_ll_slave_clear_stretch(hw);
             }
         } else if (stretch_cause == I2C_SLAVE_STRETCH_CAUSE_TX_EMPTY) {
-            if (_queued_bridge.txEmptyBoundary(session, 0) == detail::SlaveQueueBridgeResult::Accepted) {
-                _queued_tx_boundary_required = false;
-                activity                     = true;
+            if ((ints & I2C_TRANS_COMPLETE_INT_ENA_M) != 0) {
+                // STOP already closed this transaction and reset the TX FIFO in
+                // the same ISR snapshot; the latched TX_EMPTY stretch belongs
+                // to the finished transaction, so release SCL without entering
+                // a stale TX hold (unless STOP itself broke the bridge).
+                if (__atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) == 0) {
+                    ::i2c_ll_slave_clear_stretch(hw);
+                }
+            } else {
+                if (_queued_bridge.txEmptyBoundary(session, 0) == detail::SlaveQueueBridgeResult::Accepted) {
+                    _queued_tx_boundary_required = false;
+                    activity                     = true;
+                }
+                enterTxHoldFromIsrLocked(task_woken, false);
             }
-            enterTxHoldFromIsrLocked(task_woken, false);
-        } else if (stretch_cause == I2C_SLAVE_STRETCH_CAUSE_RX_FULL) {
-            if (rx && drain_rx(rx, true)) {
-                rx = 0;
+        } else if (rx_full) {
+            const auto result = __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) ? Drain::Failed : drain_rx(rx, true);
+            if (result == Drain::Done) {
                 ::i2c_ll_slave_clear_stretch(hw);
+            } else if (result == Drain::Failed) {
+                __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
+                ::i2c_ll_slave_clear_stretch(hw);
+                ::i2c_ll_disable_intr_mask(hw, I2C_LL_INTR_MASK);
+                activity = true;
             }
         } else {
             ::i2c_ll_slave_clear_stretch(hw);

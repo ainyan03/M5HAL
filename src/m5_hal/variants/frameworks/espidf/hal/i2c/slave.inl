@@ -14,8 +14,11 @@
 #include <esp_err.h>
 #include <soc/soc_caps.h>
 #include <string.h>
-#if defined(ESP_PLATFORM) && __has_include(<esp_memory_utils.h>)
+#if __has_include(<esp_memory_utils.h>)
 #include <esp_memory_utils.h>
+#define M5HAL_DETAIL_I2C_SLAVE_HAS_INTERNAL_PTR_CHECK_ 1
+#elif __has_include(<soc/soc_memory_layout.h>)
+#include <soc/soc_memory_layout.h>
 #define M5HAL_DETAIL_I2C_SLAVE_HAS_INTERNAL_PTR_CHECK_ 1
 #else
 #define M5HAL_DETAIL_I2C_SLAVE_HAS_INTERNAL_PTR_CHECK_ 0
@@ -44,6 +47,18 @@
 #endif
 
 #include <driver/gpio.h>
+// The occupancy probe needs i2c_master_get_bus_handle itself, not just
+// the gen5 header (absent on ESP-IDF 5.3.x -- see espidf_version.hpp),
+// and it may only be referenced when the gen5 master backend is the
+// selected one: in the legacy opt-in configuration no TU may pull the
+// new driver into the link (its presence alone trips the legacy
+// driver's startup conflict check). There the HAL-internal master port
+// ledger in detail/port_ledger.hpp is the only occupancy source.
+#define M5HAL_DETAIL_ESPIDF_I2C_SLAVE_HAS_GEN5_MASTER_PROBE_ \
+    (M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_ && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5)
+#if M5HAL_DETAIL_ESPIDF_I2C_SLAVE_HAS_GEN5_MASTER_PROBE_
+#include <driver/i2c_master.h>
+#endif
 #include <esp_rom_gpio.h>
 #include <hal/i2c_ll.h>
 #if M5HAL_DETAIL_ESPIDF_I2C_PERIPH_HEADER_ == 2
@@ -135,7 +150,24 @@ namespace impl_espidf_slave {
     return controller;
 }
 
-[[maybe_unused]] bool waitTaskStopped(::portMUX_TYPE* mux, bool& task_running)
+[[maybe_unused]] ::m5::hal::v2::result_t<void> acquireSlavePort(int8_t port)
+{
+    namespace port_ledger = ::m5::hal::v2::i2c::detail_espidf_i2c_slave;
+    if (!port_ledger::tryClaimPort(port)) {
+        return m5::stl::make_unexpected(::m5::hal::v2::error::error_t::BUSY);
+    }
+#if M5HAL_DETAIL_ESPIDF_I2C_SLAVE_HAS_GEN5_MASTER_PROBE_
+    ::i2c_master_bus_handle_t existing = nullptr;
+    if (::i2c_master_get_bus_handle(static_cast<::i2c_port_t>(port), &existing) == ESP_OK && existing != nullptr) {
+        port_ledger::releasePort(port);
+        return m5::stl::make_unexpected(::m5::hal::v2::error::error_t::BUSY);
+    }
+#endif
+    return {};
+}
+
+[[maybe_unused]] bool waitAndTakeStoppedTask(::portMUX_TYPE* mux, ::TaskHandle_t& task_slot, bool& task_running,
+                                             uint32_t& notify_inflight, ::TaskHandle_t& out_task)
 {
     // pdMS_TO_TICKS(1) truncates to 0 at the default 100 Hz tick rate, where
     // vTaskDelay(0) only yields. Delay a whole tick and bound the wait by
@@ -151,12 +183,26 @@ namespace impl_espidf_slave {
     const ::TickType_t start     = ::xTaskGetTickCount();
     const ::TickType_t raw_ticks = pdMS_TO_TICKS(100);
     const ::TickType_t budget    = (raw_ticks != 0) ? raw_ticks : 1;
-    for (uint32_t i = 0; i < 100; ++i) {
-        bool running = false;
+    auto try_take                = [&]() {
+        bool taken = false;
         portENTER_CRITICAL_SAFE(mux);
-        running = task_running;
+        if (task_slot == nullptr) {
+            out_task = nullptr;
+            taken    = true;
+        } else if (!task_running && (notify_inflight == 0)) {
+            // Confirm exit, confirm zero in-flight notifications, and detach
+            // the handle atomically under the same critical section so a
+            // concurrent stopper cannot borrow the handle between check and
+            // delete.
+            out_task  = task_slot;
+            task_slot = nullptr;
+            taken     = true;
+        }
         portEXIT_CRITICAL_SAFE(mux);
-        if (!running) {
+        return taken;
+    };
+    for (uint32_t i = 0; i < 100; ++i) {
+        if (try_take()) {
             return true;
         }
         if ((::xTaskGetTickCount() - start) >= budget) {
@@ -164,7 +210,7 @@ namespace impl_espidf_slave {
         }
         ::vTaskDelay(1);
     }
-    return false;
+    return try_take();
 }
 
 #if M5HAL_ESPIDF_I2C_SLAVE_LL_BE
@@ -184,37 +230,110 @@ constexpr uint32_t kBeTxWmIntr = I2C_TXFIFO_EMPTY_INT_ENA_M;
 }  // namespace impl_espidf_slave
 }  // namespace
 
+bool SlaveBus_espidf::stopResponderTask(bool wait_forever)
+{
+    ::TaskHandle_t to_delete = nullptr;
+    for (;;) {
+        ::TaskHandle_t task = nullptr;
+        portENTER_CRITICAL_SAFE(&_mux);
+        task = _task;
+        if (task != nullptr) {
+            _task_stop = true;
+            ++_task_notify_inflight;
+        }
+        portEXIT_CRITICAL_SAFE(&_mux);
+        if (task == nullptr) {
+            return true;
+        }
+
+        // Wake the responder so it observes _task_stop. Holding
+        // _task_notify_inflight across xTaskNotifyGive() keeps `task` alive
+        // even if another path concurrently enters stopResponderTask().
+        ::xTaskNotifyGive(task);
+        portENTER_CRITICAL_SAFE(&_mux);
+        --_task_notify_inflight;
+        portEXIT_CRITICAL_SAFE(&_mux);
+#if defined(M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS)
+        if (!_test_stall_task_stop) {
+            m5hal_hostharness::runCreatedTaskOnNextDelay();
+        }
+#endif
+
+        if (impl_espidf_slave::waitAndTakeStoppedTask(&_mux, _task, _task_running, _task_notify_inflight, to_delete)) {
+            break;
+        }
+        if (!wait_forever) {
+            // Never vTaskDelete() a task that has not confirmed exit: it may
+            // still hold _mux or touch bus/accessor state. Keep _task intact
+            // so a later teardown retry can reclaim it once it parks.
+            return false;
+        }
+#if defined(M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS)
+        // The single-threaded host harness has no scheduler to unblock a
+        // deliberately stalled fake task; avoid hanging the test process.
+        return false;
+#endif
+    }
+
+    if (to_delete != nullptr) {
+        ::vTaskDelete(to_delete);
+    }
+    return true;
+}
+
+void SlaveBus_espidf::detachQueuedEndpoints()
+{
+    // Fence new processQueuedWorker() borrows before clearing caller-owned
+    // pointers, then wait unconditionally for any in-flight pass to exit
+    // (required for caller pointer lifetime, independent of the 100 ms stop
+    // budget). processQueuedWorker() invokes no user callbacks and never
+    // blocks, so an in-flight pass completes as soon as the responder runs.
+    portENTER_CRITICAL_SAFE(&_mux);
+    _queued_active = false;
+#if M5HAL_ESPIDF_I2C_SLAVE_LL_BE
+    _queued_be_reload_pending = false;
+    _queued_closing           = false;
+#endif
+    portEXIT_CRITICAL_SAFE(&_mux);
+
+    for (;;) {
+        portENTER_CRITICAL_SAFE(&_mux);
+        const bool idle = (_queued_worker_inflight == 0);
+        if (idle) {
+            _queued_accessor   = nullptr;
+            _queued_context    = nullptr;
+            _queued_generation = 0;
+        }
+        portEXIT_CRITICAL_SAFE(&_mux);
+        if (idle) {
+            break;
+        }
+        ::vTaskDelay(1);
+    }
+}
+
 result_t<void> SlaveBus_espidf::stopQueuedProducerAndQuiesce(uint32_t generation)
 {
     // The wire and interrupt producers must already be fenced and the bridge
     // must already be Closing.  Stop the only remaining producer before any
     // caller-owned Accessor/Context pointer can be detached.
-    portENTER_CRITICAL_SAFE(&_mux);
-    _task_stop = true;
-    portEXIT_CRITICAL_SAFE(&_mux);
-    notifyTaskFromTask();
+    const bool stopped = stopResponderTask();
 
-    const bool stopped = impl_espidf_slave::waitTaskStopped(&_mux, _task_running);
+    // A stopped (or unconfirmed) producer task is not recreated until
+    // teardown/init. Keep this backend fenced even if the bridge itself is
+    // reset after detachment.
+    __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
+    markAccessBroken();
+
     if (!stopped) {
-        auto* task = _task;
-        if (task != nullptr) ::vTaskDelete(task);
-        portENTER_CRITICAL_SAFE(&_mux);
-        _task         = nullptr;
-        _task_running = false;
-        portEXIT_CRITICAL_SAFE(&_mux);
-    } else {
-        portENTER_CRITICAL_SAFE(&_mux);
-        _task = nullptr;
-        portEXIT_CRITICAL_SAFE(&_mux);
+        // The producer task could not be confirmed stopped; do not abandon or
+        // recover the bridge while it may still be active inside
+        // processQueuedWorker().
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
     }
 
-    // A stopped producer task is not recreated until teardown/init. Keep
-    // this backend fenced even if the bridge itself is reset after detachment.
-    __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
-
-    bool quiesced = stopped ? _queued_bridge.workerForceQuiesce(generation)
-                            : _queued_bridge.workerAbandonAfterProducerStopped(generation);
-    if (!quiesced && stopped) {
+    bool quiesced = _queued_bridge.workerForceQuiesce(generation);
+    if (!quiesced) {
         // The producer is known stopped, so abandonment is also a safe final
         // cleanup if the ordinary force-close invariant was unexpectedly lost.
         quiesced = _queued_bridge.workerAbandonAfterProducerStopped(generation);
@@ -264,6 +383,11 @@ void SlaveBus_espidf::testReleaseHeldQueuedWorkerSession()
     _test_held_queued_worker = nullptr;
 }
 
+void SlaveBus_espidf::testStallResponderTaskStop(bool stall)
+{
+    _test_stall_task_stop = stall;
+}
+
 bool SlaveBus_espidf::testQueuedEndpointsDetached() const
 {
     return _queued_accessor == nullptr && _queued_context == nullptr;
@@ -286,6 +410,21 @@ result_t<void> SlaveBus_espidf::bindIsrRegMap(bus::IAccessor* owner, IsrRegMapBi
     if (binding == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+#if M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR && M5HAL_DETAIL_I2C_SLAVE_HAS_INTERNAL_PTR_CHECK_
+    // The IRAM ISR reads the binding and the register file directly, so
+    // both must live in internal RAM while that configuration is on: a
+    // PSRAM-backed accessor or register array would fault the moment the
+    // ISR runs during a flash-cache-disabled window. Reject here, once,
+    // mirroring the byte-queue bridge check, instead of crashing there.
+    if (!::esp_ptr_internal(binding)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (binding->reg_file.data != nullptr && binding->reg_file.size != 0 &&
+        !(::esp_ptr_internal(binding->reg_file.data) &&
+          ::esp_ptr_internal(binding->reg_file.data + binding->reg_file.size - 1))) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+#endif
     portENTER_CRITICAL_SAFE(&_mux);
     // Single-slot ownership: a byte-queue Access and a FOREIGN binding both
     // refuse; re-binding the SAME struct is the hook-swap path and is allowed.
@@ -300,7 +439,7 @@ result_t<void> SlaveBus_espidf::bindIsrRegMap(bus::IAccessor* owner, IsrRegMapBi
     binding->tx_offset        = 0;
     _isr_binding              = binding;
     _isr_binding_owner        = owner;
-    // No FIFO priming here: bind runs only inside beginAccess, before the
+    // No FIFO priming here: bind runs only inside startListening, before the
     // comparator arms -- begin(Reg Map)OperationBackend owns the TX priming
     // policy (BE prefills there; LL composes under the read's ADDRESS_MATCH
     // stretch). Priming at bind time was the standalone-bind hazard: a
@@ -387,9 +526,8 @@ void SlaveBus_espidf::fillTxRegMapLocked()
 }
 
 // Discard whatever the TX FIFO holds and refill it from the register map at
-// the current pointer (offset 0). A no-op before init() (_hw == nullptr) --
-// bindIsrRegMap can run before the bus is initialized in test code. Must run
-// with _mux held, and only while _isr_binding != nullptr.
+// the current pointer (offset 0). A no-op before init() (_hw == nullptr).
+// Must run with _mux held, and only while _isr_binding != nullptr.
 void SlaveBus_espidf::rebuildTxRegMapLocked()
 {
     if (_hw == nullptr || _isr_binding == nullptr) {
@@ -461,6 +599,7 @@ void SlaveBus_espidf::killControllerClockAndFenceLocked()
     i2c_ll_enable_controller_clock(_hw, false);
 #endif
     __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
+    markAccessBroken();
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +622,7 @@ bool SlaveBus_espidf::initStartResponderTask()
 {
     // Create the latch before the address comparator can be armed. Lazy
     // creation in the first waitForActivity() lost a valid first TX-progress
-    // wake when a master started immediately after beginAccess(), leaving the
+    // wake when a master started immediately after startListening(), leaving the
     // producer asleep until its timeout and inserting fill at the queue
     // boundary.
     if (_consumer_sem == nullptr) {
@@ -495,11 +634,16 @@ bool SlaveBus_espidf::initStartResponderTask()
             return false;
         }
     }
-    if (::xTaskCreate(&SlaveBus_espidf::taskThunk, "m5hal_i2c_slave", 3072, this, configMAX_PRIORITIES - 1, &_task) ==
+    ::TaskHandle_t created = nullptr;
+    if (::xTaskCreate(&SlaveBus_espidf::taskThunk, "m5hal_i2c_slave", 3072, this, configMAX_PRIORITIES - 1, &created) ==
         pdPASS) {
+        portENTER_CRITICAL_SAFE(&_mux);
+        _task = created;
+        portEXIT_CRITICAL_SAFE(&_mux);
         return true;
     }
     portENTER_CRITICAL_SAFE(&_mux);
+    _task         = nullptr;
     _task_running = false;
     portEXIT_CRITICAL_SAFE(&_mux);
     return false;
@@ -602,7 +746,14 @@ bool SlaveBus_espidf::initStartResponderTask()
     // the first byte slot leaks the slave address byte.
     hw->ctr.sda_force_out = 1;
     hw->ctr.scl_force_out = 1;
-    ::i2c_ll_master_rx_full_ack_level(hw, 0);
+    // Direct poke instead of i2c_ll_master_rx_full_ack_level: that helper
+    // is missing from most SoCs' LL headers on ESP-IDF 5.3.x (present in
+    // 5.2/5.4), while the register field exists everywhere except the
+    // classic ESP32, where the helper is a no-op stub in the versions
+    // that declare it.
+#if !defined(CONFIG_IDF_TARGET_ESP32)
+    hw->ctr.rx_full_ack_level = 0;
+#endif
 #if M5HAL_DETAIL_ESPIDF_I2C_SLAVE_LL_V54_API_
     ::i2c_ll_slave_enable_auto_start(hw, true);
 #else
@@ -610,7 +761,7 @@ bool SlaveBus_espidf::initStartResponderTask()
 #endif
 
     // Park the address comparator outside any Access (10-bit fence): wire
-    // acceptance is scoped to beginAccess/endAccess.
+    // acceptance is scoped to startListening/stopListening.
     ::i2c_ll_set_slave_addr(hw, 0x3FFu, true);
     // Make the bus timeout effectively never fire so it cannot abort a long clock
     // stretch (the timeout register name is SoC-specific; the helper is portable).
@@ -670,18 +821,26 @@ void SlaveBus_espidf::isrThunk(void* arg)
 
 void SlaveBus_espidf::processQueuedWorker()
 {
-    SlaveAccessor* accessor                                = nullptr;
-    bus::OperationContext<i2c::SlaveAccessConfig>* context = nullptr;
-    uint32_t generation                                    = 0;
-    bool consumer_activity                                 = false;
+    SlaveAccessor* accessor = nullptr;
+    uint32_t generation     = 0;
+    bool consumer_activity  = false;
     portENTER_CRITICAL_SAFE(&_mux);
-    if (_queued_active) {
+    if (_queued_active && _queued_accessor != nullptr && _queued_context != nullptr) {
         accessor   = _queued_accessor;
-        context    = _queued_context;
         generation = _queued_generation;
+        ++_queued_worker_inflight;
     }
     portEXIT_CRITICAL_SAFE(&_mux);
-    if (accessor == nullptr || context == nullptr) return;
+    if (accessor == nullptr) return;
+    struct WorkerBorrowGuard {
+        SlaveBus_espidf* self;
+        ~WorkerBorrowGuard()
+        {
+            portENTER_CRITICAL_SAFE(&self->_mux);
+            --self->_queued_worker_inflight;
+            portEXIT_CRITICAL_SAFE(&self->_mux);
+        }
+    } worker_borrow{this};
 
     auto worker = _queued_bridge.workerBeginSession(generation);
     if (worker.status() != detail::SlaveQueueBridgeResult::Accepted) return;
@@ -835,8 +994,8 @@ void SlaveBus_espidf::processQueuedWorker()
         __atomic_store_n(&_queued_broken, 1, __ATOMIC_RELEASE);
         publish(slave::SlaveEvent::BusBroken);
     }
-    // The worker lease ends before the task-side ISR lease below. Together with
-    // _mux, bridge sessions make the hardware FIFO a sole serialized consumer.
+    // The worker session and task-side ISR session use separate bridge gates;
+    // together with _mux they serialize hardware FIFO access cleanly.
     resumeQueuedHardwareFromTask();
 }
 
@@ -847,7 +1006,13 @@ void SlaveBus_espidf::processQueuedWorker()
 void SlaveBus_espidf::taskThunk(void* arg)
 {
     static_cast<SlaveBus_espidf*>(arg)->requestTaskLoop();
-    ::vTaskDelete(nullptr);
+#if !defined(M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS)
+    // Never self-delete: the bus is the sole owner of vTaskDelete(_task), so
+    // normal exit and teardown can never race on a double-delete or stale handle.
+    for (;;) {
+        (void)::ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+#endif
 }
 
 void SlaveBus_espidf::resetStateLocked()
@@ -861,9 +1026,9 @@ void SlaveBus_espidf::resetStateLocked()
 #endif
     // A forced close during a live regmap Access never runs endRegMap: clear
     // the lifecycle dispatch key here so a re-init cannot inherit it (a stale
-    // _regmap_active would intercept every later byte-queue endAccess with an
+    // _regmap_active would intercept every later byte-queue stopListening with an
     // owner check that can no longer match). A binding can outlive close()
-    // only until the owning accessor's endAccess/destructor unbinds it -- but
+    // only until the owning accessor's stopListening/destructor unbinds it -- but
     // its per-transaction parser state must not survive: a close mid-transaction
     // (pointer drained, no STOP) would otherwise leave pointer_received set
     // and the first post-reinit write byte would be applied as data at the
@@ -879,7 +1044,9 @@ void SlaveBus_espidf::resetStateLocked()
 
 void SlaveBus_espidf::notifyTaskFromISR(bool& task_woken)
 {
-    if (_task != nullptr) {
+    // Must run with _mux held (called under portENTER_CRITICAL_ISR(&_mux) from
+    // handleIsr), which serializes with stopResponderTask() clearing _task.
+    if (_task != nullptr && !_task_stop) {
         ::BaseType_t higher_priority = pdFALSE;
         ::vTaskNotifyGiveFromISR(_task, &higher_priority);
         if (higher_priority == pdTRUE) {
@@ -916,28 +1083,35 @@ void SlaveBus_espidf::notifyConsumerFromTask()
 
 void SlaveBus_espidf::notifyTaskFromTask()
 {
-    auto* task = _task;
+    ::TaskHandle_t task = nullptr;
+    portENTER_CRITICAL_SAFE(&_mux);
+    if (_task != nullptr && !_task_stop) {
+        task = _task;
+        ++_task_notify_inflight;
+    }
+    portEXIT_CRITICAL_SAFE(&_mux);
     if (task != nullptr) {
         ::xTaskNotifyGive(task);
+        portENTER_CRITICAL_SAFE(&_mux);
+        --_task_notify_inflight;
+        portEXIT_CRITICAL_SAFE(&_mux);
     }
 }
 
-result_t<bool> SlaveBus_espidf::waitForActivity(bus::IAccessor* owner, uint32_t timeout_ms)
+result_t<bool> SlaveBus_espidf::waitForActivity(bus::IAccessor* owner, bus::Wait wait)
 {
     (void)owner;
-    // Park on the dedicated consumer semaphore (not this task's direct notification, so
-    // an app's own xTaskNotify never collides). init creates it before wire acceptance,
-    // so a give that arrives before the first wait is latched. Keep a defensive lazy path
-    // for host seams or partially initialized objects that call this virtual directly.
+    auto converted = bus::detail::checkedWaitMilliseconds(wait);
+    if (!converted.has_value()) {
+        return m5::stl::make_unexpected(converted.error());
+    }
+    const uint32_t timeout_ms = *converted;
     if (_consumer_sem == nullptr) {
         ::SemaphoreHandle_t sem = ::xSemaphoreCreateBinaryStatic(&_consumer_sem_buf);
         portENTER_CRITICAL_SAFE(&_mux);
         _consumer_sem = sem;
         portEXIT_CRITICAL_SAFE(&_mux);
     }
-    // pdTRUE = woken by a consumer-semaphore give (an ISR engine event or
-    // caller-visible queued-worker progress); pdFALSE = the safety timeout
-    // elapsed with no notification. The caller still re-checks bus state.
     return ::xSemaphoreTake(_consumer_sem, impl_espidf_slave::ticks(timeout_ms)) == pdTRUE;
 }
 
@@ -966,12 +1140,15 @@ void SlaveBus_espidf::requestTaskLoop()
 #if M5HAL_ESPIDF_I2C_SLAVE_LL
         portENTER_CRITICAL_SAFE(&_mux);
         const bool timed_tx_hold = _queued_active && __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) == 0 &&
-                                   _config.tx_underrun == i2c::TxUnderrun::Stretch &&
+                                   _config.tx_underrun.mode == i2c::TxUnderrun::Stretch &&
                                    (_hold_kind == HoldKind::address_read || _hold_kind == HoldKind::tx_empty);
         if (timed_tx_hold) {
-            const ::TickType_t budget  = impl_espidf_slave::ticks(_config.stretch_timeout_ms);
+            const auto ms              = bus::detail::checkedWaitMilliseconds(_config.tx_underrun.stretch_limit);
+            const ::TickType_t budget  = impl_espidf_slave::ticks(ms.has_value() ? *ms : 0u);
             const ::TickType_t elapsed = ::xTaskGetTickCount() - _tx_hold_started;
-            wait_ticks                 = elapsed >= budget ? 0 : budget - elapsed;
+            // A timed-out hold may still depend on a lower-priority RX consumer.
+            // Give that task a tick after each unsuccessful worker pass.
+            wait_ticks = elapsed >= budget ? 1 : budget - elapsed;
         }
         portEXIT_CRITICAL_SAFE(&_mux);
 #endif

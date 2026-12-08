@@ -2,6 +2,7 @@
 #ifndef M5_HAL_BYTECODE_BYTECODE_HPP_
 #define M5_HAL_BYTECODE_BYTECODE_HPP_
 
+#include "bytecode_wire.hpp"
 #include "../data.hpp"
 #include "../data/memory.hpp"
 #include "../gpio/group.hpp"
@@ -20,7 +21,10 @@
 
 namespace m5::hal::v2::remote {
 class Server;
+namespace detail {
+class RunnerAccess;
 }
+}  // namespace m5::hal::v2::remote
 
 // =============================================================================
 // Bytecode: a compact, self-describing instruction stream that drives the
@@ -41,11 +45,6 @@ class Server;
 // bit7 set marks a "critical" instruction the runner must understand,
 // so an unknown critical opcode aborts with PROTOCOL_ERROR.
 //
-// Responses are bytecode too (symmetric pipeline): read results become
-// `StoreData` instructions, completion becomes `Report*`. The same
-// BytecodeRunner executes both directions - on the device side it
-// dispatches to the HAL, on the host side a response script just fills
-// the store slots and records the reported status.
 // =============================================================================
 
 /*!
@@ -55,29 +54,27 @@ class Server;
 namespace m5::hal::v2::bytecode {
 
 enum class OpCode : uint8_t {
-    DelayMs             = 0x01,  ///< [ms:u32]
-    BusConfigure        = 0x10,  ///< [kind:1][bus_id:1][cfg payload]
-    BusTransfer         = 0x11,  ///< [kind:1][bus_id:1][store_id:1][rx_len:LenVar][meta_size:1][meta][tx...]
-    BusStreamTransfer   = 0x12,  ///< [kind:1][bus_id:1][stream_id:1][meta_size:1][tx_len:4LE][rx_len:4LE][meta]
-    GpioSetMode         = 0x20,  ///< [mode:1]([gpio_num:u16])*
-    GpioWriteHigh       = 0x21,  ///< ([gpio_num:u16])*
-    GpioWriteLow        = 0x22,  ///< ([gpio_num:u16])*
-    GpioRead            = 0x23,  ///< [store_id:1]([gpio_num:u16])* -> bits packed LSB-first
-    GpioSubscribe       = 0x24,  ///< ([gpio_num:u16])*              (change-notification machinery)
-    GpioUnsubscribe     = 0x25,  ///< ([gpio_num:u16])*; empty = all
-    GpioAllowlist       = 0x26,  ///< ([pin:u8])*                    (remote GPIO pin allowlist)
-    GpioPortRead        = 0x27,  ///< [store_id:1][slot:1][port_index:1] -> u32 LE (denied bits = 0)
-    GpioPortWrite       = 0x28,  ///< [slot:1][port_index:1][set_mask:u32 LE][clear_mask:u32 LE]
-    StoreData           = 0x40,  ///< [store_id:1][data...]          (response)
-    ReportError         = 0x41,  ///< [error:i8][offset:LenVar]      (response)
-    ReportComplete      = 0x42,  ///< [status:i8]                    (response)
-    EvtGpioState        = 0x60,  ///< ([gpio_num:u16][level:u8])*    (event)
-    BusCreate           = 0x92,  ///< [kind:1][bus_id:1][store_id:1][pin_config...] (critical) dynamic bus creation
-    BusRelease          = 0x93,  ///< [kind:1][bus_id:1]                           (critical) dynamic bus teardown
-    BusBeginTransaction = 0xB4,  ///< [kind:1][bus_id:1]                       (critical) CS assert
-    BusWait             = 0xB6,  ///< [kind:1][bus_id:1][forever:1][remaining_us:u64 LE] (critical)
-    ReportOutcome       = 0xC3,  ///< [operation:i8][ending:u8][ending_error:i8][stage:u8] (critical response)
-    BusEndTransaction   = 0xB5,  ///< [kind:1][bus_id:1]                       (critical) CS deassert
+    DelayMs           = 0x81,  ///< [ms:1..4 LE]
+    DelayUs           = 0x82,  ///< [us:1..4 LE]
+    BusConfigure      = 0x90,  ///< [kind:1][bus_id:1][cfg payload]
+    BusTransfer       = 0x91,  ///< [kind:1][bus_id:1][store_id:1][rx_len:LenVar][meta_size:1][meta][tx...]
+    BusAccessBegin    = 0x92,  ///< [kind:1][bus_id:1]
+    BusAccessEnd      = 0x93,  ///< [kind:1][bus_id:1]
+    I2cMaskedWrite    = 0x94,  ///< [bus_id:1][reg_len:1(1..2)][reg...][mask:1][value:1] (critical)
+    I2cWaitReady      = 0x95,  ///< [bus_id:1][timeout_us:u32 LE][interval_us:u32 LE]    (critical)
+    SpiWriteCmdList   = 0x96,  ///< [bus_id:1][flags:1]([len:LenVar][cmd][addr][data])*[0x00] (critical)
+    GpioSetMode       = 0xA0,  ///< [mode:1]([gpio_num:u16])*
+    GpioWriteHigh     = 0xA1,  ///< ([gpio_num:u16])*
+    GpioWriteLow      = 0xA2,  ///< ([gpio_num:u16])*
+    GpioRead          = 0xA3,  ///< [store_id:1]([gpio_num:u16])*
+    GpioPortRead      = 0xA4,  ///< [store_id:1][slot:1][port_index:1]
+    GpioPortWrite     = 0xA5,  ///< [slot:1][port_index:1][set_mask:u32 LE][clear_mask:u32 LE]
+    BusCreate         = 0xC0,  ///< [kind:1][bus_id:1][store_id:1][pin_config...]
+    BusRelease        = 0xC1,  ///< [kind:1][bus_id:1]
+    BusStreamTransfer = 0xC2,  ///< [kind:1][bus_id:1][stream_id:1][meta_size:1][tx_len:4LE][rx_len:4LE][meta]
+    GpioSubscribe     = 0xC8,  ///< ([gpio_num:u16])*
+    GpioUnsubscribe   = 0xC9,  ///< ([gpio_num:u16])*; empty = all
+    GpioAllowlist     = 0x4A,  ///< ([gpio_num:u16])*
 };
 
 /*! @brief Opcode bit7: an unknown critical opcode aborts instead of being skipped. */
@@ -86,8 +83,9 @@ constexpr uint8_t kCriticalOpcodeBit = 0x80;
 /*! @brief `store_id` that discards the read data instead of storing it. */
 constexpr uint8_t kDiscardStoreId = 0xFF;
 
-constexpr size_t kMaxStoreSlots  = 8;  ///< Labeled response slots per runner.
-constexpr size_t kMaxBusBindings = 4;  ///< Registered accessors per bus kind.
+constexpr size_t kMaxStoreSlots = 8;  ///< Labeled response slots per runner.
+constexpr size_t kMaxBusBindings =
+    4;  ///< Valid bus_id range per bus kind (0..kMaxBusBindings-1); total across all kinds <= kMaxBindingSlots.
 
 // Public BusConfigure layout constants retain their existing names.
 constexpr size_t kI2CConfigSize  = bus::WireCodec<i2c::MasterAccessConfig>::kSize;
@@ -118,18 +116,23 @@ struct RunnerBusOps {
 };
 
 struct RunnerBusBinding {
-    types::bus_kind_t kind              = types::bus_kind_t::Unknown;
-    uint8_t bus_id                      = 0;
-    void* main                          = nullptr;
-    void* tx                            = nullptr;
-    void* rx                            = nullptr;
-    bus::IBus* bus                      = nullptr;
+    types::bus_kind_t kind = types::bus_kind_t::Unknown;
+    uint8_t bus_id         = 0;
+    void* main             = nullptr;
+    void* tx               = nullptr;
+    void* rx               = nullptr;
+    bus::IBus* bus         = nullptr;
+    // Valid when the accessor is bound by a registry handle: one wire
+    // reference keeps that bus from being closed while it is registered, so
+    // `bus` stays valid outside an Access. Released on unregistration.
+    bus::BusHandleToken pin             = {};
     const RunnerBusOps* ops             = nullptr;
     uint32_t protocol_transaction_depth = 0;
     bool spi_recovery_pending           = false;
     bus::OperationRuntime pending_interval;
     bool has_pending_interval         = false;
     bool require_pending_interval     = false;
+    bool request_wait_immediate       = false;
     bool has_outcome                  = false;
     bus::TransferResult<void> outcome = bus::TransferResult<void>::success(bus::EndState::NotRun);
 
@@ -149,11 +152,13 @@ struct RunnerBusBinding {
         tx                         = nullptr;
         rx                         = nullptr;
         bus                        = nullptr;
+        pin                        = {};
         ops                        = nullptr;
         protocol_transaction_depth = 0;
         spi_recovery_pending       = false;
         has_pending_interval       = false;
         require_pending_interval   = false;
+        request_wait_immediate     = false;
         has_outcome                = false;
         outcome                    = bus::TransferResult<void>::success(bus::EndState::NotRun);
     }
@@ -161,29 +166,20 @@ struct RunnerBusBinding {
 
 }  // namespace detail
 
-/*!
-  @brief Decoded little-endian length prefix.
-
-  `consumed == 0` means `src` is too short to decode; `valid == false`
-  means the reserved marker byte (0xFF) was encountered.
- */
-struct LenVar {
-    size_t value    = 0;
-    size_t consumed = 0;
-    bool valid      = true;
-};
-
-LenVar decodeLenVar(data::ConstDataSpan src);
-
 namespace detail {
 
-/*! @brief Internal LenVar helpers; public entry points validate before narrowing. */
-constexpr size_t lenVarSize(uint32_t value)
-{
-    return value <= 0xFC ? 1 : (value <= 0xFFFF ? 3 : 5);
-}
+/*!
+  @brief Size of the SPI transfer meta carried by `BusTransfer` and
+         `BusStreamTransfer`.
 
-size_t encodeLenVar(uint8_t* dst, uint32_t value);
+  Byte 15 carries the per-call phase-width override (bit 7 = override,
+  bits 0-5 = command/address/data widths, 2 bits each) so a server applies
+  the same effective widths as the caller.
+ */
+constexpr size_t kSPIMetaSize = 16;
+
+/*! @brief Encode SPI transfer meta. `dst` must have room for `kSPIMetaSize` bytes. */
+void encodeSpiMeta(uint8_t* dst, const spi::TransferDesc& desc);
 
 }  // namespace detail
 
@@ -203,6 +199,11 @@ public:
     }
 
     m5::hal::v2::result_t<void> delayMs(uint32_t ms);
+    m5::hal::v2::result_t<void> delayUs(uint32_t us);
+    m5::hal::v2::result_t<void> i2cMaskedWrite(uint8_t bus_id, data::ConstDataSpan reg, uint8_t mask, uint8_t value);
+    m5::hal::v2::result_t<void> i2cWaitReady(uint8_t bus_id, uint32_t timeout_us, uint32_t interval_us);
+    m5::hal::v2::result_t<void> spiWriteCmdList(uint8_t bus_id, uint8_t cmd_bytes, uint8_t addr_bytes, bool keep_cs,
+                                                data::ConstDataSpan entries);
 
     m5::hal::v2::result_t<void> configure(uint8_t bus_id, const i2c::MasterAccessConfig& cfg);
     m5::hal::v2::result_t<void> configure(uint8_t bus_id, const spi::MasterAccessConfig& cfg);
@@ -234,21 +235,12 @@ public:
     m5::hal::v2::result_t<void> gpioSubscribe(const types::gpio_number_t* pins, size_t count);
     /*! @brief `count == 0` encodes "unsubscribe all". */
     m5::hal::v2::result_t<void> gpioUnsubscribe(const types::gpio_number_t* pins, size_t count);
-    /*! @brief Event payload: changed pins with their new levels (parallel arrays). */
-    m5::hal::v2::result_t<void> evtGpioState(const types::gpio_number_t* pins, const bool* levels, size_t count);
-
     m5::hal::v2::result_t<void> busCreate(types::bus_kind_t kind, uint8_t bus_id, uint8_t store_id,
                                           data::ConstDataSpan pin_config);
     m5::hal::v2::result_t<void> busRelease(types::bus_kind_t kind, uint8_t bus_id);
 
-    m5::hal::v2::result_t<void> busBeginTransaction(types::bus_kind_t kind, uint8_t bus_id);
-    m5::hal::v2::result_t<void> busEndTransaction(types::bus_kind_t kind, uint8_t bus_id);
-
-    m5::hal::v2::result_t<void> storeData(uint8_t store_id, data::ConstDataSpan bytes);
-    m5::hal::v2::result_t<void> reportError(m5::hal::v2::error::error_t err, size_t offset);
-    m5::hal::v2::result_t<void> reportComplete(m5::hal::v2::error::error_t status);
-    result_t<void> reportOutcome(const bus::TransferResult<void>& outcome);
-    result_t<void> busWait(types::bus_kind_t kind, uint8_t bus_id, bus::Wait remaining);
+    m5::hal::v2::result_t<void> busAccessBegin(types::bus_kind_t kind, uint8_t bus_id);
+    m5::hal::v2::result_t<void> busAccessEnd(types::bus_kind_t kind, uint8_t bus_id);
 
     /*! @brief Write the explicit script terminator (LenVar 0). */
     m5::hal::v2::result_t<void> end(void);
@@ -263,39 +255,68 @@ private:
     size_t _instr_size = 0;
 };
 
+/*! @brief Outcome of one non-blocking `BytecodeRunner::step()` call. */
+enum class StepState : uint8_t {
+    Done,
+    Pending,
+    Error,
+};
+
+struct StepResult {
+    StepState state      = StepState::Done;
+    error::error_t error = error::error_t::OK;
+    uint64_t wait_us     = 0;
+    size_t consumed      = 0;
+};
+
+/*!
+  @brief Non-copyable execution cursor for non-blocking `BytecodeRunner::step()`.
+
+  Separating cursor state from `BytecodeRunner` keeps the runner reusable and
+  avoids carrying per-script timing state on synchronous paths.
+ */
+struct BytecodeExecution {
+    enum class WaitKind : uint8_t { None, Delay, I2cWaitReady };
+
+    BytecodeExecution()                                    = default;
+    BytecodeExecution(const BytecodeExecution&)            = delete;
+    BytecodeExecution& operator=(const BytecodeExecution&) = delete;
+
+    bool active() const
+    {
+        return active_;
+    }
+
+    size_t offset() const
+    {
+        return offset_;
+    }
+
+private:
+    friend class BytecodeRunner;
+
+    data::ConstDataSpan script_{};
+    size_t offset_          = 0;
+    size_t next_offset_     = 0;
+    WaitKind wait_kind_     = WaitKind::None;
+    uint64_t deadline_us_   = 0;
+    uint64_t next_probe_us_ = 0;
+    uint32_t interval_us_   = 0;
+    uint8_t wait_bus_id_    = 0;
+    bool active_            = false;
+};
+
 /*!
   @brief Executes a bytecode script against registered v2 HAL targets.
 
   Local execution is the primary path: `run(ConstDataSpan)` executes a
-  script straight out of a byte array (it wraps a `MemorySource`
-  internally, so byte arrays and streams share one implementation).
-  `run(data::Source&)` executes from any Source - a `StreamSource`
-  over a UART RX accessor, a frame payload, a file replay, ...
+  script straight out of a byte array. `run(data::Source&)` executes from
+  any Source. Dispatch targets are registered up front. Read results land
+  in labeled store slots and are cleared at the start of each `run`.
 
-  Dispatch targets are registered up front (`registerI2C` /
-  `registerSPI` / `registerUART` with a bus_id, `setGPIOGroup` for the
-  unified `gpio_number_t` space). An instruction addressing an
-  unregistered target fails with `INVALID_STATE`.
-
-  Read results land in labeled store slots (`kMaxStoreSlots`, backed
-  by `memory::TempBuffer`): `storedData(store_id)` after `run` returns
-  the bytes. Slots are cleared at the start of each `run`.
-
-  The same runner executes response scripts (symmetric pipeline):
-  `StoreData` fills a slot, `ReportError` / `ReportComplete` are
-  recorded and readable via `statusReported()` / `reportedStatus()`.
-  `writeResponse(sink, status)` does the reverse - it emits the
-  current slots and a final report as a response script.
-
-  Error policy: the runner stops at the first failing instruction and
-  returns its error; `lastOffset()` is the byte offset of that
-  instruction. Unknown non-critical opcodes are skipped and counted
-  (`unknownSkipped()`); unknown critical opcodes are PROTOCOL_ERROR.
-
-  Streaming caveat: an instruction must be lendable by the Source in
-  one `peek` - with a `StreamSource` the scratch must hold the largest
-  instruction in the script. A stalled stream mid-instruction returns
-  `BUFFER_UNDERFLOW` (the runner is not resumable mid-script).
+  The runner stops at the first failing instruction. `lastOffset()` identifies
+  that instruction. Unknown non-critical opcodes are skipped and counted,
+  while unknown critical opcodes fail with `PROTOCOL_ERROR`.
  */
 class BytecodeRunner {
 public:
@@ -304,7 +325,24 @@ public:
     explicit BytecodeRunner(memory::Allocator& alloc = memory::defaultAllocator()) : _alloc{&alloc}
     {
     }
+    //! Drops the registry references held for handle-bound accessors (see `registerI2C`).
+    ~BytecodeRunner();
+    BytecodeRunner(const BytecodeRunner&)            = delete;
+    BytecodeRunner& operator=(const BytecodeRunner&) = delete;
 
+    /*!
+      @name Bus accessor registration.
+
+      The accessor must outlive its registration. An accessor bound to a bus
+      by reference must stay bound to a live bus for as long as it is
+      registered. An accessor bound by a registry handle is registered only
+      while that handle names an open bus (`CLOSED` / `INVALID_ARGUMENT`
+      otherwise); the runner then holds one registry reference on the bus, so
+      closing it returns `BUSY` until the accessor is unregistered or the
+      runner is destroyed. Rebinding a registered accessor is not supported:
+      unregister it first.
+      @{
+     */
     m5::hal::v2::result_t<void> registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc);
     /// Each connection needs its own SPI accessor, even for a shared bus.
     m5::hal::v2::result_t<void> registerSPI(uint8_t bus_id, spi::MasterAccessor& acc);
@@ -313,6 +351,7 @@ public:
     m5::hal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::TxAccessor& acc);
     m5::hal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::RxAccessor& acc);
     m5::hal::v2::result_t<void> registerPDM(uint8_t bus_id, pdm::RxAccessor& acc);
+    /*! @} */
     void setGPIOGroup(gpio::GPIOGroup& group)
     {
         _gpio_group = &group;
@@ -322,6 +361,56 @@ public:
     {
         _delay_fn = fn;
     }
+    /*! @brief Replace the microsecond delay backend (default: `m5::utility::delayMicroseconds`). */
+    void setDelayUsFn(delay_fn_t fn)
+    {
+        _delay_us_fn = fn;
+    }
+
+    void unregisterI2C(uint8_t bus_id);
+    void unregisterSPI(uint8_t bus_id);
+    void unregisterUART(uint8_t bus_id);
+    void unregisterI2S(uint8_t bus_id);
+    void unregisterPDM(uint8_t bus_id);
+
+    /*! @brief Execute from any Source. Returns the consumed byte count. */
+    m5::hal::v2::result_t<size_t> run(data::Source& script);
+    /*! @brief Execute straight from a local byte array. */
+    m5::hal::v2::result_t<size_t> run(data::ConstDataSpan script);
+    /*! @brief Initialize non-blocking execution over a borrowed local byte array. */
+    void start(BytecodeExecution& exec, data::ConstDataSpan script);
+    /*! @brief Advance non-blocking execution until completion, failure, or a timed wait. */
+    StepResult step(BytecodeExecution& exec, uint64_t now_us);
+
+    /*! @brief Stored bytes for `store_id`; empty span when the slot is unused. */
+    data::ConstDataSpan storedData(uint8_t store_id) const;
+    size_t storedCount(void) const;
+    /*! @brief store_id of the i-th used slot (i < storedCount()). */
+    uint8_t storedIdAt(size_t index) const;
+    void clearStored(void);
+    /*! @brief Byte offset of the most recently dispatched or failed instruction. */
+    size_t lastOffset(void) const
+    {
+        return _last_offset;
+    }
+    /*! @brief Unknown non-critical instructions skipped by the last run. */
+    size_t unknownSkipped(void) const
+    {
+        return _unknown_skipped;
+    }
+
+    enum class ExtensionStatus : uint8_t { Unhandled, Handled };
+    using opcode_ext_fn_t = m5::hal::v2::result_t<ExtensionStatus> (*)(void* ctx, uint8_t opcode,
+                                                                       data::ConstDataSpan payload);
+    void setExtensionHandler(opcode_ext_fn_t fn, void* ctx)
+    {
+        _opcode_ext_fn  = fn;
+        _opcode_ext_ctx = ctx;
+    }
+
+private:
+    friend class m5::hal::v2::remote::Server;
+    friend class m5::hal::v2::remote::detail::RunnerAccess;
 
     /*!
       @name Subscription / event hooks (the remote push machinery).
@@ -330,14 +419,11 @@ public:
       the opcodes. `GpioSubscribe` / `GpioUnsubscribe` dispatch to the
       subscribe handler (`subscribe` argument tells which; pins may be
       empty for "unsubscribe all") and fail with `UNSUPPORTED` when no
-      handler is installed — the correct semantics for a local-only
-      runner. `EvtGpioState` calls the event handler once per
-      (pin, level) entry and is silently ignored when none is installed.
+      handler is installed.
       @{
      */
     using gpio_subscribe_fn_t = m5::hal::v2::result_t<void> (*)(void* ctx, bool subscribe,
                                                                 const types::gpio_number_t* pins, size_t count);
-    using gpio_event_fn_t     = void (*)(void* ctx, types::gpio_number_t pin, bool level);
     using gpio_mode_fn_t      = m5::hal::v2::result_t<void> (*)(void* ctx, types::gpio_number_t pin,
                                                            types::gpio_mode_t mode);
 
@@ -345,11 +431,6 @@ public:
     {
         _gpio_subscribe_fn  = fn;
         _gpio_subscribe_ctx = ctx;
-    }
-    void setGpioEventHandler(gpio_event_fn_t fn, void* ctx)
-    {
-        _gpio_event_fn  = fn;
-        _gpio_event_ctx = ctx;
     }
     void setGpioModeHandler(gpio_mode_fn_t fn, void* ctx)
     {
@@ -374,6 +455,16 @@ public:
     {
         _bus_create_fn  = fn;
         _bus_create_ctx = ctx;
+    }
+
+    static constexpr size_t kMaxBusCapabilitiesRecordSize = 128;
+    using bus_caps_encode_fn_t = m5::hal::v2::result_t<size_t> (*)(void* ctx, const bus::BusCapabilities& caps,
+                                                                   data::DataSpan out,
+                                                                   std::optional<bus::WaitFor> i2c_max_stall);
+    void setBusCapabilitiesEncoder(bus_caps_encode_fn_t fn, void* ctx)
+    {
+        _bus_caps_encode_fn  = fn;
+        _bus_caps_encode_ctx = ctx;
     }
 
     struct StreamTransferDesc {
@@ -406,7 +497,8 @@ public:
         _has_capability_rx_ceiling = true;
     }
 
-    using gpio_allowlist_fn_t = m5::hal::v2::result_t<void> (*)(void* ctx, const uint8_t* pins, size_t count);
+    using gpio_allowlist_fn_t = m5::hal::v2::result_t<void> (*)(void* ctx, const types::gpio_number_t* pins,
+                                                                size_t count);
 
     void setGpioAllowlistHandler(gpio_allowlist_fn_t fn, void* ctx)
     {
@@ -415,99 +507,95 @@ public:
     }
     /*! @} */
 
-    void unregisterI2C(uint8_t bus_id);
-    void unregisterSPI(uint8_t bus_id);
-    void unregisterUART(uint8_t bus_id);
-    void unregisterI2S(uint8_t bus_id);
-    void unregisterPDM(uint8_t bus_id);
+    // Borrow non-owning bus bindings from a primary Server runner so a worker
+    // can execute independent bus transfers concurrently without duplicating
+    // registry handle pins.
+    void borrowBindingsFrom(const BytecodeRunner& primary)
+    {
+        for (size_t i = 0; i < kMaxBindingSlots; ++i) {
+            _bindings[i].clear();
+            const auto& src = primary._bindings[i];
+            if (!src.registered()) continue;
+            _bindings[i].kind                       = src.kind;
+            _bindings[i].bus_id                     = src.bus_id;
+            _bindings[i].main                       = src.main;
+            _bindings[i].tx                         = src.tx;
+            _bindings[i].rx                         = src.rx;
+            _bindings[i].bus                        = src.bus;
+            _bindings[i].ops                        = src.ops;
+            _bindings[i].protocol_transaction_depth = src.protocol_transaction_depth;
+            _bindings[i].spi_recovery_pending       = src.spi_recovery_pending;
+            _bindings[i].require_pending_interval   = src.require_pending_interval;
+            // Deliberately keep pin invalid: primary retains registry ownership.
+        }
+        _gpio_group                = primary._gpio_group;
+        _delay_fn                  = primary._delay_fn;
+        _delay_us_fn               = primary._delay_us_fn;
+        _interval_cap              = primary._interval_cap;
+        _capability_rx_ceiling     = primary._capability_rx_ceiling;
+        _has_capability_rx_ceiling = primary._has_capability_rx_ceiling;
+    }
 
-    /*! @brief Execute from any Source. Returns the consumed byte count. */
-    m5::hal::v2::result_t<size_t> run(data::Source& script);
-    /*! @brief Execute straight from a local byte array. */
-    m5::hal::v2::result_t<size_t> run(data::ConstDataSpan script);
+    int findBindingSlot(types::bus_kind_t kind, uint8_t bus_id) const
+    {
+        for (size_t i = 0; i < kMaxBindingSlots; ++i) {
+            if (_bindings[i].matches(kind, bus_id)) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
 
-    /*!
-      @brief Execute an EVENT script without disturbing request state.
+    bool hasOpenTransaction(types::bus_kind_t kind, uint8_t bus_id) const
+    {
+        const int slot = findBindingSlot(kind, bus_id);
+        return slot >= 0 && _bindings[static_cast<size_t>(slot)].protocol_transaction_depth > 0;
+    }
 
-      Unlike `run`, this neither clears the stored slots nor resets the
-      report state, and `StoreData` / `Report*` inside the script are
-      ignored — a poll-path event must not clobber the response data the
-      caller is still reading. Event dispatch (`evt_*` handlers)
-      works as in `run`.
+    /*! @brief True when any binding sharing this target's physical bus (itself included) has an open transaction. */
+    bool hasOpenTransactionOnSharedBus(types::bus_kind_t kind, uint8_t bus_id) const;
+    /*! @brief Bit i set for each binding slot sharing this target's physical bus (itself included); 0 when
+     * unregistered. */
+    uint32_t sharingSlotMask(types::bus_kind_t kind, uint8_t bus_id) const;
+    /*! @brief Adopt a worker-local runner's SPI recovery flag for one binding.
+     *
+     * The worker's implicit begin is the only place a Stuck ending can
+     * latch recovery-pending; the borrowed binding copy would otherwise
+     * discard it with the local runner, and a later explicit End on this
+     * (primary) runner would refuse recovery as INVALID_STATE.
      */
-    m5::hal::v2::result_t<size_t> runEvent(data::ConstDataSpan script);
-
-    /*!
-      @brief Restrict dispatch to receive-side opcodes.
-
-      With receive-only set, executable opcodes (`DelayMs`, `Bus*`,
-      `Gpio*`) are rejected with `PROTOCOL_ERROR`: a script received
-      FROM a peer must fill in data and report status, never drive the
-      local buses, pins, or clock (trust is symmetric; a buggy
-      or hostile peer must not stall or actuate this side). Unknown
-      non-critical opcodes still skip for forward compatibility. Hosts
-      that decode peer responses enable this; device-side script
-      execution keeps the full set.
-     */
-    void setReceiveOnly(bool receive_only)
+    void adoptRecoveryStateFrom(const BytecodeRunner& worker, types::bus_kind_t kind, uint8_t bus_id)
     {
-        _receive_only = receive_only;
+        const int slot = findBindingSlot(kind, bus_id);
+        if (slot < 0) {
+            return;
+        }
+        const int worker_slot = worker.findBindingSlot(kind, bus_id);
+        if (worker_slot < 0) {
+            return;
+        }
+        _bindings[static_cast<size_t>(slot)].spi_recovery_pending =
+            worker._bindings[static_cast<size_t>(worker_slot)].spi_recovery_pending;
     }
-    bool receiveOnly(void) const
+    /*! @brief True when both registered targets resolve to one physical bus. */
+    bool sharesPhysicalBus(types::bus_kind_t kind, uint8_t lhs_bus_id, uint8_t rhs_bus_id) const
     {
-        return _receive_only;
+        if (lhs_bus_id == rhs_bus_id) {
+            return findBindingSlot(kind, lhs_bus_id) >= 0;
+        }
+        const int rhs_slot = findBindingSlot(kind, rhs_bus_id);
+        return rhs_slot >= 0 && ((sharingSlotMask(kind, lhs_bus_id) >> rhs_slot) & 1u) != 0;
     }
 
-    /*! @brief Stored bytes for `store_id`; empty span when the slot is unused. */
-    data::ConstDataSpan storedData(uint8_t store_id) const;
-    size_t storedCount(void) const;
-    /*! @brief store_id of the i-th used slot (i < storedCount()). */
-    uint8_t storedIdAt(size_t index) const;
-    void clearStored(void);
-
-    /*! @brief True when the script carried a `ReportError` / `ReportComplete`. */
-    bool outcomeReported() const
-    {
-        return _outcome_reported;
-    }
-    const bus::TransferResult<void>& reportedOutcome() const
-    {
-        return _reported_outcome;
-    }
     void setIntervalCap(bus::WaitFor cap)
     {
         _interval_cap = cap;
-        for (auto& binding : _bindings)
-            if (binding.registered()) binding.require_pending_interval = true;
     }
-    bool statusReported(void) const
-    {
-        return _status_reported;
-    }
-    m5::hal::v2::error::error_t reportedStatus(void) const
-    {
-        return _reported_status;
-    }
-    /*! @brief Offset carried by `ReportError` (0 for `ReportComplete`). */
-    size_t reportedOffset(void) const
-    {
-        return _reported_offset;
-    }
-
-    /*! @brief Byte offset of the most recently dispatched (or failed) instruction. */
-    size_t lastOffset(void) const
-    {
-        return _last_offset;
-    }
-    /*! @brief Unknown non-critical instructions skipped by the last run. */
-    size_t unknownSkipped(void) const
-    {
-        return _unknown_skipped;
-    }
+    void setRequestWait(bus::Wait wait);
+    void setRequestWait(bus::Wait wait, uint64_t received_us);
 
     /*!
-      @brief Emit the current store slots and a final report as a
-             response script into `out` (terminator included).
+      @brief Emit the current store slots and execution result as a response.
      */
     m5::hal::v2::result_t<void> writeResponse(data::Sink& dst, m5::hal::v2::error::error_t status);
     bool hasBinding(types::bus_kind_t kind, uint8_t bus_id) const;
@@ -515,23 +603,38 @@ public:
     m5::hal::v2::result_t<bus::BusCapabilities> busCapabilities(types::bus_kind_t kind, uint8_t bus_id) const;
     result_t<bus::WaitFor> i2cMaxStallLimit(uint8_t bus_id) const;
     result_t<bus::Wait> pendingInterval(types::bus_kind_t kind, uint8_t bus_id) const;
+    result_t<bus::Wait> i2sWriteTimeout(uint8_t bus_id) const;
     bus::TransferResult<void> executionOutcome(error::error_t status) const;
     m5::hal::v2::result_t<void> streamTransferChunk(types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan meta,
                                                     data::ConstDataSpan src, data::DataSpan dst, size_t& actual_tx_len,
-                                                    size_t& actual_rx_len,
-                                                    const bus::Wait* continuation_wait = nullptr);
+                                                    size_t& actual_rx_len, const bus::Wait* continuation_wait = nullptr,
+                                                    bool wait_immediate = false);
     /*! @brief Read a later UART stream chunk using inter-byte timeout as its initial wait. */
     m5::hal::v2::result_t<void> uartReadContinuationChunk(uint8_t bus_id, data::DataSpan dst, size_t& actual_rx_len,
-                                                          const bus::Wait* continuation_wait = nullptr);
+                                                          const bus::Wait* continuation_wait = nullptr,
+                                                          bool wait_immediate                = false);
+    /*! @brief Non-blocking I2S TX chunk write (write_timeout = 0) so shared wire polling never blocks on full DMA. */
+    m5::hal::v2::result_t<void> i2sWriteNonBlockingChunk(uint8_t bus_id, data::ConstDataSpan src, size_t& actual_tx_len,
+                                                         const bus::Wait* continuation_wait = nullptr,
+                                                         bool wait_immediate                = false);
 
-    static constexpr size_t kMaxBindingSlots = 8;
+    static constexpr size_t kMaxBindingSlots = 8;  ///< Total registered bindings shared across all bus kinds.
 
-private:
-    friend class remote::Server;
+    // Stream transport seam used by higher-level streaming servers.
     spi::MasterAccessor* spiStreamAccessor(uint8_t bus_id) const;
     result_t<spi::MasterAccessor*> startSpiStream(uint8_t bus_id, data::ConstDataSpan meta, data::Source& source,
                                                   size_t tx_len, bool& owned_access);
     bus::EndResult finishSpiStream(uint8_t bus_id, spi::MasterAccessor& accessor, error::error_t drain_error);
+    i2c::MasterAccessor* i2cStreamAccessor(uint8_t bus_id) const;
+    bool hasPendingInterval(types::bus_kind_t kind, uint8_t bus_id) const;
+    result_t<i2c::MasterAccessor*> startI2cStream(uint8_t bus_id, data::ConstDataSpan meta, data::Source& source,
+                                                  size_t tx_len, bool& owned_access);
+    bus::EndResult finishI2cStream(i2c::MasterAccessor& accessor, bool owned_access);
+    result_t<void> executeI2cBufferedStream(uint8_t bus_id, data::ConstDataSpan meta, data::ConstDataSpan tx,
+                                            bus::Wait admission_wait, bool has_receipt, bool admission_wait_immediate,
+                                            size_t& actual_tx_len);
+
+    bool bindingsSharePhysicalBus(const detail::RunnerBusBinding& lhs, const detail::RunnerBusBinding& rhs) const;
 
     struct Slot {
         uint8_t id = kDiscardStoreId;
@@ -543,9 +646,13 @@ private:
 
     m5::hal::v2::result_t<void> dispatch(uint8_t opcode, data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opDelay(data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opDelayUs(data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opI2cMaskedWrite(data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opI2cWaitReady(data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opSpiWriteCmdList(data::ConstDataSpan payload);
+    bool hasAnyOpenTransaction() const;
+    result_t<bool> probeI2cAckOnce(uint8_t bus_id);
     m5::hal::v2::result_t<void> opBusConfigure(data::ConstDataSpan payload);
-    result_t<void> opBusWait(data::ConstDataSpan payload);
-    result_t<void> opReportOutcome(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusTransfer(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusStreamTransfer(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opGpio(uint8_t opcode, data::ConstDataSpan payload);
@@ -555,54 +662,52 @@ private:
     m5::hal::v2::result_t<void> opGpioPortWrite(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusCreate(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusRelease(data::ConstDataSpan payload);
-    m5::hal::v2::result_t<void> opEvtGpioState(data::ConstDataSpan payload);
-    m5::hal::v2::result_t<void> opBusBeginTransaction(data::ConstDataSpan payload);
-    m5::hal::v2::result_t<void> opBusEndTransaction(data::ConstDataSpan payload);
-    m5::hal::v2::result_t<void> opStoreData(data::ConstDataSpan payload);
-    m5::hal::v2::result_t<void> opReport(uint8_t opcode, data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opBusAccessBegin(data::ConstDataSpan payload);
+    m5::hal::v2::result_t<void> opBusAccessEnd(data::ConstDataSpan payload);
 
-    // Shared instruction loop behind run()/runEvent(); state resets stay
-    // in the entry points.
+    // Shared instruction loop behind run(); state resets stay in the entry point.
     m5::hal::v2::result_t<size_t> runLoop(data::Source& script);
     detail::RunnerBusBinding* binding(types::bus_kind_t kind, uint8_t bus_id);
     const detail::RunnerBusBinding* binding(types::bus_kind_t kind, uint8_t bus_id) const;
+    // Takes over `pin` (a wire reference already counted, or an invalid
+    // token): released here when the registration fails.
     m5::hal::v2::result_t<void> registerBinding(types::bus_kind_t kind, uint8_t bus_id, const detail::RunnerBusOps& ops,
-                                                void* main, void* tx, void* rx, bus::IBus& bus);
+                                                void* main, void* tx, void* rx, bus::IBus* bus,
+                                                bus::BusHandleToken pin);
     void unregisterBinding(types::bus_kind_t kind, uint8_t bus_id);
 
     memory::Allocator* _alloc                            = nullptr;
     detail::RunnerBusBinding _bindings[kMaxBindingSlots] = {};
     gpio::GPIOGroup* _gpio_group                         = nullptr;
     delay_fn_t _delay_fn                                 = nullptr;  // nullptr -> m5::utility::delay
+    delay_fn_t _delay_us_fn                              = nullptr;  // nullptr -> m5::utility::delayMicroseconds
     gpio_subscribe_fn_t _gpio_subscribe_fn               = nullptr;
     void* _gpio_subscribe_ctx                            = nullptr;
-    gpio_event_fn_t _gpio_event_fn                       = nullptr;
-    void* _gpio_event_ctx                                = nullptr;
     gpio_mode_fn_t _gpio_mode_fn                         = nullptr;
     void* _gpio_mode_ctx                                 = nullptr;
 
     bus_create_fn_t _bus_create_fn           = nullptr;
     void* _bus_create_ctx                    = nullptr;
+    bus_caps_encode_fn_t _bus_caps_encode_fn = nullptr;
+    void* _bus_caps_encode_ctx               = nullptr;
     stream_transfer_fn_t _stream_transfer_fn = nullptr;
     void* _stream_transfer_ctx               = nullptr;
     uint32_t _capability_rx_ceiling          = 0;
     bool _has_capability_rx_ceiling          = false;
     gpio_allowlist_fn_t _gpio_allowlist_fn   = nullptr;
     void* _gpio_allowlist_ctx                = nullptr;
+    opcode_ext_fn_t _opcode_ext_fn           = nullptr;
+    void* _opcode_ext_ctx                    = nullptr;
 
     Slot _slots[kMaxStoreSlots];
     std::optional<bus::WaitFor> _interval_cap;
-    bool _outcome_reported                       = false;
+    std::optional<bus::Wait> _request_wait;
+    uint64_t _request_received_us                = 0;
+    bool _request_wait_immediate                 = false;
     bool _has_execution_outcome                  = false;
-    bus::TransferResult<void> _reported_outcome  = bus::TransferResult<void>::success(bus::EndState::NotRun);
     bus::TransferResult<void> _execution_outcome = bus::TransferResult<void>::success(bus::EndState::NotRun);
-    bool _status_reported                        = false;
-    m5::hal::v2::error::error_t _reported_status = m5::hal::v2::error::error_t::OK;
-    size_t _reported_offset                      = 0;
     size_t _last_offset                          = 0;
     size_t _unknown_skipped                      = 0;
-    bool _receive_only                           = false;  // reject executable opcodes
-    bool _event_mode                             = false;  // runEvent(): store/report are ignored
 };
 
 }  // namespace m5::hal::v2::bytecode

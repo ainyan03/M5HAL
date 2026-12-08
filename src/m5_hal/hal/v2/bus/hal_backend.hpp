@@ -3,11 +3,14 @@
 #ifndef M5_HAL_BUS_HAL_BACKEND_HPP_
 #define M5_HAL_BUS_HAL_BACKEND_HPP_
 
-#include "./bus.hpp"       // IBus, IBusConfig, types, error, result_t
-#include "./registry.hpp"  // ResourceKey, BusRegistry
+#include "./bus.hpp"              // IBus, IBusConfig, types, error, result_t
+#include "./bus_handle.hpp"       // BusHandleToken
+#include "./global_registry.hpp"  // GlobalBusRegistry
+#include "./resource_key.hpp"     // ResourceKey
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 /*!
   @namespace m5::hal::v2::bus
@@ -60,10 +63,13 @@ struct AllocationRequest {
 /*!
   @brief Allocation seam shared by every BusView.
 
-  A BusView holds an `IHalBackend*` and forwards acquisition to it. The backend
-  selects an interning registry and factory wiring. `LocalBackend` uses its
-  ResourceDomain registry; `RemoteBackend` owns a connection-local proxy
-  registry and forwards the same surface to a peer.
+  A BusView holds an `IHalBackend*` and forwards acquisition to it. Every
+  backend publishes its buses in the process-wide `GlobalBusRegistry` under
+  its own owner domain id (`ownerDomainId()`), so the same pins acquired
+  through two backends are two buses. `LocalBackend` uses the id of its
+  ResourceDomain; `RemoteBackend` reserves one per connection and publishes
+  proxy buses that forward the same surface to a peer. Acquisition returns a
+  handle (`BusHandleToken`); the registry alone owns the bus.
 
   The portable acquire path crosses this interface as the kind-level
   `IBusConfig`. LocalBackend selects the registered provider for that kind;
@@ -84,13 +90,13 @@ struct IHalBackend {
     using KindRegistrarFn = result_t<void> (*)(LocalBackend& backend);
 
     /*!
-      @brief Access the backend's interning registry.
+      @brief Owner domain id under which this backend publishes its buses.
 
-      Both LocalBackend and RemoteBackend provide a registry: domain-local for
-      real buses and connection-local for remote proxies.
+      Buses acquired through this backend can be closed only through it
+      (`closeBus` refuses a handle of another domain). Id 0 means the backend
+      could not reserve an id; acquisition then fails with `OUT_OF_RESOURCE`.
      */
-    virtual BusRegistry& busRegistry(void)             = 0;
-    virtual const BusRegistry& busRegistry(void) const = 0;
+    virtual uint8_t ownerDomainId(void) const = 0;
 
     /*!
       @brief Ensure the kind's local adapter/provider are registered (pull
@@ -133,15 +139,25 @@ struct IHalBackend {
       @param cfg Variant-independent kind-level configuration.
 
       Backends override this entry and select a registered provider without
-      consulting the dynamic config type.
+      consulting the dynamic config type. On success the bus is published in
+      the global registry under `ownerDomainId()` and its handle is returned.
      */
-    virtual result_t<std::shared_ptr<IBus>> acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
-                                                               const IBusConfig& cfg)
+    virtual result_t<BusHandleToken> acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
+                                                        const IBusConfig& cfg)
     {
         (void)kind;
         (void)id;
         (void)cfg;
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
+    }
+
+    // A physical pool may close only a bus it published. Backends that cannot
+    // report publication hand the pool a borrowed handle.
+    virtual result_t<BusHandleToken> acquireBusPortableTracked(types::bus_kind_t kind, const ResourceKey& id,
+                                                               const IBusConfig& cfg, bool& created)
+    {
+        created = false;
+        return acquireBusPortable(kind, id, cfg);
     }
 
     /*!
@@ -150,8 +166,8 @@ struct IHalBackend {
       @param id Exact target identity (portable acquire supplies a Pins projection).
       @param req Type-erased intent + borrowed kind-specific logical config.
      */
-    virtual result_t<std::shared_ptr<IBus>> acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
-                                                              const AllocationRequest& req) = 0;
+    virtual result_t<BusHandleToken> acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
+                                                       const AllocationRequest& req) = 0;
 
     /*!
       @brief Complete/validate a logical request before it becomes an
@@ -183,51 +199,33 @@ struct IHalBackend {
     virtual result_t<void> commitBuses(types::bus_kind_t kind, bus::Wait wait) = 0;
 
     /*!
-      @brief Close a bus and retire it from the registry.
+      @brief Close a bus acquired through this backend and free its registry slot.
 
-      The default implementation first reserves the identity in Closing,
-      closes the exact bus while that reservation is held, and only then
-      clears the registry slot. RemoteBackend overrides this to send a
-      BusRelease bytecode to the peer under the same ordering rule.
-
-      Returns `INVALID_ARGUMENT` if the exact live instance is not registered,
-      and `BUSY` while another owner/accessor exists or the identity is already
-      releasing. Success consumes the caller's reference at the BusView layer.
+      `OUT_OF_RESOURCE`, with the registry untouched, when this backend has
+      no owner domain id (`ownerDomainId() == 0`). Otherwise closes through
+      `GlobalBusRegistry::closeInDomain`, so the registry rules apply:
+      `CLOSED` for a handle whose bus is already closed, `BUSY`
+      while an Access is in flight or waiting or while a remote session holds
+      wire ids on the bus, `INVALID_ARGUMENT` for a handle of another kind or
+      of another backend's domain, and the teardown error when the bus could
+      not be torn down (the slot is then restored or quarantined). Dormant
+      accessors that stay bound do not block closing; their next Access
+      returns `CLOSED`. A backend whose buses need extra teardown (a remote
+      proxy releasing the peer's bus) does it in its bus's `closeBackend()`,
+      so `closeDomain` follows the same path.
      */
-    virtual result_t<void> closeBus(types::bus_kind_t kind, const ResourceKey& id,
-                                    const std::shared_ptr<IBus>& expected)
+    virtual result_t<void> closeBus(types::bus_kind_t kind, BusHandleToken token)
     {
-        if (id.kind != kind) {
+        if (token.valid() && token.busKind() != kind) {
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
-        auto& registry = busRegistry();
-        auto ticket    = registry.beginRelease(id, expected);
-        if (!ticket.has_value()) {
-            return m5::stl::make_unexpected(ticket.error());
+        // A backend that could not reserve an id owns no bus. Id 0 belongs to
+        // direct registry users, whose buses this backend must not close.
+        const uint8_t domain = ownerDomainId();
+        if (domain == 0) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
-        const auto outcome = expected->closeWithOutcome();
-        if (outcome.disposition == CloseDisposition::NoMutation) {
-            auto cancelled = registry.cancelRelease(ticket.value());
-            if (!cancelled.has_value()) {
-                return m5::stl::make_unexpected(cancelled.error());
-            }
-            return m5::stl::make_unexpected(outcome.error_code);
-        }
-        if (outcome.disposition == CloseDisposition::PartialOrUnknown) {
-            auto quarantined = registry.quarantineRelease(ticket.value());
-            if (!quarantined.has_value()) {
-                return m5::stl::make_unexpected(quarantined.error());
-            }
-            return m5::stl::make_unexpected(outcome.error_code);
-        }
-        auto committed = registry.commitRelease(ticket.value());
-        if (!committed.has_value()) {
-            // A ticket mismatch means we can no longer prove that restoring
-            // Live is safe. Keep Closing rather than exposing a possibly
-            // released backend under the old identity.
-            return m5::stl::make_unexpected(committed.error());
-        }
-        return {};
+        return GlobalBusRegistry::instance().closeInDomain(domain, token);
     }
 
     /*!
@@ -272,8 +270,86 @@ struct IHalBackend {
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
     }
 
+    /*!
+      @brief Acquire a slave bus in this backend's owner domain.
+
+      Registered under `BusRole::Slave` in `GlobalBusRegistry` using the same
+      pin `ResourceKey` as master buses so a master and a slave on the same
+      wiring collide with `INVALID_STATE`. Default returns `NOT_IMPLEMENTED`
+      (e.g. `RemoteBackend` or builds without a slave provider).
+     */
+    virtual result_t<BusHandleToken> acquireSlaveBus(types::bus_kind_t kind, const ResourceKey& id,
+                                                     const IBusConfig& cfg)
+    {
+        (void)kind;
+        (void)id;
+        (void)cfg;
+        return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
+    }
+
     virtual ~IHalBackend() = default;
 };
+
+namespace detail {
+/*!
+  @brief Registry key of a bus acquired through a native policy.
+
+  One rule for every provider (`Traits::nativeWiring` classifies the config):
+  - wiring given: the kind's pin identity, the same key a portable or logical
+    acquisition of those pins uses, so the two can never coexist;
+  - wiring omitted: the interned native resource (`token`, discriminated by
+    `identity_kind`);
+  - wiring partly given: `INVALID_ARGUMENT`.
+
+  The binding carries the native token in every case, which lets the registry
+  refuse a second wrapper of the same native resource under another key.
+ */
+template <class Traits>
+result_t<ResourceKey> nativePrimaryKey(const typename Traits::IBusConfig& cfg, NativeToken token,
+                                       NativeIdentityKind identity_kind)
+{
+    switch (Traits::nativeWiring(cfg)) {
+        case NativeWiring::Pins: {
+            const ResourceKey key = Traits::identityFromConfig(cfg);
+            if (!key.isValid()) {
+                break;
+            }
+            return key;
+        }
+        case NativeWiring::Omitted:
+            return ResourceKey::makeToken(Traits::KIND, ResourceTag::Native, token,
+                                          static_cast<uint32_t>(identity_kind));
+        case NativeWiring::Invalid:
+            break;
+    }
+    return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+}
+
+/*!
+  @brief Publish (or find) a native-policy bus in the backend's owner domain.
+
+  Shared by the native providers: the key and binding identify the bus,
+  `claim` holds the native resource it would use, `validate(IBus&)` checks a
+  hit, and `make()` builds the bus on a miss (see
+  `GlobalBusRegistry::acquireOrFind`). The registry takes `claim` when it
+  reserves a slot and returns it once that slot is empty again, so the bus
+  itself never returns the identity. `OUT_OF_RESOURCE` when the backend has
+  no owner domain id.
+ */
+template <class ValidateFn, class MakeFn>
+result_t<BusHandleToken> acquireInBackendDomain(IHalBackend& backend, const ResourceKey& key,
+                                                const BindingDescriptor& binding, NativeClaim& claim,
+                                                ValidateFn&& validate, MakeFn&& make, bool* created = nullptr)
+{
+    const uint8_t domain = backend.ownerDomainId();
+    if (domain == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    return GlobalBusRegistry::instance().acquireOrFind(domain, key.kind, BusRole::Master, key, binding, claim,
+                                                       std::forward<ValidateFn>(validate), std::forward<MakeFn>(make),
+                                                       created);
+}
+}  // namespace detail
 
 }  // namespace m5::hal::v2::bus
 

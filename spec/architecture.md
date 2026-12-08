@@ -60,29 +60,18 @@ variants      層を横断するメタ機構                                    
 
 **既定の v2 caller 入口は `m5::hal::v2::M5_Hal` object** (`m5::hal::v2::Hal&` 型)。
 `Hal` はローカルとリモートで共通の public facade で、sub-object (`Gpio` / `I2C` / `SPI` /
-`UART` / `I2S` / `Services` / `Memory`) を束ねる。ローカル資源の所有単位はcopy可能な
-`ResourceDomain` facadeのco-owned stateであり、`BusRegistry`、`GPIOGroup`、`ServiceRunner`、
-`Allocator`を一つのidentity namespaceに置く。`Hal()`は独立domainを作り、`Hal(domain)`は指定domainを
-共有する。`init()` / `connect("local")` はそのHalのdomainへlocal backendとadapterを束縛する。
-束縛経路での自 variant GPIO 登録 (`addGPIO`) の失敗は invariant break であり、戻り値を握り潰さず
-fail-fast で顕在化させる (正しく束ねられた variant では必ず成功するため、失敗 = 構成バグの即時検出)。
+`UART` / `I2S` / `PDM` / `Services` / `Memory`) を束ねる。`Hal()` は独立した
+`ResourceDomain` を作り、`Hal(domain)` は指定した domain の GPIO・サービス・メモリを共有する。
+バス実体はプロセス共通の `GlobalBusRegistry` が所有する。配線等を表す 32 バイトの
+`ResourceKey` を domain ごとに照合し、各 view は世代付きの 8 バイトのハンドルを返す。
 
-同一domainの同一`ResourceKey`は同じBus/lockへinternされ、別domainではkey値が同じでも別Busになる。
-`ResourceKey`のproduction ABIは全対応targetで32 B固定とし、target幅でidentity表現やregistry layoutを
-分岐させない。
-Busとfactoryはdomain stateをco-ownするため、取得済みBusはstack上の`Hal` / `ResourceDomain` facadeより
-長生きできる。`M5_Hal`はこの一般形のdefault-domain便利入口であり、local Halをprocess内一個に限定しない。
-
-リモート `Hal` は接続確立後に同型 API を提供する: `Hal remote; remote.connect(endpoint)` で接続する
-(endpoint = `"uart:<path>"` / `"tcp:<host>:<port>"`。typed API `remote.initUart(port)` /
-`remote.initTcp("host:port")` も存続)。以降は同じ `remote.I2C.acquire(cfg)` /
-`remote.SPI.acquire(cfg)` の形で proxy bus を取得でき、ローカル `Hal` と同一のコード面で使える。
-1 `Hal` は 1 接続先に束縛され、reconnect は旧 session を失効させる。旧 proxy は connection を
-延命せず `CLOSED` を返し、同一 session の RPC は session gate で直列化される。明示closeは
-exact-instance の唯一所有 handle を消費する。詳細は [design/remote.md](design/remote.md) と
-[design/bus_accessor.md](design/bus_accessor.md) を参照。`M5HALCore` はdefault `M5_Hal` facadeを構築する
-bootstrap singletonで、個々のlocal backendは各`Hal`のlocal connection stateが所有する。default利用では
-従来どおり`m5::hal::v2::M5_Hal.Gpio.*`の形で各sub-objectへアクセスする。
+`hal.begin()` はローカルに接続する。リモート接続を使う場合は `<M5HAL_v2_remote.hpp>` をインクルードし、
+`remote::connect(hal, "uart:<path>")` / `remote::connect(hal, "tcp:<host>:<port>")` で指定した機器に接続する
+（`Hal` 自体は型消去した `bus::IHalBinding` を所有し、リモート型へ依存しない）。どちらも機器の GPIO があれば slot 0 に登録する。
+以降の `hal.I2C.acquire(cfg)` などの呼び方は共通である。複数機器を同時に扱う場合は
+機器ごとに `Hal` を用意する。接続先を変更するには `end()` を完了してから再度接続する。
+最後の束縛を閉じると、その domain の旧 bus handle は `CLOSED` になる。
+詳細は [design/remote.md](design/remote.md) と [design/bus_accessor.md](design/bus_accessor.md) を参照。
 
 取得済みBusは全kind共通の`capabilities()`で、現在のinstanceが実装するoperation、数値limit、
 backend/session generationの固定長snapshotを返す。local/remoteのgeneric preflightはこのsnapshotを正本とする。

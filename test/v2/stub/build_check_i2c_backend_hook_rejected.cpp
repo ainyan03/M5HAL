@@ -4,7 +4,7 @@
 // provider/hook combination visible in a plain host build (software, remote);
 // arduino/espidf headers are not host-compilable, so their hook access is
 // enforced structurally by .github/scripts/check-spec-api.py instead.
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 
 #ifndef M5HAL_CHECK_PROVIDER
 #define M5HAL_CHECK_PROVIDER Bus_software

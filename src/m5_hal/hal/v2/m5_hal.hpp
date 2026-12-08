@@ -9,16 +9,17 @@
 // write `void scan(Hal& hal) { hal.I2C.acquire(...); }` and the
 // same function works for both local and remote backends.
 //
-// Three construction modes:
-//   - Default local: M5_Hal bootstraps its own ResourceDomain.
-//   - Isolated/shared local: Hal() owns an independent domain; Hal(domain)
-//     shares the supplied domain. init()/connect("local") binds its backend.
-//   - Remote: user creates `Hal remote;` then `remote.connect(endpoint)`.
-//     connect establishes the transport, creates a RemoteBackend, and
-//     wires BusViews to it. After connect, `remote.I2C.acquire()` creates
-//     proxy buses on the remote peer.
+// A Hal is not bound to anything when it is constructed. `begin()` decides
+// once what it talks to; buses and the pins of that device exist from then
+// until `end()`:
+//   - Local: `M5_Hal.begin()` (or `Hal hal; hal.begin()` for an isolated
+//     domain, `Hal hal{domain}` to share one).
+//   - Remote: `Hal remote; remote.begin("uart:/dev/ttyUSB0")`. begin
+//     establishes the transport and creates a RemoteBackend; afterwards
+//     `remote.I2C.acquire()` creates proxy buses on the remote peer and
+//     `remote.Gpio.tryGetPin(5)` is pin 5 of that peer.
 //
-// M5HALCore — internal singleton bootstrapping the default Hal facade.
+// M5HALCore — internal singleton that owns the default Hal facade.
 //
 // The Hal is exposed through `getM5_Hal()`
 // and `M5_Hal`.
@@ -34,7 +35,9 @@
 //     Use it only from caller-side code (setup / loop / function-local
 //     scopes). From namespace-scope initializers or another library's
 //     global constructor, ALWAYS go through `getM5_Hal()` to avoid the
-//     static initialization order fiasco.
+//     static initialization order fiasco. Either way the object is only
+//     constructed there, not bound: nothing can be acquired before
+//     `begin()`, so keep pins as `gpio_number_t` in constructors.
 //
 // Placement: an exception to the 1:1 namespace/filename rule. The
 // file stem is `m5_hal`, the namespace is `m5::hal::v2`, the class
@@ -43,14 +46,16 @@
 
 #include "../../../m5_hal_config.hpp"  // M5HAL_INLINE_V2
 
+#include <atomic>
+#include <cstdint>
+
 #include "bus/hal_backend.hpp"
+#include "bus/hal_binding.hpp"
 #include "bus/local_backend.hpp"
-#include "bus/registry.hpp"
 #include "gpio/group.hpp"
 #include "i2c/i2c.hpp"
 #include "i2s/i2s.hpp"
 #include "memory/allocator.hpp"
-#include "remote/remote_connection.hpp"
 #include "resource_domain.hpp"
 #include "service/service.hpp"
 #include "spi/spi.hpp"
@@ -62,9 +67,6 @@ M5HAL_INLINE_V2 namespace v2
 {
     class M5HALCore;
 
-    namespace remote {
-    struct RemoteConnectionState;
-    }
     namespace detail {
     struct LocalConnectionState;
     }
@@ -74,9 +76,8 @@ M5HAL_INLINE_V2 namespace v2
 
       A `Hal` exposes the resource objects co-owned by its `ResourceDomain`
       (GPIO, service runner, memory allocator, registry) and per-kind bus views
-      behind an `IHalBackend*`. A local binding is owned per Hal; `M5HALCore`
-      only bootstraps the default `M5_Hal`. Remote instances are backed by
-      `RemoteBackend`.
+      behind an `IHalBackend*`. `begin()` binds it to this MCU or to a remote
+      device; `M5HALCore` only constructs the default `M5_Hal`.
       User code writes `void scan(Hal& hal)` and works with either:
       @code
       void scanI2C(Hal& hal) {
@@ -84,8 +85,11 @@ M5HAL_INLINE_V2 namespace v2
           auto bus = hal.I2C.acquire(cfg);
           // works identically for local and remote
       }
+      M5_Hal.begin();
       scanI2C(M5_Hal);      // local
-      scanI2C(remote_hal);  // remote (after connect/initUart/initTcp)
+      Hal remote;
+      remote.begin("uart:/dev/ttyUSB0");
+      scanI2C(remote);      // the device on the other end
       @endcode
 
       Copy and move are disabled: the local singleton must not move, and
@@ -97,32 +101,34 @@ M5HAL_INLINE_V2 namespace v2
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
     public:
         enum class RemoteAdoptionStep : uint8_t {
-            RemoveOldService,
-            RemoveOldGpio,
-            AddNewGpio,
-            AddNewService,
-            RemoveNewGpioRollback,
-            AddOldGpioRollback,
-            AddOldServiceRollback,
+            AddGpio,
+            AddService,
         };
 
     private:
         struct RemoteAdoptionFault {
-            RemoteAdoptionStep step = RemoteAdoptionStep::RemoveOldService;
+            RemoteAdoptionStep step = RemoteAdoptionStep::AddGpio;
             error::error_t error    = error::error_t::OK;
         };
-        RemoteAdoptionFault _remote_adoption_faults[2]{};
-        size_t _remote_adoption_fault_count = 0;
-        size_t _remote_adoption_fault_next  = 0;
+        RemoteAdoptionFault _remote_adoption_fault{};
+        bool _remote_adoption_fault_armed = false;
 #endif
         ResourceDomain _domain;
         bus::IHalBackend* _backend;
         std::shared_ptr<detail::LocalConnectionState> _local_connection;
-        remote::RemoteConnectionState* _connection = nullptr;
-        // A Pin/PortAccess is a non-owning value handle.  Preserve only the
+        std::unique_ptr<bus::IHalBinding> _external_binding;
+        // A Pin/PortAccess is a non-owning value handle. Preserve only the
         // disconnected GPIO ports until this Hal dies; never retain the old
         // connection, session object, or transport buffers.
-        std::unique_ptr<remote::RemoteGpioOwner> _retired_remote_gpios;
+        std::unique_ptr<bus::IRetiredStorage> _retired_storage;
+        std::atomic<uint64_t> _binding_generation{0};
+        // The external device's GPIO is registered as slot 0 of `Gpio`, and its
+        // service in `Services`.
+        bool _external_gpio_attached = false;
+        bool _external_service_added = false;
+        // end() left the domain in DomainBinding::Ending and this Hal is the
+        // one that finishes it.
+        bool _ending = false;
 
     public:
         gpio::GPIOGroup& Gpio;
@@ -135,8 +141,11 @@ M5HAL_INLINE_V2 namespace v2
           All kinds are backend-delegating views:
           `hal.I2C.acquire(cfg)` / `hal.SPI.acquire(cfg)` /
           `hal.UART.acquire(cfg)` / `hal.I2S.acquire(cfg)` / `hal.PDM.acquire(cfg)` intern the bus
-          for `cfg`'s pins and return a `shared_ptr` — one physical wiring,
-          one shared instance.
+          for `cfg`'s pins and return a handle to it — one physical wiring,
+          one bus. The process-wide bus registry owns the bus; it stays open
+          until `close(handle)` on the same view (or on another `Hal` sharing
+          this one's `ResourceDomain`), or until `end()`. Before `begin()`
+          every `acquire` returns `NOT_CONNECTED`.
           @{
          */
         i2c::BusView I2C;
@@ -173,75 +182,177 @@ M5HAL_INLINE_V2 namespace v2
         }
 
         /*!
-          @name Remote connection (exclusive binding).
+          @name Binding (decided once by begin, released by end).
 
-          Establish a transport to a remote peer and bind ALL kind views
-          of this `Hal` to that peer's backend (any previous binding —
-          including host-local buses on a PC build — is replaced; one
-          `Hal` is the window to exactly one device). `connect()` accepts
-          `nullptr`, `""`, or `"local"` for the process-local backend;
-          `"uart:<path>"` for serial; and `"tcp:<host>:<port>"` for TCP.
-          `init()` is an idempotent ensure-bound operation: it keeps any
-          existing local or remote binding, and binds local only when this
-          `Hal` is still unbound. To use host-local buses and a remote
-          device at the same time, construct a second `Hal` for the remote
-          side. The defaulted `DeviceConfig` is sufficient for a standard
-          connection. `port` is a serial device path (e.g. "/dev/ttyUSB0",
-          "COM5"); `endpoint` is "host:port" (e.g. "192.168.1.10:3333").
+          A `Hal` is the window to exactly one device. `begin()` binds it
+          to the MCU (or host) this code runs on; `begin(endpoint)` names
+          the device: `nullptr`, `""` or `"local"` for this one,
+          `"uart:<path>"` for a serial link (e.g. "uart:/dev/ttyUSB0",
+          "uart:COM5") and `"tcp:<host>:<port>"` for TCP
+          (e.g. "tcp:192.168.1.10:3333"). The defaulted `DeviceConfig` is
+          sufficient for a standard connection. Binding fills slot 0 of
+          `Gpio` with the pins of that device, so `Gpio.tryGetPin(5)` is
+          pin 5 of whatever this `Hal` talks to.
 
-          A remote `gpio::Pin` / `GPIOGroup::PortAccess` obtained before a
-          successful reconnect is never rebound to the new peer. Its port
-          storage remains valid until this `Hal` is destroyed, but its old
-          session is closed: reads return the final cached level, writes are
-          no-ops, and mode changes report CLOSED.
+          The binding is never replaced: to talk to another device use
+          another `Hal`, or `end()` this one first. To use host-local buses
+          and a remote device at the same time, construct a second `Hal`
+          for the remote side.
+
+          The binding is a property of the `ResourceDomain`. A `Hal` that
+          shares a locally bound domain joins it with `begin()`; a domain
+          bound to a remote device accepts no second `Hal`
+          (`INVALID_STATE`).
           @{
          */
-        [[nodiscard]] result_t<void> connect(const char* endpoint = nullptr, const remote::DeviceConfig& cfg = {});
-        [[nodiscard]] result_t<void> init(void);
-        result_t<void> initUart(const char* port, const remote::DeviceConfig& cfg = {});
-        result_t<void> initTcp(const char* endpoint, const remote::DeviceConfig& cfg = {});
+
+        /*!
+          @brief Bind to the local device. The only idempotent form.
+
+          `OK` when this `Hal` is already bound locally. `INVALID_STATE`
+          when it, or its domain, is bound to a remote device. `BUSY` while
+          an `end()` of the domain has not finished, and while another
+          `begin()` or `end()` of the domain is running (on this `Hal` from
+          another task, or on a `Hal` that shares the domain).
+          `OUT_OF_RESOURCE` when the domain cannot take another `Hal`.
+         */
+        [[nodiscard]] result_t<void> begin(void);
+
+        /*!
+          @brief Bind to the local device, rejecting if already bound (`INVALID_STATE`).
+
+          Non-idempotent counterpart of `begin()` used when an explicit device
+          binding is requested (e.g. `remote::connect(hal, "local")`).
+         */
+        [[nodiscard]] result_t<void> beginLocalOnce(void);
+
+        /*!
+          @brief Bind to an exclusive external backend constructed by `make_binding`.
+
+          Reserves the domain transition, validates that this `Hal` and its
+          domain are unbound, invokes `make_binding()` (expected to return
+          `result_t<std::unique_ptr<bus::IHalBinding>>`), attaches slot-0 GPIO
+          and service if present, and transfers ownership of the binding into
+          this `Hal`. Rolls back partially attached resources on failure.
+         */
+        template <typename Factory>
+        [[nodiscard]] result_t<void> bindExternal(Factory&& make_binding)
+        {
+            auto& state = *_domain._state;
+            {
+                runtime::MutexGuard guard{state.binding_mutex};
+                if (state.transition != detail::DomainTransition::None || state.binding == DomainBinding::Ending) {
+                    return m5::stl::make_unexpected(error::error_t::BUSY);
+                }
+                if (_backend != nullptr || state.binding != DomainBinding::Unbound) {
+                    return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+                }
+                state.transition = detail::DomainTransition::Beginning;
+            }
+
+            struct Settle {
+                detail::DomainState& state;
+                Hal& hal;
+                bool bound;
+                ~Settle()
+                {
+                    runtime::MutexGuard guard{state.binding_mutex};
+                    if (bound) {
+                        state.binding = DomainBinding::Remote;
+                        hal._binding_generation.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                    state.transition = detail::DomainTransition::None;
+                }
+            } settle{state, *this, false};
+
+            auto created = make_binding();
+            if (!created.has_value()) {
+                return m5::stl::make_unexpected(created.error());
+            }
+            auto adopted = adoptExternalBinding(std::move(created.value()));
+            settle.bound = adopted.has_value();
+            return adopted;
+        }
+
+        /*!
+          @brief Close every bus of the binding and unbind.
+
+          `OK` when this `Hal` is not bound. Otherwise, checked before
+          anything changes (`BUSY`, with the obstacle logged): a GPIO
+          expander the application registered (slot 1 and above) is still
+          there, or a bus of the binding has an Access in progress or
+          waiting, is being constructed or closed, or still has remote wire
+          IDs. Idle buses do not block: they are closed here, and an
+          Accessor still bound to one reports `CLOSED` from then on. `BUSY`
+          also while another `begin()` or `end()` of the domain is running.
+          While `end()` runs, `Gpio.addGPIO()` returns `BUSY`.
+
+          When some bus could be closed and another could not, the first
+          error is returned and the domain stays in `DomainBinding::Ending`:
+          every handle from before is closed (also that of a bus whose
+          teardown changed nothing), `begin()` and `Gpio.addGPIO()` return
+          `BUSY`, and calling `end()` again retries the rest. When no bus
+          could be closed, nothing has changed and the binding stays as it
+          was. A remote peer that does not confirm the release of a bus (the
+          request cannot be delivered, or it does not answer) does not hold
+          `end()` back: the connection is going away, so the session is
+          closed and the proxies are closed locally. A failure that is not
+          the peer's is not treated that way.
+
+          If a teardown throws, the exception passes through `end()`; the
+          domain is then in `Ending` as after any other partial close.
+
+          On success the watch sink and all watches are removed, slot 0 of
+          `Gpio` is emptied, a remote connection is closed, and the `Hal`
+          can `begin()` again, with another device if wanted. Pins are
+          plain values that cannot be tracked: drop them before `end()`. A
+          remote pin kept across it reads its last level and ignores
+          writes; a local pin still refers to the MCU.
+
+          A `Hal` that shares a locally bound domain with others only
+          leaves it; the last one to leave closes the buses.
+         */
+        [[nodiscard]] result_t<void> end(void);
+
+        /*!
+          @brief End the current binding only if its generation matches `expected_generation`.
+
+          Returns `OK` without touching a newer binding when the generation no
+          longer matches.
+         */
+        [[nodiscard]] result_t<void> endBinding(uint64_t expected_generation);
         /*! @} */
 
-        /*! @brief Whether this Hal currently owns a remote connection.
-
-          This is a binding-kind snapshot, not a transport liveness probe.
-          It is false for both an unbound Hal and a Hal bound to the local
-          backend. A transport failure does not destroy the connection
-          object, so operation `result_t` values remain authoritative.
-         */
-        bool hasRemoteConnection(void) const
+        /*! @brief Whether this Hal currently owns an external binding (e.g. remote). */
+        bool hasExternalBinding(void) const
         {
-            return _connection != nullptr;
+            return _external_binding != nullptr;
         }
 
-        // Borrowed low-level escape hatch. The pointer is valid only until the
-        // next connect/initUart/initTcp call or this Hal's destruction. Bus
-        // proxies use an internal shared session handle and remain safely
-        // callable after that point (they report CLOSED instead of retaining
-        // this connection).
-        remote::RemoteSession* session(void);
-        const remote::Capabilities* capabilities(void) const;
-        result_t<bool> pumpRemote(const remote::PumpConfig& cfg = {});
+        /*! @brief Borrowed pointer to the current external binding, or nullptr. */
+        bus::IHalBinding* externalBinding(void)
+        {
+            return _external_binding.get();
+        }
+        const bus::IHalBinding* externalBinding(void) const
+        {
+            return _external_binding.get();
+        }
+
+        /*! @brief Monotonically incremented on each successful bind. */
+        uint64_t bindingGeneration(void) const
+        {
+            return _binding_generation.load(std::memory_order_acquire);
+        }
 
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-        void setRemoteAdoptionFaults(RemoteAdoptionStep first, error::error_t first_error, RemoteAdoptionStep second,
-                                     error::error_t second_error)
+        // The next begin() to a remote device fails at `step` with `error`.
+        void setRemoteAdoptionFault(RemoteAdoptionStep step, error::error_t error)
         {
-            _remote_adoption_faults[0]   = {first, first_error};
-            _remote_adoption_faults[1]   = {second, second_error};
-            _remote_adoption_fault_count = 2;
-            _remote_adoption_fault_next  = 0;
+            _remote_adoption_fault       = {step, error};
+            _remote_adoption_fault_armed = true;
         }
 #endif
-
-        types::gpio_slot_t remoteGpioSlot(void) const
-        {
-            return _remote_gpio_slot;
-        }
-        bool hasRemoteGpio(void) const
-        {
-            return _has_remote_gpio;
-        }
 
         Hal(const Hal&)            = delete;
         Hal& operator=(const Hal&) = delete;
@@ -249,6 +360,8 @@ M5HAL_INLINE_V2 namespace v2
         Hal& operator=(Hal&&)      = delete;
 
     protected:
+        // Test seam: views bound to `backend` without a domain binding.
+        // begin()/end() are not meant to be used on such an object.
         explicit Hal(bus::IHalBackend* backend)
             : _domain{},
               _backend{backend},
@@ -266,16 +379,22 @@ M5HAL_INLINE_V2 namespace v2
         friend class M5HALCore;
 
     private:
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-        error::error_t takeRemoteAdoptionFault(RemoteAdoptionStep step)
-        {
-            if (_remote_adoption_fault_next < _remote_adoption_fault_count &&
-                _remote_adoption_faults[_remote_adoption_fault_next].step == step) {
-                return _remote_adoption_faults[_remote_adoption_fault_next++].error;
-            }
-            return error::error_t::OK;
-        }
-#endif
+        // What an attempt to end the binding left behind.
+        enum class EndProgress : uint8_t {
+            Unchanged,  // nothing was closed; the binding is as it was
+            Partial,    // some buses are closed, some could not be
+            Done,       // everything is closed and released
+        };
+
+        result_t<void> beginInternal(bool idempotent);
+        result_t<void> endInternal(bool check_generation, uint64_t expected_generation);
+        result_t<void> bindLocal(void);
+        // The work behind end(), with the domain's transition held.
+        // `closing` is set once the buses may have started to close.
+        result_t<void> disconnect(EndProgress& progress, bool& closing);
+        result_t<void> releaseBinding(void);
+        uint8_t boundDomainId(void) const;
+
         template <typename Operation>
         result_t<void> runRemoteAdoptionStep(
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
@@ -284,9 +403,9 @@ M5HAL_INLINE_V2 namespace v2
             Operation&& operation)
         {
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-            const auto injected = takeRemoteAdoptionFault(step);
-            if (error::isError(injected)) {
-                return m5::stl::make_unexpected(injected);
+            if (_remote_adoption_fault_armed && _remote_adoption_fault.step == step) {
+                _remote_adoption_fault_armed = false;
+                return m5::stl::make_unexpected(_remote_adoption_fault.error);
             }
 #endif
             return operation();
@@ -300,251 +419,77 @@ M5HAL_INLINE_V2 namespace v2
             I2S.setBackend(backend);
             PDM.setBackend(backend);
         }
-        // Select the lowest slot before touching the current connection. The
-        // current remote slot is reclaimable because connection replacement
-        // removes it before committing the new registration.
-        result_t<bool> preflightRemoteGPIO(const gpio::IGPIO* gpio, types::gpio_slot_t& selected_slot) const
+        // Keep the storage behind pins of an external binding that is going away.
+        void retainRetiredStorage(bus::IHalBinding* binding)
         {
-            if (gpio == nullptr) {
-                return false;
-            }
-
-            const uint16_t pin_count = gpio->getPinCount();
-            if (pin_count == 0 || pin_count > 256) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
-
-            size_t occupied = 0;
-            bool found      = false;
-            for (size_t candidate = 0; candidate < gpio::GPIOGroup::kSlotCount; ++candidate) {
-                const auto slot                = static_cast<types::gpio_slot_t>(candidate);
-                const bool reclaiming_old_slot = _has_remote_gpio && slot == _remote_gpio_slot;
-                if (Gpio.hasGPIO(slot) && !reclaiming_old_slot) {
-                    ++occupied;
-                    continue;
-                }
-                if (!found) {
-                    selected_slot = slot;
-                    found         = true;
-                }
-            }
-
-            if (!found || occupied >= gpio::GPIOGroup::kMaxEntries) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
-            return true;
-        }
-        result_t<void> registerRemoteGPIO(const gpio::IGPIO* gpio, types::gpio_slot_t slot)
-        {
-            if (gpio == nullptr) {
-                return {};
-            }
-            auto r = Gpio.addGPIO(gpio, slot);
-            if (!r.has_value()) {
-                return m5::stl::make_unexpected(r.error());
-            }
-            _remote_gpio_slot = slot;
-            _has_remote_gpio  = true;
-            return {};
-        }
-        void retireRemoteGPIO()
-        {
-            if (_connection == nullptr) {
+            if (binding == nullptr) {
                 return;
             }
-            auto owner = _connection->releaseGpioOwnership();
-            if (owner != nullptr) {
-                owner->next           = std::move(_retired_remote_gpios);
-                _retired_remote_gpios = std::move(owner);
+            auto storage = binding->releaseRetiredStorage();
+            if (storage != nullptr) {
+                storage->next    = std::move(_retired_storage);
+                _retired_storage = std::move(storage);
             }
         }
-        void retainRemoteGPIOOwner(remote::RemoteConnectionState* connection)
+        // Publish an established external binding as this Hal's binding. The
+        // domain is unbound here (bindExternal checked it), so there is nothing
+        // to replace: the device's GPIO becomes slot 0, its service joins the
+        // runner, and a failure of either takes the other back out.
+        result_t<void> adoptExternalBinding(std::unique_ptr<bus::IHalBinding> binding)
         {
-            if (connection == nullptr) {
-                return;
-            }
-            auto owner = connection->releaseGpioOwnership();
-            if (owner != nullptr) {
-                owner->next           = std::move(_retired_remote_gpios);
-                _retired_remote_gpios = std::move(owner);
-            }
-        }
-        void quarantineRemoteAdoption(remote::RemoteConnectionState* old_connection,
-                                      std::unique_ptr<remote::RemoteConnectionState>& next_connection)
-        {
-            // A rollback failure means neither registration set can be
-            // represented truthfully. Stop both producers, close both
-            // transports, and publish one unbound facade. Cleanup is best
-            // effort, but GPIO owners are retained even when an entry cannot
-            // be removed so GPIOGroup never contains a dangling pointer.
-            if (old_connection != nullptr && old_connection->service() != nullptr) {
-                (void)Services.remove(*old_connection->service());
-            }
-            if (next_connection != nullptr && next_connection->service() != nullptr) {
-                (void)Services.remove(*next_connection->service());
-            }
-            if (_has_remote_gpio) {
-                (void)Gpio.removeGPIO(_remote_gpio_slot);
-            }
-            _has_remote_gpio = false;
-
-            if (old_connection != nullptr) {
-                auto handle = old_connection->sessionHandle();
-                if (handle != nullptr) {
-                    (void)handle->close();
-                }
-            }
-            if (next_connection != nullptr) {
-                auto handle = next_connection->sessionHandle();
-                if (handle != nullptr) {
-                    (void)handle->close();
-                }
-            }
-            retainRemoteGPIOOwner(old_connection);
-            retainRemoteGPIOOwner(next_connection.get());
-            _connection = nullptr;
-            setBackendAll(nullptr);
-            delete old_connection;
-        }
-        result_t<void> adoptRemoteConnection(std::unique_ptr<remote::RemoteConnectionState> connection)
-        {
-            if (connection == nullptr) {
+            if (binding == nullptr) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
-
-            types::gpio_slot_t next_gpio_slot = 0;
-            auto gpio_plan                    = preflightRemoteGPIO(connection->gpio(), next_gpio_slot);
-            if (!gpio_plan.has_value()) {
-                return m5::stl::make_unexpected(gpio_plan.error());
-            }
-
-            auto* old_connection            = _connection;
-            const bool restore_remote_gpio  = _has_remote_gpio;
-            const auto old_remote_gpio_slot = _remote_gpio_slot;
-            const auto* old_remote_gpio =
-                restore_remote_gpio && old_connection != nullptr ? old_connection->gpio() : nullptr;
-
-            if (old_connection != nullptr && old_connection->service() != nullptr) {
-                auto removed = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                    RemoteAdoptionStep::RemoveOldService,
-#endif
-                    [&]() { return Services.remove(*old_connection->service()); });
-                if (!removed.has_value()) {
-                    return m5::stl::make_unexpected(removed.error());
-                }
-            }
-            if (_has_remote_gpio) {
-                auto removed = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                    RemoteAdoptionStep::RemoveOldGpio,
-#endif
-                    [&]() { return Gpio.removeGPIO(_remote_gpio_slot); });
-                if (!removed.has_value()) {
-                    if (old_connection != nullptr && old_connection->service() != nullptr) {
-                        auto restored = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                            RemoteAdoptionStep::AddOldServiceRollback,
-#endif
-                            [&]() { return Services.add(*old_connection->service()); });
-                        if (!restored.has_value()) {
-                            const auto original = removed.error();
-                            quarantineRemoteAdoption(old_connection, connection);
-                            return m5::stl::make_unexpected(original);
-                        }
+            struct RollbackGuard {
+                Hal& hal;
+                bus::IHalBinding& binding;
+                bool committed = false;
+                ~RollbackGuard()
+                {
+                    if (committed) {
+                        return;
                     }
-                    return m5::stl::make_unexpected(removed.error());
-                }
-                _has_remote_gpio = false;
-            }
-
-            auto restore_old_registration = [&]() -> result_t<void> {
-                if (_has_remote_gpio) {
-                    auto removed = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                        RemoteAdoptionStep::RemoveNewGpioRollback,
-#endif
-                        [&]() { return Gpio.removeGPIO(_remote_gpio_slot); });
-                    if (!removed.has_value()) {
-                        return m5::stl::make_unexpected(removed.error());
+                    if (hal._external_service_added && binding.service() != nullptr) {
+                        (void)hal.Services.remove(*binding.service());
+                        hal._external_service_added = false;
                     }
-                    _has_remote_gpio = false;
-                }
-                if (restore_remote_gpio) {
-                    auto restored = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                        RemoteAdoptionStep::AddOldGpioRollback,
-#endif
-                        [&]() { return Gpio.addGPIO(old_remote_gpio, old_remote_gpio_slot); });
-                    if (!restored.has_value()) {
-                        return m5::stl::make_unexpected(restored.error());
-                    }
-                    _remote_gpio_slot = old_remote_gpio_slot;
-                    _has_remote_gpio  = true;
-                }
-                if (old_connection != nullptr && old_connection->service() != nullptr) {
-                    auto restored = runRemoteAdoptionStep(
-#if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                        RemoteAdoptionStep::AddOldServiceRollback,
-#endif
-                        [&]() { return Services.add(*old_connection->service()); });
-                    if (!restored.has_value()) {
-                        return m5::stl::make_unexpected(restored.error());
+                    (void)binding.closeSession();
+                    if (hal._external_gpio_attached) {
+                        (void)hal.Gpio.detachDevice();
+                        hal._external_gpio_attached = false;
                     }
                 }
-                return {};
-            };
+            } rollback{*this, *binding};
 
-            if (gpio_plan.value()) {
-                auto registration = runRemoteAdoptionStep(
+            const gpio::IGPIO* device_gpio = binding->gpio();
+            if (device_gpio != nullptr) {
+                auto attached = runRemoteAdoptionStep(
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                    RemoteAdoptionStep::AddNewGpio,
+                    RemoteAdoptionStep::AddGpio,
 #endif
-                    [&]() { return registerRemoteGPIO(connection->gpio(), next_gpio_slot); });
-                if (!registration.has_value()) {
-                    auto restored = restore_old_registration();
-                    if (!restored.has_value()) {
-                        const auto original = registration.error();
-                        quarantineRemoteAdoption(old_connection, connection);
-                        return m5::stl::make_unexpected(original);
-                    }
-                    return m5::stl::make_unexpected(registration.error());
+                    [&]() { return Gpio.attachDevice(device_gpio); });
+                if (!attached.has_value()) {
+                    return m5::stl::make_unexpected(attached.error());
                 }
+                _external_gpio_attached = true;
+                binding->bindGpioEvents(Gpio, 0);
             }
-            if (_has_remote_gpio) {
-                connection->bindGpioEvents(Gpio, _remote_gpio_slot);
-            }
-            if (connection->service() != nullptr) {
+            if (binding->service() != nullptr) {
                 auto added = runRemoteAdoptionStep(
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-                    RemoteAdoptionStep::AddNewService,
+                    RemoteAdoptionStep::AddService,
 #endif
-                    [&]() { return Services.add(*connection->service()); });
+                    [&]() { return Services.add(*binding->service()); });
                 if (!added.has_value()) {
-                    auto restored = restore_old_registration();
-                    if (!restored.has_value()) {
-                        const auto original = added.error();
-                        quarantineRemoteAdoption(old_connection, connection);
-                        return m5::stl::make_unexpected(original);
-                    }
                     return m5::stl::make_unexpected(added.error());
                 }
+                _external_service_added = true;
             }
-
-            if (old_connection != nullptr) {
-                auto old_handle = old_connection->sessionHandle();
-                if (old_handle != nullptr) {
-                    (void)old_handle->close();
-                }
-                retireRemoteGPIO();
-            }
-            _connection = connection.release();
-            setBackendAll(&_connection->backend());
-            delete old_connection;
+            rollback.committed = true;
+            _external_binding  = std::move(binding);
+            setBackendAll(&_external_binding->halBackend());
             return {};
         }
-        types::gpio_slot_t _remote_gpio_slot = 0;
-        bool _has_remote_gpio                = false;
     };
 
     /*!

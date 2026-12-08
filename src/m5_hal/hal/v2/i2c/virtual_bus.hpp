@@ -301,8 +301,8 @@ public:
     }
     ~SlaveEndpoint()
     {
-        if (_accessor.inAccess()) {
-            (void)_accessor.endAccess(bus::WaitFor::ms(0));
+        if (_accessor.isListening()) {
+            (void)_accessor.stopListening(bus::WaitFor::ms(0));
         }
     }
 
@@ -327,14 +327,15 @@ public:
 private:
     void initBus(SlaveLineDriver& lines, uint8_t address, TxUnderrun tx_underrun = TxUnderrun::Fill)
     {
-        auto cfg = SlaveBusConfig{}.setAddress(address).setTxUnderrun(tx_underrun);
-        auto r   = _bus.init(lines, cfg);
+        const auto policy = (tx_underrun == TxUnderrun::Stretch)
+                                ? TxUnderrunPolicy::stretchThenFill(bus::WaitFor::ms(100))
+                                : TxUnderrunPolicy::fill();
+        auto cfg          = SlaveBusConfig{}.setAddress(address).setTxUnderrun(policy);
+        auto r            = _bus.init(lines, cfg);
         assert(r.has_value() && "SlaveEndpoint: init failed");
         (void)r;
-        // Wire acceptance is scoped to the Access; open it for the endpoint's
-        // lifetime so the address responds like a resident device.
-        auto begun = _accessor.beginAccess(bus::WaitForever{});
-        assert(begun.has_value() && "SlaveEndpoint: beginAccess failed");
+        auto begun = _accessor.startListening();
+        assert(begun.has_value() && "SlaveEndpoint: startListening failed");
         (void)begun;
     }
 

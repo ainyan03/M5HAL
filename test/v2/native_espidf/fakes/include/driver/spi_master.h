@@ -20,6 +20,9 @@ constexpr uint32_t SPI_DEVICE_3WIRE        = 1u << 2;
 constexpr uint32_t SPI_DEVICE_HALFDUPLEX   = 1u << 4;
 constexpr uint32_t SPI_DEVICE_NO_DUMMY     = 1u << 6;
 constexpr uint32_t SPI_TRANS_USE_TXDATA    = 1u << 3;
+// Same bit as the SDK: the transaction is the `base` of a spi_transaction_ext_t
+// and the driver reads `dummy_bits` from the extension.
+constexpr uint32_t SPI_TRANS_VARIABLE_DUMMY = 1u << 7;
 
 struct spi_bus_config_t {
     int mosi_io_num;
@@ -78,6 +81,13 @@ struct spi_transaction_t {
     };
 };
 
+struct spi_transaction_ext_t {
+    spi_transaction_t base;
+    uint8_t command_bits;
+    uint8_t address_bits;
+    uint8_t dummy_bits;
+};
+
 struct spi_device_t {};
 using spi_device_handle_t = spi_device_t*;
 
@@ -106,6 +116,7 @@ struct FakeSpiMaster {
     std::vector<size_t> tx_lengths;
     std::vector<std::pair<size_t, size_t>> data_lengths;
     std::vector<uint8_t> transmitted;
+    std::vector<uint8_t> variable_dummy_bits;  ///< dummy_bits of each SPI_TRANS_VARIABLE_DUMMY transaction.
     std::vector<std::string> call_order;
 };
 
@@ -296,6 +307,10 @@ inline esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_tra
         return ESP_ERR_INVALID_ARG;
     }
     state.call_order.emplace_back("polling_transmit");
+    if ((transaction->flags & SPI_TRANS_VARIABLE_DUMMY) != 0) {
+        const auto* ext = reinterpret_cast<const spi_transaction_ext_t*>(transaction);
+        state.variable_dummy_bits.push_back(ext->dummy_bits);
+    }
     if ((transaction->flags & SPI_TRANS_USE_TXDATA) == 0 &&
         (transaction->tx_buffer != nullptr || transaction->rx_buffer != nullptr)) {
         state.call_order.emplace_back("poll_data");

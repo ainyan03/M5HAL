@@ -9,15 +9,23 @@ constexpr unsigned MALLOC_CAP_INTERNAL = 2;
 constexpr unsigned MALLOC_CAP_8BIT     = 4;
 
 namespace m5hal_hostharness {
-inline bool denyDmaHeapAlloc        = false;
-inline unsigned lastAlignedHeapCaps = 0;
+inline bool denyDmaHeapAlloc         = false;
+inline unsigned lastAlignedHeapCaps  = 0;
 inline size_t alignedHeapAllocations = 0;
 inline size_t heapFrees              = 0;
+inline unsigned lastHeapCaps         = 0;
+inline size_t heapAllocations        = 0;
 }  // namespace m5hal_hostharness
 
-inline void* heap_caps_malloc(size_t size, unsigned)
+inline void* heap_caps_malloc(size_t size, unsigned caps)
 {
-    return std::malloc(size);
+    m5hal_hostharness::lastHeapCaps = caps;
+    if ((caps & MALLOC_CAP_DMA) != 0 && m5hal_hostharness::denyDmaHeapAlloc) {
+        return nullptr;
+    }
+    void* ptr = std::malloc(size);
+    if (ptr != nullptr) ++m5hal_hostharness::heapAllocations;
+    return ptr;
 }
 
 inline void* heap_caps_aligned_alloc(size_t alignment, size_t size, unsigned caps)

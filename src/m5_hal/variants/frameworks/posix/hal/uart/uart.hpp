@@ -67,6 +67,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "posix";
+    }
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
@@ -81,10 +85,7 @@ protected:
     result_t<size_t> readableBytesBackend(bus::OperationContext<uart::AccessConfig>& context) override;
 
 public:
-    result_t<void> adoptOwnedNative(
-        int fd, const IBusConfig& config, size_t tx_coalesce_bytes,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token,
-        bool borrowed = false);
+    result_t<void> adoptOwnedNative(int fd, const IBusConfig& config, size_t tx_coalesce_bytes, bool borrowed = false);
     int nativeHandle() const
     {
         return _fd;
@@ -134,20 +135,15 @@ private:
     bool _begun                  = false;
     bool _original_termios_valid = false;
     struct termios _original_termios {};
-    uart::AccessConfig _applied_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
-    size_t _co_used = 0;
+    uart::AccessConfig _applied_cfg = makeUnconfiguredAccessConfig<uart::AccessConfig>();
+    size_t _co_used                 = 0;
     uint8_t _co_buf[kCoalesceCapacity];
     // Leaf mutex (see uart::IBus class comment) guarding
     // _fd/_owns_fd/_begun/_applied_cfg/_co_buf/_co_used against concurrent
-    // TX/RX access (B12: the coalescing buffer is written by write() and
+    // TX/RX access (the coalescing buffer is written by write() and
     // drained by read()/readableBytes(), i.e. from either channel).
     runtime::Mutex _state_mutex;
     uint32_t _reconfig_skips = 0;  // rejected reconfigures (opposite channel busy); read via reconfigSkips()
-    // `IBus::_local_resources.lifetime` co-owns the DomainState containing
-    // this interner until after Bus_posix destruction.
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
-    bus::NativeToken _native_token{};
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_posix(const bus::LocalResourceContext&, const IBusConfig&)
@@ -155,28 +151,20 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_posix(const bus::Loca
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 }
 
-template <class Policy>
-struct NativeProvider_posix {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
+template <>
+struct NativeProvider<native::Borrowed<NativeFd>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<NativeFd>);
 };
 
 template <>
-struct NativeProvider_posix<native::Borrowed<NativeFd>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<NativeFd>);
+struct NativeProvider<native::Managed<NativePath>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Managed<NativePath>);
 };
 
 template <>
-struct NativeProvider_posix<native::Managed<NativePath>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, native::Managed<NativePath>);
-};
-
-template <>
-struct NativeProvider_posix<native::Managed<NativePath, NativeOptions>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                   native::Managed<NativePath, NativeOptions>);
+struct NativeProvider<native::Managed<NativePath, NativeOptions>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
+                                                 native::Managed<NativePath, NativeOptions>);
 };
 
 }  // namespace m5::hal::v2::uart

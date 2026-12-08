@@ -86,6 +86,8 @@ bool ScopedSlaveServiceRegistration::registered() const
 
 result_t<void> SlaveBus_software::init(SlaveLineDriver &lines, const SlaveBusConfig &config)
 {
+    // No pin of the local device is resolved here, so this entry does not
+    // wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -95,11 +97,16 @@ result_t<void> SlaveBus_software::init(SlaveLineDriver &lines, const SlaveBusCon
     }
     runtime::ScopedUnlock unlock{_queued_mutex};
 
-    if (_queued_active || _queued_frame_active) {
+    if (_queued_active || _queued_frame_active || _queued_detached.load(std::memory_order_acquire)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     if (config.address_is_10bit || config.address > 0x7F) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (config.tx_underrun.mode == TxUnderrun::Stretch &&
+        (!config.tx_underrun.stretch_limit.representable() ||
+         config.tx_underrun.stretch_limit.microseconds() > static_cast<uint64_t>(UINT32_MAX / 1000u))) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
     _lines  = &lines;
     _config = config;
@@ -124,18 +131,21 @@ result_t<void> SlaveBus_software::teardownBackend(void)
     }
     runtime::ScopedUnlock unlock{_queued_mutex};
 
-    if (_queued_active) {
+    const bool detached = _queued_detached.load(std::memory_order_acquire);
+    if (_queued_active && !detached) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     if (_lines != nullptr) {
         _lines->pullSdaLow(false);
         _lines->pullSclLow(false);
     }
+    resetProtocol();
     _lines           = nullptr;
     _queued_active   = false;
     _queued_closing  = false;
     _queued_accessor = nullptr;
     _queued_context  = nullptr;
+    _queued_detached.store(false, std::memory_order_release);
     return {};
 }
 
@@ -165,7 +175,7 @@ result_t<void> SlaveBus_software::beginOperationBackend(bus::OperationContext<Sl
     if (context.config.tx_mode == slave::QueueMode::Frame) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (_lines == nullptr || _queued_active) {
+    if (_lines == nullptr || _queued_active || _queued_detached.load(std::memory_order_acquire)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
 
@@ -196,23 +206,38 @@ result_t<void> SlaveBus_software::beginOperationBackend(bus::OperationContext<Sl
     return {};
 }
 
-result_t<void> SlaveBus_software::endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+bus::EndResult SlaveBus_software::endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
                                                       const bus::OperationRuntime &close_budget)
 {
-    auto &accessor = operationOwner(context);
+    constexpr uint32_t kInternalMutexWaitMs = 50;
+    auto &accessor                          = operationOwner(context);
     service::SpinBackoff backoff;
     for (;;) {
         const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
-        auto locked              = _queued_mutex.lock(types::TIMEOUT_FOREVER);
+        auto locked              = _queued_mutex.lock(kInternalMutexWaitMs);
         if (!locked.has_value()) {
-            return m5::stl::make_unexpected(locked.error());
+            _queued_detached.store(true, std::memory_order_release);
+            markAccessBroken();
+            // Wait up to kInternalMutexWaitMs for an in-flight service tick to
+            // observe _queued_detached and exit before returning to the caller.
+            bus::OperationRuntime drain_budget;
+            drain_budget.begin(service::sharedNowUs(), bus::WaitFor::ms(kInternalMutexWaitMs),
+                               bus::OperationMode::Slave);
+            drain_budget.beginClose();
+            service::SpinBackoff drain_backoff;
+            while (_service_in_flight.load(std::memory_order_acquire) != 0 &&
+                   bus::remainingTimeout(drain_budget, service::sharedNowUs()) != 0) {
+                drain_backoff.step();
+            }
+            return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, locked.error());
         }
         if (!_queued_active || _queued_accessor != &accessor || _queued_context != &context) {
             auto unlocked = _queued_mutex.unlock();
             if (!unlocked.has_value()) {
                 markAccessBroken();
+                return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::Stuck, unlocked.error());
             }
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
         }
 
         _queued_closing = true;
@@ -231,8 +256,9 @@ result_t<void> SlaveBus_software::endOperationBackend(bus::OperationContext<Slav
             auto unlocked = _queued_mutex.unlock();
             if (!unlocked.has_value()) {
                 markAccessBroken();
+                return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, unlocked.error());
             }
-            return unlocked;
+            return bus::EndResult::released();
         }
 
         if (remaining == 0) {
@@ -253,13 +279,14 @@ result_t<void> SlaveBus_software::endOperationBackend(bus::OperationContext<Slav
             auto unlocked = _queued_mutex.unlock();
             if (!unlocked.has_value()) {
                 markAccessBroken();
+                return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck, unlocked.error());
             }
-            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+            return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Released);
         }
         auto unlocked = _queued_mutex.unlock();
         if (!unlocked.has_value()) {
             markAccessBroken();
-            return m5::stl::make_unexpected(unlocked.error());
+            return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, unlocked.error());
         }
         backoff.step();
     }
@@ -286,6 +313,29 @@ service::ServicePoll SlaveBus_software::serviceImpl(const service::ServiceContex
         return service::ServiceResult::Progress;
     }
     runtime::ScopedUnlock unlock{_queued_mutex};
+    struct ServiceFlightGuard {
+        std::atomic<uint32_t> &counter;
+        explicit ServiceFlightGuard(std::atomic<uint32_t> &c) : counter{c}
+        {
+            counter.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~ServiceFlightGuard()
+        {
+            counter.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } flight_guard{_service_in_flight};
+    if (_queued_detached.load(std::memory_order_acquire)) {
+        if (_lines != nullptr) {
+            _lines->pullSdaLow(false);
+            _lines->pullSclLow(false);
+        }
+        resetProtocol();
+        _queued_active   = false;
+        _queued_closing  = false;
+        _queued_accessor = nullptr;
+        _queued_context  = nullptr;
+        return service::ServiceResult::Idle;
+    }
     if (_lines == nullptr) {
         return service::ServiceResult::Idle;
     }
@@ -357,7 +407,7 @@ service::ServicePoll SlaveBus_software::serviceImpl(const service::ServiceContex
     } else if (_prev_scl && !scl && _state == State::ReadMasterAck) {
         if (_master_ack) {
             _bit_count = 0;
-            if (_config.tx_underrun == TxUnderrun::Stretch && !txAvailableForCurrent()) {
+            if (_config.tx_underrun.mode == TxUnderrun::Stretch && !txAvailableForCurrent()) {
                 beginStretch(_svc_now);
             } else {
                 _state = State::Transmit;
@@ -377,7 +427,7 @@ service::ServicePoll SlaveBus_software::serviceImpl(const service::ServiceContex
         _byte      = 0;
         _bit_count = 0;
         if (_matched && _read_phase) {
-            if (_config.tx_underrun == TxUnderrun::Stretch && !txAvailableForCurrent()) {
+            if (_config.tx_underrun.mode == TxUnderrun::Stretch && !txAvailableForCurrent()) {
                 beginStretch(_svc_now);
             } else {
                 _state = State::Transmit;
@@ -489,9 +539,9 @@ uint8_t SlaveBus_software::nextTxByte()
         }
         _queued_tx_from_queue    = false;
         _queued_tx_fill_selected = true;
-        return _config.tx_fill_byte;
+        return _config.tx_underrun.fill_byte;
     }
-    return _config.tx_fill_byte;
+    return _config.tx_underrun.fill_byte;
 }
 
 bool SlaveBus_software::queuedAccepting() const
@@ -711,7 +761,8 @@ void SlaveBus_software::completeQueuedTransmitByte()
 
 void SlaveBus_software::publishQueuedEvent(slave::SlaveEvent events)
 {
-    if (_queued_accessor == nullptr || _queued_context == nullptr || !slave::any(events)) {
+    if (_queued_detached.load(std::memory_order_acquire) || _queued_accessor == nullptr || _queued_context == nullptr ||
+        !slave::any(events)) {
         return;
     }
     _queued_accessor->backendEvents().publish(events, _queued_accessor->readable(), _queued_accessor->writable(),
@@ -732,13 +783,10 @@ void SlaveBus_software::driveTxBit()
 
 void SlaveBus_software::beginStretch(service::fast_tick_t now_tick)
 {
-    _state         = State::WaitTx;
-    _stretching    = true;
-    _stretch_start = now_tick;
-    // stretch_timeout_ms is a duration in milliseconds; fastTick() ticks are
-    // CPU cycles on ESP32 (not microseconds), so convert through the
-    // frequency-aware helper instead of assuming a 1 MHz tick rate.
-    const uint64_t nsec    = static_cast<uint64_t>(_config.stretch_timeout_ms) * uint64_t{1000000};
+    _state                 = State::WaitTx;
+    _stretching            = true;
+    _stretch_start         = now_tick;
+    const uint64_t nsec    = _config.tx_underrun.stretch_limit.microseconds() * uint64_t{1000};
     const uint32_t clamped = nsec > static_cast<uint64_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(nsec);
     _stretch_budget =
         service::nsecToFastTickCeil(static_cast<service::tick_nsec_t>(clamped), service::fastTickFrequencyHz());

@@ -4,6 +4,9 @@
 
 #include "../../detail/espidf_version.hpp"
 #include "../../../../../hal/v2/i2c/slave.hpp"
+#include <atomic>
+
+#include "detail/port_ledger.hpp"
 
 // M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS: opt-in for the native host regression harness
 // (test/v2/native_espidf), which supplies a fake soc/soc_caps.h on the include
@@ -60,13 +63,13 @@
 // no-flavor outcome is asserted rather than assumed: see the fallback guard
 // below, which fails the build when a SoC declares an I2C slave yet neither
 // flavor is selected.
-// CI coverage: the per-push gate compiles the classic ESP32 (Arduino and two IDF
-// generations) plus esp32/h2/p4/c5 as an ESP-IDF component; the full matrix adds
-// s2/s3/c2/c3/c6/c61 and builds all 10 official chips on release-v5.5 AND
-// release-v6.0, plus the preview SoCs h21/h4 on v6.0 (h4 takes the LL flavor
+// CI coverage: the routine gate compiles esp32/s3/c6 as an ESP-IDF component on
+// the first and last release of each IDF major (5.0 builds c3 in place of c6) and
+// on Arduino-ESP32 3.0.0 / latest; the full matrix builds all 10 official chips
+// on release-v5.5 AND release-v6.0, plus the preview SoCs h21/h4 on v6.0 (h4 takes the LL flavor
 // there -- IDF 6.0 is the first generation shipping its I2C HAL). A green build
 // is not proof the flavor was selected, so the component lane also asserts that
-// M5HAL still references i2c_periph_signal on every slave-capable target.
+// M5HAL still references i2c_periph_signal on every target whose ESP-IDF release meets the slave floor.
 // HW validation: the LL flavor is bench-accepted on s3, c6, h2, c61 and p4
 // (solo + multi-slave), with the wire-level master sweep run on s3; the BE flavor
 // is bench-accepted on the classic ESP32 against its own recorded baseline. s2,
@@ -78,12 +81,28 @@
 // real stretch-cause SoC.
 #if defined(M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_HARNESS)
 #define M5HAL_DETAIL_ESPIDF_I2C_SLAVE_LL_HEADERS_USABLE_ 1
-#elif defined(ESP_PLATFORM) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+#elif defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+#define M5HAL_DETAIL_ESPIDF_I2C_SLAVE_LL_HEADERS_USABLE_ 1
+#elif defined(ESP_PLATFORM) && !defined(CONFIG_IDF_TARGET_ESP32) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
 #define M5HAL_DETAIL_ESPIDF_I2C_SLAVE_LL_HEADERS_USABLE_ 1
 #else
-// ESP-IDF 5.0's hal/i2c_ll.h is not C++-compatible (volatile anonymous-union
-// copies and implicit integer-to-enum conversions in unused inline helpers).
-// Do not expose an LL slave backend there; other ESP-IDF backends remain usable.
+// Older ESP-IDF releases cannot build either direct flavor, so no LL slave
+// backend is exposed there; the other ESP-IDF backends (I2C master included)
+// remain usable. Floors measured by compiling the component on the latest patch
+// of each release branch:
+//   * ESP-IDF 5.0 / 5.1: hal/i2c_ll.h is not C++-compatible on the classic
+//     ESP32 (volatile anonymous-union copies, implicit integer-to-enum
+//     conversions), and 5.1 also lacks PERIPH_RCC_ATOMIC and several
+//     i2c_ll_* helpers both flavors call.
+//   * ESP-IDF 5.2 / 5.3: the classic ESP32 (BE flavor) builds, but the
+//     stretch-cause SoCs do not: soc_caps.h does not yet declare
+//     SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE on esp32s3 (the probe would fall to BE
+//     and trip the target cross-check below), and i2c_ll_slave_set_stretch_protect_num
+//     / i2c_ll_slave_get_read_write_status are missing on esp32c6. The LL flavor
+//     therefore starts at 5.4.
+// An earlier single 5.1 floor was never compiled between 5.0 and 5.5 and did not
+// build on 5.1-5.3; it surfaced once CI compiled Arduino-ESP32 3.0.0, which
+// bundles ESP-IDF 5.1.
 #define M5HAL_DETAIL_ESPIDF_I2C_SLAVE_LL_HEADERS_USABLE_ 0
 #endif
 
@@ -146,8 +165,9 @@
 // enough for the LL headers, one of the two direct flavors MUST have been
 // selected. Measured to hold for every target M5HAL builds: v5.5 and v6.0 both
 // pick LL on the stretch-cause SoCs and BE on the classic ESP32, while esp32c2
-// (and esp32h4 on v5.5) declare no I2C slave at all, so the guard is vacuous
-// there. ESP-IDF 5.0 is excluded by the LL-headers gate, not by this one.
+// declares no I2C slave at all (guard is vacuous) and esp32h4 on v5.x is rejected earlier by the version #error in
+// espidf_version.hpp. ESP-IDF releases below the per-target floors (5.2 on the classic ESP32, 5.4 elsewhere) are
+// excluded by the LL-headers gate, not by this one.
 //
 // A consumer that does not use the I2C slave should not be blocked by a vendor
 // reshuffle, so the guard has an explicit opt-out: define
@@ -214,9 +234,9 @@
 // I2C slave is clocked by an external master, so a deferred ISR strands the bus.
 //
 // M5HAL_DETAIL_I2C_SLAVE_ISR_IRAM_ is the attribute applied to every function reachable
-// from the LL ISR (declared once, honored at the definition). It is empty unless
-// the LL path is active AND the option is on, so v2-driver builds and opt-out
-// builds carry no needless IRAM. M5HAL_DETAIL_I2C_SLAVE_ISR_INTR_FLAGS_ matches it for the
+// from the LL/BE ISRs (declared once, honored at the definition). It is empty unless
+// one of the direct flavors is active AND the option is on, so opt-out builds carry
+// no needless IRAM. M5HAL_DETAIL_I2C_SLAVE_ISR_INTR_FLAGS_ matches it for the
 // esp_intr_alloc() call.
 #ifndef M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR
 #define M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR 1
@@ -243,7 +263,7 @@ static_assert(XCHAL_HAVE_S32C1I == 1, "multi-core I2C slave queue requires nativ
     (defined(__riscv) && defined(__riscv_atomic) && __riscv_atomic == 1)
 // A single core with native 32-bit atomics does not call libc fallback helpers.
 #elif M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
-// IDF 5.1-5.4 place stdatomic in the noflash section unconditionally. IDF 5.5
+// IDF 5.4 places stdatomic in the noflash section unconditionally. IDF 5.5
 // introduced this Kconfig switch, so only newer fallback builds must require it.
 #if !defined(CONFIG_LIBC_MISC_IN_IRAM) || !CONFIG_LIBC_MISC_IN_IRAM
 #error "single-core IRAM I2C slave queue requires CONFIG_LIBC_MISC_IN_IRAM"
@@ -255,6 +275,7 @@ static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr),
 #endif
 
 #if (M5HAL_ESPIDF_I2C_SLAVE_LL || M5HAL_ESPIDF_I2C_SLAVE_LL_BE) && M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR
+#include <esp_attr.h>
 #define M5HAL_DETAIL_I2C_SLAVE_ISR_IRAM_       IRAM_ATTR
 #define M5HAL_DETAIL_I2C_SLAVE_ISR_INTR_FLAGS_ (ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3)
 #else
@@ -301,7 +322,7 @@ public:
     SlaveBus_espidf() = default;
     ~SlaveBus_espidf() override
     {
-        (void)teardownBackend();
+        (void)teardownBackend(/*wait_task_forever=*/true);
     }
 
     result_t<void> init(const i2c::SlaveBusConfig& cfg) override;
@@ -313,6 +334,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
     int8_t controllerId(void) const override
     {
         return _config.controller;
@@ -322,13 +347,17 @@ public:
         auto builder = bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()};
         builder.enable(bus::BusFeature::SlaveByteTx).enable(bus::BusFeature::SlaveByteRx);
 #if M5HAL_ESPIDF_I2C_SLAVE_LL
-        builder.enable(bus::BusFeature::ClockStretch, _config.tx_underrun == i2c::TxUnderrun::Stretch);
+        builder.enable(bus::BusFeature::ClockStretch, _config.tx_underrun.mode == i2c::TxUnderrun::Stretch);
         // The RX hold machine (RX_FULL stretch) prevents overrun regardless of
         // the lifecycle in use, so the guarantee is unconditional for LL.
         builder.enable(bus::BusFeature::SlaveRxBackPressure);
 #endif
         builder.enable(bus::BusFeature::IsrRegMap);
         return builder.build();
+    }
+    bool isBroken(void) const override
+    {
+        return bus::IBus::isBroken() || __atomic_load_n(&_queued_broken, __ATOMIC_ACQUIRE) != 0;
     }
     service::IService* service() override
     {
@@ -337,7 +366,7 @@ public:
     // Event-driven consumer wait: block the calling consumer task on a
     // notification the ISR gives on any RX/TX/STOP activity, so a custom loop
     // resumes promptly. Overrides the base 1 ms poll.
-    result_t<bool> waitForActivity(bus::IAccessor* owner, uint32_t timeout_ms) override;
+    result_t<bool> waitForActivity(bus::IAccessor* owner, bus::Wait wait) override;
 
     void notifyOperationActivity(bus::IAccessor* owner) override;
 #if defined(M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE) && M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE && \
@@ -350,6 +379,7 @@ public:
     void testFailNextQueuedRxCommit();
     void testRunWorkerDuringQueuedEnd();
     void testReleaseHeldQueuedWorkerSession();
+    void testStallResponderTaskStop(bool stall);
     bool testQueuedEndpointsDetached() const;
     bool testQueuedProducerTaskPresent() const;
 #endif
@@ -364,7 +394,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context) override;
-    result_t<void> endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+    bus::EndResult endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
                                        const bus::OperationRuntime& close_budget) override;
     bus::CloseOutcome closeBackend(void) override
     {
@@ -372,16 +402,18 @@ protected:
     }
 
 private:
-    bus::CloseOutcome teardownBackend(void);
+    bus::CloseOutcome teardownBackend(bool wait_task_forever = false);
     result_t<void> resetForInitialization(void);
 
     // ---- Shared task / notification machinery (HW independent) -------------
     static void taskThunk(void* arg);
 
     void resetStateLocked();
-    // notifyTaskFromISR is reached from the LL/BE ISRs. With ESP_INTR_FLAG_IRAM
-    // that call chain must be in IRAM, so it carries the ISR-IRAM attribute
-    // (empty on opt-out builds).
+    // notifyTaskFromISR is reached from the LL/BE ISRs. Must run with _mux held
+    // (called under portENTER_CRITICAL_ISR(&_mux) from handleIsr), which
+    // serializes against stopResponderTask() clearing _task before vTaskDelete.
+    // With ESP_INTR_FLAG_IRAM that call chain must be in IRAM, so it carries
+    // the ISR-IRAM attribute (empty on opt-out builds).
     void M5HAL_DETAIL_I2C_SLAVE_ISR_IRAM_ notifyTaskFromISR(bool& task_woken);
     // Wake the consumer parked in waitForActivity on RX/TX/STOP activity.
     // Reached from the LL/BE ISRs, so it carries the ISR-IRAM attribute.
@@ -392,6 +424,8 @@ private:
     // transition that follows.
     void notifyConsumerFromTask();
     void notifyTaskFromTask();
+    bool stopResponderTask(bool wait_forever = false);
+    void detachQueuedEndpoints();
     void requestTaskLoop();
     result_t<void> stopQueuedProducerAndQuiesce(uint32_t generation);
     // Declared here, not per flavor, because one definition serves both: these
@@ -424,9 +458,11 @@ private:
     // dedicated notification index is not available without a non-default config).
     ::SemaphoreHandle_t _consumer_sem = nullptr;
     ::StaticSemaphore_t _consumer_sem_buf;
-    ::portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
-    bool _task_stop     = false;
-    bool _task_running  = false;
+    ::portMUX_TYPE _mux              = portMUX_INITIALIZER_UNLOCKED;
+    uint32_t _task_notify_inflight   = 0;
+    uint32_t _queued_worker_inflight = 0;
+    bool _task_stop                  = false;
+    bool _task_running               = false;
 
     // ---- ISR register-map fast-path engine (shared by LL and BE) -----------
     // While _isr_binding is non-null, the streaming RX/TX helpers are bypassed:
@@ -478,7 +514,7 @@ private:
     // address comparator with the same fence idioms as the byte-queue
     // lifecycle. `_regmap_active` is the end-side dispatch key.
     result_t<void> beginRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context);
-    result_t<void> endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+    bus::EndResult endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
                                              const bus::OperationRuntime& close_budget);
     bool _regmap_active = false;
 
@@ -497,10 +533,10 @@ private:
     // Both direct flavors dispatch interrupts through the same entry point.
     void M5HAL_DETAIL_I2C_SLAVE_ISR_IRAM_ handleIsr();
 #if M5HAL_ESPIDF_I2C_SLAVE_LL
-    // ESP32-S3 (and SoCs with stretch-cause): direct LL control. The ISR drains
-    // RX into the current transaction and, on a read stretch, wakes the responder
-    // task which fills the TX FIFO from the open transaction's tx queue and then
-    // releases the stretch.
+    // ESP32-S3 (and SoCs with stretch-cause): direct LL control. The ISR stages
+    // RX/TX events through _queued_bridge; on a read stretch it loads from the
+    // bridge immediately when available, otherwise wakes the responder task to
+    // refill and release the stretch via resumeQueuedHardwareFromTask().
     void M5HAL_DETAIL_I2C_SLAVE_ISR_IRAM_ enterTxHoldFromIsrLocked(bool& task_woken, bool address_read);
     // Write-direction back-pressure: assert HoldKind::rx_full and MASK the stretch +
     // RX-water-mark interrupts without clearing the physical hold. reserve_tail says
@@ -569,6 +605,7 @@ private:
     QueuedBridge::WorkerSession* _test_held_queued_worker = nullptr;
     bool _test_fail_next_queued_begin                     = false;
     bool _test_fail_next_queued_rx_commit                 = false;
+    bool _test_stall_task_stop                            = false;
 #if M5HAL_ESPIDF_I2C_SLAVE_LL_BE
     bool _test_run_worker_during_queued_end = false;
 #endif

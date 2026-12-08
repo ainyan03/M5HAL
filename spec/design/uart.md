@@ -122,8 +122,9 @@ POSIX のデバイスパスは native policy で指定する。
 `IBus` は `Channel::Tx` と `Channel::Rx` を**別々に lock する**（チャネルごとに `runtime::Mutex` を 1 本持つ）。
 `TxAccessor` は TX channel のみ、`RxAccessor` は RX channel のみを開く。
 これにより **write と read は同時に進められる**（full-duplex）。
-remote proxy でも TX/RX channel の所有権は独立だが、標準 `RemoteSession` は 1 in-flight のため、
-個々の wire RPC は共通 session gate で直列化される。1 RPC 内の全二重は複合 transfer が担う
+remote proxy でも TX/RX channel の所有権は独立だが、標準 `RemoteSession` の排他 lease 経路では
+個々の wire RPC は共通 session gate で直列化される (並列 lease の条件は [remote.md](remote.md) §SEQ)。
+1 RPC 内の全二重は複合 transfer が担う
 ([remote.md](remote.md) §SEQ)。
 現行 UART bytecode には operation begin/end opcode がないため、remote の `beginOperation` は
 local channel exclusion と configure script の先行送信までを担い、`endOperation` は local close のみ。
@@ -284,8 +285,8 @@ backendごとの待ちの違いを以下に示す。
 - `variants::frameworks::espidf` は ESP-IDF UART driver
   (`uart_driver_install`, `uart_read_bytes`, `uart_write_bytes`) に委譲する。
   portable `BusConfig`はport番号を持たない。通常のportable取得は既定UARTをprovider側で選び、特定portを
-  direct利用する場合は`Bus_espidf::init(cfg, native::managed(NativePort{port}))`で明示する。
-  IDF 5 / 6 の代表 buildで両経路を確認する。
+  指定する場合は `hal.UART.acquire(cfg, native::managed(uart::NativePort{port}))` を使う。
+  この policy は Arduino と ESP-IDF を併用するビルドでも ESP-IDF provider を選ぶ。
   `Bus_console` の自動選択順は、利用可能なら TinyUSB CDC、USB Serial/JTAG、console UART の順とする。
   USB経路はそれぞれ標準の `Bus_espidf_usb_cdc` / `Bus_espidf_usb_jtag` backendを合成するため、timeout、
   callback teardown、受信cache、`readableBytes()` の契約は直接利用時と同じである。USB Serial/JTAG driverが
@@ -315,8 +316,7 @@ backendごとの待ちの違いを以下に示す。
   ポート列挙ユーティリティ `listSerialPorts` / `rankSerialPortName` (`hal/uart/ports.hpp`) が
   ホストのシリアルポート候補を有力順に返す (macOS: `cu.usbserial*`/`cu.usbmodem*` 優先、
   Linux: `/dev/serial/by-id` 優先)。名前ヒューリスティクスは候補出しまでで、確定は呼び出し側の
-  プロトコル疎通で行う。remote 接続の公開 API は `Hal::connect("uart:<path>")` または
-  `Hal::initUart(port, cfg = {})`。実装ヘッダは
+  プロトコル疎通で行う。remote 接続の公開 API は `remote::connect(hal, "uart:<path>", cfg)`。実装ヘッダは
   `src/m5_hal/variants/frameworks/posix/hal/remote/uart_connection.hpp`
   (`PosixUartConnection::create(port, cfg)`)。
 

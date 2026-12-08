@@ -120,8 +120,9 @@ Bus_espidf::~Bus_espidf()
 
 result_t<void> Bus_espidf::init(const IBusConfig& config)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     // Standard I2S always needs both clocks and at least one data direction.
     // Reject incomplete wiring here so init/acquire cannot succeed only to
@@ -328,6 +329,7 @@ result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<i2s::Access
         runtime::ScopedUnlock unlocker{_operation_mutex};
 
         if (active.load(std::memory_order_acquire) != accessor) {
+            context.runtime.ending = bus::EndState::NotRun;
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
         active.store(nullptr, std::memory_order_release);
@@ -337,8 +339,13 @@ result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<i2s::Access
         }
         return {};
     }();
-    if (context.runtime.ending != bus::EndState::Stuck) {
-        context.runtime.ending = result.has_value() ? bus::EndState::Released : bus::EndState::Unknown;
+    if (context.runtime.ending != bus::EndState::Stuck && context.runtime.ending != bus::EndState::NotRun) {
+        if (result.has_value()) {
+            context.runtime.ending = bus::EndState::Released;
+        } else {
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = result.error();
+        }
     }
     return result;
 }

@@ -38,7 +38,37 @@ public:
 
     Source* stream(uint8_t stream_id) const;
 
+    /// Legacy Credit (empty payload): `blocks` is taken as the grant as is.
     void updateRemoteCredit(uint8_t blocks);
+
+    /*!
+      @brief Apply a Credit that carries the peer's cumulative consumed count.
+
+      `free_blocks` is the peer's free receive capacity and `consumed_ack`
+      the low 16 bits of the Data frames it had taken off the wire when it
+      sampled `free_blocks`. Frames this encoder queued that the peer had
+      not consumed yet are still in flight and will each take one of those
+      free blocks, so the grant is `max(0, free_blocks - in_flight)`.
+      A burst of Credit frames sent within one round trip therefore no
+      longer grants the same in-flight frames twice.
+     */
+    void updateRemoteCredit(uint8_t free_blocks, uint16_t consumed_ack);
+    void updatePeerStreamQueued(const uint8_t* stream_ids, const uint8_t* queued, size_t count);
+
+    /*!
+      @brief Forget the consumed-count base; the next acknowledged Credit re-syncs it.
+
+      When the last Credit carried an acknowledgement, the grant drops to
+      zero and the base is re-anchored at the Data frame count of this call,
+      so pump() holds Data until the next acknowledged Credit (a frame
+      queued in between would be anchored as consumed and granted twice).
+      Control frames, and Data queued through writeFrame(), are not held.
+      An encoder that has not yet seen a Credit stays ungated, and one whose
+      peer sends the older absolute-only Credit keeps its grant: that peer
+      readvertises only when its own state changes. Otherwise the next
+      acknowledged Credit anchors at the count it arrives at.
+     */
+    void resyncRemoteCredit();
 
     uint8_t remoteCredit() const;
 
@@ -65,6 +95,16 @@ public:
 
     BlockSource& output();
 
+    /*!
+      @brief Drop queued frames and detach every source.
+
+      Also calls resyncRemoteCredit(): the dropped Data never reaches the
+      peer, so the consumed-count base is re-anchored, and an encoder whose
+      peer sends acknowledged Credit holds Data (grant zero) until the next
+      Credit. The peer readvertises
+      only when its own state changes or on a new handshake (HelloReq), so
+      a caller that reuses the encoder starts a new session with hello().
+     */
     void releaseAll();
 
 private:
@@ -72,11 +112,33 @@ private:
         Source* source = nullptr;
     };
 
+    void countDataFrameSent();
+
     BlockSource _output;
     memory::Allocator* const _alloc;
     Stream _streams[kMaxStreams];
     uint8_t _remote_credit = 0;
     bool _credit_gated     = false;
+    // Data frames queued by this encoder (pump() and writeFrame*()), modulo
+    // 2^16 to match the peer's 16-bit consumed acknowledgement.
+    uint16_t _data_frames_sent = 0;
+    // Peer consumed count that corresponds to zero frames sent by this
+    // encoder. Fixed by the first acknowledged Credit after construction,
+    // releaseAll() or resyncRemoteCredit(), because the peer's count may
+    // already include frames from an earlier connection.
+    uint16_t _ack_base = 0;
+    // Last acknowledgement applied, to detect a peer whose count restarted.
+    uint16_t _last_ack = 0;
+    // _data_frames_sent when resyncRemoteCredit() last held pump() Data;
+    // the next acknowledged Credit anchors there while _anchor_at_resync.
+    uint16_t _sent_at_resync = 0;
+    bool _anchor_at_resync   = false;
+    // The last Credit carried an acknowledgement (as opposed to the older
+    // absolute-only form).
+    bool _peer_uses_ack = false;
+    bool _has_ack_base  = false;
+    uint16_t _peer_stream_queued[kMaxStreams]{};
+    uint8_t _rr_cursor = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -163,8 +225,56 @@ public:
       temp pool).
      */
     size_t blockStreamFreeSlots() const;
+    bool blockStreamQueued(uint8_t stream_id, uint8_t& out_blocks) const
+    {
+        if (stream_id >= kMaxStreams || !_streams[stream_id].active || !_streams[stream_id].block_mode ||
+            _streams[stream_id].discarding) {
+            return false;
+        }
+        const size_t n = _streams[stream_id].blocks.blockCount();
+        out_blocks     = n > 255 ? uint8_t{255} : static_cast<uint8_t>(n);
+        return true;
+    }
 
     size_t blockStreamReleasedTotal() const;
+    /*!
+      @brief Monotonic count of Data frames taken off the wire.
+
+      Counts every Data frame that pump() consumed, whatever its
+      destination: a block stream, a ring, a direct Sink, or nowhere (an
+      unknown or discarded stream). The sender spends one credit per Data
+      frame, so the credit notifier readvertises on this count. A frame
+      that a Sink took only in part is counted once, when it is consumed.
+     */
+    size_t dataFramesConsumedTotal() const;
+
+    /*!
+      @brief Monotonic count of bytes pump() moved: wire bytes it consumed
+      plus Data payload bytes it wrote to a direct Sink or ring.
+
+      Changes whenever a pump() call made any progress, including a frame
+      split across reads or a payload a Sink took only in part, both of
+      which complete no frame.
+     */
+    size_t receiveProgressTotal() const;
+
+    /*!
+      @brief Ask every credit notifier pumped on this decoder to advertise again.
+
+      The frame handler that sees a handshake is not always the one whose
+      notifier sends Credit (a server adapter under external poll leaves
+      that to the wire service). The request is a counter, so any number of
+      notifiers each see it once.
+     */
+    void requestCreditReadvertise()
+    {
+        ++_credit_readvertise_epoch;
+    }
+
+    size_t creditReadvertiseEpoch() const
+    {
+        return _credit_readvertise_epoch;
+    }
 
     m5::hal::v2::result_t<size_t> pump(Source& wire_in);
 
@@ -207,6 +317,10 @@ private:
     void updatePendingFrameNeed();
     void consumePendingFrame(size_t consumed);
     void clearPendingFrame();
+    // True when the previous byte was a lone zero (consumed as Padding) and
+    // `first` is the 0x55 that completes a Delimiter split across reads.
+    // The caller consumes that byte and then clears _after_zero.
+    bool finishSplitDelimiter(uint8_t first);
 
     memory::Allocator* const _alloc;
     frame_handler_t _handler     = nullptr;
@@ -217,6 +331,16 @@ private:
     uint8_t _pending_frame[frame::kMaxFrameSize]{};
     size_t _pending_len  = 0;
     size_t _pending_need = 0;
+    // Not reset by releaseAll(): the credit notifier compares snapshots.
+    size_t _data_frames_consumed = 0;
+    // Not reset by releaseAll(): the session compares snapshots.
+    size_t _rx_progress = 0;
+    // Not reset by releaseAll(): credit notifiers compare snapshots.
+    size_t _credit_readvertise_epoch = 0;
+    // The last byte consumed was a zero taken as Padding. A read without a
+    // wait can return the 0x00 of a Delimiter alone; its 0x55, arriving in
+    // a later read, must not then start a frame of length 85.
+    bool _after_zero = false;
 };
 
 }  // namespace m5::hal::v2::data

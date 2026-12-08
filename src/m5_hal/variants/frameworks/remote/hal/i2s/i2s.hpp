@@ -36,19 +36,31 @@ public:
                std::shared_ptr<remote::RemoteBusLease> bus_lease = {})
         : _session{std::move(session)},
           _bus_id{bus_id},
-          _lifecycle{bus_lease ? bus_lease->lifecycle() : std::make_shared<bus::BusLifecycle>()},
+          _lifecycle{bus_lease ? bus_lease->lifecycle() : std::make_shared<remote::BusLifecycle>()},
           _bus_lease{std::move(bus_lease)}
     {
         _config = cfg;
     }
 
     result_t<void> init(const IBusConfig& config);
+    const char* backendName(void) const override
+    {
+        return "remote";
+    }
     bus::BusCapabilities capabilities(void) const override
     {
         return _capabilities;
     }
 
 protected:
+    // A registry close (or closeDomain) of the proxy releases the peer's bus.
+    bus::CloseOutcome closeBackend(void) override
+    {
+        if (_bus_lease) {
+            return _bus_lease->closeRemote();
+        }
+        return bus::CloseOutcome::success();
+    }
     result_t<void> beginOperationBackend(bus::OperationContext<i2s::AccessConfig>& context) override;
     result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context) override;
@@ -62,10 +74,6 @@ public:
     std::shared_ptr<remote::RemoteBusLease> remoteBusLease() const
     {
         return _bus_lease;
-    }
-    std::shared_ptr<bus::BusLifecycle> lifecycleHandle(void) const override
-    {
-        return _lifecycle;
     }
 
 protected:
@@ -89,16 +97,15 @@ private:
     }
 
     std::shared_ptr<remote::RemoteSessionHandle> _session;
-    uint8_t _bus_id                               = 0;
-    std::shared_ptr<bus::BusLifecycle> _lifecycle = std::make_shared<bus::BusLifecycle>();
+    uint8_t _bus_id                                  = 0;
+    std::shared_ptr<remote::BusLifecycle> _lifecycle = std::make_shared<remote::BusLifecycle>();
     std::shared_ptr<remote::RemoteBusLease> _bus_lease;
     remote::RemoteConfigCache _config_cache;
     runtime::Mutex _operation_mutex;
     std::atomic<bus::IAccessor*> _active_tx_owner{nullptr};
     std::atomic<bus::IAccessor*> _active_rx_owner{nullptr};
-    i2s::AccessConfig _active_operation_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
-    bool _operation_configured = false;
+    i2s::AccessConfig _active_operation_cfg = makeUnconfiguredAccessConfig<i2s::AccessConfig>();
+    bool _operation_configured              = false;
     bus::BusCapabilities _capabilities;
 };
 
@@ -106,14 +113,6 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_remote(const bus::Loc
 {
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 }
-
-template <class Policy>
-struct NativeProvider_remote {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::i2s
 

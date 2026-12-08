@@ -4,6 +4,7 @@
 
 #include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/managed_facade.hpp"
 #include "../data.hpp"
@@ -14,6 +15,9 @@
 #include <utility>
 
 namespace m5::hal::v2::pdm {
+
+/*! @brief Opaque 8-byte handle to a PDM bus owned by the global bus registry. */
+using BusHandle = bus::TypedBusHandle<types::bus_kind_t::PDM, bus::BusRole::Master>;
 
 /*!
   @brief PDM RX wiring and DMA configuration.
@@ -315,7 +319,25 @@ struct IBus;
 /*! @brief RX-only PDM PCM stream accessor. */
 struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     RxAccessor(IBus& bus, const AccessConfig& access_config);
+    /*!
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.PDM.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+     */
     RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*!
+      @brief Construct bound to a registry-owned bus through its handle.
+
+      Same contract as `i2c::MasterAccessor`: only the handle is kept, and each
+      Access enters the registry's lifetime gate, so after the bus is closed
+      `beginAccess()` and any one-shot sugar that reaches Access open return
+      `CLOSED` (argument/config validation still runs first).
+     */
+    RxAccessor(const BusHandle& bus, const AccessConfig& access_config);
+    /*! @brief Ends an Access still open on a handle-bound accessor. */
+    ~RxAccessor() override;
     RxAccessor() : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
     {
     }
@@ -324,6 +346,18 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     }
 
     [[nodiscard]] result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) through a handle; `INVALID_ARGUMENT` for an invalid
+             handle, `INVALID_STATE` while an Access is open.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while an Access is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     const AccessConfig& getConfig() const override
     {
         return _context.config;
@@ -401,16 +435,41 @@ inline result_t<void> RxAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     return {};
 }
 
+/*!
+  @brief Provider behind `BusView::acquire(cfg, native::borrowed(...))` and
+         `BusView::acquire(cfg, native::managed(...))`.
+
+  Chosen by the type of the native resource alone, not by the provider that
+  serves the portable `acquire(cfg)`. Every framework header enabled in the
+  build specializes this template for the native types it accepts, so the
+  native resources of several frameworks can be acquired in one build. A
+  policy that no enabled framework accepts uses this definition and returns
+  `UNSUPPORTED`.
+ */
 template <class Policy>
-struct NativeProvider;
+struct NativeProvider {
+    /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
+    using primary_template = void;
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+};
 struct Bus;
 
 struct BusTraits {
     using IBus             = pdm::IBus;
+    using BusHandle        = pdm::BusHandle;
     using IBusConfig       = pdm::IBusConfig;
     using LogicalBusConfig = pdm::LogicalBusConfig;
     using BusType          = Bus;

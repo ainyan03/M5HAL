@@ -24,7 +24,7 @@ result_t<void> Bus_remote::init(const IBusConfig& config)
     if (config.pin_bclk < 0 || config.pin_ws < 0 || (config.pin_dout < 0 && config.pin_din < 0)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -36,11 +36,13 @@ result_t<void> Bus_remote::init(const IBusConfig& config)
 
 result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::AccessConfig>& context)
 {
-    auto* accessor = operationOwner(context);
+    context.runtime.ending = bus::EndState::NotRun;
+    auto* accessor         = operationOwner(context);
     if (accessor == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
+    remote::BusLifecycle::Operation operation{*_lifecycle,
+                                              bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -91,8 +93,13 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
     if (!lease) {
         return m5::stl::make_unexpected(lease.error());
     }
-    auto& session  = lease.session();
-    auto requested = session.request({script_buf, script.written()});
+    auto& session        = lease.session();
+    const auto now       = service::sharedNowUs();
+    const auto admission = bus::remainingWait(context.runtime, now);
+    if (remote::detail::admissionExpired(context.runtime, admission, now)) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    auto requested = session.request({script_buf, script.written()}, admission);
     if (session.lastRequestEnqueued()) context.runtime.noteRequestEnqueued();
     if (!requested.has_value()) {
         _config_cache.invalidate();
@@ -116,7 +123,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
 
 result_t<void> Bus_remote::recoverAccessBackend(const bus::OperationRuntime& runtime)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
+    remote::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
     if (!operation) return m5::stl::make_unexpected(operation.error());
     auto locked = _operation_mutex.lock(bus::remainingTimeout(runtime, service::sharedNowUs()));
     if (!locked.has_value()) return locked;
@@ -137,7 +144,7 @@ result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<i2s::Access
             bus::IAccessor* expected = accessor;
             (void)active.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         };
-        bus::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
+        remote::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
         if (!operation) {
             context.runtime.ending       = bus::EndState::Stuck;
             context.runtime.ending_error = operation.error();
@@ -175,7 +182,7 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfi
                                           size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -193,9 +200,11 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfi
     auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
     const auto timeout_ms = remote::detail::remotePcmResponseTimeoutMs(
         cfg.sample_rate_hz, cfg.bits_per_sample, cfg.channels, bus::detail::waitMilliseconds(cfg.write_timeout), len);
+    bus::TransferTotals confirmed{};
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, src, len, nullptr, 0,
-                                        timeout_ms, &_config_cache, &context.runtime);
+                                        timeout_ms, &_config_cache, &context.runtime, &confirmed);
     if (!r.has_value()) {
+        context.runtime.transfer_progress = confirmed.tx;
         return m5::stl::make_unexpected(r.error());
     }
     return r->tx;
@@ -203,7 +212,7 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfi
 
 result_t<size_t> Bus_remote::writableBytesBackend(bus::OperationContext<i2s::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -214,7 +223,7 @@ result_t<size_t> Bus_remote::writableBytesBackend(bus::OperationContext<i2s::Acc
 result_t<size_t> Bus_remote::readBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Sink* dst, size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -232,9 +241,11 @@ result_t<size_t> Bus_remote::readBackend(bus::OperationContext<i2s::AccessConfig
     auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
     const auto timeout_ms = remote::detail::remotePcmResponseTimeoutMs(
         cfg.sample_rate_hz, cfg.bits_per_sample, cfg.channels, bus::detail::waitMilliseconds(cfg.read_timeout), len);
+    bus::TransferTotals confirmed{};
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, nullptr, 0, dst, len,
-                                        timeout_ms, &_config_cache, &context.runtime);
+                                        timeout_ms, &_config_cache, &context.runtime, &confirmed);
     if (!r.has_value()) {
+        context.runtime.transfer_progress = confirmed.rx;
         return m5::stl::make_unexpected(r.error());
     }
     return r->rx;
@@ -249,7 +260,7 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
     const auto& rx_cfg = rx_context.config;
     auto interval =
         remote::detail::combinedRemoteInterval(tx_context.runtime, rx_context.runtime, tx_len != 0, rx_len != 0);
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(interval)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(interval)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -279,8 +290,13 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
                                                    bus::detail::waitMilliseconds(tx_cfg.write_timeout), tx_len),
         remote::detail::remotePcmResponseTimeoutMs(rx_cfg.sample_rate_hz, rx_cfg.bits_per_sample, rx_cfg.channels,
                                                    bus::detail::waitMilliseconds(rx_cfg.read_timeout), rx_len));
+    bus::TransferTotals confirmed{};
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, src, tx_len, dst,
-                                        rx_len, timeout_ms, &_config_cache, &interval);
+                                        rx_len, timeout_ms, &_config_cache, &interval, &confirmed);
+    if (!r.has_value()) {
+        tx_context.runtime.transfer_progress = confirmed.tx;
+        rx_context.runtime.transfer_progress = confirmed.rx;
+    }
     remote::detail::copyRemoteOutcome(interval, tx_context.runtime);
     remote::detail::copyRemoteOutcome(interval, rx_context.runtime);
     // A paired request carries one peer ending; report it once on close.
@@ -294,7 +310,7 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
 
 result_t<size_t> Bus_remote::readableBytesBackend(bus::OperationContext<i2s::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+    remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }

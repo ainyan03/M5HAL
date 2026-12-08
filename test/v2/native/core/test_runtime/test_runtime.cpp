@@ -8,6 +8,7 @@
 // integration tests distinguish same-task reacquisition (INVALID_STATE)
 // from cross-task contention (TIMEOUT_ERROR); timeout 0 is a try-lock.
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
 
@@ -470,5 +471,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

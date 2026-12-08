@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <memory>
@@ -86,7 +88,7 @@ TEST(SpiBusView, SamePinsReturnSameInstance)
 
     auto b = hal.SPI.acquire(cfg);
     ASSERT_TRUE(b.has_value()) << "second acquire with same pins should succeed";
-    EXPECT_EQ(a.value().get(), b.value().get()) << "same wiring -> same interned instance";
+    EXPECT_EQ(a.value(), b.value()) << "same wiring -> same interned instance";
 }
 
 TEST(SpiBusView, SameIdentityWithDifferentExtraPinsIsRejected)
@@ -128,7 +130,7 @@ TEST(SpiBusView, DifferentClkPinsReturnDistinctInstances)
     auto b = hal.SPI.acquire(cfg_b);
     ASSERT_TRUE(a.has_value());
     ASSERT_TRUE(b.has_value());
-    EXPECT_NE(a.value().get(), b.value().get()) << "different CLK -> distinct instances";
+    EXPECT_NE(a.value(), b.value()) << "different CLK -> distinct instances";
 }
 
 TEST(SpiBusView, BackendRejectsMissingClockPin)
@@ -158,13 +160,12 @@ TEST(SpiBusView, AcquiredBusReturnsKindSPI)
 
     auto r = hal.SPI.acquire(cfg);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value()->getBusKind(), v2::types::bus_kind_t::SPI);
+    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getBusKind(), v2::types::bus_kind_t::SPI);
 }
 
-// Co-own: a MasterAccessor built from the acquire temporary keeps the bus
-// alive after the temporary shared_ptr drops (spi accessor co-owns through the
-// ManagedBusFacade base path).
-TEST(SpiBusViewCoOwn, AccessorOutlivesAcquireTemporary)
+// A MasterAccessor built from the acquire temporary keeps only the handle;
+// the registry keeps the bus open, so the accessor reaches it in an Access.
+TEST(SpiBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 {
     auto& hal = v2::getM5_Hal();
 
@@ -174,12 +175,12 @@ TEST(SpiBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_miso = 26;
     v2::spi::MasterAccessConfig acc{};
 
-    // Co-own straight from the acquire temporary (no `*value()` deref). The
-    // registry holds only a weak ref, so the accessor is the sole strong owner.
     v2::spi::MasterAccessor dev{hal.SPI.acquire(cfg).value(), acc};
-    // Reading the bus config goes through the live bus object: proof the bus
-    // survived because the accessor co-owns it.
+    // The bus is resolved through the handle only while an Access is open.
+    ASSERT_TRUE(dev.beginAccess().has_value());
     EXPECT_EQ(dev.getBusConfig().getBusKind(), v2::types::bus_kind_t::SPI);
+    EXPECT_TRUE(dev.endAccess().has_value());
+    EXPECT_TRUE(hal.SPI.close(dev.handle()).has_value());
 }
 
 // gtest main (PlatformIO collects this via test_filter=v2/native/*).
@@ -187,5 +188,7 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

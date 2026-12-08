@@ -35,7 +35,7 @@ registryから取得したBusは、具象型へdowncastして`close()`を迂回�
 | Bus `beginTransaction(owner, cfg)` / public virtual `beginOperation(owner, context)` | non-virtual `beginOperation(context)` / `endOperation(context)` + protected `*Backend` hook | ContextはAccessor-ownedで外部構築・copy不能。raw ownerを渡さず、Config copyを各I/Oで作らない |
 | public `Bus::lock/unlock`, `ScopedLock` | Accessor内部lock seam | 利用者はAccessor lifecycleだけを使う |
 | `spi::ScopedTransaction` | `bus::ScopedAccess` | SPI Accessが一つのCS frame |
-| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |
+| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::startListening()` / `stopListening(frame_grace)`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |
 | I2C slave `transactionComplete()` | (削除。queuedイベント/`rxFrames()`のframe観測へ移行) | 旧`wireFrameComplete()`ごと削除済み |
 | `legacy_transaction_window` | (削除。queued lifecycleへ移行) | 旧opt-in flag `legacy_wire_frame_window`ごと削除済み |
 
@@ -97,17 +97,24 @@ i2c::SlaveAccessor endpoint{bus, storage.tx(), storage.rx(), segments.storage()}
 
 auto preload = endpoint.write(preloaded_reply);
 if (!preload.has_value()) { return m5::stl::make_unexpected(preload.error()); }
-auto started = endpoint.beginAccess();
+auto started = endpoint.startListening();
 if (!started.has_value()) {
-    return started;  // ロック競合などの開始エラーを呼び出し元に返す
+    return started;  // ロック競合(BUSY)などの開始エラーを呼び出し元に返す
 }
 // callbackまたはtask loopでendpoint.read()/write()
-auto stopped = endpoint.endAccess();
-if (!stopped.has_value()) { return stopped; }
+auto stopped = endpoint.stopListening(bus::WaitFor::ms(50));
+if (!stopped.completed()) {
+    // A code-free Unknown ending carries OK in both slots: fall back to
+    // UNKNOWN_ERROR so the failure side never receives a success code.
+    const auto e = stopped.operation() < error::error_t::OK ? stopped.operation()
+                 : stopped.endingError() < error::error_t::OK ? stopped.endingError()
+                                                              : error::error_t::UNKNOWN_ERROR;
+    return m5::stl::make_unexpected(e);
+}
 ```
 
 旧`SlaveStreamAccessor::serve()`とwire-frame窓faceは削除済み。register deviceは
-`SlaveRegMapAccessor` (hook + `beginAccess`)、byte stream送受はqueued `SlaveAccessor`で表現する。
+`SlaveRegMapAccessor` (hook + `startListening` / `stopListening`)、byte stream送受はqueued `SlaveAccessor`で表現する。
 
 ### 待ち時間の移行
 
@@ -115,8 +122,8 @@ master / stream の設定は引数なしで構築できる。例えば `uart::Ac
 バス設定や論理設定で指定していた `lock_wait` は、master / stream のアクセス設定の
 `cfg.setLockWait(bus::WaitFor::ms(1))` などに移す。同じバスを使うデバイスごとに待ちを指定できる。
 I2C のバス単位の `probe(address)` は既定で無限に待つ。呼び出しごとの待ちは `probe(address, wait)` に渡す。
-I2C / SPI slave の引数なし `beginAccess()` はロックを即時試行し、他タスクとの競合では `BUSY` を返す。
-呼び出しごとに待つ場合は `beginAccess(bus::Wait)` を使う。詳細は [slave の開始結果](../design/slave_queue.md#受付開始の結果)を参照。
+I2C / SPI slave の `startListening()` は引数なしでロックを即時試行し、他タスクとの競合では `BUSY` を返す。
+停止は `stopListening(bus::Wait frame_grace)` で必須の猶予を渡し、`bus::EndResult` を受け取る。詳細は [slave の開始・停止結果](../design/slave_queue.md#受付開始停止の結果)を参照。
 
 UART の受理待ち・受信待ち、I2C の線の停止、slave の受付終了には別の設定がある。
 I2C の各 backend は1回の連続SCL停止に共通の35 msの既定を使い、タイマーの上限・固定値は各 backend に従う。
@@ -150,8 +157,8 @@ provider実装のchecked入口、rollback、Context lifetimeは
 | `commitBuses()` | `commitBuses(bus::WaitForever{})` |
 | `commitBuses(1000)` | `commitBuses(bus::WaitFor::ms(1000))` |
 | `swapPending(1000)` / `swapBackend(backend, 1000)` | 同じ位置に `bus::WaitFor::ms(1000)` を渡す |
-| slave の `beginAccess(1000)` | `beginAccess(bus::WaitFor::ms(1000))`。引数なしの `beginAccess()` は即時試行し、競合時は `BUSY` |
-| slave の `endAccess(1000)` | `endAccess()`は片付け用の`SlaveBusConfig::end_wait`を使う（既定1000 ms）。明示`bus::Wait`は上書き |
+| slave の `beginAccess(1000)` | `startListening()`。引数はなく即時試行し、競合時は `BUSY`（待ち指定はない） |
+| slave の `endAccess(1000)` | `stopListening(bus::WaitFor::ms(1000))`。猶予は必須引数で、`bus::EndResult` を受け取る |
 | UART の `first_byte_timeout_ms` / `inter_byte_timeout_ms` / `write_timeout_ms` | `_ms` を外し、型付きの待ちを代入 |
 | I2S / PDM の `read_timeout_ms`、I2S の `write_timeout_ms` | `_ms` を外し、型付きの待ちを代入 |
 
@@ -216,7 +223,9 @@ I2C と SPI の Arduino 所有経路では必須配線をすべて省略して�
 | SPI `spi_write_dummy_cycle` | `write_dummy_cycles` / `setWriteDummyCycles` |
 | `setupWithDCPin(pin)` | `setupWithPinDc(pin)` |
 | `setupWithDCBit()` | `setupWithDcBit()` |
-| `HalfDuplexWithDcPin` / `FullDuplexWithDcPin` | `HalfDuplexWithPinDc` / `FullDuplexWithPinDc` |
+| `spi_data_mode` / `setSpiDataMode` | `data_path` / `dc_mode` / `line_widths` (`setDataPath` / `setDcMode` / `setLineWidths`) |
+| `HalfDuplexWithDcPin` / `FullDuplexWithDcPin` | `DcMode::Pin` + `DataPath::HalfDuplex` / `DataPath::FullDuplex` |
+| MISO 省略時の自動 MOSI 受信 | `DataPath::HalfDuplexSharedMosi` を明示 |
 
 ## 表示とログ
 

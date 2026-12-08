@@ -9,8 +9,10 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -61,17 +63,22 @@ inline void sleepPollTick()
 
 int waitFd(int fd, bool for_write, uint32_t timeout_ms)
 {
-    fd_set fds;
-    FD_ZERO(&fds);
-    FD_SET(fd, &fds);
-    struct timeval tv;
-    tv.tv_sec  = static_cast<time_t>(timeout_ms / 1000);
-    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
-    int r;
-    do {
-        r = ::select(fd + 1, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, &tv);
-    } while (r < 0 && errno == EINTR);
-    return r;
+    const uint64_t deadline = monotonicMs() + timeout_ms;
+    for (;;) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        const uint64_t now      = monotonicMs();
+        const uint32_t remained = now < deadline ? static_cast<uint32_t>(deadline - now) : 0;
+        struct timeval tv;
+        tv.tv_sec   = static_cast<time_t>(remained / 1000);
+        tv.tv_usec  = static_cast<suseconds_t>((remained % 1000) * 1000);
+        const int r = ::select(fd + 1, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, &tv);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        return r;
+    }
 }
 
 uint64_t monotonicMs()
@@ -93,14 +100,123 @@ uint64_t monotonicMs()
 #if defined(SO_NOSIGPIPE)
     (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
-    int idle = 5, interval = 3, count = 3;
+    // SO_KEEPALIVE itself is portable; only the tuning knobs differ by
+    // platform. The idle option is TCP_KEEPIDLE on Linux/lwIP but
+    // TCP_KEEPALIVE on Darwin/BSD -- gating everything on the Linux
+    // spelling used to skip keepalive entirely on macOS.
     (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#if defined(TCP_KEEPIDLE)
+    {
+        int idle = 5;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    }
+#elif defined(TCP_KEEPALIVE)
+    {
+        int idle = 5;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+    }
+#endif
+#if defined(TCP_KEEPINTVL)
+    {
+        int interval = 3;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    }
+#endif
+#if defined(TCP_KEEPCNT)
+    {
+        int count = 3;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    }
 #endif
     return error_t::OK;
+}
+
+::m5::hal::v2::error::error_t BsdTcpStream::connect(const char* host, uint16_t port, uint32_t timeout_ms)
+{
+    close();
+    if (host == nullptr || host[0] == '\0' || port == 0) {
+        return error_t::INVALID_ARGUMENT;
+    }
+
+    char port_str[8];
+    ::snprintf(port_str, sizeof(port_str), "%u", static_cast<unsigned>(port));
+    struct addrinfo hints = {};
+    hints.ai_family       = AF_UNSPEC;  // IPv4 and IPv6 alike
+    hints.ai_socktype     = SOCK_STREAM;
+    struct addrinfo* res  = nullptr;
+    if (::getaddrinfo(host, port_str, &hints, &res) != 0 || res == nullptr) {
+        return error_t::IO_ERROR;
+    }
+
+    const uint64_t deadline = monotonicMs() + timeout_ms;
+    error_t result          = error_t::IO_ERROR;
+    bool first              = true;
+    for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        if (!first && monotonicMs() >= deadline) {
+            result = error_t::TIMEOUT_ERROR;
+            break;
+        }
+        first  = false;
+        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            result = error_t::IO_ERROR;
+            continue;
+        }
+        if (configureSocket(fd) != error_t::OK) {
+            ::close(fd);
+            result = error_t::IO_ERROR;
+            continue;
+        }
+        int r = ::connect(fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen));
+        if (r != 0 && (errno == EINPROGRESS || errno == EINTR || errno == EALREADY)) {
+            // Non-blocking connect: writability signals completion, then
+            // SO_ERROR tells success from e.g. ECONNREFUSED. Do not re-call
+            // connect() on EINTR, which would fail with EALREADY/EISCONN.
+            int ready = 0;
+#if defined(ESP_PLATFORM)
+            // Poll with 0-timeout waitFd + vTaskDelay(1) to avoid ESP-IDF QEMU
+            // select() esp_timer hang (see sleepPollTick()).
+            for (;;) {
+                ready = waitFd(fd, true, 0);
+                if (ready != 0) {
+                    break;
+                }
+                sleepPollTick();
+                if (monotonicMs() >= deadline) {
+                    break;
+                }
+            }
+#else
+            const uint64_t now      = monotonicMs();
+            const uint32_t remained = now < deadline ? static_cast<uint32_t>(deadline - now) : 0;
+            ready                   = waitFd(fd, true, remained);
+#endif
+            if (ready > 0) {
+                int err       = 0;
+                socklen_t len = sizeof(err);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                    r = 0;
+                } else {
+                    result = error_t::IO_ERROR;
+                }
+            } else if (ready == 0) {
+                result = error_t::TIMEOUT_ERROR;
+            } else {
+                result = error_t::IO_ERROR;
+            }
+        } else if (r != 0) {
+            result = error_t::IO_ERROR;
+        }
+        if (r == 0) {
+            _fd      = fd;
+            _owns_fd = true;
+            ::freeaddrinfo(res);
+            return error_t::OK;
+        }
+        ::close(fd);
+    }
+    ::freeaddrinfo(res);
+    return result;
 }
 
 ::m5::hal::v2::error::error_t BsdTcpStream::attach(int fd, bool take_ownership)

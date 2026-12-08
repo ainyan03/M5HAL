@@ -22,14 +22,44 @@ enum gpio_pull_mode_t {
     GPIO_PULLUP_ONLY,
 };
 
+enum gpio_pullup_t {
+    GPIO_PULLUP_DISABLE = 0,
+    GPIO_PULLUP_ENABLE  = 1,
+};
+
+enum gpio_pulldown_t {
+    GPIO_PULLDOWN_DISABLE = 0,
+    GPIO_PULLDOWN_ENABLE  = 1,
+};
+
+enum gpio_int_type_t {
+    GPIO_INTR_DISABLE = 0,
+};
+
+struct gpio_config_t {
+    uint64_t pin_bit_mask        = 0;
+    gpio_mode_t mode             = GPIO_MODE_OUTPUT;
+    gpio_pullup_t pull_up_en     = GPIO_PULLUP_DISABLE;
+    gpio_pulldown_t pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_int_type_t intr_type    = GPIO_INTR_DISABLE;
+};
+
 namespace m5hal_hostharness {
-inline int gpioFailLevelPin = -1;
-inline int gpioFailLevel = -1;
+inline int gpioFailLevelPin        = -1;
+inline int gpioFailLevel           = -1;
+inline uint64_t gpioConfiguredMask = 0;
+}  // namespace m5hal_hostharness
+inline esp_err_t gpio_config(const gpio_config_t* cfg)
+{
+    if (cfg == nullptr) return ESP_ERR_INVALID_ARG;
+    m5hal_hostharness::gpioConfiguredMask |= cfg->pin_bit_mask;
+    return ESP_OK;
 }
 inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
 {
     if (static_cast<int>(pin) == m5hal_hostharness::gpioFailLevelPin &&
-        static_cast<int>(level) == m5hal_hostharness::gpioFailLevel) return ESP_ERR_INVALID_ARG;
+        static_cast<int>(level) == m5hal_hostharness::gpioFailLevel)
+        return ESP_ERR_INVALID_ARG;
     return ESP_OK;
 }
 inline esp_err_t gpio_set_direction(gpio_num_t, gpio_mode_t)
@@ -55,7 +85,7 @@ inline int gpio_get_level(gpio_num_t)
 }
 #endif
 
-#if defined(M5HAL_TEST_ESPIDF_I2C_MASTER_GEN4) || defined(M5HAL_TEST_ESPIDF_I2C_MASTER_GEN5)
+#if !defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) && !defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 namespace m5hal_hostharness {
 inline int i2cLineLevel = 1;
 }

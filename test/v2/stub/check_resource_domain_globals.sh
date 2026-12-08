@@ -54,6 +54,12 @@ while IFS= read -r -d '' file; do
             allowed='^[[:space:]]*(friend Hal& getM5_Hal\(\);|inline Hal& getM5_Hal\(\)|extern Hal& M5_Hal;)[[:space:]]*$'
             expected=3
             ;;
+        src/m5_hal/hal/v2/remote/server_bus_pool.inl)
+            # ServerPhysicalBusPool defaults to the process Hal when no target
+            # Hal is injected (tests and multi-domain servers pass one).
+            allowed='^[[:space:]]*ServerPhysicalBusPool::ServerPhysicalBusPool\(Hal\* target\) : hal\{target \? \*target : getM5_Hal\(\)\}[[:space:]]*$'
+            expected=1
+            ;;
     esac
 
     if ! stripped=$(perl -0777 -pe 's{//.*?$}{}gm; s{/\*.*?\*/}{}gs' "$file"); then

@@ -65,15 +65,16 @@ provider に backend の生成と初期化を任せます:
 ```cpp
 #include <M5HAL_v2.hpp>
 
-#include <memory>
-
 namespace m5hal = m5::hal::v2;
 
-std::shared_ptr<m5hal::i2c::IBus> i2c_bus;
+m5hal::i2c::BusHandle i2c_bus;
 
 void setup()
 {
     m5hal::i2c::BusConfig bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+
+    // M5_Hal をこの機器に結び付ける (1 回)。これより前は Bus もピンも拒否される。
+    if (!m5hal::M5_Hal.begin().has_value()) return;
 
     auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
     if (!acquired.has_value()) return;
@@ -130,7 +131,7 @@ API 世代とリリース番号は別の概念です。v0 は安定した旧世�
 
 | 目的 | 文書 |
 |---|---|
-| example を実行する | [`v2 example index`](examples/v2/HowToUse/README.md) |
+| example を実行する | [`v2 example index`](examples/v2/README.md) |
 | 公開仕様の全体を把握する | [`spec/README.md`](spec/README.md) |
 | build-time の挙動を設定する | [`configuration.md`](spec/design/configuration.md) |
 | bus ownership と accessor を理解する | [`bus_accessor.md`](spec/design/bus_accessor.md) |

@@ -8,6 +8,7 @@
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
 
 #include "backend_master_write_buffer.inl"
+#include "detail/port_ledger.hpp"
 #include "master_stall_limit.hpp"
 #include <hal/i2c_ll.h>
 #if __has_include(<esp_clk_tree.h>)
@@ -211,6 +212,38 @@ __attribute__((noinline)) result_t<TransferTiming> prepareTransferTiming(const M
     return TransferTiming{scl_wait_us, *budget, *timeout, stall_degraded};
 }
 
+inline int8_t hpControllerCount()
+{
+#if defined(SOC_HP_I2C_NUM)
+    return static_cast<int8_t>(SOC_HP_I2C_NUM);
+#elif defined(SOC_I2C_NUM)
+    return static_cast<int8_t>(SOC_I2C_NUM);
+#else
+    return 1;
+#endif
+}
+
+inline int8_t resolvePortOf(::i2c_master_bus_handle_t handle)
+{
+#if M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_
+    if (handle == nullptr) {
+        return -1;
+    }
+    const int8_t count = hpControllerCount();
+    for (int8_t p = 0; p < count; ++p) {
+        ::i2c_master_bus_handle_t probed = nullptr;
+        if (::i2c_master_get_bus_handle(static_cast<::i2c_port_t>(p), &probed) == ESP_OK && probed == handle) {
+            return p;
+        }
+    }
+#else
+    // No public handle-to-port query on this ESP-IDF line (5.3.x); the
+    // port stays unresolved and callers treat -1 as "unknown".
+    (void)handle;
+#endif
+    return -1;
+}
+
 }  // namespace impl_espidf_gen5
 }  // namespace
 
@@ -230,6 +263,8 @@ result_t<bus::WaitFor> Bus_espidf::maxStallLimit() const
 
 error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_handle)
 {
+    // The borrowed handle was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return error::error_t::INVALID_STATE;
     }
@@ -242,8 +277,9 @@ error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_ha
             return closed.error_code;
         }
     }
-    _bus_handle = bus_handle;
-    _owns_bus   = false;
+    _bus_handle      = bus_handle;
+    _owns_bus        = false;
+    _controller_port = impl_espidf_gen5::resolvePortOf(bus_handle);
     // The public borrowed handle does not expose its selected source clock.
     _stall_source_hz = 0;
     auto initialized = markInitializationSucceeded(false);
@@ -256,41 +292,76 @@ error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_ha
 
 result_t<void> Bus_espidf::init(const IBusConfig& config)
 {
-    // The portable config deliberately has no controller field. Let the
-    // ESP-IDF gen5 driver choose any free HP controller so two independent
-    // portable buses can coexist; explicit controller assignment belongs to
-    // the logical allocation path below.
-    return initBackend(config, detail_espidf_i2c::kPortableControllerAuto);
+    // The portable config deliberately has no controller field, so this
+    // path picks any free HP controller itself instead of delegating to
+    // the SDK's auto-select: the SDK ledger does not know the direct-LL
+    // slave, and a slave claiming a port on another task at the same
+    // moment could otherwise be handed the very port the SDK is about
+    // to choose. initBackend claims the candidate port in the shared
+    // ledger before creating the bus; a BUSY from that claim (or from an
+    // occupied port) means "try the next HP port", not a hard failure.
+    const int8_t hp_count = impl_espidf_gen5::hpControllerCount();
+    if (_owns_bus && _controller_port >= 0 && _controller_port < hp_count) {
+        return initBackend(config, static_cast<int8_t>(_controller_port));
+    }
+    for (int8_t p = 0; p < hp_count; ++p) {
+        auto created = initBackend(config, p);
+        if (created.has_value() || created.error() != error::error_t::BUSY) {
+            return created;
+        }
+    }
+    return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
 }
 
 result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controller, bool recovering)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    if (recovering) {
+        if (!initializationAllowed(false)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+    } else {
+        auto init_allowed = checkInitialization(false);
+        if (!init_allowed.has_value()) {
+            return m5::stl::make_unexpected(init_allowed.error());
+        }
     }
     if (config.pin_scl < 0 || config.pin_sda < 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if (_bus_handle != nullptr) {
-        auto closed = teardownBackend();
+    if (controller < 0) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    const bool reuse_port = _port_claimed && _controller_port == controller;
+    if (!reuse_port && !detail_espidf_i2c_slave::tryClaimPort(controller)) {
+        return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+#if M5HAL_DETAIL_ESPIDF_I2C_HAS_GET_BUS_HANDLE_
+    ::i2c_master_bus_handle_t existing = nullptr;
+    if (!reuse_port && ::i2c_master_get_bus_handle(static_cast<::i2c_port_t>(controller), &existing) == ESP_OK &&
+        existing) {
+        detail_espidf_i2c_slave::releasePort(controller);
+        return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+#endif
+    const auto previous_clock = _stall_source_hz;
+    if (reuse_port) {
+        // Keep the HAL reservation across a same-port SDK reconfiguration.
+        _port_claimed = false;
+        auto closed   = teardownBackend();
         if (closed.disposition != bus::CloseDisposition::Success) {
+            _port_claimed = true;
             return m5::stl::make_unexpected(closed.error_code);
         }
     }
-    _config = config;
-
-    _controller_port                     = controller;  // cached for controllerId()
     ::i2c_master_bus_config_t bus_config = {};
     bus_config.i2c_port                  = controller;
-    bus_config.scl_io_num                = static_cast<::gpio_num_t>(_config.pin_scl);
-    bus_config.sda_io_num                = static_cast<::gpio_num_t>(_config.pin_sda);
+    bus_config.scl_io_num                = static_cast<::gpio_num_t>(config.pin_scl);
+    bus_config.sda_io_num                = static_cast<::gpio_num_t>(config.pin_sda);
 #if M5HAL_ESPIDF_I2C_LP_POOL
     // clk_source / lp_source_clk share a union (driver/i2c_master.h): an
     // LP_I2C port needs the LP source clock, and assigning the HP member
     // here would just be reinterpreting the same bits under the wrong name
     // for that port -- so branch on which member to set instead of always
     // assigning clk_source.
-    if (isLowPowerControllerForI2C(controllerId())) {
+    if (isLowPowerControllerForI2C(controller)) {
         bus_config.lp_source_clk = LP_I2C_SCLK_DEFAULT;
     } else {
         bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
@@ -314,15 +385,45 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     // chip confirms LP_I2C works with this flag set as-is.
     bus_config.flags.enable_internal_pullup = 1;
 
-    auto err    = ::i2c_new_master_bus(&bus_config, &_bus_handle);
-    auto mapped = impl_espidf_gen5::mapEspErr(err);
-    if (error::isError(mapped)) {
+    ::i2c_master_bus_handle_t created = nullptr;
+    auto err                          = ::i2c_new_master_bus(&bus_config, &created);
+    if (err != ESP_OK) {
+        if (reuse_port) {
+            // The SDK cannot configure two handles for this port. Restore its
+            // previous pins under the same reservation if replacement failed.
+            bus_config.scl_io_num = static_cast<::gpio_num_t>(_config.pin_scl);
+            bus_config.sda_io_num = static_cast<::gpio_num_t>(_config.pin_sda);
+            if (::i2c_new_master_bus(&bus_config, &_bus_handle) == ESP_OK) {
+                _controller_port = controller;
+                _owns_bus        = true;
+                _port_claimed    = true;
+                _stall_source_hz = previous_clock;
+            } else {
+                _rebuild_port = controller;
+            }
+        }
+        if (!_port_claimed || _controller_port != controller) detail_espidf_i2c_slave::releasePort(controller);
+        // During explicit-port allocation INVALID_STATE / NOT_FOUND denote a port
+        // already acquired by an SDK client. Wire operations use a different mapping.
+        auto mapped = (err == ESP_ERR_INVALID_STATE || err == ESP_ERR_NOT_FOUND) ? error::error_t::BUSY
+                                                                                 : impl_espidf_gen5::mapEspErr(err);
         ::m5::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_new_master_bus", err, mapped);
-        _bus_handle = nullptr;
         return m5::stl::make_unexpected(mapped);
     }
+    if (_bus_handle != nullptr) {
+        auto closed = teardownBackend();
+        if (closed.disposition != bus::CloseDisposition::Success) {
+            (void)::i2c_del_master_bus(created);
+            detail_espidf_i2c_slave::releasePort(controller);
+            return m5::stl::make_unexpected(closed.error_code);
+        }
+    }
+    _bus_handle      = created;
+    _port_claimed    = true;
+    _controller_port = controller;
+    _config          = config;
     _owns_bus        = true;
-    _rebuild_pending = false;
+    _rebuild_port    = -1;
     _stall_source_hz = 0;
 #if __has_include(<esp_clk_tree.h>)
     // Same source and precision as i2c_select_periph_clock() in
@@ -358,24 +459,28 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         if (error::isError(mapped)) {
             return bus::CloseOutcome::partialOrUnknown(mapped);
         }
-        _bus_handle            = nullptr;
-        _owns_bus              = false;
-        _rebuild_pending       = false;
-        _stall_source_hz       = 0;
-        auto released_identity = releaseNativeIdentity();
-        if (!released_identity.has_value()) {
-            return bus::CloseOutcome::partialOrUnknown(released_identity.error());
+        if (_port_claimed) {
+            detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_controller_port));
+            _port_claimed = false;
         }
+        _bus_handle      = nullptr;
+        _owns_bus        = false;
+        _controller_port = -1;
+        _rebuild_port    = -1;
+        _stall_source_hz = 0;
+        recordEffectiveFrequency(0);
         return bus::CloseOutcome::success();
     }
-    _bus_handle            = nullptr;
-    _owns_bus              = false;
-    _rebuild_pending       = false;
-    _stall_source_hz       = 0;
-    auto released_identity = releaseNativeIdentity();
-    if (!released_identity.has_value()) {
-        return bus::CloseOutcome::partialOrUnknown(released_identity.error());
+    if (_port_claimed) {
+        detail_espidf_i2c_slave::releasePort(static_cast<int8_t>(_controller_port));
+        _port_claimed = false;
     }
+    _bus_handle      = nullptr;
+    _owns_bus        = false;
+    _controller_port = -1;
+    _rebuild_port    = -1;
+    _stall_source_hz = 0;
+    recordEffectiveFrequency(0);
     return bus::CloseOutcome::success();
 }
 
@@ -394,6 +499,7 @@ result_t<void> Bus_espidf::removeDevice(void)
     _dev_freq             = 0;
     _dev_scl_wait_us      = 0;
     _dev_address_is_10bit = false;
+    recordEffectiveFrequency(0);
     return {};
 }
 
@@ -426,44 +532,66 @@ result_t<void> Bus_espidf::recoverBusAfterWireFault(error::error_t mapped)
     }
     // Reset errors describe recovery itself; INVALID_STATE here is not the
     // ambiguous transaction status that the wire mapper translates to BUS_ERROR.
-    auto reset = ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(
-        ::i2c_master_bus_reset(_bus_handle), error::error_t::I2C_BUS_ERROR, error::error_t::INVALID_STATE);
+    const auto reset_err = ::i2c_master_bus_reset(_bus_handle);
+    auto reset = ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(reset_err, error::error_t::I2C_BUS_ERROR,
+                                                                             error::error_t::INVALID_STATE);
     if (error::isError(reset)) {
+        M5HAL_LOGE("i2c", "i2c_master_bus_reset failed: esp_err=0x%x (%s)", static_cast<unsigned>(reset_err),
+                   error::toString(reset));
         return m5::stl::make_unexpected(reset);
     }
     if (_owns_bus) {
-        // Preserve the bus-operation default as well as wiring on rebuild.
+        // Keep the resolved controller port across rebuild so controllerId()
+        // stays consistent (if another caller grabs that port in the window,
+        // rebuild fails and stays pending rather than silently migrating).
         const auto config    = _config;
         const int controller = _controller_port;
         auto closed          = teardownBackend();
         if (closed.disposition != bus::CloseDisposition::Success) {
+            M5HAL_LOGE("i2c", "i2c recovery teardown failed: %s", error::toString(closed.error_code));
             return m5::stl::make_unexpected(closed.error_code);
         }
         auto rebuilt = initBackend(config, static_cast<int8_t>(controller), true);
         if (!rebuilt.has_value()) {
-            _rebuild_pending = true;
+            _rebuild_port = static_cast<int8_t>(controller);
             return m5::stl::make_unexpected(rebuilt.error());
         }
     }
-    return confirmBusIdle();
+    auto idle = confirmBusIdle();
+    if (!idle.has_value()) {
+        M5HAL_LOGE("i2c", "i2c recovery idle check failed: %s", error::toString(idle.error()));
+    }
+    return idle;
+}
+
+bool Bus_espidf::linesIdle() const
+{
+    if (_config.pin_scl < 0 || _config.pin_sda < 0) return true;
+    return ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) != 0 &&
+           ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) != 0;
+}
+
+result_t<void> Bus_espidf::waitLinesIdle()
+{
+    if (linesIdle()) return {};
+    constexpr uint32_t kIdleWaitBudgetUs = 15000;
+    constexpr uint32_t kIdlePollStepUs   = 50;
+    const uint64_t idle_started          = service::sharedNowUs();
+    while (!linesIdle()) {
+        if (service::sharedNowUs() - idle_started >= kIdleWaitBudgetUs) {
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
+        runtime::yield();
+        runtime::delayUs(kIdlePollStepUs);
+    }
+    return {};
 }
 
 result_t<void> Bus_espidf::confirmBusIdle()
 {
-    constexpr uint32_t kIdleWaitBudgetUs = 15000;
-    constexpr uint32_t kIdlePollStepUs   = 50;
-    constexpr uint32_t kSettleUs         = 2000;
-    const uint64_t idle_started          = service::sharedNowUs();
-    if (_config.pin_scl >= 0 && _config.pin_sda >= 0) {
-        while (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) == 0 ||
-               ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) == 0) {
-            if (service::sharedNowUs() - idle_started >= kIdleWaitBudgetUs) {
-                return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
-            }
-            runtime::yield();
-            runtime::delayUs(kIdlePollStepUs);
-        }
-    }
+    constexpr uint32_t kSettleUs = 2000;
+    auto idle                    = waitLinesIdle();
+    if (!idle.has_value()) return idle;
     runtime::delayUs(kSettleUs);
     return {};
 }
@@ -513,6 +641,7 @@ result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg, uint
     _dev_freq             = freq;
     _dev_scl_wait_us      = scl_wait_us;
     _dev_address_is_10bit = cfg.address_is_10bit;
+    recordEffectiveFrequency(freq);
 
     return {};
 }
@@ -532,10 +661,10 @@ bool Bus_espidf::splitPrefixSupportedBackend(void) const
 result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
 {
     if (_bus_handle != nullptr) return recoverBusAfterWireFault(error::error_t::I2C_BUS_ERROR);
-    if (!_rebuild_pending) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    if (_rebuild_port < 0) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
 
     const auto config = _config;
-    auto rebuilt      = initBackend(config, static_cast<int8_t>(_controller_port), true);
+    auto rebuilt      = initBackend(config, _rebuild_port, true);
     if (!rebuilt.has_value()) return rebuilt;
     return confirmBusIdle();
 }
@@ -576,10 +705,50 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
                 context.runtime.ending       = bus::EndState::Stuck;
                 context.runtime.ending_error = recovered.error();
                 context.runtime.stage        = bus::TransferStage::Recover;
-            } else if (recover) {
+            } else if (recover || mapped == error::error_t::I2C_NO_ACK || waitLinesIdle().has_value()) {
+                // ESP_ERR_NOT_FOUND (I2C_NO_ACK from probe) already completes STOP
+                // in the driver; checking gpio_get_level there would false-trip on
+                // targets whose GPIO input register does not mirror I2C pull-ups
+                // (e.g. QEMU or LP_I2C).
                 context.runtime.ending = bus::EndState::Released;
+            } else {
+                auto forced = recoverBusAfterWireFault(error::error_t::I2C_BUS_ERROR);
+                if (!forced.has_value()) {
+                    context.runtime.ending       = bus::EndState::Stuck;
+                    context.runtime.ending_error = forced.error();
+                    context.runtime.stage        = bus::TransferStage::Recover;
+                } else {
+                    context.runtime.ending = bus::EndState::Released;
+                }
             }
             return m5::stl::make_unexpected(sdk_expired ? error::error_t::IO_ERROR : mapped);
+        }
+        if (!_owns_bus) {
+            // A borrowed bus may have been created with
+            // trans_queue_depth > 0, where the calls above return ESP_OK
+            // once the transaction is queued, with our buffers still
+            // referenced by the driver. There is no public query for
+            // that mode, so wait for the queue to drain on every
+            // borrowed transfer: on a synchronous bus this is a no-op
+            // (nothing is inflight), and on an async bus it keeps the
+            // Released ending honest. The borrowing contract still
+            // requires a synchronous bus -- in async mode the SDK
+            // reports wire errors only through callbacks this backend
+            // does not register, so an error after queueing cannot be
+            // surfaced here.
+            const auto waited =
+                impl_espidf_gen5::mapEspErr(::i2c_master_bus_wait_all_done(_bus_handle, timing->vendor_timeout_ms));
+            if (error::isError(waited)) {
+                auto recovered = recoverBusAfterWireFault(waited);
+                if (!recovered.has_value()) {
+                    context.runtime.ending       = bus::EndState::Stuck;
+                    context.runtime.ending_error = recovered.error();
+                    context.runtime.stage        = bus::TransferStage::Recover;
+                } else {
+                    context.runtime.ending = bus::EndState::Released;
+                }
+                return m5::stl::make_unexpected(waited);
+            }
         }
         context.runtime.ending = bus::EndState::Released;
         return {};

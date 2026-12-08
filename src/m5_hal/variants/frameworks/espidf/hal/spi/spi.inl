@@ -15,6 +15,16 @@
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 1, 0)
 #include <soc/soc.h>
 #endif
+// esp_ptr_dma_capable lives in esp_memory_utils.h. Older SDKs publish the
+// same inline from soc/soc_memory_types.h. Host builds that substitute the
+// driver headers have neither, and keep the bounce path.
+#if __has_include(<esp_memory_utils.h>)
+#include <esp_memory_utils.h>
+#define M5HAL_SPI_TX_DMA_PTR_CHECK 1
+#elif __has_include(<soc/soc_memory_types.h>)
+#include <soc/soc_memory_types.h>
+#define M5HAL_SPI_TX_DMA_PTR_CHECK 1
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -41,21 +51,18 @@ error::error_t mapEspErr(::esp_err_t err)
     return ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(err, error::error_t::IO_ERROR);
 }
 
-bool isHalfDuplexMode(spi::spi_data_mode_t mode)
+bool txLeaseIsDmaCapable(const void* ptr)
 {
-    using spi::spi_data_mode_t;
-    return mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
-           mode == spi_data_mode_t::HalfDuplexWithDcBit || mode == spi_data_mode_t::DualOutput ||
-           mode == spi_data_mode_t::DualIo || mode == spi_data_mode_t::QuadOutput || mode == spi_data_mode_t::QuadIo ||
-           mode == spi_data_mode_t::OctalOutput || mode == spi_data_mode_t::OctalIo;
+#if defined(M5HAL_SPI_TX_DMA_PTR_CHECK)
+    return ptr != nullptr && ::esp_ptr_dma_capable(ptr);
+#else
+    (void)ptr;
+    return false;
+#endif
 }
-
-bool isSingleLaneHalfDuplexMode(spi::spi_data_mode_t mode)
-{
-    using spi::spi_data_mode_t;
-    return mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
-           mode == spi_data_mode_t::HalfDuplexWithDcBit;
-}
+#if defined(M5HAL_SPI_TX_DMA_PTR_CHECK)
+#undef M5HAL_SPI_TX_DMA_PTR_CHECK
+#endif
 
 result_t<void> setPinLevel(types::gpio_number_t pin, bool level)
 {
@@ -68,7 +75,20 @@ result_t<void> setPinLevel(types::gpio_number_t pin, bool level)
 result_t<void> setPinOutput(types::gpio_number_t pin, bool level)
 {
     if (pin < 0) return {};
-    const auto mapped = mapEspErr(::gpio_set_direction(static_cast<::gpio_num_t>(pin), GPIO_MODE_INPUT_OUTPUT));
+    if (pin >= 64) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    // Latch the target level before enabling output so CS/DC do not glitch.
+    auto pre = setPinLevel(pin, level);
+    if (!pre.has_value()) return pre;
+    // Use gpio_config rather than gpio_set_direction so pins whose reset IOMUX
+    // default is a non-GPIO function (e.g. ESP32 JTAG MTDO on GPIO15) switch
+    // to GPIO output.
+    ::gpio_config_t io_conf = {};
+    io_conf.pin_bit_mask    = 1ULL << static_cast<unsigned>(pin);
+    io_conf.mode            = GPIO_MODE_INPUT_OUTPUT;
+    io_conf.pull_up_en      = GPIO_PULLUP_DISABLE;
+    io_conf.pull_down_en    = GPIO_PULLDOWN_DISABLE;
+    io_conf.intr_type       = GPIO_INTR_DISABLE;
+    const auto mapped       = mapEspErr(::gpio_config(&io_conf));
     if (error::isError(mapped)) return m5::stl::make_unexpected(mapped);
     return setPinLevel(pin, level);
 }
@@ -90,17 +110,41 @@ uint8_t metaByte(uint32_t value, uint8_t index, uint8_t bytes)
 
 void Bus_espidf::_failTransfer(error::error_t err)
 {
+    // A failed wait can return before the driver relinquishes its descriptors.
+    // Later cleanup may reap them, but must not call the caller's Source/Sink,
+    // which may be gone by then. Queued leases take their storage along.
+    _detachLeases();
     if (_transfer_failed) {
         return;
     }
     _transfer_failed = true;
     _transfer_error  = err;
-    // A failed wait can return before the driver relinquishes its descriptors.
-    // Later cleanup may reap them, but must not call the caller's Source/Sink.
-    _transfer_src = nullptr;
-    _transfer_dst = nullptr;
-    _tx_remaining = 0;
-    _rx_remaining = 0;
+    _transfer_src    = nullptr;
+    _transfer_dst    = nullptr;
+    _tx_remaining    = 0;
+    _rx_remaining    = 0;
+}
+
+void Bus_espidf::_detachLeases()
+{
+    if (!_dma_slots) {
+        return;
+    }
+    // Newest first: when two queued leases share a run, the later one owns
+    // it and frees it after the earlier descriptor has completed.
+    for (size_t n = _queued_count; n-- > 0;) {
+        auto& slot = _dma_slots->slots[(_queue_head + n) % kDmaSlotCount];
+        if (slot.lease_source != nullptr) {
+            slot.detached     = data::detail::SourceZeroCopy::detachDmaLease(*slot.lease_source, slot.lease);
+            slot.lease_source = nullptr;
+            slot.lease        = {};
+        }
+    }
+}
+
+memory::Allocator& Bus_espidf::_bounceAllocator() const
+{
+    return *localResourceContext().memory;
 }
 
 void Bus_espidf::_clearTransfer()
@@ -115,51 +159,179 @@ void Bus_espidf::_clearTransfer()
     _transfer_totals.clear();
 }
 
+void Bus_espidf::_releaseSlot(size_t index, bool commit_lease)
+{
+    if (!_dma_slots || index >= kDmaSlotCount) {
+        return;
+    }
+    auto& slots = _dma_slots->slots;
+    auto& slot  = slots[index];
+    if (slot.lease_source != nullptr) {
+        data::detail::SourceZeroCopy::releaseDmaLease(*slot.lease_source, slot.lease, commit_lease);
+        slot.lease_source = nullptr;
+        slot.lease        = {};
+    }
+    slot.detached.reclaim();
+    auto& bounce = _bounceAllocator();
+    if (slot.bounce_buf != nullptr) {
+        bounce.deallocate(slot.bounce_buf);
+        slot.bounce_buf = nullptr;
+    }
+    if (espidf_detail::chunkUsesBothBuffers(slot.chunk)) {
+        const size_t rx_index =
+            static_cast<size_t>(espidf_detail::rxBufferIndexForChunk(slot.chunk, static_cast<int>(index)));
+        if (rx_index != index && rx_index < kDmaSlotCount && slots[rx_index].bounce_buf != nullptr) {
+            bounce.deallocate(slots[rx_index].bounce_buf);
+            slots[rx_index].bounce_buf = nullptr;
+        }
+    }
+    slot.chunk       = {};
+    slot.transaction = {};
+}
+
+result_t<void> Bus_espidf::_waitForBuffers()
+{
+    // A queued chunk returns its staging memory when it completes, so the
+    // next one is prepared again after that reap. An idle queue has
+    // nothing of ours to wait for.
+    if (_queued_count != 0) {
+        return {};
+    }
+    return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+}
+
 result_t<void> Bus_espidf::_fillQueue(bool polling)
 {
     using namespace impl_espidf;
     detail::TransferProgressScope progress{_advancing_transfer};
+    if (!_dma_slots) {
+        if (_tx_remaining == 0 && _rx_remaining == 0) {
+            return {};
+        }
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    auto& slots      = _dma_slots->slots;
+    auto& bounce     = _bounceAllocator();
+    auto free_bounce = [&bounce](void* ptr) {
+        if (ptr != nullptr) {
+            bounce.deallocate(ptr);
+        }
+    };
     while (_queued_count < kDmaSlotCount && (_tx_remaining != 0 || _rx_remaining != 0)) {
         // Consider a second chunk only if both chunks can use a single
         // buffer each and no Sink borrow is outstanding.
-        if (_queued_count != 0 &&
-            (_rx_remaining != 0 || !canPrepareNextWhileInFlight(_dma_slots->slots[_queue_head].chunk))) {
+        if (_queued_count != 0 && (_rx_remaining != 0 || !canPrepareNextWhileInFlight(slots[_queue_head].chunk))) {
             return {};
         }
         const size_t index = (_queue_head + _queued_count) % kDmaSlotCount;
-        auto& slot         = _dma_slots->slots[index];
-        auto prepared      = prepareChunk(_transfer_src, _tx_remaining, _transfer_dst, _rx_remaining, slot.buffer,
-                                          _max_dma_chunk, _sequential);
+        auto& slot         = slots[index];
+
+        const bool want_tx = _transfer_src != nullptr && _tx_remaining > 0;
+        const bool want_rx = _transfer_dst != nullptr && _rx_remaining > 0;
+        if (want_tx && !want_rx) {
+            const size_t cap = minSize(_tx_remaining, _max_dma_chunk);
+            auto lease       = data::detail::SourceZeroCopy::acquireDmaLease(*_transfer_src, cap);
+            if (lease.ptr != nullptr && lease.len > 0 && lease.len <= cap && txLeaseIsDmaCapable(lease.ptr)) {
+                slot.lease        = lease;
+                slot.lease_source = _transfer_src;
+                slot.bounce_buf   = nullptr;
+                slot.chunk        = espidf_detail::DataChunk{lease.len, 0, {}, false};
+                _tx_remaining -= lease.len;
+                auto& transaction     = slot.transaction;
+                transaction           = {};
+                transaction.tx_buffer = lease.ptr;
+                transaction.length    = lease.len * 8u;
+                const auto status     = polling ? ::spi_device_polling_transmit(_device, &transaction)
+                                                : ::spi_device_queue_trans(_device, &transaction, 0);
+                const auto err        = mapEspErr(status);
+                if (error::isError(err)) {
+                    _tx_remaining += lease.len;
+                    _releaseSlot(index, false);
+                    return m5::stl::make_unexpected(err);
+                }
+                if (polling) {
+                    _completeChunk(slot);
+                    _releaseSlot(index, true);
+                    continue;
+                }
+                _device_used_interrupts = true;
+                ++_queued_count;
+                continue;
+            }
+            if (lease.len != 0) {
+                data::detail::SourceZeroCopy::releaseDmaLease(*_transfer_src, lease, false);
+            }
+        }
+
+        // Borrow staging memory only for the lengths this chunk will put on
+        // the wire. A chunk that waits for input or ends the transfer takes
+        // none, and a half-duplex RX phase that starts early gets its buffer.
+        uint8_t* tx_buf = nullptr;
+        uint8_t* rx_buf = nullptr;
+        auto acquire    = [&](size_t tx_len, size_t rx_len, uint8_t*& tx_stage) {
+            if (tx_len != 0) {
+                tx_buf = static_cast<uint8_t*>(bounce.allocate(tx_len, memory::usage_t::Temp));
+                if (tx_buf == nullptr) {
+                    return false;
+                }
+            }
+            if (rx_len != 0) {
+                rx_buf = static_cast<uint8_t*>(bounce.allocate(rx_len, memory::usage_t::Temp));
+                if (rx_buf == nullptr) {
+                    free_bounce(tx_buf);
+                    tx_buf = nullptr;
+                    return false;
+                }
+            }
+            tx_stage = tx_buf;
+            return true;
+        };
+        auto prepared = prepareChunkWith(_transfer_src, _tx_remaining, _transfer_dst, _rx_remaining, _max_dma_chunk,
+                                         _sequential, acquire);
         if (!prepared.has_value()) {
+            free_bounce(tx_buf);
+            free_bounce(rx_buf);
             return m5::stl::make_unexpected(prepared.error());
         }
         const auto& chunk = *prepared;
         if (chunk.awaiting_tx) {
             return {};
         }
+        if (chunk.awaiting_buffers) {
+            return _waitForBuffers();
+        }
         if (chunk.tx == 0 && chunk.rx == 0) {
             _tx_remaining = 0;
             _rx_remaining = 0;
             return {};
         }
+
+        // A full-duplex chunk parks its RX buffer on the idle slot.
+        slot.bounce_buf = chunk.tx > 0 ? tx_buf : rx_buf;
+        if (chunkUsesBothBuffers(chunk)) {
+            slots[static_cast<size_t>(rxBufferIndexForChunk(chunk, static_cast<int>(index)))].bounce_buf = rx_buf;
+        }
+
         slot.chunk             = chunk;
         auto& transaction      = slot.transaction;
         transaction            = {};
-        transaction.tx_buffer  = chunk.tx > 0 ? slot.buffer : nullptr;
-        transaction.rx_buffer  = chunk.rx > 0 ? _dma_slots->slots[rxBufferIndexForChunk(chunk, index)].buffer : nullptr;
+        transaction.tx_buffer  = tx_buf;
+        transaction.rx_buffer  = rx_buf;
         const size_t wire_bits = (chunk.tx > 0 ? chunk.tx : chunk.rx) * 8u;
         // A half-duplex read uses the RX phase alone. A full-duplex read
         // clocks RX during the transaction's length, even without a TX buffer.
-        transaction.length   = chunk.tx == 0 && isHalfDuplexMode(_device_data_mode) ? 0 : wire_bits;
+        transaction.length   = chunk.tx == 0 && _device_data_path != spi::DataPath::FullDuplex ? 0 : wire_bits;
         transaction.rxlength = chunk.rx * 8u;
         const auto status    = polling ? ::spi_device_polling_transmit(_device, &transaction)
                                        : ::spi_device_queue_trans(_device, &transaction, 0);
         const auto err       = mapEspErr(status);
         if (error::isError(err)) {
+            _releaseSlot(index, false);
             return m5::stl::make_unexpected(err);
         }
         if (polling) {
             _completeChunk(slot);
+            _releaseSlot(index, true);
             continue;
         }
         _device_used_interrupts = true;
@@ -183,7 +355,11 @@ result_t<bool> Bus_espidf::_collectChunk(TickType_t wait)
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
 
-    auto& slot = _dma_slots->slots[_queue_head];
+    const size_t index = _queue_head;
+    if (!_dma_slots) {
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    }
+    auto& slot = _dma_slots->slots[index];
     if (completed != &slot.transaction) {
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
@@ -191,11 +367,13 @@ result_t<bool> Bus_espidf::_collectChunk(TickType_t wait)
     --_queued_count;
     // ESP-IDF can return a descriptor along with a DMA failure. Its slot
     // is free, but the received bytes cannot be committed to the Sink.
+    // The driver is done with the buffer either way, so the lease is kept.
     if (status == ESP_OK) {
         _completeChunk(slot);
     } else {
         _failTransfer(impl_espidf::mapEspErr(status));
     }
+    _releaseSlot(index, true);
     return true;
 }
 
@@ -264,16 +442,29 @@ result_t<void> Bus_espidf::_takeTransferResult()
 
 void Bus_espidf::DmaSlotsDeleter::operator()(DmaSlots* slots) const
 {
-    slots->~DmaSlots();
-    ::heap_caps_free(slots);
+    if (slots != nullptr) {
+        slots->~DmaSlots();
+        ::heap_caps_free(slots);
+    }
 }
 
 Bus_espidf::~Bus_espidf()
 {
     (void)teardownBackend();
-    if (_queued_count != 0) {
-        // The driver still owns descriptors and can access their buffers.
+    if (_queued_count != 0 && _dma_slots) {
+        // The driver still owns descriptors and can read and write them
+        // and their buffers. Leave the slot allocation, its bounce buffers
+        // and any detached runs to it; the failed teardown already
+        // detached leases. Keep the pool behind the bounce buffers
+        // allocated even after the resource domain is destroyed.
+        if (localResourceContext().memory != nullptr) {
+            _dma_slots->bounce_owner = _bounceAllocator().share();
+        }
         (void)_dma_slots.release();
+        return;
+    }
+    for (size_t i = 0; i < kDmaSlotCount; ++i) {
+        _releaseSlot(i, true);
     }
 }
 
@@ -284,8 +475,9 @@ result_t<void> Bus_espidf::init(const IBusConfig& config)
 
 result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_device_t host)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     if (config.pin_clk < 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -363,7 +555,11 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     if (error::isError(teardown.error)) {
         return bus::CloseOutcome::partialOrUnknown(teardown.error);
     }
-    _dma_slots.reset();
+    if (_queued_count == 0) {
+        for (size_t i = 0; i < kDmaSlotCount; ++i) {
+            _releaseSlot(i, true);
+        }
+    }
     return bus::CloseOutcome::success();
 }
 
@@ -397,12 +593,13 @@ result_t<void> Bus_espidf::removeDevice(void)
     if (error::isError(mapped)) {
         return m5::stl::make_unexpected(mapped);
     }
-    _device                 = nullptr;
-    _device_freq            = 0;
+    _device      = nullptr;
+    _device_freq = 0;
+    recordEffectiveFrequency(0);
     _polling_max_bytes      = 0;
     _device_mode            = Mode::Mode0;
     _device_order           = BitOrder::MsbFirst;
-    _device_data_mode       = spi::spi_data_mode_t::FullDuplex;
+    _device_data_path       = spi::DataPath::FullDuplex;
     _device_used_interrupts = false;
     return {};
 }
@@ -410,7 +607,7 @@ result_t<void> Bus_espidf::removeDevice(void)
 result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
 {
     if (_device != nullptr && _device_freq == cfg.freq && _device_mode == cfg.spi_mode &&
-        _device_order == cfg.bit_order && _device_data_mode == cfg.spi_data_mode) {
+        _device_order == cfg.bit_order && _device_data_path == cfg.data_path) {
         return false;
     }
 
@@ -424,15 +621,16 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     dev_config.mode                            = static_cast<uint8_t>(cfg.spi_mode);
     dev_config.spics_io_num                    = -1;
     dev_config.queue_size                      = kDmaSlotCount;
-    const bool half_duplex                     = impl_espidf::isHalfDuplexMode(cfg.spi_data_mode);
     // Without this flag ESP-IDF limits the clock to 26.66 MHz.
     dev_config.flags = SPI_DEVICE_NO_DUMMY;
-    if (half_duplex) {
+    if (cfg.data_path != spi::DataPath::FullDuplex) {
         dev_config.flags |= SPI_DEVICE_HALFDUPLEX;
     }
-    if (_config.pin_miso < 0 && impl_espidf::isSingleLaneHalfDuplexMode(cfg.spi_data_mode)) {
+    if (cfg.data_path == spi::DataPath::HalfDuplexSharedMosi) {
         // ESP-IDF single-I/O mode routes the MOSI (SPID) signal back as
-        // input during the receive phase.
+        // input during the receive phase. The flag is per device, so a
+        // MOSI-shared panel and a full-duplex device can share a bus that
+        // also wires MISO.
         dev_config.flags |= SPI_DEVICE_3WIRE;
     }
     if (cfg.bit_order == BitOrder::LsbFirst) {
@@ -478,7 +676,8 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     _device_freq            = cfg.freq;
     _device_mode            = cfg.spi_mode;
     _device_order           = cfg.bit_order;
-    _device_data_mode       = cfg.spi_data_mode;
+    _device_data_path       = cfg.data_path;
+    recordEffectiveFrequency(effective_freq_hz);
     return true;
 }
 
@@ -490,15 +689,15 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     if (cfg.freq == 0) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-
-    // Preflight before device setup can clock the settle bit. These buffers
-    // live across accesses, so reserve the Temp pool for short-lived consumers.
     if (!_dma_slots) {
-        auto* storage = memory::detail::allocateEspidfTemp(sizeof(DmaSlots));
-        if (storage == nullptr) {
+        // Descriptors only; data buffers are borrowed per transaction. The
+        // driver reads them from its ISR, so they must stay in internal RAM
+        // that remains accessible while the cache is disabled.
+        void* raw = ::heap_caps_malloc(sizeof(DmaSlots), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (raw == nullptr) {
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
-        _dma_slots.reset(new (storage) DmaSlots);
+        _dma_slots.reset(new (raw) DmaSlots{});
     }
 
     auto dev = ensureDevice(cfg);
@@ -517,8 +716,8 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
     _transaction_active = true;
     _active_cs_pin      = cfg.pin_cs;
     auto selected       = impl_espidf::setPinOutput(cfg.pin_cs, false);
-    const auto dc_pin   = cfg.pin_dc >= 0 ? cfg.pin_dc : _config.pin_dc;
-    if (selected.has_value()) selected = impl_espidf::setDC(dc_pin, 1);
+    const auto dc_pin   = spi::detail::resolveDcPin(cfg, _config.pin_dc);
+    if (selected.has_value() && dc_pin >= 0) selected = impl_espidf::setPinOutput(dc_pin, true);
     if (!selected.has_value()) {
         auto released = impl_espidf::setPinLevel(cfg.pin_cs, true);
         if (!released.has_value()) {
@@ -594,8 +793,17 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
     if ((tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0) && _config.pin_mosi < 0) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (rx_len > 0 && _config.pin_miso < 0 &&
-        (!impl_espidf::isSingleLaneHalfDuplexMode(cfg.spi_data_mode) || _config.pin_mosi < 0)) {
+    // Multi-lane phases and the in-band D/C bit are not driven by this
+    // variant yet: reject them before the first clock.
+    if (spi::detail::unimplementedTransferShape(cfg, desc)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    const bool shared_mosi = cfg.data_path == spi::DataPath::HalfDuplexSharedMosi;
+    if (shared_mosi ? _config.pin_mosi < 0 : (rx_len > 0 && _config.pin_miso < 0)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    const types::gpio_number_t dc_pin = spi::detail::resolveDcPin(cfg, _config.pin_dc);
+    if (cfg.dc_mode == spi::DcMode::Pin && dc_pin < 0) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
@@ -604,8 +812,7 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         return m5::stl::make_unexpected(dev.error());
     }
 
-    const types::gpio_number_t dc_pin = cfg.pin_dc >= 0 ? cfg.pin_dc : _config.pin_dc;
-    if (cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
+    if (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
         auto pin_1 = impl_espidf::setPinOutput(cfg.pin_dc, true);
         if (!pin_1.has_value()) return m5::stl::make_unexpected(pin_1.error());
         _last_acc_dc = cfg.pin_dc;
@@ -666,9 +873,13 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
     }
 
     if (desc.dummy_cycles > 0) {
-        ::spi_transaction_t trans = {};
-        trans.length              = desc.dummy_cycles;
-        auto mapped               = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &trans));
+        // Clock the cycles as the driver's dummy phase. A transaction with
+        // only `length` set is a data phase, not a dummy phase, and did not
+        // give a half-duplex read (such as a panel's RAMRD) its dummy gap.
+        ::spi_transaction_ext_t ext = {};
+        ext.base.flags              = SPI_TRANS_VARIABLE_DUMMY;
+        ext.dummy_bits              = desc.dummy_cycles;
+        auto mapped                 = impl_espidf::mapEspErr(::spi_device_polling_transmit(_device, &ext.base));
         if (error::isError(mapped)) {
             return fail(mapped);
         }
@@ -692,13 +903,13 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
     _transfer_dst   = dst;
     _tx_remaining   = tx_len;
     _rx_remaining   = rx_len;
-    _sequential     = impl_espidf::isSingleLaneHalfDuplexMode(cfg.spi_data_mode);
+    _sequential     = cfg.data_path != spi::DataPath::FullDuplex;
     // Full duplex shares clocks. Half duplex budgets both phases, without
     // adding arbitrary caller lengths or multiplying them by the bit rate.
     // A remote refill can leave this request open even with no queued DMA.
     const bool deferred = src != nullptr && data::detail::SourceReadiness::awaitsRefill(*src);
     const bool polling  = !deferred && tx_len <= _polling_max_bytes && rx_len <= _polling_max_bytes &&
-                         (!impl_espidf::isHalfDuplexMode(cfg.spi_data_mode) || rx_len <= _polling_max_bytes - tx_len);
+                         (cfg.data_path == spi::DataPath::FullDuplex || rx_len <= _polling_max_bytes - tx_len);
     auto filled = _fillQueue(polling);
     if (!filled.has_value()) {
         return fail(filled.error());

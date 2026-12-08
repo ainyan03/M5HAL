@@ -3,6 +3,7 @@
 // Native gtest for the non-nested I2C access lifecycle and per-I/O status.
 
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
 #include "m5_hal/variants/frameworks/arduino/hal/i2c/begin_result.hpp"
@@ -13,6 +14,7 @@
 #include <thread>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -142,22 +144,15 @@ protected:
     }
 
 public:
-    const bus::ResourceKey* registryResourceKey(void) const override
-    {
-        ++registry_key_queries;
-        return nullptr;
-    }
-
-    bool fail_transfer                  = false;
-    bool fail_wait                      = false;
-    bool fail_begin                     = false;
-    bool fail_end                       = false;
-    bool busy                           = false;
-    size_t transfer_calls               = 0;
-    size_t begin_calls                  = 0;
-    size_t end_calls                    = 0;
-    uint32_t observed_generation        = 0;
-    mutable size_t registry_key_queries = 0;
+    bool fail_transfer           = false;
+    bool fail_wait               = false;
+    bool fail_begin              = false;
+    bool fail_end                = false;
+    bool busy                    = false;
+    size_t transfer_calls        = 0;
+    size_t begin_calls           = 0;
+    size_t end_calls             = 0;
+    uint32_t observed_generation = 0;
     bus::TransferTotals totals{1, 2};
 };
 
@@ -258,7 +253,7 @@ TEST(I2CCheckedFacade, BeginAndEndFailuresDoNotLeaveReusableFalseAuthority)
     EXPECT_EQ(fenced.error(), error::error_t::INVALID_STATE);
 }
 
-TEST(I2CMasterAccessor, TransferHotPathDoesNotAllocateQueryIdentityOrCopySharedOwner)
+TEST(I2CMasterAccessor, TransferHotPathDoesNotAllocateOrCopySharedOwner)
 {
     auto bus_owner = std::make_shared<FakeI2cBus>();
     i2c::MasterAccessor accessor{bus_owner, i2c::MasterAccessConfig{}};
@@ -269,7 +264,6 @@ TEST(I2CMasterAccessor, TransferHotPathDoesNotAllocateQueryIdentityOrCopySharedO
 
     // Warm any host-runtime one-time initialization before measurement.
     ASSERT_TRUE(accessor.transfer(i2c::TransferDesc{}, tx, data::DataSpan{}).has_value());
-    bus_owner->registry_key_queries = 0;
     g_allocation_count.store(0, std::memory_order_relaxed);
     g_track_allocations.store(true, std::memory_order_relaxed);
     bool all_ok = true;
@@ -280,7 +274,6 @@ TEST(I2CMasterAccessor, TransferHotPathDoesNotAllocateQueryIdentityOrCopySharedO
 
     EXPECT_TRUE(all_ok);
     EXPECT_EQ(g_allocation_count.load(std::memory_order_relaxed), 0u);
-    EXPECT_EQ(bus_owner->registry_key_queries, 0u);
     EXPECT_EQ(bus_owner.use_count(), owner_count);
     EXPECT_TRUE(accessor.endAccess().has_value());
 }
@@ -434,8 +427,8 @@ static_assert(typedScopeOnly<m5::hal::v2::i2s::TxAccessor>);
 static_assert(typedScopeOnly<m5::hal::v2::i2s::RxAccessor>);
 static_assert(typedScopeOnly<m5::hal::v2::i2s::Accessor>);
 static_assert(typedScopeOnly<m5::hal::v2::pdm::RxAccessor>);
-static_assert(std::is_constructible_v<bus::ScopedAccess<i2c::SlaveAccessor>, i2c::SlaveAccessor&>);
-static_assert(!HasIntegerFinish<bus::ScopedAccess<i2c::SlaveAccessor>>::value);
+static_assert(!std::is_constructible_v<bus::ScopedAccess<i2c::SlaveAccessor>, i2c::SlaveAccessor&>);
+static_assert(!std::is_constructible_v<bus::ScopedAccess<i2c::SlaveRegMapAccessor>, i2c::SlaveRegMapAccessor&>);
 
 template <class T, class = void>
 struct HasStage : std::false_type {};
@@ -481,7 +474,7 @@ static_assert(CanAdapt<result_t<void>>::value);
 static_assert(!HasWait<i2c::MasterAccessConfig>::value);
 static_assert(!HasWait<i2c::SlaveAccessConfig>::value);
 static_assert(!HasWait<m5::hal::v2::spi::SlaveAccessConfig>::value);
-static_assert(std::is_constructible_v<bus::ScopedAccess<m5::hal::v2::spi::SpiSlaveAccessor>,
+static_assert(!std::is_constructible_v<bus::ScopedAccess<m5::hal::v2::spi::SpiSlaveAccessor>,
                                        m5::hal::v2::spi::SpiSlaveAccessor&>);
 
 TEST(BusEndResult, CombinesIndependentChannelFailures)
@@ -498,7 +491,8 @@ TEST(BusEndResult, CombinesIndependentChannelFailures)
     auto result = bus::detail::combineEndResults(bus::EndResult::released(), rx);
     EXPECT_EQ(result.ending(), bus::EndState::Stuck);
     EXPECT_EQ(result.endingError(), E::TIMEOUT_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultDescription(result), "operation=TIMEOUT_ERROR ending=Stuck endingError=TIMEOUT_ERROR");
+    EXPECT_EQ(m5hal_test_support::resultDescription(result),
+              "operation=TIMEOUT_ERROR ending=Stuck endingError=TIMEOUT_ERROR");
     EXPECT_TRUE(bus::EndResult::notRun().completed());
     EXPECT_TRUE(bus::EndResult::released().completed());
     EXPECT_FALSE(bus::EndResult::unknown().completed());
@@ -529,7 +523,8 @@ TEST(BusTransferResult, CompletionAndValueAreIndependent)
     using E = error::error_t;
     for (auto ending : {bus::EndState::NotRun, bus::EndState::Released, bus::EndState::Unknown, bus::EndState::Stuck}) {
         const auto result = bus::TransferResult<size_t>::success(size_t{7}, ending);
-        EXPECT_EQ(m5hal_test_support::resultCompleted(result), ending == bus::EndState::NotRun || ending == bus::EndState::Released);
+        EXPECT_EQ(m5hal_test_support::resultCompleted(result),
+                  ending == bus::EndState::NotRun || ending == bus::EndState::Released);
         ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr);
         EXPECT_EQ(*m5hal_test_support::resultValuePointer(result), 7u);
         const auto failure = bus::TransferResult<size_t>::failure(E::I2C_NO_ACK, ending, bus::TransferStage::Address);
@@ -594,7 +589,8 @@ TEST(BusTransferResult, DiagnosticStringAndCompactStorage)
 {
     const auto result = bus::TransferResult<void>::failure(error::error_t::I2C_NO_ACK, bus::EndState::Released,
                                                            bus::TransferStage::Address);
-    EXPECT_EQ(m5hal_test_support::resultDescription(result), "operation=I2C_NO_ACK ending=Released endingError=OK stage=Address");
+    EXPECT_EQ(m5hal_test_support::resultDescription(result),
+              "operation=I2C_NO_ACK ending=Released endingError=OK stage=Address");
     EXPECT_EQ(sizeof(bus::TransferResult<void>), 4u);
     EXPECT_LE(sizeof(bus::TransferResult<size_t>), sizeof(size_t) * 2);
 }
@@ -658,6 +654,40 @@ TEST(I2cStallLimit, FacadeOwnsCounterAndLimitMetadataAcrossBackendLifetimes)
     maximum = bus_view->maxStallLimit();
     ASSERT_TRUE(maximum.has_value()) << error::toString(maximum.error());
     EXPECT_EQ(maximum->microseconds(), 7000u);
+}
+
+TEST(I2cStallLimit, PreviousSnapshotsRemainReadableWhileBackendCollectsMetadata)
+{
+    using namespace std::chrono_literals;
+    struct PausedBackend : DiagnosticI2cBus {
+        mutable std::promise<void> entered;
+        std::future<void> resume;
+        result_t<bus::WaitFor> maxStallLimit() const override
+        {
+            entered.set_value();
+            resume.wait_for(2s);
+            return bus::WaitFor::us(123);
+        }
+    };
+    i2c::Bus facade;
+    auto initial = facade.swapBackend(std::make_unique<DiagnosticI2cBus>(), bus::WaitFor::ms(0));
+    ASSERT_TRUE(initial.has_value()) << error::toString(initial.error());
+    auto previous = facade.capabilities().generation();
+    auto backend  = std::make_unique<PausedBackend>();
+    auto entered  = backend->entered.get_future();
+    std::promise<void> resume;
+    backend->resume = resume.get_future();
+    auto writer =
+        std::async(std::launch::async, [&] { return facade.swapBackend(std::move(backend), bus::WaitFor::ms(100)); });
+    ASSERT_EQ(entered.wait_for(1s), std::future_status::ready);
+    auto limit      = facade.maxStallLimit();
+    auto generation = facade.capabilities().generation();
+    resume.set_value();
+    auto swapped = writer.get();
+    ASSERT_TRUE(swapped.has_value()) << error::toString(swapped.error());
+    ASSERT_TRUE(limit.has_value()) << error::toString(limit.error());
+    EXPECT_EQ(limit->microseconds(), uint64_t{1} << 40);
+    EXPECT_EQ(generation, previous);
 }
 
 TEST(I2cStallLimit, ClassicLinearLimitAcceptsEqualityAndRejectsTightening)
@@ -982,6 +1012,7 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }
 
@@ -1018,7 +1049,7 @@ class ProbeWaitBus : public FakeI2cBus {
 public:
     bool no_transfer_deadline = false;
     bus::Wait observed_lock_wait{bus::WaitFor::us(0)};
-    uint32_t observed_freq = 0;
+    uint32_t observed_freq    = 0;
     uint32_t observed_lock_ms = 0;
 
 protected:
@@ -1130,30 +1161,35 @@ TEST(I2CMasterAccessor, SameTaskCannotReacquireThroughAnotherAccessor)
 namespace {
 class DataThenEndingFaultBus : public i2c::IBus {
 public:
-    bool fail_ending = true;
-    bool recoverable = false;
+    bool fail_ending   = true;
+    bool recoverable   = false;
     unsigned transfers = 0, recoveries = 0;
-protected:
-    bus::CloseOutcome closeBackend() override { return bus::CloseOutcome::success(); }
 
-    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                   const i2c::TransferDesc&, data::Source*, size_t, data::Sink* dst,
-                                   size_t rx_len) override
+protected:
+    bus::CloseOutcome closeBackend() override
+    {
+        return bus::CloseOutcome::success();
+    }
+
+    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context, const i2c::TransferDesc&,
+                                   data::Source*, size_t, data::Sink* dst, size_t rx_len) override
     {
         ++transfers;
         if (dst != nullptr && rx_len != 0) {
             auto buffer = dst->reserve(1);
             if (!buffer.has_value()) return m5::stl::make_unexpected(buffer.error());
             buffer->data[0] = 0xA5;
-            auto committed = dst->commit(1);
+            auto committed  = dst->commit(1);
             if (!committed.has_value()) return committed;
         }
-        context.runtime.ending = fail_ending ? bus::EndState::Stuck : bus::EndState::Released;
+        context.runtime.ending       = fail_ending ? bus::EndState::Stuck : bus::EndState::Released;
         context.runtime.ending_error = fail_ending ? error::error_t::TIMEOUT_ERROR : error::error_t::OK;
         return {};
     }
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>&) override
-    { return bus::TransferTotals{0, 1}; }
+    {
+        return bus::TransferTotals{0, 1};
+    }
     result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override
     {
         ++recoveries;
@@ -1161,7 +1197,7 @@ protected:
         return {};
     }
 };
-}
+}  // namespace
 
 TEST(I2cOneAxis, TemporaryReadPreservesDataAndEachAccessorRetriesBusRecovery)
 {
@@ -1219,9 +1255,9 @@ TEST(I2cOneAxis, FinishRetainsAnEarlierEndingFailureAfterARecoveredTransfer)
 TEST(I2cOneAxis, FacadeForwardsTheExistingRecoveryDispatch)
 {
     i2c::Bus facade;
-    auto backend = std::make_unique<DataThenEndingFaultBus>();
+    auto backend   = std::make_unique<DataThenEndingFaultBus>();
     auto* physical = backend.get();
-    auto adopted = facade.adoptBackend(std::move(backend), i2c::LogicalBusConfig{});
+    auto adopted   = facade.adoptBackend(std::move(backend), i2c::LogicalBusConfig{});
     ASSERT_TRUE(adopted.has_value()) << error::toString(adopted.error());
     i2c::MasterAccessor accessor{facade, i2c::MasterAccessConfig{}};
     auto first = accessor.readRegister8(0);
@@ -1231,4 +1267,95 @@ TEST(I2cOneAxis, FacadeForwardsTheExistingRecoveryDispatch)
     auto second           = accessor.readRegister8(0);
     EXPECT_TRUE(second.has_value()) << error::toString(second.error());
     EXPECT_EQ(physical->recoveries, 1u);
+}
+
+TEST(BusDiagnostics, EnumToStringCoversAllPublicEnumerators)
+{
+    EXPECT_STREQ(types::toString(types::BusKind::Unknown), "Unknown");
+    EXPECT_STREQ(types::toString(types::BusKind::I2C), "I2C");
+    EXPECT_STREQ(types::toString(types::BusKind::SPI), "SPI");
+    EXPECT_STREQ(types::toString(types::BusKind::I2S), "I2S");
+    EXPECT_STREQ(types::toString(types::BusKind::UART), "UART");
+    EXPECT_STREQ(types::toString(types::BusKind::Pwm), "Pwm");
+    EXPECT_STREQ(types::toString(types::BusKind::Gpio), "Gpio");
+    EXPECT_STREQ(types::toString(types::BusKind::Adc), "Adc");
+    EXPECT_STREQ(types::toString(types::BusKind::Dac), "Dac");
+    EXPECT_STREQ(types::toString(types::BusKind::PDM), "PDM");
+    EXPECT_STREQ(types::toString(static_cast<types::BusKind>(255)), "Unknown");
+
+    EXPECT_STREQ(types::toString(types::BackendKind::Software), "Software");
+    EXPECT_STREQ(types::toString(types::BackendKind::Hardware), "Hardware");
+    EXPECT_STREQ(types::toString(static_cast<types::BackendKind>(255)), "Unknown");
+
+    EXPECT_STREQ(bus::toString(bus::CompletionLevel::None), "None");
+    EXPECT_STREQ(bus::toString(bus::CompletionLevel::Accepted), "Accepted");
+    EXPECT_STREQ(bus::toString(bus::CompletionLevel::Partial), "Partial");
+    EXPECT_STREQ(bus::toString(bus::CompletionLevel::Complete), "Complete");
+    EXPECT_STREQ(bus::toString(bus::CompletionLevel::Aborted), "Aborted");
+    EXPECT_STREQ(bus::toString(static_cast<bus::CompletionLevel>(255)), "Unknown");
+
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Unknown), "Unknown");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Lock), "Lock");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Begin), "Begin");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Address), "Address");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Data), "Data");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Terminate), "Terminate");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::Recover), "Recover");
+    EXPECT_STREQ(bus::toString(bus::TransferStage::End), "End");
+    EXPECT_STREQ(bus::toString(static_cast<bus::TransferStage>(255)), "Unknown");
+}
+
+TEST(BusDiagnostics, FacadeMirrorsBackendNameAndLiveEffectiveFrequency)
+{
+    class NamedFreqBus final : public i2c::IBus {
+    public:
+        const char* name;
+        explicit NamedFreqBus(const char* n) : name{n}
+        {
+        }
+        const char* backendName(void) const override
+        {
+            return name;
+        }
+        uint32_t maxFrequency(void) const override
+        {
+            return 400000u;
+        }
+        void applyFrequency(uint32_t hz)
+        {
+            recordEffectiveFrequency(hz);
+        }
+    };
+
+    i2c::Bus facade;
+    EXPECT_STREQ(facade.backendName(), "unknown");
+    EXPECT_EQ(facade.effectiveFrequency(), 0u);
+
+    auto backend   = std::make_unique<NamedFreqBus>("mock-hw");
+    auto* physical = backend.get();
+    ASSERT_TRUE(facade.adoptBackend(std::move(backend), i2c::LogicalBusConfig{}).has_value());
+    EXPECT_STREQ(facade.backendName(), "mock-hw");
+    EXPECT_EQ(facade.maxFrequency(), 400000u);
+    EXPECT_EQ(facade.effectiveFrequency(), 0u);
+
+    physical->applyFrequency(100000u);
+    EXPECT_EQ(facade.effectiveFrequency(), 100000u);
+
+    physical->applyFrequency(400000u);
+    EXPECT_EQ(facade.effectiveFrequency(), 400000u);
+
+    // Hot-swap detaches the old backend's sink and mirrors the new backend.
+    auto second     = std::make_unique<NamedFreqBus>("mock-sw");
+    auto* second_pt = second.get();
+    second_pt->applyFrequency(50000u);
+    ASSERT_TRUE(facade.swapBackend(std::move(second), bus::WaitFor::ms(0)).has_value());
+    EXPECT_STREQ(facade.backendName(), "mock-sw");
+    EXPECT_EQ(facade.effectiveFrequency(), 50000u);
+
+    second_pt->applyFrequency(200000u);
+    EXPECT_EQ(facade.effectiveFrequency(), 200000u);
+
+    ASSERT_TRUE(facade.close().has_value());
+    EXPECT_STREQ(facade.backendName(), "unknown");
+    EXPECT_EQ(facade.effectiveFrequency(), 0u);
 }

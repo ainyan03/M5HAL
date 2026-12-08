@@ -29,9 +29,31 @@ struct ILocalPortableProvider {
     virtual types::bus_kind_t kind(void) const                                                  = 0;
     virtual ResourceKey identityFromConfig(const IBusConfig& cfg) const                         = 0;
     virtual bool configCompatible(const IBusConfig& current, const IBusConfig& requested) const = 0;
-    virtual result_t<std::shared_ptr<IBus>> createFacade(const LocalResourceContext& resources,
-                                                         const IBusConfig& cfg) const           = 0;
-    virtual ~ILocalPortableProvider()                                                           = default;
+    /*!
+      @brief Reject malformed wiring (e.g. a pin below `-1` or one pin of a pair)
+             before claiming any fixed framework resource or touching a driver.
+     */
+    virtual bool validPortableWiring(const IBusConfig& cfg) const
+    {
+        (void)cfg;
+        return true;
+    }
+    virtual result_t<std::unique_ptr<IBus>> createFacade(const LocalResourceContext& resources,
+                                                         const IBusConfig& cfg) const = 0;
+    /*!
+      @brief The native resource the bus for `cfg` would use without being told.
+
+      Invalid (the default) when the provider's buses use nothing a native
+      policy could also name. Otherwise it is the identity that policy
+      interns for the same resource, and the backend claims it before the
+      registry is asked, so the two paths can never hold one resource twice.
+     */
+    virtual NativeIdentity fixedNativeIdentity(const IBusConfig& cfg) const
+    {
+        (void)cfg;
+        return {};
+    }
+    virtual ~ILocalPortableProvider() = default;
 };
 
 /*!
@@ -39,7 +61,7 @@ struct ILocalPortableProvider {
 
   `Factory` receives only the kind-level config and returns an initialized
   backend. The adapter wraps it in the kind's runtime facade so all providers
-  share the same registry and public bus type.
+  publish the same public bus type in the global registry.
  */
 template <class Traits>
 class LocalPortableProvider : public ILocalPortableProvider {
@@ -48,8 +70,10 @@ public:
     using KindConfig = typename Traits::IBusConfig;
     using BusType    = typename Traits::BusType;
     using Factory    = result_t<std::unique_ptr<KindIBus>> (*)(const LocalResourceContext&, const KindConfig&);
+    using IdentityFn = NativeIdentity (*)(const KindConfig&);
 
-    explicit LocalPortableProvider(Factory factory) : _factory{factory}
+    explicit LocalPortableProvider(Factory factory, IdentityFn fixed_native = nullptr)
+        : _factory{factory}, _fixed_native{fixed_native}
     {
     }
 
@@ -69,12 +93,24 @@ public:
                                         static_cast<const KindConfig&>(requested));
     }
 
-    result_t<std::shared_ptr<IBus>> createFacade(const LocalResourceContext& resources,
+    bool validPortableWiring(const IBusConfig& cfg) const override
+    {
+        return checkWiring<Traits>(static_cast<const KindConfig&>(cfg), 0);
+    }
+
+    result_t<std::unique_ptr<IBus>> createFacade(const LocalResourceContext& resources,
                                                  const IBusConfig& cfg) const override
     {
         if (_factory == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
         }
+        // Allocate the facade before the backend starts its driver: an
+        // allocation failure afterwards would have to undo the driver.
+        std::unique_ptr<BusType> facade{new (std::nothrow) BusType()};
+        if (!facade) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        facade->bindLocalResources(resources);
         auto made = _factory(resources, static_cast<const KindConfig&>(cfg));
         if (!made.has_value()) {
             return m5::stl::make_unexpected(made.error());
@@ -82,20 +118,35 @@ public:
         if (!made.value()) {
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
-        std::shared_ptr<BusType> facade{new (std::nothrow) BusType()};
-        if (!facade) {
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-        facade->bindLocalResources(resources);
         auto adopted = facade->adoptPortableBackend(std::move(made.value()), static_cast<const KindConfig&>(cfg));
         if (!adopted.has_value()) {
             return m5::stl::make_unexpected(adopted.error());
         }
-        return std::shared_ptr<IBus>{std::move(facade)};
+        return std::unique_ptr<IBus>{std::move(facade)};
+    }
+
+    NativeIdentity fixedNativeIdentity(const IBusConfig& cfg) const override
+    {
+        if (_fixed_native == nullptr) {
+            return {};
+        }
+        return _fixed_native(static_cast<const KindConfig&>(cfg));
     }
 
 private:
-    Factory _factory = nullptr;
+    template <class T>
+    static auto checkWiring(const KindConfig& cfg, int) -> decltype(T::nativeWiring(cfg), bool{})
+    {
+        return T::nativeWiring(cfg) != NativeWiring::Invalid;
+    }
+    template <class T>
+    static bool checkWiring(const KindConfig&, long)
+    {
+        return true;
+    }
+
+    Factory _factory         = nullptr;
+    IdentityFn _fixed_native = nullptr;
 };
 
 //-------------------------------------------------------------------------
@@ -114,7 +165,7 @@ struct ILocalKindAdapter : public IAllocationKind {
       The `req.config` points to the kind-specific `LogicalBusConfig` (borrowed).
       Concrete adapters cast it to the correct type and call the software factory.
      */
-    virtual result_t<std::shared_ptr<IBus>> createLogicalFacade(const AllocationRequest& req) const = 0;
+    virtual result_t<std::unique_ptr<IBus>> createLogicalFacade(const AllocationRequest& req) const = 0;
 
     /*!
       @brief Re-tag the acquire intent on an existing bus (logical hit).
@@ -177,7 +228,7 @@ struct ILocalKindAdapter : public IAllocationKind {
 
   The AllocationCore is embedded as a member: the adapter IS the kind's
   allocation policy owner. The core is constructed in the adapter's ctor and
-  shares the backend's BusRegistry.
+  resolves the buses its backend's domain owns in the global registry.
 
   Traits contract: same as the former BusViewBase Traits — `IBus`, `BusType`,
   `LogicalBusConfig`, `KIND`, `CAPS_HARDWARE`, `applyAdopt`, `fillLogical`,
@@ -217,12 +268,12 @@ public:
         bool (*pins_allowed)(const LogicalBusConfig&, int8_t controller) = nullptr;
     };
 
-    LocalKindAdapter(BusRegistry& registry, SwFactory sw, HwFactory hw = nullptr, uint8_t hw_capacity = 0,
-                     Topology topo = {}, LocalResourceContext resources = {})
+    LocalKindAdapter(GlobalBusRegistry& registry, uint8_t owner_domain_id, SwFactory sw, HwFactory hw = nullptr,
+                     uint8_t hw_capacity = 0, Topology topo = {}, LocalResourceContext resources = {})
         : _sw_factory{sw},
           _hw_factory{hw},
           _capacity{hw_capacity},
-          _core{registry, *this, hw_capacity},
+          _core{registry, owner_domain_id, *this, hw_capacity},
           _topo{topo},
           _resources{std::move(resources)}
     {
@@ -251,11 +302,11 @@ public:
 
     // --- ILocalKindAdapter ------------------------------------------------
 
-    result_t<std::shared_ptr<IBus>> createLogicalFacade(const AllocationRequest& req) const override
+    result_t<std::unique_ptr<IBus>> createLogicalFacade(const AllocationRequest& req) const override
     {
         const auto& logical = *static_cast<const LogicalBusConfig*>(req.config);
         auto resources      = localResources();
-        std::shared_ptr<BusType> facade{new (std::nothrow) BusType()};
+        std::unique_ptr<BusType> facade{new (std::nothrow) BusType()};
         if (!facade) {
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
@@ -275,7 +326,7 @@ public:
         if (!r.has_value()) {
             return m5::stl::make_unexpected(r.error());
         }
-        return std::shared_ptr<IBus>{facade};
+        return std::unique_ptr<IBus>{std::move(facade)};
     }
 
     void retagIntent(IBus& bus, const AllocationRequest& req) override
@@ -410,13 +461,25 @@ private:
 
   Implements IHalBackend for the local case. Portable acquire is routed to a
   registered type-erased provider, while the logical path is routed to the
-  allocation adapter. Both paths intern facades in the domain registry.
+  allocation adapter. Both paths publish facades in the global bus registry
+  under the domain's owner domain id.
 
-  The registry and GPIO/Services/Memory dependencies come from the injected
-  domain. Per-kind adapters are borrowed from the owning local connection
+  The owner domain id and GPIO/Services/Memory dependencies come from the
+  injected domain. Per-kind adapters are borrowed from the owning local connection
   state; each allocation adapter owns its AllocationCore, while portable
   provider adapters hold the selected variant factory.
  */
+class LocalBackend;
+
+/*!
+  @brief Kind-erased slave bus provider registered on `LocalBackend`.
+ */
+struct ILocalSlaveProvider {
+    virtual types::bus_kind_t kind(void) const                                                                    = 0;
+    virtual result_t<BusHandleToken> acquire(LocalBackend& backend, const ResourceKey& id, const IBusConfig& cfg) = 0;
+    virtual ~ILocalSlaveProvider() = default;
+};
+
 class LocalBackend : public IHalBackend {
 public:
     LocalBackend(void) = default;
@@ -429,6 +492,7 @@ public:
 
     void registerKind(ILocalKindAdapter& adapter);
     void registerPortableProvider(ILocalPortableProvider& provider);
+    void registerSlaveProvider(ILocalSlaveProvider& provider);
 
     /*!
       @brief Owning registration used by the pull (lazy) path.
@@ -441,16 +505,13 @@ public:
      */
     void adoptKind(std::unique_ptr<ILocalKindAdapter> adapter);
     void adoptPortableProvider(std::unique_ptr<ILocalPortableProvider> provider);
+    void adoptSlaveProvider(std::unique_ptr<ILocalSlaveProvider> provider);
 
     result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar) override;
 
-    BusRegistry& busRegistry(void) override
+    uint8_t ownerDomainId(void) const override
     {
-        return _domain.busRegistry();
-    }
-    const BusRegistry& busRegistry(void) const override
-    {
-        return _domain.busRegistry();
+        return _domain.ownerDomainId();
     }
 
     const ResourceDomain& resourceDomain(void) const
@@ -481,11 +542,14 @@ public:
 
     // --- IHalBackend ------------------------------------------------------
 
-    result_t<std::shared_ptr<IBus>> acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
-                                                       const IBusConfig& cfg) override;
+    result_t<BusHandleToken> acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
+                                                const IBusConfig& cfg) override;
 
-    result_t<std::shared_ptr<IBus>> acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
-                                                      const AllocationRequest& req) override;
+    result_t<BusHandleToken> acquireBusPortableTracked(types::bus_kind_t kind, const ResourceKey& id,
+                                                       const IBusConfig& cfg, bool& created) override;
+
+    result_t<BusHandleToken> acquireBusLogical(types::bus_kind_t kind, const ResourceKey& id,
+                                               const AllocationRequest& req) override;
 
     result_t<void> completeLogicalRequest(types::bus_kind_t kind, void* logical_config) override;
 
@@ -497,6 +561,9 @@ public:
 
     result_t<void> releaseClaimedController(types::bus_kind_t kind, int8_t controller) override;
 
+    result_t<BusHandleToken> acquireSlaveBus(types::bus_kind_t kind, const ResourceKey& id,
+                                             const IBusConfig& cfg) override;
+
 private:
     ResourceDomain _domain;
     std::weak_ptr<void> _lifetime;
@@ -505,10 +572,12 @@ private:
     struct KindSlot {
         ILocalKindAdapter* adapter                = nullptr;
         ILocalPortableProvider* portable_provider = nullptr;
+        ILocalSlaveProvider* slave_provider       = nullptr;
         /// Owning storage for lazily adopted objects; the raw pointers above
         /// stay the single lookup path for both borrowed and owned entries.
         std::unique_ptr<ILocalKindAdapter> owned_adapter;
         std::unique_ptr<ILocalPortableProvider> owned_provider;
+        std::unique_ptr<ILocalSlaveProvider> owned_slave_provider;
         /// One-shot latch for the pull registration (a registrar that
         /// registers nothing — kind without a selected variant — must not
         /// be retried on every call).

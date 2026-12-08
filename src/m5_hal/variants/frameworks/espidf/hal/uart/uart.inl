@@ -12,9 +12,14 @@
 #include <freertos/FreeRTOS.h>
 
 #include "../../../../../hal/v2/diag.hpp"
+#include "../../../../../hal/v2/resource_domain.hpp"
 #include "../../../freertos/hal/runtime/time.hpp"
 
 #include <cstdlib>
+#include <memory>
+#include <new>
+#include <tuple>
+#include <utility>
 
 namespace m5::hal::v2::uart {
 
@@ -79,8 +84,9 @@ result_t<void> Bus_espidf::init(const IBusConfig& config, native::Managed<Native
 
 result_t<void> Bus_espidf::initWithPort(const IBusConfig& config, ::uart_port_t new_port)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
 
     if (new_port < UART_NUM_0 || new_port >= UART_NUM_MAX) {
@@ -166,6 +172,83 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     }
     resetReadDrainState();
     return bus::CloseOutcome::success();
+}
+
+namespace {
+namespace impl_espidf_port {
+
+constexpr uint16_t kProvider = 0x0401;
+
+// The controller number is the native resource: one driver per port. The
+// portable path (UART0) and the port policy must name a port the same way.
+bus::NativeIdentity portIdentity(::uart_port_t port)
+{
+    return bus::NativeIdentity::single(bus::NativeIdentityKind::PlatformResource, static_cast<uint64_t>(port));
+}
+
+}  // namespace impl_espidf_port
+}  // namespace
+
+bus::NativeIdentity Bus_espidf::portableNativeIdentity(const IBusConfig& config)
+{
+    (void)config;
+    // init(config) installs the driver on UART0.
+    return impl_espidf_port::portIdentity(UART_NUM_0);
+}
+
+result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePort>>::acquire(bus::IHalBackend& backend,
+                                                                                   const IBusConfig& cfg,
+                                                                                   native::Managed<NativePort> policy,
+                                                                                   bool* created)
+{
+    const auto* domain = backend.localResourceDomain();
+    if (domain == nullptr) {
+        // A remote backend has no local controller to install a driver on.
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    auto arguments           = std::move(policy).arguments();
+    const ::uart_port_t port = std::get<0>(arguments).value;
+    if (port < UART_NUM_0 || port >= UART_NUM_MAX || BusTraits::nativeWiring(cfg) == bus::NativeWiring::Invalid) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    auto claimed = domain->claimNative(impl_espidf_port::portIdentity(port));
+    if (!claimed.has_value()) {
+        return m5::stl::make_unexpected(claimed.error());
+    }
+    // Returned at scope exit unless the registry takes it for a new bus; the
+    // registry then keeps it until the slot of that bus is empty again.
+    bus::NativeClaim claim = std::move(claimed.value());
+    auto key = bus::detail::nativePrimaryKey<BusTraits>(cfg, claim.token(), bus::NativeIdentityKind::PlatformResource);
+    if (!key.has_value()) {
+        return m5::stl::make_unexpected(key.error());
+    }
+    bus::BindingDescriptor binding;
+    binding.provider    = impl_espidf_port::kProvider;
+    binding.ownership   = bus::Ownership::Managed;
+    binding.native_kind = bus::NativeBindingKind::Native;
+    binding.native      = claim.token();
+    binding.config_primary =
+        static_cast<uint16_t>(cfg.pin_tx) | (static_cast<uint32_t>(static_cast<uint16_t>(cfg.pin_rx)) << 16u);
+    binding.config_secondary =
+        static_cast<uint16_t>(cfg.pin_rts) | (static_cast<uint32_t>(static_cast<uint16_t>(cfg.pin_cts)) << 16u);
+
+    auto acquired = bus::detail::acquireInBackendDomain(
+        backend, key.value(), binding, claim,
+        [&cfg](bus::IBus& existing) -> result_t<void> {
+            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing.getConfig()), cfg)) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            }
+            return {};
+        },
+        [&]() {
+            return bus::makeNativeFacade<Bus, Bus_espidf, IBus, IBusConfig>(
+                backend.localResources(), cfg, [&](Bus_espidf& concrete) { return concrete.initWithPort(cfg, port); });
+        },
+        created);
+    if (!acquired.has_value()) {
+        return m5::stl::make_unexpected(acquired.error());
+    }
+    return acquired.value();
 }
 
 uint32_t Bus_espidf::reconfigSkips()

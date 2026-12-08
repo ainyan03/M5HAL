@@ -3,6 +3,8 @@
 #define M5HAL_TEST_V2_BUILD_CHECK_BUILD_CHECK_HPP_
 
 #include <M5HAL_v2.hpp>
+#include <m5_hal/hal/v2/data/limited.hpp>
+#include <m5_hal/hal/v2/data/ring.hpp>
 #include <m5_hal/hal/v0/build_support.hpp>
 
 #if defined(ARDUINO)
@@ -318,7 +320,30 @@ inline void useResult(const T& value)
     (void)value;
 }
 
+// Keeps a reference to `function` in the object file: a declared function
+// whose out-of-line definition is missing from the library then fails the link.
+template <typename Fn>
+inline void linkFunction(Fn* function)
+{
+    Fn* volatile kept = function;
+    (void)kept;
+}
+
+// Whether a framework specializes the kind's NativeProvider for this policy.
+// A policy nobody specializes still compiles (the primary template answers
+// UNSUPPORTED at run time), so the type of `acquire(cfg, policy)` alone does
+// not show that a specialization was picked up.
+template <class Provider, class = void>
+struct IsNativeProviderSpecialized : std::true_type {};
+template <class Provider>
+struct IsNativeProviderSpecialized<Provider, std::void_t<typename Provider::primary_template>> : std::false_type {};
+
 }  // namespace detail
+
+// The check itself: a native type nobody accepts is reported as unspecialized.
+static_assert(!detail::IsNativeProviderSpecialized<
+                  ::m5::hal::v2::i2c::NativeProvider<::m5::hal::v2::native::Borrowed<int>>>::value,
+              "a native type no framework accepts must fall back to the primary NativeProvider");
 
 // ---- Selected-variant markers -----------------------------------
 // Fences for the scan-order assumptions, demonstrating both diagnosis
@@ -333,13 +358,23 @@ static_assert(std::is_same<::m5::hal::v2::uart::BusConfig, ::m5::hal::v2::uart::
 static_assert(std::is_same<::m5::hal::v2::i2s::BusConfig, ::m5::hal::v2::i2s::IBusConfig>::value);
 static_assert(std::is_same<::m5::hal::v2::pdm::BusConfig, ::m5::hal::v2::pdm::IBusConfig>::value);
 static_assert(M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE, "some variant must provide I2C");
+// BusView::acquire returns a handle; the process-wide bus registry owns the bus.
+static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
+                               std::declval<const ::m5::hal::v2::i2c::BusConfig&>())),
+                           ::m5::hal::v2::result_t<::m5::hal::v2::i2c::BusHandle>>::value);
+static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::spi::BusView&>().acquire(
+                               std::declval<const ::m5::hal::v2::spi::BusConfig&>())),
+                           ::m5::hal::v2::result_t<::m5::hal::v2::spi::BusHandle>>::value);
+static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::uart::BusView&>().close(
+                               std::declval<::m5::hal::v2::uart::BusHandle>())),
+                           ::m5::hal::v2::result_t<void>>::value);
 #if defined(ARDUINO)
 static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins the I2C BusConfig alias when present");
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::i2c::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::TwoWire&>()))),
-                           ::m5::hal::v2::result_t<std::shared_ptr<::m5::hal::v2::i2c::IBus>>>::value);
+                           ::m5::hal::v2::result_t<::m5::hal::v2::i2c::BusHandle>>::value);
 #elif defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER
 static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins the I2C BusConfig alias on a plain IDF build");
@@ -354,7 +389,7 @@ static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARD
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::spi::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::spi::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::SPIClass&>()))),
-                           ::m5::hal::v2::result_t<std::shared_ptr<::m5::hal::v2::spi::IBus>>>::value);
+                           ::m5::hal::v2::result_t<::m5::hal::v2::spi::BusHandle>>::value);
 #elif defined(ESP_PLATFORM) && M5HAL_ESPIDF_SPI_HAS_MASTER
 static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins SPI on a plain IDF build");
@@ -367,11 +402,23 @@ static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_SOF
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::uart::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::uart::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::HardwareSerial&>()))),
-                           ::m5::hal::v2::result_t<std::shared_ptr<::m5::hal::v2::uart::IBus>>>::value);
+                           ::m5::hal::v2::result_t<::m5::hal::v2::uart::BusHandle>>::value);
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::uart::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::uart::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::Stream&>()))),
-                           ::m5::hal::v2::result_t<std::shared_ptr<::m5::hal::v2::uart::IBus>>>::value);
+                           ::m5::hal::v2::result_t<::m5::hal::v2::uart::BusHandle>>::value);
+static_assert(detail::IsNativeProviderSpecialized<
+                  ::m5::hal::v2::i2c::NativeProvider<::m5::hal::v2::native::Borrowed<::TwoWire>>>::value,
+              "Arduino must specialize the I2C NativeProvider for a borrowed TwoWire");
+static_assert(detail::IsNativeProviderSpecialized<
+                  ::m5::hal::v2::spi::NativeProvider<::m5::hal::v2::native::Borrowed<::SPIClass>>>::value,
+              "Arduino must specialize the SPI NativeProvider for a borrowed SPIClass");
+static_assert(detail::IsNativeProviderSpecialized<
+                  ::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::HardwareSerial>>>::value,
+              "Arduino must specialize the UART NativeProvider for a borrowed HardwareSerial");
+static_assert(detail::IsNativeProviderSpecialized<
+                  ::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::Stream>>>::value,
+              "Arduino must specialize the UART NativeProvider for a borrowed Stream");
 #endif
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
@@ -380,7 +427,26 @@ static_assert(::m5::hal::v2::i2c::detail_espidf_i2c::kPortableControllerAuto == 
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::i2c::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::m5::hal::v2::i2c::NativeMasterBus&>()))),
-                           ::m5::hal::v2::result_t<std::shared_ptr<::m5::hal::v2::i2c::IBus>>>::value);
+                           ::m5::hal::v2::result_t<::m5::hal::v2::i2c::BusHandle>>::value);
+// Also where Arduino provides the portable I2C (Arduino-ESP32): the handle
+// is dispatched by its type.
+static_assert(detail::IsNativeProviderSpecialized<::m5::hal::v2::i2c::NativeProvider<
+                  ::m5::hal::v2::native::Borrowed<::m5::hal::v2::i2c::NativeMasterBus>>>::value,
+              "ESP-IDF must specialize the I2C NativeProvider for a borrowed master-bus handle");
+#endif
+
+#if defined(ESP_PLATFORM)
+// The UART controller policy belongs to the ESP-IDF backend and is dispatched
+// by its native type, so it is also available where Arduino provides the
+// portable UART (Arduino-ESP32).
+static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::uart::BusView&>().acquire(
+                               std::declval<const ::m5::hal::v2::uart::BusConfig&>(),
+                               ::m5::hal::v2::native::managed(::m5::hal::v2::uart::NativePort{}))),
+                           ::m5::hal::v2::result_t<::m5::hal::v2::uart::BusHandle>>::value);
+static_assert(
+    detail::IsNativeProviderSpecialized<
+        ::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<::m5::hal::v2::uart::NativePort>>>::value,
+    "ESP-IDF must specialize the UART NativeProvider for a managed NativePort");
 #endif
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2S_HAS_STD
@@ -617,15 +683,17 @@ inline void compileCommonApiSurface(void)
     spi_bus_cfg.pin_miso = 19;
     detail::useResult(spi_bus.init(spi_bus_cfg));
     detail::spi::MasterAccessConfig spi_cfg{};
-    spi_cfg.pin_cs                = 5;
-    spi_cfg.freq                  = 40000000;
-    spi_cfg.spi_mode              = m5::hal::v2::spi::Mode::Mode0;
-    spi_cfg.bit_order             = m5::hal::v2::spi::BitOrder::MsbFirst;
-    spi_cfg.command_bits          = 8;
-    spi_cfg.address_bits          = 16;
-    spi_cfg.read_dummy_cycles     = 8;
-    spi_cfg.write_dummy_cycles    = 0;
-    spi_cfg.spi_data_mode         = detail::spi::spi_data_mode_t::FullDuplex;
+    spi_cfg.pin_cs             = 5;
+    spi_cfg.freq               = 40000000;
+    spi_cfg.spi_mode           = m5::hal::v2::spi::Mode::Mode0;
+    spi_cfg.bit_order          = m5::hal::v2::spi::BitOrder::MsbFirst;
+    spi_cfg.command_bits       = 8;
+    spi_cfg.address_bits       = 16;
+    spi_cfg.read_dummy_cycles  = 8;
+    spi_cfg.write_dummy_cycles = 0;
+    spi_cfg.data_path          = detail::spi::DataPath::FullDuplex;
+    spi_cfg.dc_mode            = detail::spi::DcMode::None;
+    spi_cfg.line_widths        = detail::spi::PhaseWidths{};
     detail::spi::MasterAccessor spi_dev{spi_bus, spi_cfg};
     detail::useResult(spi_dev.setConfig(spi_cfg));
     using m5::hal::v2::spi::BitOrder;
@@ -764,7 +832,6 @@ inline void compileCommonApiSurface(void)
     bytecode::BytecodeEncoder bytecode_enc{bytecode_snk};
     detail::useResult(bytecode_enc.delayMs(0));
     detail::useResult(bytecode_enc.gpioWriteHigh(nullptr, 0));
-    detail::useResult(bytecode_enc.storeData(0, detail::data::ConstDataSpan{}));
     detail::useResult(bytecode_enc.end());
     bytecode::BytecodeRunner bytecode_runner;
     detail::useResult(bytecode_runner.registerI2C(0, i2c_dev));
@@ -772,10 +839,8 @@ inline void compileCommonApiSurface(void)
     detail::useResult(bytecode_runner.run(detail::data::ConstDataSpan{}));  // empty script -> no-op
     (void)bytecode_runner.storedData(0);
     (void)bytecode_runner.storedCount();
-    (void)bytecode_runner.statusReported();
     (void)bytecode_runner.lastOffset();
     (void)bytecode_runner.unknownSkipped();
-    detail::useResult(bytecode_runner.writeResponse(bytecode_snk, detail::error::error_t::OK));
 }
 
 #if defined(ARDUINO)
@@ -843,6 +908,15 @@ inline void compileArduinoApiSurface(void)
     ::m5::hal::v2::console::printf("build check");
     ::m5::hal::v2::console::end();
 
+    // The specializations are declared in the framework headers and defined in
+    // the library: link each one, so a build that enables Arduino next to
+    // another framework cannot lose a definition unnoticed.
+    detail::linkFunction(&::m5::hal::v2::i2c::NativeProvider<::m5::hal::v2::native::Borrowed<::TwoWire>>::acquire);
+    detail::linkFunction(&::m5::hal::v2::spi::NativeProvider<::m5::hal::v2::native::Borrowed<::SPIClass>>::acquire);
+    detail::linkFunction(
+        &::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::HardwareSerial>>::acquire);
+    detail::linkFunction(&::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::Stream>>::acquire);
+
     static_assert(sizeof(::m5::hal::v2::i2c::Bus_arduino) > 0, "Arduino I2C Bus type must be visible");
     static_assert(sizeof(::m5::hal::v2::spi::Bus_arduino) > 0, "Arduino SPI Bus type must be visible");
     static_assert(sizeof(::m5::hal::v2::uart::Bus_arduino) > 0, "Arduino UART Bus type must be visible");
@@ -894,6 +968,14 @@ inline void compileEspidfApiSurface(void)
     static_assert(sizeof(::m5::hal::v2::uart::Bus_espidf) > 0, "ESP-IDF UART Bus type must be visible");
     detail::useResult(uart_cfg);
 
+    // Linked on every ESP build, Arduino-ESP32 included (see compileArduinoApiSurface).
+    detail::linkFunction(
+        &::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<::m5::hal::v2::uart::NativePort>>::acquire);
+#if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+    detail::linkFunction(&::m5::hal::v2::i2c::NativeProvider<
+                         ::m5::hal::v2::native::Borrowed<::m5::hal::v2::i2c::NativeMasterBus>>::acquire);
+#endif
+
     // Controller selection remains provider-owned.
     ::m5::hal::v2::uart::BusConfig uart_pin_cfg = ::m5::hal::v2::uart::BusConfig{}.setPinTx(17).setPinRx(16);
     detail::useResult(uart_pin_cfg);
@@ -944,6 +1026,24 @@ inline void compilePosixApiSurface(void)
     ::m5::hal::v2::uart::BusConfig uart_cfg;
     detail::useResult(bus.init(uart_cfg));
     detail::useResult(bus.nativeHandle());
+
+    static_assert(detail::IsNativeProviderSpecialized<::m5::hal::v2::uart::NativeProvider<
+                      ::m5::hal::v2::native::Managed<::m5::hal::v2::uart::NativePath>>>::value,
+                  "POSIX must specialize the UART NativeProvider for a managed NativePath");
+    static_assert(
+        detail::IsNativeProviderSpecialized<::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<
+            ::m5::hal::v2::uart::NativePath, ::m5::hal::v2::uart::NativeOptions>>>::value,
+        "POSIX must specialize the UART NativeProvider for a managed NativePath with options");
+    static_assert(
+        detail::IsNativeProviderSpecialized<
+            ::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::m5::hal::v2::uart::NativeFd>>>::value,
+        "POSIX must specialize the UART NativeProvider for a borrowed NativeFd");
+    detail::linkFunction(
+        &::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<::m5::hal::v2::uart::NativePath>>::acquire);
+    detail::linkFunction(&::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<
+                             ::m5::hal::v2::uart::NativePath, ::m5::hal::v2::uart::NativeOptions>>::acquire);
+    detail::linkFunction(
+        &::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Borrowed<::m5::hal::v2::uart::NativeFd>>::acquire);
 }
 #endif
 

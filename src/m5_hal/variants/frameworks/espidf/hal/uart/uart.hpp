@@ -17,7 +17,14 @@
 
 namespace m5::hal::v2::uart {
 
-/*! @brief Direct-owner ESP-IDF UART controller selection. */
+/*!
+  @brief ESP-IDF UART controller selection.
+
+  `M5_Hal.UART.acquire(cfg, native::managed(uart::NativePort{UART_NUM_1}))`
+  installs the driver on that controller with the pins of `cfg`; the HAL
+  owns the driver and deletes it when the bus is closed. The portable
+  `acquire(cfg)` always uses `UART_NUM_0`.
+ */
 struct NativePort {
     ::uart_port_t value = UART_NUM_0;
 };
@@ -31,6 +38,8 @@ public:
 
     result_t<void> init(const IBusConfig& config);
     result_t<void> init(const IBusConfig& config, native::Managed<NativePort> policy);
+    /*! @brief The controller `init(config)` installs its driver on (see `bus::portableNativeIdentity`). */
+    static bus::NativeIdentity portableNativeIdentity(const IBusConfig& config);
     result_t<void> close(void)
     {
         return bus::IBus::close();
@@ -39,6 +48,10 @@ public:
     types::backend_kind_t backendKind(void) const override
     {
         return types::backend_kind_t::Hardware;
+    }
+    const char* backendName(void) const override
+    {
+        return "espidf";
     }
     int8_t controllerId(void) const override
     {
@@ -76,6 +89,9 @@ protected:
     result_t<size_t> rawReadableBytes() override;
 
 private:
+    template <class Policy>
+    friend struct NativeProvider;
+
     result_t<void> initWithPort(const IBusConfig& config, ::uart_port_t port);
     bus::CloseOutcome teardownBackend(void);
 
@@ -89,11 +105,10 @@ private:
     // Actual ESP-IDF apply; assumes `_state_mutex` is already held.
     result_t<void> applyConfigLocked(const uart::AccessConfig& cfg);
 
-    ::uart_port_t _port = UART_NUM_0;
-    bool _installed     = false;
-    bool _configured    = false;
-    uart::AccessConfig _applied_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
+    ::uart_port_t _port             = UART_NUM_0;
+    bool _installed                 = false;
+    bool _configured                = false;
+    uart::AccessConfig _applied_cfg = makeUnconfiguredAccessConfig<uart::AccessConfig>();
     // Leaf mutex (see uart::IBus class comment) guarding
     // _installed/_configured/_applied_cfg against concurrent TX/RX access.
     runtime::Mutex _state_mutex;
@@ -106,12 +121,11 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::Loc
     return bus::makePortableBackend<IBus, Bus_espidf, IBusConfig>(resources, config);
 }
 
-template <class Policy>
-struct NativeProvider_espidf {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
+/*! @brief Port policy: a HAL-managed driver on the named controller. */
+template <>
+struct NativeProvider<native::Managed<NativePort>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Managed<NativePort>,
+                                                 bool* created = nullptr);
 };
 
 }  // namespace m5::hal::v2::uart

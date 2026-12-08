@@ -52,7 +52,7 @@ ALLOWLIST = {
             "| Accessor `beginTransaction()` / `endTransaction()` | `beginAccess()` / `endAccess()` | lock、設定、backend開始終了、最後のI/O完了を一つのlifecycleへ統合 |",
             "| `endTransaction() -> TransferTotals` | 各`transfer`の戻り値 + `getLastTransferStatus()` | `endAccess`はlifecycle結果だけを返す |",
             "| Bus `beginTransaction(owner, cfg)` / public virtual `beginOperation(owner, context)` | non-virtual `beginOperation(context)` / `endOperation(context)` + protected `*Backend` hook | ContextはAccessor-ownedで外部構築・copy不能。raw ownerを渡さず、Config copyを各I/Oで作らない |",
-            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
+            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::startListening()` / `stopListening(frame_grace)`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
             "Arduino `SPIClass::beginTransaction/endTransaction`はframework native APIなので置換しない。",
             "dev.beginTransaction();",
             "auto totals = dev.endTransaction();",
@@ -94,7 +94,7 @@ ALLOWLIST = {
     ),
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): frozenset(
         {
-            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
+            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::startListening()` / `stopListening(frame_grace)`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
             "| I2C slave `transactionComplete()` | (削除。queuedイベント/`rxFrames()`のframe観測へ移行) | 旧`wireFrameComplete()`ごと削除済み |",
             "| `legacy_transaction_window` | (削除。queued lifecycleへ移行) | 旧opt-in flag `legacy_wire_frame_window`ごと削除済み |",
             "旧`SlaveStreamAccessor::serve()`とwire-frame窓faceは削除済み。register deviceは",

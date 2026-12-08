@@ -70,14 +70,15 @@ void initBus(SoftwareSpiBus& bus)
 ::m5::hal::v2::spi::MasterAccessConfig makeAccessConfig(uint8_t mode = 0, uint8_t order = 0)
 {
     ::m5::hal::v2::spi::MasterAccessConfig cfg{};
-    cfg.pin_cs                = M5HAL_TEST_SOFTWARE_SPI_PIN_CS;
-    cfg.freq                  = M5HAL_TEST_SOFTWARE_SPI_FREQUENCY_HZ;
-    cfg.spi_mode              = static_cast<m5::hal::v2::spi::Mode>(mode & 0x03);
-    cfg.bit_order             = order ? m5::hal::v2::spi::BitOrder::LsbFirst : m5::hal::v2::spi::BitOrder::MsbFirst;
-    cfg.command_bits          = 8;
-    cfg.address_bits          = 24;
-    cfg.read_dummy_cycles     = 8;
-    cfg.write_dummy_cycles    = 4;
+    cfg.pin_cs             = M5HAL_TEST_SOFTWARE_SPI_PIN_CS;
+    cfg.freq               = M5HAL_TEST_SOFTWARE_SPI_FREQUENCY_HZ;
+    cfg.spi_mode           = static_cast<m5::hal::v2::spi::Mode>(mode & 0x03);
+    cfg.bit_order          = order ? m5::hal::v2::spi::BitOrder::LsbFirst : m5::hal::v2::spi::BitOrder::MsbFirst;
+    cfg.command_bits       = 8;
+    cfg.dc_mode            = ::m5::hal::v2::spi::DcMode::Pin;  // the capture checks the bus D/C windows
+    cfg.address_bits       = 24;
+    cfg.read_dummy_cycles  = 8;
+    cfg.write_dummy_cycles = 4;
     return cfg;
 }
 

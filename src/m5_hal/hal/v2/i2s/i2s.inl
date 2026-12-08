@@ -3,6 +3,7 @@
 #define M5_HAL_I2S_I2S_INL_
 
 #include "i2s.hpp"
+#include "../bus/global_registry.hpp"
 
 namespace m5::hal::v2::i2s {
 
@@ -15,6 +16,17 @@ bool supportsAudioFormat(const AccessConfig& cfg)
 
 }  // namespace
 
+detail::ScopedWriteTimeout::ScopedWriteTimeout(TxAccessor& accessor, bus::Wait timeout)
+    : _accessor{accessor}, _saved{accessor._context.config.write_timeout}
+{
+    _accessor._context.config.write_timeout = timeout;
+}
+
+detail::ScopedWriteTimeout::~ScopedWriteTimeout()
+{
+    _accessor._context.config.write_timeout = _saved;
+}
+
 TxAccessor::TxAccessor(IBus& bus, const AccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
 {
@@ -23,6 +35,49 @@ TxAccessor::TxAccessor(IBus& bus, const AccessConfig& access_config)
 TxAccessor::TxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config)
     : bus::IAccessor{std::move(bus)}, _context{makeOperationContext(access_config)}
 {
+}
+
+TxAccessor::TxAccessor(const BusHandle& bus, const AccessConfig& access_config)
+    : _context{makeOperationContext(access_config)}
+{
+    _handle = bus.token();
+}
+
+TxAccessor::~TxAccessor()
+{
+    // Every binding (handle, reference, shared_ptr) holds the channel
+    // lock for an open Access; ending it here keeps a destroyed accessor
+    // from leaking the lock (and, for a handle, the registry gate
+    // entry). A refused end fences the bus as broken instead of leaving
+    // it silently locked.
+    if (_inOperationAccess()) {
+        (void)endAccessInternal();
+        if (_inOperationAccess()) {
+            _markBusBrokenOnDestroy();
+        }
+    }
+}
+
+result_t<void> TxAccessor::bind(const BusHandle& bus)
+{
+    return _bindHandle(bus.token());
+}
+
+result_t<void> TxAccessor::unbind(void)
+{
+    return _unbindAny();
+}
+
+bool TxAccessor::channelHeldByCurrentTask(void)
+{
+    if (_bus != nullptr) {
+        return getBus().channelOwnedByCurrentTask(Channel::Tx);
+    }
+    if (!_handleBound() || !_enterHandleGate(types::bus_kind_t::I2S, bus::BusRole::Master).has_value()) {
+        return false;
+    }
+    HandleGateExit<> gate_exit{*this};
+    return getBus().channelOwnedByCurrentTask(Channel::Tx);
 }
 
 IBus& TxAccessor::getBus(void) const
@@ -62,11 +117,22 @@ result_t<void> TxAccessor::beginWithInterval(bus::Wait wait, const bus::Operatio
     if (!supportsAudioFormat(_context.config)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return _beginOperationAccess(
+    // The gate is entered before waiting for the channel lock, so a waiting
+    // Access also keeps the bus from being closed underneath it.
+    auto entered = _enterHandleGate(types::bus_kind_t::I2S, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    auto begun = _beginOperationAccess(
         _context, wait, bus::OperationMode::Tx,
         [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Tx, remaining_ms); },
         [&] { return getBus().unlockChannel(*this, Channel::Tx); },
         [&](auto& context) { return getBus().beginOperation(context); }, interval);
+    if (!begun.has_value()) {
+        // Leaves only when the channel lock is known to be free.
+        _leaveHandleGateAfterAccess();
+    }
+    return begun;
 }
 
 result_t<void> TxAccessor::endAccess()
@@ -76,7 +142,10 @@ result_t<void> TxAccessor::endAccess()
 
 bus::EndResult TxAccessor::endAccessInternal()
 {
-    return _endTransferAccess(
+    if (!_inOperationAccess()) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    }
+    auto ended = _endTransferAccess(
         _context,
         [&](auto& context) {
             auto result = getBus().endOperation(context);
@@ -84,6 +153,10 @@ bus::EndResult TxAccessor::endAccessInternal()
                                                      context.runtime.ending, context.runtime.ending_error);
         },
         [&] { return getBus().unlockChannel(*this, Channel::Tx); });
+    // The registry may consider the channel idle only once its lock is known
+    // to be released; a failed unlock keeps the gate entered.
+    _leaveHandleGateAfterAccess();
+    return ended;
 }
 
 result_t<bus::TransferStatus> TxAccessor::getLastTransferStatus(void) const
@@ -182,6 +255,45 @@ RxAccessor::RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_con
 {
 }
 
+RxAccessor::RxAccessor(const BusHandle& bus, const AccessConfig& access_config)
+    : _context{makeOperationContext(access_config)}
+{
+    _handle = bus.token();
+}
+
+RxAccessor::~RxAccessor()
+{
+    // See TxAccessor::~TxAccessor: every binding ends its Access here.
+    if (_inOperationAccess()) {
+        (void)endAccessInternal();
+        if (_inOperationAccess()) {
+            _markBusBrokenOnDestroy();
+        }
+    }
+}
+
+result_t<void> RxAccessor::bind(const BusHandle& bus)
+{
+    return _bindHandle(bus.token());
+}
+
+result_t<void> RxAccessor::unbind(void)
+{
+    return _unbindAny();
+}
+
+bool RxAccessor::channelHeldByCurrentTask(void)
+{
+    if (_bus != nullptr) {
+        return getBus().channelOwnedByCurrentTask(Channel::Rx);
+    }
+    if (!_handleBound() || !_enterHandleGate(types::bus_kind_t::I2S, bus::BusRole::Master).has_value()) {
+        return false;
+    }
+    HandleGateExit<> gate_exit{*this};
+    return getBus().channelOwnedByCurrentTask(Channel::Rx);
+}
+
 IBus& RxAccessor::getBus(void) const
 {
     return static_cast<IBus&>(bus::IAccessor::getBus());
@@ -219,11 +331,22 @@ result_t<void> RxAccessor::beginWithInterval(bus::Wait wait, const bus::Operatio
     if (!supportsAudioFormat(_context.config)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return _beginOperationAccess(
+    // The gate is entered before waiting for the channel lock, so a waiting
+    // Access also keeps the bus from being closed underneath it.
+    auto entered = _enterHandleGate(types::bus_kind_t::I2S, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    auto begun = _beginOperationAccess(
         _context, wait, bus::OperationMode::Rx,
         [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Rx, remaining_ms); },
         [&] { return getBus().unlockChannel(*this, Channel::Rx); },
         [&](auto& context) { return getBus().beginOperation(context); }, interval);
+    if (!begun.has_value()) {
+        // Leaves only when the channel lock is known to be free.
+        _leaveHandleGateAfterAccess();
+    }
+    return begun;
 }
 
 result_t<void> RxAccessor::endAccess()
@@ -233,7 +356,10 @@ result_t<void> RxAccessor::endAccess()
 
 bus::EndResult RxAccessor::endAccessInternal()
 {
-    return _endTransferAccess(
+    if (!_inOperationAccess()) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    }
+    auto ended = _endTransferAccess(
         _context,
         [&](auto& context) {
             auto result = getBus().endOperation(context);
@@ -241,6 +367,10 @@ bus::EndResult RxAccessor::endAccessInternal()
                                                      context.runtime.ending, context.runtime.ending_error);
         },
         [&] { return getBus().unlockChannel(*this, Channel::Rx); });
+    // The registry may consider the channel idle only once its lock is known
+    // to be released; a failed unlock keeps the gate entered.
+    _leaveHandleGateAfterAccess();
+    return ended;
 }
 
 result_t<bus::TransferStatus> RxAccessor::getLastTransferStatus(void) const
@@ -330,8 +460,56 @@ Accessor::Accessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config)
 {
 }
 
+Accessor::Accessor(const BusHandle& bus, const AccessConfig& access_config)
+    : _tx{bus, access_config}, _rx{bus, access_config}
+{
+}
+
+result_t<void> Accessor::bind(const BusHandle& bus)
+{
+    if (!bus.valid()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (!_tx._canRebind() || !_rx._canRebind()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    auto tx_res = _tx.bind(bus);
+    if (!tx_res.has_value()) {
+        return tx_res;
+    }
+    auto rx_res = _rx.bind(bus);
+    if (!rx_res.has_value()) {
+        return rx_res;
+    }
+    return {};
+}
+
+result_t<void> Accessor::unbind(void)
+{
+    if (!_tx._canRebind() || !_rx._canRebind()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    auto tx_res = _tx.unbind();
+    if (!tx_res.has_value()) {
+        return tx_res;
+    }
+    auto rx_res = _rx.unbind();
+    if (!rx_res.has_value()) {
+        return rx_res;
+    }
+    return {};
+}
+
 IBus& Accessor::getBus(void) const
 {
+    // A handle-bound idle channel holds no bus pointer, so prefer the
+    // channel that is in an Access.
+    if (_tx.inAccess()) {
+        return _tx.getBus();
+    }
+    if (_rx.inAccess()) {
+        return _rx.getBus();
+    }
     return _tx.getBus();
 }
 
@@ -362,8 +540,7 @@ result_t<void> Accessor::beginAccess(bus::Wait wait)
     }
     // Check both channels before waiting on either: owning RX while waiting
     // for another task's TX would otherwise hide a self-acquisition conflict.
-    if ((_tx.isBound() && _tx.getBus().channelOwnedByCurrentTask(Channel::Tx)) ||
-        (_rx.isBound() && _rx.getBus().channelOwnedByCurrentTask(Channel::Rx))) {
+    if (_tx.channelHeldByCurrentTask() || _rx.channelHeldByCurrentTask()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     bus::OperationRuntime runtime;
@@ -458,8 +635,8 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
     runtime.begin(service::sharedNowUs(), wait, bus::OperationMode::TxRx);
 
     auto begin = [&]() -> result_t<void> {
-        if ((tx_len != 0 && !tx_borrowed && _tx.isBound() && _tx.getBus().channelOwnedByCurrentTask(Channel::Tx)) ||
-            (rx_len != 0 && !rx_borrowed && _rx.isBound() && _rx.getBus().channelOwnedByCurrentTask(Channel::Rx))) {
+        if ((tx_len != 0 && !tx_borrowed && _tx.channelHeldByCurrentTask()) ||
+            (rx_len != 0 && !rx_borrowed && _rx.channelHeldByCurrentTask())) {
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
         if (tx_len != 0 && !tx_borrowed) {
@@ -488,21 +665,21 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
     auto body = [&]() -> result_t<bus::TransferTotals> {
         result_t<bus::TransferTotals> transferred;
         if (tx_len == 0) {
-            auto read_result = getBus().read(_rx._context, &dst, rx_len);
+            auto read_result = _rx.getBus().read(_rx._context, &dst, rx_len);
             if (read_result.has_value()) {
                 transferred = bus::TransferTotals{0, read_result.value()};
             } else {
                 transferred = m5::stl::make_unexpected(read_result.error());
             }
         } else if (rx_len == 0) {
-            auto write_result = getBus().write(_tx._context, &src, tx_len);
+            auto write_result = _tx.getBus().write(_tx._context, &src, tx_len);
             if (write_result.has_value()) {
                 transferred = bus::TransferTotals{write_result.value(), 0};
             } else {
                 transferred = m5::stl::make_unexpected(write_result.error());
             }
         } else {
-            transferred = getBus().transfer(_tx._context, _rx._context, &src, tx_len, &dst, rx_len);
+            transferred = _tx.getBus().transfer(_tx._context, _rx._context, &src, tx_len, &dst, rx_len);
         }
         recordTransferResult(transferred, tx_len, rx_len);
         return transferred;

@@ -117,10 +117,10 @@ private:
     bool bound_               = false;
     std::atomic<uint32_t> head_{0};
     std::atomic<uint32_t> tail_{0};
-    uint32_t generation_        = 0;
-    uint32_t sequence_          = 0;
-    uint32_t reserved_tail_     = 0;
-    uint32_t reserved_count_    = 0;
+    uint32_t generation_    = 0;
+    uint32_t sequence_      = 0;
+    uint32_t reserved_tail_ = 0;
+    std::atomic<uint32_t> reserved_count_{0};
     uint32_t reserved_sequence_ = 0;
 };
 

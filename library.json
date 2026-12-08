@@ -36,6 +36,7 @@
         "exclude": [
             "test",
             "pio_envs",
+            "scripts",
             ".github",
             "platformio.ini",
             "idf_component.yml"

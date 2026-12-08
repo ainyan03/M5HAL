@@ -30,16 +30,36 @@ struct i2c_master_transmit_multi_buffer_info_t {
     uint8_t* write_buffer;
     size_t buffer_size;
 };
-inline esp_err_t i2c_new_master_bus(const i2c_master_bus_config_t*, i2c_master_bus_handle_t* out)
+inline i2c_master_bus_handle_t fakeActiveI2cBus[2]{};
+inline esp_err_t i2c_new_master_bus(const i2c_master_bus_config_t* cfg, i2c_master_bus_handle_t* out)
 {
     if (m5hal_hostharness::i2cMaster.new_bus_error != ESP_OK) return m5hal_hostharness::i2cMaster.new_bus_error;
-    static i2c_master_bus_t bus;
-    *out = &bus;
+    if (cfg->scl_io_num > 48 || cfg->sda_io_num > 48) return ESP_ERR_INVALID_ARG;
+    if (cfg->i2c_port < 0 || cfg->i2c_port >= 2) return ESP_ERR_INVALID_ARG;
+    if (fakeActiveI2cBus[cfg->i2c_port]) return ESP_ERR_INVALID_STATE;
+    static i2c_master_bus_t buses[2];
+    *out = fakeActiveI2cBus[cfg->i2c_port] = &buses[cfg->i2c_port];
     return ESP_OK;
 }
-inline esp_err_t i2c_del_master_bus(i2c_master_bus_handle_t)
+inline esp_err_t i2c_del_master_bus(i2c_master_bus_handle_t handle)
 {
+    for (auto& bus : fakeActiveI2cBus) {
+        if (bus == handle) bus = nullptr;
+    }
     return ESP_OK;
+}
+#if !defined(M5HAL_TEST_ESPIDF_I2C_MASTER_NO_QUERY)
+inline esp_err_t i2c_master_get_bus_handle(i2c_port_t port, i2c_master_bus_handle_t* out)
+{
+    if (port < 0 || port >= 2) return ESP_ERR_INVALID_ARG;
+    *out = fakeActiveI2cBus[port];
+    return *out ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+#endif
+inline esp_err_t i2c_master_bus_wait_all_done(i2c_master_bus_handle_t, int)
+{
+    m5hal_hostharness::i2cMaster.calls.emplace_back("wait_all_done");
+    return m5hal_hostharness::i2cMaster.wait_all_done_error;
 }
 inline esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t, const i2c_device_config_t* cfg,
                                            i2c_master_dev_handle_t* out)

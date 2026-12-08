@@ -47,14 +47,51 @@ inline TickType_t pdMS_TO_TICKS(uint32_t ms)
     return static_cast<TickType_t>((static_cast<uint64_t>(ms) * configTICK_RATE_HZ) / 1000u);
 }
 
-// Real FreeRTOS portMUX_TYPE is a spinlock record; this harness is single
-// -threaded (no task ever actually runs -- see freertos/task.h), so the
-// critical-section primitives below are no-ops over an opaque placeholder.
+// Real FreeRTOS portMUX_TYPE is a spinlock record. The default harness is
+// single-threaded (no task ever runs -- see freertos/task.h), so the
+// critical-section primitives are no-ops there; when a multi-threaded host
+// harness is enabled (SPI master/slave), back them with a real recursive mutex
+// so concurrent task/callback tests still serialize critical sections.
 struct portMUX_TYPE {
     int unused = 0;
 };
 inline constexpr portMUX_TYPE portMUX_INITIALIZER_UNLOCKED{};
 
+#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+namespace m5hal_hostharness {
+inline std::recursive_mutex& criticalSectionMutex(const portMUX_TYPE* mux)
+{
+    static std::mutex table_mtx;
+    static std::unordered_map<const portMUX_TYPE*, std::unique_ptr<std::recursive_mutex>> table;
+    std::lock_guard<std::mutex> guard(table_mtx);
+    auto& entry = table[mux];
+    if (!entry) {
+        entry = std::make_unique<std::recursive_mutex>();
+    }
+    return *entry;
+}
+}  // namespace m5hal_hostharness
+
+inline void portENTER_CRITICAL_SAFE(portMUX_TYPE* mux)
+{
+    m5hal_hostharness::criticalSectionMutex(mux).lock();
+}
+inline void portEXIT_CRITICAL_SAFE(portMUX_TYPE* mux)
+{
+    m5hal_hostharness::criticalSectionMutex(mux).unlock();
+}
+inline void portENTER_CRITICAL_ISR(portMUX_TYPE* mux)
+{
+    m5hal_hostharness::criticalSectionMutex(mux).lock();
+}
+inline void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux)
+{
+    m5hal_hostharness::criticalSectionMutex(mux).unlock();
+}
+#else
 inline void portENTER_CRITICAL_SAFE(portMUX_TYPE*)
 {
 }
@@ -67,6 +104,7 @@ inline void portENTER_CRITICAL_ISR(portMUX_TYPE*)
 inline void portEXIT_CRITICAL_ISR(portMUX_TYPE*)
 {
 }
+#endif
 inline void portYIELD_FROM_ISR()
 {
 }

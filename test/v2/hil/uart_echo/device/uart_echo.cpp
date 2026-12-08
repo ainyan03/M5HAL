@@ -38,6 +38,12 @@ m5hal::uart::AccessConfig uart_cfg{};
 
 void setup()
 {
+    // Bind M5_Hal to this device: the directly built UART below resolves its
+    // pins through it. UART0 is the wire, so a failure cannot be printed; the
+    // host sees no echo.
+    if (!m5hal::M5_Hal.begin().has_value()) {
+        return;
+    }
     // Bind M5HAL UART to UART0 (HardwareSerial 0 = `Serial` on classic ESP32).
     // We never call Serial.begin()/print() ourselves — the M5HAL arduino UART
     // variant begins/configures the port lazily on the first read/write below.

@@ -56,7 +56,7 @@ src/m5_hal/variants/frameworks/<name>/
 // clang-format on
 ```
 
-- `ALIAS_` — provider symbolのsuffixに使う短縮名 (`Bus_myfw`, `NativeProvider_myfw`)
+- `ALIAS_` — provider symbolのsuffixに使う短縮名 (`Bus_myfw`, `makePortableBackend_myfw`)
 - `BASE_NS_` — `m5::` からの相対 namespace (層名 `hal` は含めない)
 - `ID_` — `variants/ids.hpp` に登録する variant ID 定数
 - `HAS_HAL_<KIND>_` — 提供する kind を 1 つずつ申告。未完成の kind は申告しない
@@ -102,7 +102,7 @@ SDK 固有のプリプロセッサマクロで判定する。
 #endif
 ```
 
-実装が `.inl` を持つ場合は `src/M5HAL_v2.cpp` にも:
+実装が `.inl` を持つ場合は `src/M5HAL_v2_peripherals.cpp` にも:
 
 ```cpp
 #if M5HAL_FRAMEWORK_HAS_MYFW
@@ -199,7 +199,7 @@ facade (`spi::Bus`) と`Hal.SPI.acquire(cfg)`は、このfactory経由でbuild�
 
 ### 7.4 optional native ownership policy (spi.hpp)
 
-既存native resourceを安全に借用・所有できるproviderだけが`NativeProvider_myfw<Policy>`を特殊化する。
+既存native resourceを安全に借用・所有できるproviderだけが`NativeProvider<Policy>`を特殊化する。
 公開呼出しは`acquire(cfg, native::borrowed(resource))`または
 `acquire(cfg, native::managed(resource))`であり、別名の`attach` / `open`は追加しない。
 借用だけが安全ならmanaged policyは未対応のままにする。未対応policyは`UNSUPPORTED`を返す。
@@ -230,7 +230,7 @@ facade (`spi::Bus`) と`Hal.SPI.acquire(cfg)`は、このfactory経由でbuild�
 - `init`で確保したリソースを終了するprotected backend hook
 - 成功時は`Closed`へ遷移する。direct concrete/facadeのpublic `close()`成功後は同じobjectを`init()`で再利用できる
 - 失敗は`CloseOutcome`で`NoMutation`（rollback可能）か`PartialOrUnknown`（quarantine必須）に分類する
-- common `IBus`へpublic close/releaseを追加しない。registry管理busは`Hal.SPI.close(shared_ptr&)`だけでconsuming final closeする
+- common `IBus`へpublic close/releaseを追加しない。registry管理busは `hal.SPI.close(handle)` または `hal.end()` で閉じる
 
 ### beginOperationBackend / endOperationBackend
 
@@ -374,7 +374,7 @@ variant 追加の最低限の検証:
 
 1. `src/m5_hal/hal/v2/<kind>/<kind>.hpp`（必要なら`.inl`）で共通抽象とconfig / accessor / descを定義する
 2. bus kindでは`types::BusKind`へkind tagを追加し、`BusConfig` / `AccessConfig`派生のctorでそのtagを設定する
-3. `M5HAL_v2.hpp` / `M5HAL_v2.cpp`に共通header / implをincludeする
+3. `M5HAL_v2.hpp` / `M5HAL_v2_peripherals.cpp`に共通header / implをincludeする（コア基盤のみ`M5HAL_v2.cpp`）
 4. `_macro/offer_all.inl`へ新kindのディスパッチブロックを追加する。HASゲート、
    `M5HAL_OFFER_KIND_NS_`、platform束縛ガード、`M5HAL_V2_SELECTED_VARIANT_<KIND>`チェーン、
    `offer_kind.inl`のincludeを既存kindと同形にする。`M5HAL_v2.hpp`のscan後NONE補完も追加する
@@ -403,12 +403,12 @@ framework variant追加の完了判定は本チェックリストを正本とす
 - [ ] `_checker.hpp`へ`M5HAL_FRAMEWORK_HAS_<NAME>`を追加し、利用者設定ならconfigurationにも登録した (§4)
 - [ ] `variants/ids.hpp`のframeworkレンジ末尾へ名前付きIDとX-macro entryをappendした (§3)
 - [ ] `_offer.hpp`でalias、base namespace、ID、完成済みkindだけを申告した (§2)
-- [ ] `M5HAL_v2.hpp`の意図したscan位置と、必要なら`M5HAL_v2.cpp`へincludeを追加した (§5)
+- [ ] `M5HAL_v2.hpp`の意図したscan位置と、必要なら`M5HAL_v2_peripherals.cpp`へincludeを追加した (§5)
 - [ ] `offer_all.inl`の全selected-marker chainへIDを追加した (§6)
 - [ ] portable `IBusConfig`を受ける`makePortableBackend_<name>`を実装した (§7.1, §7.3)
 - [ ] `Bus_<name>`はprotected `*Backend` virtualを実装し、public checked入口をoverrideしていない (§7.2, §8)
 - [ ] `closeBackend()`のfailure classificationを実装した (§7.2, §8)
-- [ ] native resourceが必要で安全に提供できるpolicyだけ`NativeProvider_<name>`をspecializeした (§7.4)
+- [ ] native resourceが必要で安全に提供できるpolicyだけ`NativeProvider<Policy>`をspecializeした (§7.4)
 - [ ] suffix付き型の到達とkind別selectorによる明示選択をcompile fenceで検証した (§12)
 - [ ] native、対象target、HowToUse、CIの該当範囲を検証した (§13)
 - [ ] [../reference/directory-layout.md](../reference/directory-layout.md)の検索台帳または構造が変わる場合は更新した

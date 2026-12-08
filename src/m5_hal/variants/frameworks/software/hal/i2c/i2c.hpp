@@ -262,6 +262,10 @@ public:
 
     ::m5::hal::v2::service::ServiceResult service(::m5::hal::v2::service::fast_tick_t now_tick);
 
+    void setPendingAck(bool ack)
+    {
+        _lines->writeSda(!ack);
+    }
     State state() const;
 
     bool done() const;
@@ -315,6 +319,22 @@ public:
                          ::m5::hal::v2::service::fast_tick_t now_tick);
 
     ::m5::hal::v2::service::ServiceResult service(::m5::hal::v2::service::fast_tick_t now_tick);
+
+    // After sampling the eighth bit, SCL stays low until the ACK clock.
+    // A synchronous Sink can commit its chunk and decide whether to ACK.
+    bool takeFinalByteBeforeAck()
+    {
+        if (_operation != Operation::ReadBuffer || !_rx_data || _index + 1 != _length ||
+            _read.state() != ReadByteService::State::RaiseAckClock)
+            return false;
+        _rx_data[_index] = _read.byte();
+        _rx_data         = nullptr;
+        return true;
+    }
+    void setPendingAck(bool ack)
+    {
+        _read.setPendingAck(ack);
+    }
 
     Operation operation() const;
 
@@ -393,6 +413,10 @@ public:
 
     result_t<void> init(const IBusConfig& config);
     result_t<bus::WaitFor> maxStallLimit() const override;
+    const char* backendName(void) const override
+    {
+        return "software";
+    }
 
     bus::BusCapabilities capabilities(void) const override
     {
@@ -415,9 +439,20 @@ protected:
                                    data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len) override;
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<MasterAccessConfig>& context) override;
     bool transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context) override;
+    bool supportsStreamTx(void) const override
+    {
+        return true;
+    }
+    result_t<void> startStreamTxBackend(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
+                                        data::Source* src, size_t tx_len) override;
+    result_t<detail::StreamTxPollState> streamTxPollBackend(
+        bus::OperationContext<MasterAccessConfig>& context) override;
     bus::CloseOutcome closeBackend(void) override;
 
 private:
+    result_t<void> startTransferInternal(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
+                                         data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len,
+                                         bool register_service);
     service::ServicePoll serviceImpl(const service::ServiceContext& ctx) override;
     service::ServiceResult serviceTransfer(const service::ServiceContext& ctx);
     result_t<void> unregisterTransferService(void);
@@ -433,6 +468,7 @@ private:
     bus::EndState _transfer_ending        = bus::EndState::NotRun;
     error::error_t _transfer_ending_error = error::error_t::OK;
     bus::TransferTotals _transfer_totals{};
+    service::TickStream _stream_pump;
 };
 
 // Portable provider factory for the software backend.
@@ -464,14 +500,6 @@ inline result_t<IBus*> makeSoftwareBackendForI2C(const bus::LocalResourceContext
     }
     return static_cast<IBus*>(backend);
 }
-
-template <class Policy>
-struct NativeProvider_software {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::i2c
 

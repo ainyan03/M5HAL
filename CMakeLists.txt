@@ -99,7 +99,7 @@ if(COMMAND idf_component_register)
     endif()
 
     idf_component_register(
-        SRCS "src/M5HAL_v0.cpp" "src/M5HAL_v2.cpp"
+        SRCS "src/M5HAL_v0.cpp" "src/M5HAL_v2.cpp" "src/M5HAL_v2_peripherals.cpp" "src/M5HAL_v2_bytecode.cpp" "src/M5HAL_v2_remote.cpp"
         INCLUDE_DIRS "src"
         REQUIRES M5Utility esp_timer ${m5hal_gpio_req} ${m5hal_i2c_req} ${m5hal_spi_req} ${m5hal_uart_req} ${m5hal_i2s_req} ${m5hal_arduino_req} ${m5hal_tinyusb_req} ${m5hal_usb_jtag_req}
     )

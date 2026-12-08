@@ -1,1350 +1,24 @@
 // SPDX-License-Identifier: MIT
-#include "support/transfer_result_assert.hpp"
-// Native gtest for RemoteSession / RemoteServerAdapter (new frame-based API).
+#include "test_mux_remote_fixture.hpp"
 
-#include <gtest/gtest.h>
-#include "support/gtest_watchdog.hpp"
-#include <M5HAL_v2.hpp>
-#include <m5_hal/variants/frameworks/remote/backend.hpp>
-#include <m5_hal/variants/frameworks/remote/detail_helpers.hpp>
-#include <m5_hal/hal/v2/remote/server_handler.hpp>
-#include <m5_hal/hal/v2/remote/server_bus_pool.hpp>
-
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstdint>
-#include <cstring>
-#include <functional>
-#include <thread>
-#include <vector>
+using namespace test_mux_remote;
 
 namespace {
 
-using namespace m5::hal::v2;
-namespace mem = memory;
-
-size_t pumpValue(data::MuxFrameEncoder& enc)
+TEST(MuxRemoteRequest, HostPrependsOptionalWaitWithoutReencodingScript)
 {
-    auto r = enc.pump();
-    if (!r.has_value()) {
-        ADD_FAILURE() << "MuxFrameEncoder::pump failed: " << error::toString(r.error());
-        return 0;
-    }
-    return r.value();
-}
-
-size_t pumpValue(data::MuxFrameDecoder& dec, data::Source& src)
-{
-    auto r = dec.pump(src);
-    if (!r.has_value()) {
-        ADD_FAILURE() << "MuxFrameDecoder::pump failed: " << error::toString(r.error());
-        return 0;
-    }
-    return r.value();
-}
-
-result_t<bus::TransferTotals> transferI2cThroughAccessor(i2c::IBus& bus, const i2c::MasterAccessConfig& config,
-                                                         const i2c::TransferDesc& desc, data::Source* src,
-                                                         size_t tx_len, data::Sink* dst, size_t rx_len)
-{
-    i2c::MasterAccessor accessor{bus, config};
-    auto begun = accessor.beginAccess();
-    if (!begun.has_value()) {
-        return m5::stl::make_unexpected(begun.error());
-    }
-    auto transferred = accessor.transfer(desc, src, tx_len, dst, rx_len);
-    (void)accessor.endAccess();
-    return transferred;
-}
-
-struct SessionPair {
-    mem::Allocator& alloc = mem::defaultAllocator();
-    uint8_t wire_ab_buf[4096], wire_ba_buf[4096];
-    data::RingFIFO wire_ab, wire_ba;
-    data::MuxFrameEncoder enc_a{alloc}, enc_b{alloc};
-    data::MuxFrameDecoder dec_a{alloc}, dec_b{alloc};
-
-    SessionPair()
-    {
-        wire_ab.setBuf(wire_ab_buf, sizeof(wire_ab_buf));
-        wire_ba.setBuf(wire_ba_buf, sizeof(wire_ba_buf));
-    }
-
-    void pump()
-    {
-        pumpValue(enc_a);
-        transfer(enc_a.output(), wire_ab.sink());
-        pumpValue(dec_b, wire_ab.source());
-
-        pumpValue(enc_b);
-        transfer(enc_b.output(), wire_ba.sink());
-        pumpValue(dec_a, wire_ba.source());
-    }
-
-    static void transfer(data::Source& src, data::Sink& dst)
-    {
-        while (!src.eof()) {
-            auto p = src.peek(4096);
-            if (!p.has_value() || p.value().size == 0) {
-                break;
-            }
-            auto rsv = dst.reserve(p.value().size);
-            if (!rsv.has_value() || rsv.value().size == 0) {
-                break;
-            }
-            size_t n = rsv.value().size < p.value().size ? rsv.value().size : p.value().size;
-            ::memcpy(rsv.value().data, p.value().data, n);
-            (void)dst.commit(n);
-            (void)src.advance(n);
-        }
-    }
-};
-
-class PortMaskRecordingPort : public gpio::IPort {
-public:
-    uint32_t value         = 0;
-    size_t read_pin_calls  = 0;
-    size_t read_port_calls = 0;
-
-protected:
-    void _writePinEncoded(uint32_t pin_mask, bool v) override
-    {
-        if (v) {
-            value |= pin_mask;
-        } else {
-            value &= ~pin_mask;
-        }
-    }
-    bool _readPinEncoded(uint32_t pin_mask) override
-    {
-        ++read_pin_calls;
-        return (value & pin_mask) != 0;
-    }
-    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, types::gpio_mode_t) override
-    {
-        return {};
-    }
-    uint32_t _readPortAll() override
-    {
-        ++read_port_calls;
-        return value;
-    }
-    types::gpio_local_pin_t _toLocalPin(uint32_t pin_mask) const override
-    {
-        for (uint8_t bit = 0; bit < 32; ++bit) {
-            if ((pin_mask & (1u << bit)) != 0) {
-                return bit;
-            }
-        }
-        return 0;
-    }
-    uint32_t _fromLocalPin(types::gpio_local_pin_t pin) const override
-    {
-        return 1u << (pin & 31);
-    }
-};
-
-struct PortMaskGPIO : public gpio::IGPIO {
-    gpio::IPort* portForPin(types::gpio_local_pin_t) const override
-    {
-        return &port;
-    }
-    gpio::IPort* getPort(uint8_t) const override
-    {
-        return &port;
-    }
-    uint16_t getPinCount() const override
-    {
-        return 8;
-    }
-    uint8_t getPortCount() const override
-    {
-        return 1;
-    }
-    mutable PortMaskRecordingPort port;
-};
-
-struct TwoPortMaskGPIO : public gpio::IGPIO {
-    gpio::IPort* portForPin(types::gpio_local_pin_t pin) const override
-    {
-        return &ports[pin >> 5];
-    }
-    gpio::IPort* getPort(uint8_t port) const override
-    {
-        return &ports[port];
-    }
-    uint16_t getPinCount() const override
-    {
-        return 40;
-    }
-    uint8_t getPortCount() const override
-    {
-        return 2;
-    }
-    mutable PortMaskRecordingPort ports[2];
-};
-
-struct ReorderedPortMaskGPIO : public gpio::IGPIO {
-    gpio::IPort* portForPin(types::gpio_local_pin_t pin) const override
-    {
-        return &ports[pin == 0 ? 1 : 0];
-    }
-    gpio::IPort* getPort(uint8_t port) const override
-    {
-        return &ports[port];
-    }
-    uint16_t getPinCount() const override
-    {
-        return 2;
-    }
-    uint8_t getPortCount() const override
-    {
-        return 2;
-    }
-    mutable PortMaskRecordingPort ports[2];
-};
-
-struct GpioEventCapture {
-    struct Event {
-        types::gpio_number_t pin = -1;
-        bool level               = false;
-    };
-
-    std::vector<Event> events;
-
-    static void onEvent(void* ctx, types::gpio_number_t pin, bool level)
-    {
-        static_cast<GpioEventCapture*>(ctx)->events.push_back(Event{pin, level});
-    }
-};
-
-result_t<void> pollGpioEventBody(remote::RemoteServerHandler& handler, std::vector<uint8_t>& event_body)
-{
-    event_body.clear();
-
-    mem::Allocator& alloc = mem::defaultAllocator();
-    data::MuxFrameEncoder enc{alloc};
-    data::MuxFrameDecoder dec{alloc};
-    uint8_t frame_buf[1024];
-    data::RingFIFO frames;
-    frames.setBuf(frame_buf, sizeof(frame_buf));
-
-    dec.setFrameHandler(
-        [](void* ctx, const frame::View& view) {
-            if (view.kind != frame::Kind::Event) {
-                return;
-            }
-            auto* body = static_cast<std::vector<uint8_t>*>(ctx);
-            body->assign(view.payload.data, view.payload.data + view.payload.size);
-        },
-        &event_body);
-
-    auto poll = remote::RemoteServerHandler::poll(&handler, enc);
-    if (!poll.has_value()) {
-        return m5::stl::make_unexpected(poll.error());
-    }
-    pumpValue(enc);
-    SessionPair::transfer(enc.output(), frames.sink());
-    pumpValue(dec, frames.source());
-    return {};
-}
-
-result_t<void> decodeGpioEventBody(const std::vector<uint8_t>& event_body, GpioEventCapture& capture)
-{
-    bytecode::BytecodeRunner runner{mem::defaultAllocator()};
-    runner.setReceiveOnly(true);
-    runner.setGpioEventHandler(&GpioEventCapture::onEvent, &capture);
-    auto run = runner.runEvent({event_body.data(), event_body.size()});
-    if (!run.has_value()) {
-        return m5::stl::make_unexpected(run.error());
-    }
-    return {};
-}
-
-class RemoteTestHal : public Hal {
-public:
-    explicit RemoteTestHal(bus::IHalBackend* backend) : Hal{backend}
-    {
-    }
-};
-
-class RecordingI2SBus : public i2s::IBus {
-public:
-    result_t<void> endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context) override
-    {
-        context.runtime.ending = bus::EndState::Released;
-        return {};
-    }
-
-    explicit RecordingI2SBus(size_t max_write) : max_write_per_call{max_write}
-    {
-    }
-
-    bus::BusCapabilities capabilities(void) const override
-    {
-        return bus::detail::BusCapabilitiesBuilder{}
-            .enable(bus::BusFeature::Transmit)
-            .enable(bus::BusFeature::Receive)
-            .enable(bus::BusFeature::FullDuplex)
-            .setLimit(bus::BusLimit::MaxAtomicTxBytes, 1024)
-            .setLimit(bus::BusLimit::MaxAtomicRxBytes, 1024)
-            .build();
-    }
-
-    result_t<size_t> writeBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Source* src,
-                                  size_t len) override
-    {
-        last_cfg = context.config;
-        ++write_calls;
-        const size_t limit = len < max_write_per_call ? len : max_write_per_call;
-        size_t done        = 0;
-        while (done < limit && src != nullptr && !src->eof()) {
-            auto p = src->peek(limit - done);
-            if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
-            }
-            if (p.value().size == 0) {
-                break;
-            }
-            bytes.insert(bytes.end(), p.value().data, p.value().data + p.value().size);
-            auto adv = src->advance(p.value().size);
-            if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
-            }
-            done += p.value().size;
-        }
-        return done;
-    }
-
-    result_t<size_t> readBackend(bus::OperationContext<i2s::AccessConfig>&, data::Sink* dst, size_t len) override
-    {
-        ++read_calls;
-        const auto count = std::min(len, read_available);
-        if (count == 0) return size_t{0};
-        auto reserved = dst->reserve(count);
-        if (!reserved.has_value()) return m5::stl::make_unexpected(reserved.error());
-        std::memset(reserved->data, 0x39, reserved->size);
-        auto committed = dst->commit(reserved->size);
-        if (!committed.has_value()) return m5::stl::make_unexpected(committed.error());
-        return reserved->size;
-    }
-
-    size_t read_available = 0;
-    size_t read_calls = 0;
-    size_t max_write_per_call = 0;
-    size_t write_calls        = 0;
-    i2s::AccessConfig last_cfg{};
-    std::vector<uint8_t> bytes;
-};
-
-class EchoUARTBus : public uart::IBus {
-public:
-    error::error_t tx_end_error = error::error_t::OK;
-
-    result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override
-    {
-        if (context.runtime.mode == bus::OperationMode::Tx && error::isError(tx_end_error)) {
-            return m5::stl::make_unexpected(tx_end_error);
-        }
-        context.runtime.ending = bus::EndState::Released;
-        return {};
-    }
-
-    bus::BusCapabilities capabilities(void) const override
-    {
-        return bus::detail::BusCapabilitiesBuilder{}
-            .enable(bus::BusFeature::Transmit)
-            .enable(bus::BusFeature::Receive)
-            .enable(bus::BusFeature::FullDuplex)
-            .build();
-    }
-
-    result_t<size_t> writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
-                                  size_t len) override
-    {
-        const auto& cfg = context.config;
-        last_cfg        = cfg;
-        if (++write_calls > timeout_after_writes) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
-        const size_t limit = len < max_write_per_call ? len : max_write_per_call;
-        size_t done        = 0;
-        while (done < limit && src != nullptr && !src->eof()) {
-            auto p = src->peek(limit - done);
-            if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
-            }
-            if (p.value().size == 0) {
-                break;
-            }
-            rx_queue.insert(rx_queue.end(), p.value().data, p.value().data + p.value().size);
-            auto adv = src->advance(p.value().size);
-            if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
-            }
-            done += p.value().size;
-        }
-        return done;
-    }
-
-    result_t<size_t> readBackend(bus::OperationContext<uart::AccessConfig>& context, data::Sink* dst,
-                                 size_t len) override
-    {
-        const auto& cfg = context.config;
-        last_cfg        = cfg;
-        ++read_calls;
-        read_first_timeouts.push_back(bus::detail::waitMilliseconds(cfg.first_byte_timeout));
-        const size_t limit = len < max_read_per_call ? len : max_read_per_call;
-        size_t done        = 0;
-        while (done < limit && dst != nullptr && !dst->closed() && !rx_queue.empty()) {
-            auto rsv = dst->reserve(limit - done);
-            if (!rsv.has_value()) {
-                return m5::stl::make_unexpected(rsv.error());
-            }
-            if (rsv.value().size == 0) {
-                break;
-            }
-            size_t n = rsv.value().size < rx_queue.size() ? rsv.value().size : rx_queue.size();
-            ::memcpy(rsv.value().data, rx_queue.data(), n);
-            rx_queue.erase(rx_queue.begin(), rx_queue.begin() + static_cast<std::vector<uint8_t>::difference_type>(n));
-            auto commit = dst->commit(n);
-            if (!commit.has_value()) {
-                return m5::stl::make_unexpected(commit.error());
-            }
-            done += n;
-        }
-        return done;
-    }
-
-    result_t<size_t> readableBytesBackend(bus::OperationContext<uart::AccessConfig>& context) override
-    {
-        last_cfg = context.config;
-        return rx_queue.size();
-    }
-
-    uart::AccessConfig last_cfg{};
-    std::vector<uint8_t> rx_queue;
-    size_t max_write_per_call = static_cast<size_t>(-1);
-    size_t max_read_per_call  = static_cast<size_t>(-1);
-    size_t write_calls        = 0;
-    size_t timeout_after_writes = SIZE_MAX;
-    size_t read_calls         = 0;
-    std::vector<uint32_t> read_first_timeouts;
-};
-
-class SplitRxSPIBus : public spi::IBus {
-public:
-    error::error_t end_error = error::error_t::OK;
-    result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        context.runtime.ending = end_error == error::error_t::OK ? bus::EndState::Released : bus::EndState::Unknown;
-        if (end_error != error::error_t::OK) {
-            return m5::stl::make_unexpected(end_error);
-        }
-        return {};
-    }
-
-    explicit SplitRxSPIBus(size_t max_rx) : max_rx_per_call{max_rx}
-    {
-    }
-
-protected:
-    result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
-                                   const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override
-    {
-        (void)context;
-        (void)desc;
-        ++transfer_calls;
-        bus::TransferTotals totals{};
-        size_t consumed = 0;
-        while (consumed < tx_len && src != nullptr && !src->eof()) {
-            auto p = src->peek(tx_len - consumed);
-            if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
-            }
-            if (p.value().size == 0) {
-                break;
-            }
-            tx_bytes.insert(tx_bytes.end(), p.value().data, p.value().data + p.value().size);
-            auto adv = src->advance(p.value().size);
-            if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
-            }
-            consumed += p.value().size;
-        }
-        totals.tx = consumed;
-
-        const size_t rx_step = rx_len < max_rx_per_call ? rx_len : max_rx_per_call;
-        if (rx_step != 0 && dst != nullptr) {
-            auto rsv = dst->reserve(rx_step);
-            if (!rsv.has_value()) {
-                return m5::stl::make_unexpected(rsv.error());
-            }
-            const size_t n = rsv.value().size < rx_step ? rsv.value().size : rx_step;
-            for (size_t i = 0; i < n; ++i) {
-                rsv.value().data[i] = static_cast<uint8_t>(0xA0u + ((rx_cursor + i) & 0x0Fu));
-            }
-            auto commit = dst->commit(n);
-            if (!commit.has_value()) {
-                return m5::stl::make_unexpected(commit.error());
-            }
-            rx_cursor += n;
-            totals.rx = n;
-        }
-        last_totals = totals;
-        return {};
-    }
-
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        (void)context;
-        auto out    = last_totals;
-        last_totals = bus::TransferTotals{};
-        return out;
-    }
-
-public:
-    size_t max_rx_per_call = 0;
-    size_t transfer_calls  = 0;
-    size_t rx_cursor       = 0;
-    std::vector<uint8_t> tx_bytes;
-    bus::TransferTotals last_totals;
-};
-
-class PacedSPIBus : public SplitRxSPIBus {
-public:
-    PacedSPIBus() : SplitRxSPIBus{0}
-    {
-    }
-
-    enum class Event { Begin, Start, Drain, End };
-    std::vector<Event> events;
-    std::vector<spi::TransferDesc> commands;
-    size_t stream_calls                     = 0;
-    bool supported                          = true;
-    bool hold_dma                           = false;
-    bool waited_before_dma_returned         = false;
-    bool end_stuck                          = false;
-    size_t recoveries                       = 0;
-    error::error_t start_error              = error::error_t::OK;
-    error::error_t begin_error              = error::error_t::OK;
-    error::error_t reap_error               = error::error_t::OK;
-    bool lose_deferred_on_lock              = false;
-    data::MuxFrameDecoder* observed_decoder = nullptr;
-    remote::SPISlot* observed_binding       = nullptr;
-    uint8_t observed_stream_id              = 0;
-
-    size_t dmaBytes() const
-    {
-        return _in_flight.size();
-    }
-
-protected:
-    bool supportsDeferredTx() const override
-    {
-        return supported;
-    }
-
-    result_t<void> acquireAccessLock(bus::IAccessor& accessor, uint32_t timeout_ms) override
-    {
-        auto locked = spi::IBus::acquireAccessLock(accessor, timeout_ms);
-        if (locked.has_value() && lose_deferred_on_lock) supported = false;
-        return locked;
-    }
-
-    result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        events.push_back(Event::Begin);
-        if (error::isError(begin_error)) {
-            context.runtime.ending       = bus::EndState::Stuck;
-            context.runtime.ending_error = error::error_t::INVALID_ARGUMENT;
-            return m5::stl::make_unexpected(begin_error);
-        }
-        return {};
-    }
-
-    result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
-                                   const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override
-    {
-        events.push_back(Event::Start);
-        commands.push_back(desc);
-        if (src == nullptr || !data::detail::SourceReadiness::awaitsRefill(*src)) {
-            return SplitRxSPIBus::transferBackend(context, desc, src, tx_len, dst, rx_len);
-        }
-        ++stream_calls;
-        ++transfer_calls;
-        EXPECT_EQ(rx_len, 0u);
-        if (error::isError(start_error)) return m5::stl::make_unexpected(start_error);
-        _source    = src;
-        _remaining = tx_len;
-        return {};
-    }
-
-    bool transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>&) override
-    {
-        if (_source == nullptr) return false;
-        if (hold_dma && !_in_flight.empty()) return true;
-        drainChunk();
-        if (_remaining == 0 || _source->eof()) return false;
-        auto peeked = _source->peek(std::min<size_t>(_remaining, 512));
-        if (!peeked.has_value()) {
-            _error = peeked.error();
-            return false;
-        }
-        if (peeked->size == 0) return !_source->closed();
-        _in_flight.assign(peeked->data, peeked->data + peeked->size);
-        _remaining -= peeked->size;
-        auto advanced = _source->advance(peeked->size);
-        if (!advanced.has_value()) {
-            _error = advanced.error();
-            return false;
-        }
-        return true;
-    }
-
-    result_t<bool> deferredTxDrainedBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        if (error::isError(reap_error)) {
-            _source = nullptr;
-            return m5::stl::make_unexpected(reap_error);
-        }
-        return !transferBusyBackend(context);
-    }
-
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        if (_source == nullptr) return SplitRxSPIBus::waitTransferBackend(context);
-        if (observed_decoder != nullptr) {
-            EXPECT_NE(observed_decoder->source(observed_stream_id), nullptr);
-        }
-        EXPECT_TRUE(_source->closed());
-        EXPECT_TRUE(_source->eof());
-        waited_before_dma_returned |= hold_dma && !_in_flight.empty();
-        drainChunk();
-        _source                = nullptr;
-        const auto transferred = std::exchange(_transferred, 0);
-        if (error::isError(_error)) return m5::stl::make_unexpected(std::exchange(_error, error::error_t::OK));
-        return bus::TransferTotals{transferred, 0};
-    }
-
-    result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-    {
-        EXPECT_EQ(_source, nullptr);
-        if (observed_binding != nullptr) EXPECT_TRUE(observed_binding->used);
-        if (observed_decoder != nullptr) EXPECT_NE(observed_decoder->source(observed_stream_id), nullptr);
-        events.push_back(Event::End);
-        if (end_stuck) {
-            context.runtime.ending       = bus::EndState::Stuck;
-            context.runtime.ending_error = error::error_t::INVALID_ARGUMENT;
-            return {};
-        }
-        return SplitRxSPIBus::endOperationBackend(context);
-    }
-
-    result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override
-    {
-        ++recoveries;
-        if (error::isError(reap_error)) return m5::stl::make_unexpected(reap_error);
-        if (end_stuck) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        drainChunk();
-        return {};
-    }
-
-private:
-    void drainChunk()
-    {
-        if (_in_flight.empty()) return;
-        events.push_back(Event::Drain);
-        tx_bytes.insert(tx_bytes.end(), _in_flight.begin(), _in_flight.end());
-        _transferred += _in_flight.size();
-        _in_flight.clear();
-    }
-
-    data::Source* _source = nullptr;
-    size_t _remaining     = 0;
-    size_t _transferred   = 0;
-    error::error_t _error = error::error_t::OK;
-    std::vector<uint8_t> _in_flight;
-};
-
-class PatternI2CBus : public i2c::IBus {
-public:
-    PatternI2CBus(uint16_t ack_address, size_t max_rx, uint32_t advertised_frequency = 400000)
-        : advertised_frequency_hz{advertised_frequency}, ack_addr{ack_address}, max_rx_per_call{max_rx}
-    {
-    }
-
-    bus::BusCapabilities capabilities(void) const override
-    {
-        return bus::detail::BusCapabilitiesBuilder{}
-            .enable(bus::BusFeature::MasterTransfer)
-            .enable(bus::BusFeature::Transmit)
-            .enable(bus::BusFeature::Receive)
-            .setLimit(bus::BusLimit::MaxFrequencyHz, advertised_frequency_hz)
-            .build();
-    }
-
-protected:
-    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                   const i2c::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override
-    {
-        auto result = [&]() -> result_t<void> {
-            const auto& cfg = context.config;
-            ++transfer_calls;
-            ready_totals.clear();
-            last_addr = cfg.address;
-
-            if (cfg.address != ack_addr) {
-                return m5::stl::make_unexpected(error::error_t::I2C_NO_ACK);
-            }
-            if (desc.prefix_len == 0 && tx_len == 0 && rx_len == 0) {
-                ++probe_calls;
-                return {};
-            }
-
-            size_t consumed = 0;
-            while (consumed < tx_len && src != nullptr && !src->eof()) {
-                auto p = src->peek(tx_len - consumed);
-                if (!p.has_value()) {
-                    return m5::stl::make_unexpected(p.error());
-                }
-                if (p.value().size == 0) {
-                    break;
-                }
-                tx_bytes.insert(tx_bytes.end(), p.value().data, p.value().data + p.value().size);
-                auto adv = src->advance(p.value().size);
-                if (!adv.has_value()) {
-                    return m5::stl::make_unexpected(adv.error());
-                }
-                consumed += p.value().size;
-            }
-
-            size_t produced      = 0;
-            const size_t rx_step = rx_len < max_rx_per_call ? rx_len : max_rx_per_call;
-            while (produced < rx_step && dst != nullptr && !dst->closed()) {
-                auto rsv = dst->reserve(rx_step - produced);
-                if (!rsv.has_value()) {
-                    return m5::stl::make_unexpected(rsv.error());
-                }
-                if (rsv.value().size == 0) {
-                    break;
-                }
-                size_t n = rsv.value().size;
-                if (n > rx_step - produced) {
-                    n = rx_step - produced;
-                }
-                for (size_t i = 0; i < n; ++i) {
-                    rsv.value().data[i] = static_cast<uint8_t>((rx_cursor + i) & 0xFFu);
-                }
-                auto commit = dst->commit(n);
-                if (!commit.has_value()) {
-                    return m5::stl::make_unexpected(commit.error());
-                }
-                produced += n;
-            }
-            rx_cursor += produced;
-            ready_totals = bus::TransferTotals{consumed, produced};
-            return {};
-        }();
-        context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
-        return result;
-    }
-
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override
-    {
-        auto result = [&]() -> result_t<bus::TransferTotals> {
-            auto out = ready_totals;
-            ready_totals.clear();
-            return out;
-        }();
-        context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
-        return result;
-    }
-
-public:
-    uint32_t advertised_frequency_hz = 400000;
-    uint16_t ack_addr                = 0x42;
-    size_t max_rx_per_call           = 0;
-    size_t transfer_calls            = 0;
-    size_t probe_calls               = 0;
-    size_t rx_cursor                 = 0;
-    uint16_t last_addr               = 0;
-    std::vector<uint8_t> tx_bytes;
-    bus::TransferTotals ready_totals;
-};
-
-class FragmentedMemorySource : public data::Source {
-public:
-    FragmentedMemorySource(data::ConstDataSpan bytes, size_t fragment) : _bytes{bytes}, _fragment{fragment}
-    {
-    }
-
-    result_t<data::ConstDataSpan> peek(size_t max_len) override
-    {
-        const size_t remaining = _cursor < _bytes.size ? _bytes.size - _cursor : 0;
-        const size_t n         = std::min(std::min(max_len, _fragment), remaining);
-        return data::ConstDataSpan{_cursor == 0 ? _bytes.data : _bytes.data + _cursor, n};
-    }
-    result_t<void> advance(size_t n) override
-    {
-        _cursor += std::min(n, _bytes.size - _cursor);
-        return {};
-    }
-    bool eof() const override
-    {
-        return _cursor >= _bytes.size;
-    }
-
-private:
-    data::ConstDataSpan _bytes;
-    size_t _fragment = 1;
-    size_t _cursor   = 0;
-};
-
-class EmptyStateSource : public data::Source {
-public:
-    explicit EmptyStateSource(bool closed) : _closed{closed}
-    {
-    }
-
-    result_t<data::ConstDataSpan> peek(size_t) override
-    {
-        return data::ConstDataSpan{};
-    }
-    result_t<void> advance(size_t) override
-    {
-        return {};
-    }
-    bool eof() const override
-    {
-        return _closed;
-    }
-    bool closed() const override
-    {
-        return _closed;
-    }
-
-private:
-    bool _closed;
-};
-
-struct CapturedMuxFrame {
-    frame::Kind kind = frame::Kind::Padding;
-    uint8_t seq      = 0;
-    std::vector<uint8_t> payload;
-};
-
-struct MuxFrameCapture {
-    std::vector<CapturedMuxFrame> frames;
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        auto* cap = static_cast<MuxFrameCapture*>(ctx);
-        CapturedMuxFrame out;
-        out.kind = view.kind;
-        out.seq  = view.b3;
-        if (view.payload.size != 0) {
-            out.payload.assign(view.payload.data, view.payload.data + view.payload.size);
-        }
-        cap->frames.push_back(out);
-    }
-};
-
-static void pumpEncoderToDecoder(data::MuxFrameEncoder& enc, data::RingFIFO& wire, data::MuxFrameDecoder& dec)
-{
-    pumpValue(enc);
-    SessionPair::transfer(enc.output(), wire.sink());
-    pumpValue(dec, wire.source());
-}
-
-// Registry/lifetime scenarios use the real protocol endpoint. These plain HAL
-// buses intentionally advertise no optional instance capabilities.
-class DynamicBusCreatePeer {
-public:
-    explicit DynamicBusCreatePeer(SessionPair& pair)
-        : _server{{_scratch, sizeof(_scratch)}},
-          _adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()}
-    {
-        _handler.server = &_server;
-        _server.setBusCreateHandler(&DynamicBusCreatePeer::onBusCreate, this);
-        _adapter.setHandler(&remote::RemoteServerHandler::handler, &_handler);
-        _adapter.setPollHandler(&remote::RemoteServerHandler::poll, &_handler);
-    }
-    size_t create_count  = 0;
-    size_t release_count = 0;
-    bool fail_release    = false;
-    std::function<void()> release_hook;
-    types::bus_kind_t last_kind{types::bus_kind_t::I2C};
-    uint8_t last_bus_id = 0xff;
-    std::vector<uint8_t> last_pin_config;
-
-private:
-    static result_t<void> onBusCreate(void* ctx, bool create, types::bus_kind_t kind, uint8_t id,
-                                      data::ConstDataSpan pins)
-    {
-        auto& p       = *static_cast<DynamicBusCreatePeer*>(ctx);
-        p.last_kind   = kind;
-        p.last_bus_id = id;
-        if (!create && p.fail_release) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-        if (create) {
-            ++p.create_count;
-            p.last_pin_config.assign(pins.data, pins.data + pins.size);
-            switch (kind) {
-                case types::bus_kind_t::I2C:
-                    return p._server.runner().registerI2C(id, p._i2c_acc);
-                case types::bus_kind_t::SPI:
-                    return p._server.runner().registerSPI(id, p._spi_acc);
-                case types::bus_kind_t::UART:
-                    return p._server.runner().registerUART(id, p._uart_acc);
-                case types::bus_kind_t::I2S:
-                    return p._server.runner().registerI2S(id, p._i2s_acc);
-                default:
-                    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-            }
-        }
-        if (p.release_hook) p.release_hook();
-        ++p.release_count;
-        p.last_pin_config.clear();
-        switch (kind) {
-            case types::bus_kind_t::I2C:
-                p._server.runner().unregisterI2C(id);
-                break;
-            case types::bus_kind_t::SPI:
-                p._server.runner().unregisterSPI(id);
-                break;
-            case types::bus_kind_t::UART:
-                p._server.runner().unregisterUART(id);
-                break;
-            case types::bus_kind_t::I2S:
-                p._server.runner().unregisterI2S(id);
-                break;
-            default:
-                break;
-        }
-        return {};
-    }
-    uint8_t _scratch[remote::kMaxScriptSize];
-    remote::Server _server;
-    remote::RemoteServerHandler _handler;
-    i2c::IBus _i2c_bus;
-    spi::IBus _spi_bus;
-    uart::IBus _uart_bus;
-    i2s::IBus _i2s_bus;
-    i2c::MasterAccessor _i2c_acc{_i2c_bus, i2c::MasterAccessConfig{}};
-    spi::MasterAccessor _spi_acc{_spi_bus, spi::MasterAccessConfig{}};
-    uart::Accessor _uart_acc{_uart_bus, uart::AccessConfig{}};
-    i2s::Accessor _i2s_acc{_i2s_bus, i2s::AccessConfig{}};
-    remote::RemoteServerAdapter _adapter;
-};
-
-class CapabilityBusCreatePeer {
-public:
-    CapabilityBusCreatePeer(SessionPair& pair, uint32_t frequency = 400000,
-                            uint32_t rx_ceiling = remote::kMaxTransferRx)
-        : _server{{_scratch, sizeof(_scratch)}, config(rx_ceiling)},
-          _bus{0x42, remote::kMaxTransferRx, frequency},
-          _accessor{_bus, i2c::MasterAccessConfig{}},
-          _adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()}
-    {
-        _handler.server = &_server;
-        _server.setBusCreateHandler(&CapabilityBusCreatePeer::onBusCreate, this);
-        _adapter.setHandler(&remote::RemoteServerHandler::handler, &_handler);
-        _adapter.setPollHandler(&remote::RemoteServerHandler::poll, &_handler);
-    }
-    result_t<size_t> runLegacyDiscardCreate(uint8_t id)
-    {
-        uint8_t bytes[remote::kMaxScriptSize];
-        data::MemorySink script{bytes, sizeof(bytes)};
-        bytecode::BytecodeEncoder encoder{script};
-        const uint8_t pins[] = {22, 0, 21, 0};
-        auto e = encoder.busCreate(types::bus_kind_t::I2C, id, bytecode::kDiscardStoreId, {pins, sizeof(pins)});
-        if (e.has_value()) e = encoder.end();
-        if (!e.has_value()) return m5::stl::make_unexpected(e.error());
-        auto ran = _server.runner().run({bytes, script.written()});
-        if (!ran.has_value()) return m5::stl::make_unexpected(ran.error());
-        return _server.runner().storedCount();
-    }
-
-private:
-    static remote::Server::Config config(uint32_t ceiling)
-    {
-        remote::Server::Config cfg;
-        cfg.max_transfer_rx = ceiling;
-        return cfg;
-    }
-    static result_t<void> onBusCreate(void* ctx, bool create, types::bus_kind_t kind, uint8_t id, data::ConstDataSpan)
-    {
-        auto& p = *static_cast<CapabilityBusCreatePeer*>(ctx);
-        if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-        if (create) return p._server.runner().registerI2C(id, p._accessor);
-        p._server.runner().unregisterI2C(id);
-        return {};
-    }
-    uint8_t _scratch[remote::kMaxScriptSize];
-    remote::Server _server;
-    remote::RemoteServerHandler _handler;
-    PatternI2CBus _bus;
-    i2c::MasterAccessor _accessor;
-    remote::RemoteServerAdapter _adapter;
-};
-
-struct RemoteConfigCompatHarness {
     SessionPair pair;
     remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    DynamicBusCreatePeer peer{pair};
-    remote::RemoteBackend backend{session};
-    RemoteTestHal hal{&backend};
-
-    RemoteConfigCompatHarness()
-    {
-        session.setPeerPoll(
-            [](void* ctx) {
-                auto* p = static_cast<SessionPair*>(ctx);
-                p->pump();
-            },
-            &pair);
-    }
-};
-
-// Mimics the POSIX UART transport's write coalescing (`Bus_posix`, sized
-// for I2S remote-audio throughput): small writes sit buffered
-// until either the buffer would overflow, or a read is attempted on this
-// same connection ("flush-before-read", real UART reads and writes share
-// one `Bus_posix` instance). Couples one outgoing wire (buffered) with one
-// incoming wire (whose peek triggers the flush) to reproduce that pairing.
-class CoalescingWire {
-public:
-    CoalescingWire(data::Sink& real_out, data::Source& real_in) : _out{&real_out}, _in{&real_in}
-    {
-    }
-
-    void flush()
-    {
-        if (_used == 0) {
-            return;
-        }
-        auto rsv = _out->reserve(_used);
-        if (rsv.has_value() && rsv.value().size > 0) {
-            size_t n = rsv.value().size < _used ? rsv.value().size : _used;
-            ::memcpy(rsv.value().data, _buf, n);
-            (void)_out->commit(n);
-        }
-        _used = 0;
-    }
-
-    result_t<data::DataSpan> reserveWrite(size_t max_len)
-    {
-        if (_used >= sizeof(_buf)) {
-            flush();
-        }
-        size_t avail = sizeof(_buf) - _used;
-        size_t n     = max_len < avail ? max_len : avail;
-        return data::DataSpan{_buf + _used, n};
-    }
-    result_t<void> commitWrite(size_t n)
-    {
-        _used += n;
-        if (_used >= kCoalesceCap) {
-            flush();
-        }
-        return {};
-    }
-
-    result_t<data::ConstDataSpan> peekRead(size_t max_len)
-    {
-        flush();  // flush-before-read, mirroring Bus_posix::read()
-        return _in->peek(max_len);
-    }
-    result_t<void> advanceRead(size_t n)
-    {
-        return _in->advance(n);
-    }
-    bool eofRead() const
-    {
-        return _in->eof();
-    }
-
-private:
-    static constexpr size_t kCoalesceCap = 4096;
-    data::Sink* _out;
-    data::Source* _in;
-    uint8_t _buf[4096];
-    size_t _used = 0;
-};
-
-class CoalescingSink : public data::Sink {
-public:
-    explicit CoalescingSink(CoalescingWire& w) : _w{&w}
-    {
-    }
-    result_t<data::DataSpan> reserve(size_t max_len) override
-    {
-        return _w->reserveWrite(max_len);
-    }
-    result_t<void> commit(size_t n) override
-    {
-        return _w->commitWrite(n);
-    }
-    bool closed() const override
-    {
-        return false;
-    }
-
-private:
-    CoalescingWire* _w;
-};
-
-class CoalescingSource : public data::Source {
-public:
-    explicit CoalescingSource(CoalescingWire& w) : _w{&w}
-    {
-    }
-    result_t<data::ConstDataSpan> peek(size_t max_len) override
-    {
-        return _w->peekRead(max_len);
-    }
-    result_t<void> advance(size_t n) override
-    {
-        return _w->advanceRead(n);
-    }
-    bool eof() const override
-    {
-        return _w->eofRead();
-    }
-
-private:
-    CoalescingWire* _w;
-};
-
-static data::ConstDataSpan findInstructionPayload(data::ConstDataSpan script, bytecode::OpCode opcode)
-{
-    while (script.size != 0) {
-        const auto length = bytecode::decodeLenVar(script);
-        if (!length.valid || length.consumed == 0 || length.consumed > script.size || length.value == 0 ||
-            length.value > script.size - length.consumed) {
-            return {};
-        }
-        const auto* instruction = script.data + length.consumed;
-        if (*instruction == static_cast<uint8_t>(opcode)) {
-            return {instruction + 1, length.value - 1};
-        }
-        const auto consumed = length.consumed + length.value;
-        script              = {script.data + consumed, script.size - consumed};
-    }
-    return {};
-}
-
-// Serializer/cache unit tests only: this peer captures bytecode and supplies
-// terminal reports, without modeling HAL execution. HAL integration tests use
-// Server + RemoteServerHandler + RemoteServerAdapter below.
-struct ScriptCapturePeer {
-    data::MuxFrameEncoder* enc = nullptr;
-    std::vector<std::vector<uint8_t>> requests;
-    bool fail_next_request = false;
-
-    explicit ScriptCapturePeer(data::MuxFrameEncoder& e) : enc{&e}
-    {
-    }
-
-    void handle(const frame::View& view)
-    {
-        if (view.kind == frame::Kind::HelloReq) {
-            uint8_t caps[] = {remote::kProtocolVersion,
-                              remote::kHelloFlagWaitAndOutcome,
-                              0,
-                              6,
-                              remote::kHelloExtensionWaitAndOutcome,
-                              4,
-                              0xe8,
-                              3,
-                              0,
-                              0};
-            (void)enc->writeFrame(frame::Kind::HelloResp, view.b3, {caps, sizeof(caps)});
-            return;
-        }
-        if (view.kind != frame::Kind::Request) {
-            return;
-        }
-        requests.emplace_back(view.payload.data, view.payload.data + view.payload.size);
-
-        uint8_t resp_buf[frame::kMaxPayload];
-        data::MemorySink resp_sink{resp_buf, sizeof(resp_buf)};
-        bytecode::BytecodeEncoder resp{resp_sink};
-        const error::error_t status = fail_next_request ? error::error_t::IO_ERROR : error::error_t::OK;
-        fail_next_request           = false;
-        result_t<void> r;
-        if (!error::isError(status)) {
-            const auto stream = findInstructionPayload(view.payload, bytecode::OpCode::BusStreamTransfer);
-            if (stream.size >= 12) {
-                // Model a peer that accepts the complete request. The two
-                // little-endian lengths have the same encoding in its reply.
-                r = resp.storeData(remote::kDefaultStoreId, {stream.data + 4, 8});
-            }
-        }
-        if (r.has_value()) r = resp.reportComplete(status);
-        if (r.has_value()) r = resp.reportOutcome(bus::TransferResult<void>::failure(status, bus::EndState::NotRun));
-        if (r.has_value()) {
-            r = resp.end();
-        }
-        if (r.has_value()) {
-            (void)enc->writeFrame(frame::Kind::Response, view.b3, {resp_buf, resp_sink.written()});
-        }
-    }
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        static_cast<ScriptCapturePeer*>(ctx)->handle(view);
-    }
-};
-
-static void attachScriptCapturePeer(SessionPair& pair, ScriptCapturePeer& peer, remote::RemoteSession& session)
-{
-    pair.dec_b.setFrameHandler(&ScriptCapturePeer::onFrame, &peer);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* p = static_cast<SessionPair*>(ctx);
-            p->pump();
-        },
-        &pair);
-}
-
-static void attachRealServer(remote::RemoteSession& session, remote::RemoteServerAdapter& adapter,
-                             remote::RemoteServerHandler& handler, remote::Server& server)
-{
-    handler.server = &server;
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-}
-
-static std::vector<uint8_t> withoutIntervalInstruction(const std::vector<uint8_t>& script)
-{
-    std::vector<uint8_t> stable;
-    size_t offset = 0;
-    while (offset < script.size()) {
-        auto size = bytecode::decodeLenVar({script.data() + offset, script.size() - offset});
-        if (!size.valid || size.consumed == 0) return script;
-        const auto total = size.consumed + size.value;
-        if (total > script.size() - offset) return script;
-        if (size.value == 0 || script[offset + size.consumed] != static_cast<uint8_t>(bytecode::OpCode::BusWait)) {
-            stable.insert(stable.end(), script.begin() + offset, script.begin() + offset + total);
-        }
-        offset += total;
-    }
-    return stable;
-}
-
-static std::vector<uint8_t> writtenBytes(const uint8_t* buf, size_t len)
-{
-    return std::vector<uint8_t>{buf, buf + len};
-}
-
-template <typename Config>
-static std::vector<uint8_t> expectedConfigScript(uint8_t bus_id, const Config& cfg)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.configure(bus_id, cfg);
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-template <typename Desc>
-static std::vector<uint8_t> expectedAtomicTransferScript(uint8_t bus_id, const Desc& desc, data::ConstDataSpan tx,
-                                                         size_t rx_len)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.transfer(bus_id, desc, tx, rx_len, remote::kDefaultStoreId);
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-static std::vector<uint8_t> expectedSpiBeginScript(uint8_t bus_id, const spi::MasterAccessConfig& cfg)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.configure(bus_id, cfg);
-    if (r.has_value()) {
-        r = enc.busBeginTransaction(types::bus_kind_t::SPI, bus_id);
-    }
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-static std::vector<uint8_t> expectedSpiEndScript(uint8_t bus_id)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.busEndTransaction(types::bus_kind_t::SPI, bus_id);
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-static std::vector<uint8_t> expectedUartStreamScript(uint8_t bus_id, uint8_t stream_id, const uart::AccessConfig& cfg,
-                                                     size_t tx_len, size_t rx_len)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.configure(bus_id, cfg);
-    if (r.has_value()) {
-        r = enc.streamTransfer(types::bus_kind_t::UART, bus_id, stream_id, static_cast<uint32_t>(tx_len),
-                               static_cast<uint32_t>(rx_len), {});
-    }
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-static std::vector<uint8_t> expectedI2sStreamScript(uint8_t bus_id, uint8_t stream_id, const i2s::AccessConfig& cfg,
-                                                    size_t tx_len, size_t rx_len)
-{
-    uint8_t buf[remote::kMaxScriptSize];
-    data::MemorySink sink{buf, sizeof(buf)};
-    bytecode::BytecodeEncoder enc{sink};
-    auto r = enc.i2sConfig(bus_id, cfg);
-    if (r.has_value()) {
-        r = enc.streamTransfer(types::bus_kind_t::I2S, bus_id, stream_id, static_cast<uint32_t>(tx_len),
-                               static_cast<uint32_t>(rx_len), {});
-    }
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    EXPECT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    return writtenBytes(buf, sink.written());
-}
-
-static bool scriptContainsOpcode(const std::vector<uint8_t>& script, bytecode::OpCode opcode)
-{
-    return findInstructionPayload({script.data(), script.size()}, opcode).data != nullptr;
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+    static constexpr uint8_t table[]{2, 0x81, 9, 0};
+    ASSERT_TRUE(session.request({table, sizeof(table)}).has_value());
+    ASSERT_TRUE(session.request({table, sizeof(table)}, bus::WaitFor::us(0x12345678)).has_value());
+    ASSERT_TRUE(session.request({table, sizeof(table)}, bus::WaitFor::us(0)).has_value());
+    ASSERT_EQ(peer.request_payloads.size(), 3u);
+    EXPECT_EQ(peer.request_payloads[0], (std::vector<uint8_t>{0, 2, 0x81, 9, 0}));
+    EXPECT_EQ(peer.request_payloads[1], (std::vector<uint8_t>{1, 0x78, 0x56, 0x34, 0x12, 2, 0x81, 9, 0}));
+    EXPECT_EQ(peer.request_payloads[2], (std::vector<uint8_t>{1, 0, 0, 0, 0, 2, 0x81, 9, 0}));
 }
 
 TEST(MuxRemoteCallbackLifetime, SessionAndAdapterUnregisterFromALongerLivedDecoder)
@@ -1406,6 +80,593 @@ TEST(MuxRemoteCallbackLifetime, TeardownKeepsASuccessorRegistration)
     pair.pump();
     EXPECT_EQ(successor.frames, 1u) << "the destructor unhooked a registration it did not own";
     EXPECT_TRUE(pair.dec_a.clearStaleDataObserver(&successor));
+}
+
+// A receive wire that hands over its frames one per decoder pass, as a
+// transport whose read never waits delivers them: after a frame is read,
+// the next peek finds nothing, and only the peek after that sees the next
+// frame. `idle_reads` empty reads come before the first frame.
+class TrickleWire : public data::Source {
+public:
+    size_t idle_reads = 0;
+    size_t reads      = 0;
+
+    void add(frame::Kind kind, uint8_t b3)
+    {
+        uint8_t buf[frame::kMaxFrameSize];
+        auto n = frame::encodeChecked({buf, sizeof(buf)}, kind, b3, {});
+        ASSERT_TRUE(n.has_value());
+        _frames.emplace_back(buf, buf + n.value());
+    }
+    // Any bytes, handed over as one read.
+    void addRaw(std::vector<uint8_t> bytes)
+    {
+        _frames.push_back(std::move(bytes));
+    }
+
+    result_t<data::ConstDataSpan> peek(size_t max_len) override
+    {
+        ++reads;
+        if (idle_reads > 0) {
+            --idle_reads;
+            return data::ConstDataSpan{};
+        }
+        if (_offset >= _current.size()) {
+            if (!_open || _frames.empty()) {
+                _open = true;
+                return data::ConstDataSpan{};
+            }
+            _current = std::move(_frames.front());
+            _frames.pop_front();
+            _offset = 0;
+            _open   = false;
+        }
+        const size_t left = _current.size() - _offset;
+        return data::ConstDataSpan{_current.data() + _offset, left < max_len ? left : max_len};
+    }
+    result_t<void> advance(size_t n) override
+    {
+        _offset += n;
+        return {};
+    }
+    bool eof() const override
+    {
+        return false;
+    }
+
+private:
+    std::deque<std::vector<uint8_t>> _frames;
+    std::vector<uint8_t> _current;
+    size_t _offset = 0;
+    bool _open     = true;
+};
+
+TEST(MuxRemoteSession, AwaitWithoutPeerPollPausesWhileTheWireIsIdle)
+{
+    // Without an in-process peer the transport reads without waiting, so
+    // a pass in which nothing moved must pause instead of spinning.
+    SessionPair pair;
+    TrickleWire rx;
+    rx.idle_reads = 50;
+    rx.add(frame::Kind::Pong, 0);  // the first seq of a fresh session
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, rx, pair.wire_ab.sink()};
+
+    ASSERT_TRUE(session.ping().has_value());
+    // The first pass sends the initial Credit, so it is not idle; each of
+    // the other 49 empty reads is.
+    EXPECT_EQ(session.idleWaitCount(), 49u);
+}
+
+TEST(MuxRemoteSession, AwaitWithoutPeerPollDoesNotPauseWhileFramesArrive)
+{
+    // Each pass decodes one frame that is not the awaited answer. Received
+    // frames are progress, so no pass may pause.
+    constexpr size_t kFrames = 300;
+    SessionPair pair;
+    TrickleWire rx;
+    for (size_t i = 0; i < kFrames; ++i) {
+        rx.add(frame::Kind::Credit, 8);
+    }
+    rx.add(frame::Kind::Pong, 0);
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, rx, pair.wire_ab.sink()};
+
+    ASSERT_TRUE(session.ping().has_value());
+    EXPECT_EQ(session.idleWaitCount(), 0u);
+    EXPECT_GE(rx.reads, kFrames);
+}
+
+TEST(MuxRemoteSession, AwaitReadsAnAnswerAfterADelimiterSplitAcrossReads)
+{
+    // A read that does not wait can return the 0x00 of a Delimiter alone.
+    // The 0x55 in the next read must finish it, not start a frame of
+    // length 0x55 that swallows the Pong.
+    SessionPair pair;
+    TrickleWire rx;
+    rx.addRaw({0x00});
+    uint8_t pong[frame::kMaxFrameSize];
+    auto n = frame::encodeChecked({pong, sizeof(pong)}, frame::Kind::Pong, 0, {});
+    ASSERT_TRUE(n.has_value());
+    std::vector<uint8_t> rest{static_cast<uint8_t>(frame::Kind::Delimiter)};
+    rest.insert(rest.end(), pong, pong + n.value());
+    rx.addRaw(rest);
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, rx, pair.wire_ab.sink()};
+    session.setConfig([] {
+        remote::RemoteSession::Config cfg;
+        cfg.response_timeout_ms = 200;
+        return cfg;
+    }());
+
+    EXPECT_TRUE(session.ping().has_value());
+}
+
+TEST(MuxRemoteSession, AwaitDoesNotPauseWhileASinkTakesAPayloadInParts)
+{
+    // The Sink takes one byte per pump, so each pass completes no frame but
+    // still moves bytes. Those passes must not pause.
+    class OneBytePerPumpSink : public data::Sink {
+    public:
+        std::vector<uint8_t> bytes;
+        result_t<data::DataSpan> reserve(size_t max_len) override
+        {
+            _ready = !_ready;
+            if (!_ready || max_len == 0) {
+                return data::DataSpan{};
+            }
+            return data::DataSpan{&_slot, 1};
+        }
+        result_t<void> commit(size_t n) override
+        {
+            if (n > 0) bytes.push_back(_slot);
+            return {};
+        }
+        bool closed() const override
+        {
+            return false;
+        }
+
+    private:
+        uint8_t _slot = 0;
+        bool _ready   = false;
+    };
+
+    SessionPair pair;
+    TrickleWire rx;
+    OneBytePerPumpSink sink;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, rx, pair.wire_ab.sink()};
+    const uint8_t id = session.attachStream(nullptr, &sink);
+    ASSERT_NE(id, 0xFF);
+    uint8_t payload[24];
+    for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = static_cast<uint8_t>(0x60 + i);
+    uint8_t data_frame[frame::kMaxFrameSize];
+    auto n = frame::encodeData({data_frame, sizeof(data_frame)}, id, {payload, sizeof(payload)});
+    ASSERT_TRUE(n.has_value());
+    rx.addRaw(std::vector<uint8_t>(data_frame, data_frame + n.value()));
+    rx.add(frame::Kind::Pong, 0);
+
+    ASSERT_TRUE(session.ping().has_value());
+    ASSERT_EQ(sink.bytes.size(), sizeof(payload));
+    EXPECT_EQ(::memcmp(sink.bytes.data(), payload, sizeof(payload)), 0);
+    EXPECT_EQ(session.idleWaitCount(), 0u);
+}
+
+// Data frames on a wire, decoded from its current contents.
+static std::vector<std::vector<uint8_t>> dataPayloadsOn(data::Source& wire)
+{
+    std::vector<std::vector<uint8_t>> payloads;
+    for (;;) {
+        auto bytes = wire.peek(frame::kMaxFrameSize);
+        if (!bytes.has_value() || bytes.value().size == 0) break;
+        frame::View view;
+        auto decoded = frame::decode(bytes.value(), view);
+        if (decoded.consumed == 0) break;
+        if (decoded.status == frame::DecodeStatus::Ok && view.kind == frame::Kind::Data) {
+            payloads.emplace_back(view.payload.data, view.payload.data + view.payload.size);
+        }
+        (void)wire.advance(decoded.consumed);
+    }
+    return payloads;
+}
+
+static std::vector<uint8_t> encodedFrame(frame::Kind kind, uint8_t b3)
+{
+    uint8_t buf[frame::kMaxFrameSize];
+    auto n = frame::encodeChecked({buf, sizeof(buf)}, kind, b3, {});
+    return n.has_value() ? std::vector<uint8_t>(buf, buf + n.value()) : std::vector<uint8_t>{};
+}
+
+static void putOnWire(data::Sink& wire, const std::vector<uint8_t>& bytes)
+{
+    auto rsv = wire.reserve(bytes.size());
+    ASSERT_TRUE(rsv.has_value());
+    ASSERT_GE(rsv.value().size, bytes.size());
+    ::memcpy(rsv.value().data, bytes.data(), bytes.size());
+    ASSERT_TRUE(wire.commit(bytes.size()).has_value());
+}
+
+TEST(MuxRemoteSession, PollReadsTheAdvertisedCreditBeforeEncodingData)
+{
+    // One credit is left, and the peer's Credit(2) is already on the wire.
+    // Encoding before reading would send one frame on the old count and
+    // two more on the new one: three, against a grant of two.
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    pair.enc_a.updateRemoteCredit(1);
+    std::vector<uint8_t> raw(3 * frame::kMaxDataPayload, 0x5a);
+    data::MemorySource tx{raw.data(), raw.size()};
+    ASSERT_NE(session.attachStream(&tx, nullptr), 0xFF);
+    putOnWire(pair.wire_ba.sink(), encodedFrame(frame::Kind::Credit, 2));
+
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(dataPayloadsOn(pair.wire_ab.source()).size(), 2u);
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
+}
+
+TEST(MuxRemoteSession, DataSentAfterTheAnswerLeavesBeforeTheWaitReturns)
+{
+    // The answer arrives with the Credit that lets the waiting Data go.
+    // That Data is written after the read, so a transport that holds
+    // writes until its next read must still be pushed before returning.
+    SessionPair pair;
+    CoalescingWire wire{pair.wire_ab.sink(), pair.wire_ba.source()};
+    CoalescingSink coalescing_sink{wire};
+    CoalescingSource coalescing_source{wire};
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, coalescing_source, coalescing_sink};
+    pair.enc_a.updateRemoteCredit(0);
+    const uint8_t payload[8]{1, 2, 3, 4, 5, 6, 7, 8};
+    data::MemorySource tx{payload, sizeof(payload)};
+    ASSERT_NE(session.attachStream(&tx, nullptr), 0xFF);
+    auto answer = encodedFrame(frame::Kind::Credit, 1);
+    auto pong   = encodedFrame(frame::Kind::Pong, 0);
+    answer.insert(answer.end(), pong.begin(), pong.end());
+    putOnWire(pair.wire_ba.sink(), answer);
+
+    ASSERT_TRUE(session.ping().has_value());
+    auto sent = dataPayloadsOn(pair.wire_ab.source());
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(sent[0], std::vector<uint8_t>(payload, payload + sizeof(payload)));
+}
+
+static std::vector<uint8_t> encodedCredit(uint8_t free_blocks, std::vector<uint8_t> payload)
+{
+    uint8_t buf[frame::kMaxFrameSize];
+    auto n =
+        frame::encodeChecked({buf, sizeof(buf)}, frame::Kind::Credit, free_blocks, {payload.data(), payload.size()});
+    return n.has_value() ? std::vector<uint8_t>(buf, buf + n.value()) : std::vector<uint8_t>{};
+}
+
+static std::vector<uint8_t> encodedCreditAck(uint8_t free_blocks, uint16_t ack)
+{
+    return encodedCredit(free_blocks, {static_cast<uint8_t>(ack & 0xFF), static_cast<uint8_t>(ack >> 8)});
+}
+
+struct WireCredit {
+    uint8_t free_blocks;
+    std::vector<uint8_t> payload;
+};
+
+// Credit frames on a wire, decoded from its current contents.
+static std::vector<WireCredit> creditsOn(data::Source& wire)
+{
+    std::vector<WireCredit> credits;
+    for (;;) {
+        auto bytes = wire.peek(frame::kMaxFrameSize);
+        if (!bytes.has_value() || bytes.value().size == 0) break;
+        frame::View view;
+        auto decoded = frame::decode(bytes.value(), view);
+        if (decoded.consumed == 0) break;
+        if (decoded.status == frame::DecodeStatus::Ok && view.kind == frame::Kind::Credit) {
+            credits.push_back(
+                {view.b3, std::vector<uint8_t>(view.payload.data, view.payload.data + view.payload.size)});
+        }
+        (void)wire.advance(decoded.consumed);
+    }
+    return credits;
+}
+
+TEST(MuxRemoteSession, CreditAckKeepsFramesInFlightOutOfTheNextGrant)
+{
+    // Two reports of the same free count arrive within one round trip. The
+    // second must not grant the ten frames the first one already allowed.
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    std::vector<uint8_t> raw(14 * frame::kMaxDataPayload, 0x5a);
+    data::MemorySource tx{raw.data(), raw.size()};
+    ASSERT_NE(session.attachStream(&tx, nullptr), 0xFF);
+
+    putOnWire(pair.wire_ba.sink(), encodedCreditAck(10, 0));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(dataPayloadsOn(pair.wire_ab.source()).size(), 10u);
+
+    putOnWire(pair.wire_ba.sink(), encodedCreditAck(10, 0));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(dataPayloadsOn(pair.wire_ab.source()).size(), 0u);
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
+
+    // Four consumed and six still in flight leave four of the ten.
+    putOnWire(pair.wire_ba.sink(), encodedCreditAck(10, 4));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(dataPayloadsOn(pair.wire_ab.source()).size(), 4u);
+}
+
+TEST(MuxRemoteSession, CreditWithoutAFullAckIsTakenAsTheGrant)
+{
+    // An empty payload is the older form; a 1-byte one cannot hold the
+    // acknowledgement and is applied the same way rather than dropped.
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+
+    putOnWire(pair.wire_ba.sink(), encodedCredit(3, {0x05}));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_TRUE(pair.enc_a.creditGated());
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 3u);
+
+    putOnWire(pair.wire_ba.sink(), encodedCredit(6, {}));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 6u);
+}
+
+TEST(MuxRemoteSession, HelloHoldsDataUntilTheAnchoringCredit)
+{
+    // hello() re-anchors the Credit acknowledgement: the server may have
+    // restarted and count from zero again. A stream that has data when
+    // hello() runs must not send it on the old grant before the anchoring
+    // Credit arrives, or those frames would be taken as consumed and granted
+    // a second time.
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+
+    putOnWire(pair.wire_ba.sink(), encodedCreditAck(10, 0));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 10u);
+
+    std::vector<uint8_t> raw(4 * frame::kMaxDataPayload, 0x5a);
+    data::MemorySource tx{raw.data(), raw.size()};
+    ASSERT_NE(session.attachStream(&tx, nullptr), 0xFF);
+    auto hello = session.hello();
+    ASSERT_TRUE(hello.has_value()) << "err=" << error::toString(hello.error());
+    EXPECT_EQ(pair.dec_b.dataFramesConsumedTotal(), 0u);
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
+
+    // A restarted server whose count is 2 anchors the base; the stream then
+    // goes out against the full grant.
+    putOnWire(pair.wire_ba.sink(), encodedCreditAck(10, 2));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(pair.dec_b.dataFramesConsumedTotal(), 4u);
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 6u);
+}
+
+TEST(MuxRemoteSession, HelloSendsItsCreditAgainAfterHelloReq)
+{
+    // The server re-anchors on HelloReq and holds its Data at zero until a
+    // Credit from this side arrives. If the last one was lost, nothing in
+    // this side's state changes, so only hello() itself can resend it. A
+    // decoder without a temp pool keeps the advertised count fixed at zero.
+    mem::Allocator no_pool;
+    data::MuxFrameDecoder dec{no_pool};
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, dec, pair.wire_ba.source(), pair.wire_ab.sink()};
+    struct Peer {
+        ScriptCapturePeer inner;
+        bool hello_seen          = false;
+        int credits_after_hello  = 0;
+        int credits_before_hello = 0;
+    } peer{ScriptCapturePeer{pair.enc_b}};
+    pair.dec_b.setFrameHandler(
+        [](void* ctx, const frame::View& view) {
+            auto* p = static_cast<Peer*>(ctx);
+            if (view.kind == frame::Kind::Credit) {
+                ++(p->hello_seen ? p->credits_after_hello : p->credits_before_hello);
+            }
+            if (view.kind == frame::Kind::HelloReq) {
+                p->hello_seen = true;
+            }
+            p->inner.handle(view);
+        },
+        &peer);
+    session.setPeerPoll(
+        [](void* ctx) {
+            auto* p = static_cast<SessionPair*>(ctx);
+            pumpValue(p->dec_b, p->wire_ab.source());
+            pumpValue(p->enc_b);
+            SessionPair::transfer(p->enc_b.output(), p->wire_ba.sink());
+        },
+        &pair);
+
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(peer.credits_before_hello, 1);
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(peer.credits_before_hello, 1);
+
+    auto hello = session.hello();
+    ASSERT_TRUE(hello.has_value()) << "err=" << error::toString(hello.error());
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(peer.credits_after_hello, 1);
+}
+
+TEST(MuxRemoteSession, HelloKeepsTheGrantOfAPeerWithoutAck)
+{
+    // A server that sends the older absolute-only Credit does not send one
+    // again for a handshake; the grant it last gave must survive hello().
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+
+    putOnWire(pair.wire_ba.sink(), encodedCredit(4, {}));
+    ASSERT_TRUE(session.poll().has_value());
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 4u);
+
+    auto hello = session.hello();
+    ASSERT_TRUE(hello.has_value()) << "err=" << error::toString(hello.error());
+    EXPECT_EQ(pair.enc_a.remoteCredit(), 4u);
+}
+
+TEST(MuxRemoteServerAdapter, HelloReqUnderExternalPollReadvertisesThroughTheWireService)
+{
+    // With the adapter under external poll, the wire service decodes and
+    // advertises with its own notifier; the adapter only handles frames.
+    // The readvertise asked for by HelloReq must reach that notifier.
+    SessionPair pair;
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    adapter.setExternalPoll(true);
+    remote::RemoteWireService wire_service{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    m5::hal::v2::service::ServiceRunner runner;
+    ASSERT_TRUE(runner.add(wire_service).has_value());
+    const m5::hal::v2::service::ServiceContext ctx{0, 0};
+    auto run = [&] {
+        auto r = runner.runOnce(ctx);
+        ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
+    };
+
+    run();
+    EXPECT_EQ(creditsOn(pair.wire_ba.source()).size(), 1u);
+    run();
+    EXPECT_EQ(creditsOn(pair.wire_ba.source()).size(), 0u);
+
+    putOnWire(pair.wire_ab.sink(), encodedFrame(frame::Kind::HelloReq, 1));
+    run();
+    auto readvertised = creditsOn(pair.wire_ba.source());
+    ASSERT_EQ(readvertised.size(), 1u);
+    EXPECT_EQ(readvertised[0].payload.size(), 2u);
+    ASSERT_TRUE(runner.remove(wire_service).has_value());
+}
+
+TEST(MuxRemoteServerAdapter, AdvertisesTheConsumedCountAsAnAck)
+{
+    SessionPair pair;
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+
+    ASSERT_TRUE(adapter.service().has_value());
+    auto first = creditsOn(pair.wire_ba.source());
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_EQ(first[0].payload, (std::vector<uint8_t>{0x00, 0x00}));
+
+    // Data for a stream nobody opened is still consumed (and dropped).
+    const uint8_t byte = 0x33;
+    for (int i = 0; i < 3; ++i) {
+        uint8_t data_frame[frame::kMaxFrameSize];
+        auto n = frame::encodeData({data_frame, sizeof(data_frame)}, 9, {&byte, 1});
+        ASSERT_TRUE(n.has_value());
+        putOnWire(pair.wire_ab.sink(), std::vector<uint8_t>(data_frame, data_frame + n.value()));
+    }
+    ASSERT_TRUE(adapter.service().has_value());
+    auto later = creditsOn(pair.wire_ba.source());
+    ASSERT_FALSE(later.empty());
+    EXPECT_EQ(pair.dec_b.dataFramesConsumedTotal(), 3u);
+    EXPECT_EQ(later.back().payload, (std::vector<uint8_t>{0x03, 0x00}));
+}
+
+TEST(MuxRemoteServerAdapter, AppliesTheCreditAckAndReanchorsOnHelloReq)
+{
+    SessionPair pair;
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    ASSERT_TRUE(adapter.service().has_value());
+    (void)creditsOn(pair.wire_ba.source());
+
+    putOnWire(pair.wire_ab.sink(), encodedCreditAck(10, 0));
+    ASSERT_TRUE(adapter.service().has_value());
+    EXPECT_EQ(pair.enc_b.remoteCredit(), 10u);
+
+    // Stream responses are queued with writeFrame() and stay in flight.
+    const uint8_t byte = 0x44;
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(pair.enc_b.writeFrame(frame::Kind::Data, 1, {&byte, 1}).has_value());
+    }
+    EXPECT_EQ(pair.enc_b.remoteCredit(), 4u);
+    putOnWire(pair.wire_ab.sink(), encodedCreditAck(10, 0));
+    ASSERT_TRUE(adapter.service().has_value());
+    EXPECT_EQ(pair.enc_b.remoteCredit(), 4u);
+    (void)dataPayloadsOn(pair.wire_ba.source());
+
+    // A new client says hello; its count starts over. Against the old base
+    // Credit(10, 1) would read as five in flight.
+    putOnWire(pair.wire_ab.sink(), encodedFrame(frame::Kind::HelloReq, 1));
+    ASSERT_TRUE(adapter.service().has_value());
+    // Data waits for the anchoring Credit.
+    EXPECT_EQ(pair.enc_b.remoteCredit(), 0u);
+    auto readvertised = creditsOn(pair.wire_ba.source());
+    ASSERT_EQ(readvertised.size(), 1u);
+    EXPECT_EQ(readvertised[0].payload.size(), 2u);
+
+    putOnWire(pair.wire_ab.sink(), encodedCreditAck(10, 1));
+    ASSERT_TRUE(adapter.service().has_value());
+    EXPECT_EQ(pair.enc_b.remoteCredit(), 10u);
+}
+
+TEST(MuxRemoteSession, ResetLeavesBeforeAFailingStreamSourceIsEncoded)
+{
+    // A queued Reset goes to the wire before the encoder reads the stream
+    // sources, so a source that fails cannot hold the Reset back.
+    class FailingSource : public data::Source {
+    public:
+        result_t<data::ConstDataSpan> peek(size_t) override
+        {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        result_t<void> advance(size_t) override
+        {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        bool eof() const override
+        {
+            return false;
+        }
+    };
+
+    SessionPair pair;
+    FailingSource failing;
+    // A transport that holds writes until its next read, like the POSIX
+    // UART: the Reset must also get past that buffer before the error.
+    CoalescingWire wire{pair.wire_ab.sink(), pair.wire_ba.source()};
+    CoalescingSink coalescing_sink{wire};
+    CoalescingSource coalescing_source{wire};
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, coalescing_source, coalescing_sink};
+    ASSERT_NE(session.attachStream(&failing, nullptr), 0xFF);
+
+    auto reset = session.reset();
+    EXPECT_FALSE(reset.has_value());  // the source error is still reported
+
+    auto sent = pair.wire_ab.source().peek(frame::kMaxFrameSize);
+    ASSERT_TRUE(sent.has_value());
+    frame::View view;
+    auto decoded = frame::decode(sent.value(), view);
+    ASSERT_EQ(decoded.status, frame::DecodeStatus::Ok);
+    EXPECT_EQ(view.kind, frame::Kind::Control);
+}
+
+TEST(MuxRemoteSession, AwaitWithPeerPollCollectsTheAnswerInTheSameIteration)
+{
+    // The in-process peer answers inside its poll; the second pump of the
+    // same iteration reads that answer, so the peer is polled once.
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    struct Peer {
+        SessionPair* pair = nullptr;
+        size_t polls      = 0;
+    } peer{&pair};
+    session.setPeerPoll(
+        [](void* ctx) {
+            auto* p = static_cast<Peer*>(ctx);
+            ++p->polls;
+            // Server side only: the session's own decoder is left to the
+            // session.
+            pumpValue(p->pair->dec_b, p->pair->wire_ab.source());
+            pumpValue(p->pair->enc_b);
+            SessionPair::transfer(p->pair->enc_b.output(), p->pair->wire_ba.sink());
+        },
+        &peer);
+    pair.dec_b.setFrameHandler(
+        [](void* ctx, const frame::View& view) {
+            if (view.kind == frame::Kind::Ping) {
+                (void)static_cast<data::MuxFrameEncoder*>(ctx)->writeFrame(frame::Kind::Pong, view.b3, {});
+            }
+        },
+        &pair.enc_b);
+
+    ASSERT_TRUE(session.ping().has_value());
+    EXPECT_EQ(peer.polls, 1u);
 }
 
 TEST(MuxRemoteSession, RequestResponseRoundtrip)
@@ -1597,9 +858,8 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         auto r = transferI2cThroughAccessor(bus, cfg, desc, &src, sizeof(tx), &dst, sizeof(rx));
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
         ASSERT_EQ(peer.requests.size(), 2u);
-        EXPECT_EQ(withoutIntervalInstruction(peer.requests[0]), expectedConfigScript(0, cfg));
-        EXPECT_EQ(withoutIntervalInstruction(peer.requests[1]),
-                  expectedAtomicTransferScript(0, desc, {tx, sizeof(tx)}, sizeof(rx)));
+        EXPECT_EQ(peer.requests[0], expectedConfigScript(0, cfg));
+        EXPECT_EQ(peer.requests[1], expectedAtomicTransferScript(0, desc, {tx, sizeof(tx)}, sizeof(rx)));
     }
 
     {
@@ -1626,12 +886,12 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         auto r = accessor.transfer(desc, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{rx, sizeof(rx)});
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
         auto ended = accessor.endAccess();
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
+            << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
         ASSERT_EQ(peer.requests.size(), 3u);
-        EXPECT_EQ(withoutIntervalInstruction(peer.requests[0]), expectedSpiBeginScript(1, cfg));
-        EXPECT_EQ(withoutIntervalInstruction(peer.requests[1]),
-                  expectedAtomicTransferScript(1, desc, {tx, sizeof(tx)}, sizeof(rx)));
-        EXPECT_EQ(withoutIntervalInstruction(peer.requests[2]), expectedSpiEndScript(1));
+        EXPECT_EQ(peer.requests[0], expectedSpiBeginScript(1, cfg));
+        EXPECT_EQ(peer.requests[1], expectedAtomicTransferScript(1, desc, {tx, sizeof(tx)}, sizeof(rx)));
+        EXPECT_EQ(peer.requests[2], expectedSpiEndScript(1));
     }
 
     {
@@ -1657,6 +917,9 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
         EXPECT_EQ(r->tx, sizeof(tx));
         EXPECT_EQ(r->rx, sizeof(rx));
+        EXPECT_EQ(rx[0], 0x80);
+        EXPECT_EQ(rx[1], 0x81);
+        EXPECT_EQ(rx[2], 0x82);
         ASSERT_EQ(peer.requests.size(), 2u);
         EXPECT_TRUE(scriptContainsOpcode(peer.requests[0], bytecode::OpCode::BusConfigure));
         EXPECT_TRUE(scriptContainsOpcode(peer.requests[1], bytecode::OpCode::BusStreamTransfer));
@@ -1688,6 +951,8 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
         EXPECT_EQ(r->tx, sizeof(tx));
         EXPECT_EQ(r->rx, sizeof(rx));
+        EXPECT_EQ(rx[0], 0x80);
+        EXPECT_EQ(rx[sizeof(rx) - 1], static_cast<uint8_t>(0x80 + sizeof(rx) - 1));
         ASSERT_EQ(peer.requests.size(), 2u);
         EXPECT_TRUE(scriptContainsOpcode(peer.requests[0], bytecode::OpCode::BusConfigure));
         EXPECT_TRUE(scriptContainsOpcode(peer.requests[1], bytecode::OpCode::BusStreamTransfer));
@@ -1714,9 +979,9 @@ TEST(RemoteTransferWire, SPIAccessKeepsLegacyB4TransferB5Sequence)
     ASSERT_TRUE(accessor.endAccess().has_value());
 
     ASSERT_EQ(peer.requests.size(), 3u);
-    EXPECT_EQ(withoutIntervalInstruction(peer.requests[0]), expectedSpiBeginScript(1, cfg));
-    EXPECT_EQ(withoutIntervalInstruction(peer.requests[1]), expectedAtomicTransferScript(1, desc, {tx, sizeof(tx)}, 0));
-    EXPECT_EQ(withoutIntervalInstruction(peer.requests[2]), expectedSpiEndScript(1));
+    EXPECT_EQ(peer.requests[0], expectedSpiBeginScript(1, cfg));
+    EXPECT_EQ(peer.requests[1], expectedAtomicTransferScript(1, desc, {tx, sizeof(tx)}, 0));
+    EXPECT_EQ(peer.requests[2], expectedSpiEndScript(1));
 }
 
 TEST(RemoteTransferWire, UartI2sProxiesRejectUnboundSessionAndNullArguments)
@@ -1907,22 +1172,26 @@ TEST(RemoteI2cLock, UsesCommonTimedMutexContract)
     auto acquired = second.beginAccess(::m5::hal::v2::bus::WaitFor::ms(50));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
     auto unlocked = second.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(unlocked)) << "err=" << error::toString(m5hal_test_support::resultOperation(unlocked));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(unlocked))
+        << "err=" << error::toString(m5hal_test_support::resultOperation(unlocked));
 }
 
-TEST(RemoteBackend, ProxyLastOwnerBestEffortReleasesPeerBus)
+TEST(RemoteBackend, DomainCloseReleasesPeerBus)
 {
     RemoteConfigCompatHarness h;
     auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
     ASSERT_EQ(h.peer.create_count, 1u);
     ASSERT_EQ(h.peer.release_count, 0u);
-    const auto legacy_caps = acquired.value()->capabilities();
+    const auto legacy_caps = m5hal_test_support::peekBus(acquired.value())->capabilities();
     EXPECT_FALSE(legacy_caps.supports(bus::BusFeature::MasterTransfer));
     EXPECT_GT(legacy_caps.generation(), 0u);
 
-    acquired.value().reset();
+    // Dropping the handle releases nothing; closing the backend's domain (as
+    // the backend's destructor does) releases the peer bus.
+    ASSERT_TRUE(bus::GlobalBusRegistry::instance().closeDomain(h.backend.ownerDomainId()).has_value());
     EXPECT_EQ(h.peer.release_count, 1u);
+    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
 }
 
 TEST(RemoteBackend, LegacyDiscardBusCreateGetsNoCapabilityStoreFromNewRunner)
@@ -1941,7 +1210,7 @@ TEST(RemoteBackend, CurrentServerMayAdvertiseEmptyInstanceCapabilities)
     RemoteConfigCompatHarness h;
     auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
-    const auto caps = acquired.value()->capabilities();
+    const auto caps = m5hal_test_support::peekBus(acquired.value())->capabilities();
     EXPECT_FALSE(caps.supports(bus::BusFeature::MasterTransfer));
     EXPECT_FALSE(caps.limit(bus::BusLimit::MaxFrequencyHz).has_value());
     // With no provider Receive feature, the host leaves the RX limit unknown
@@ -2060,14 +1329,14 @@ TEST(RemoteInterval, I2cGatherCannotEnqueueAfterTheLocalWaitExpires)
     i2c::MasterAccessConfig cfg{};
     cfg.lock_wait = bus::WaitFor::ms(500);
     cfg.address   = 0x3C;
-    RemoteIntervalAccessor accessor{**acquired, cfg};
+    RemoteIntervalAccessor accessor{*acquired, cfg};
 
     // Let the first case expire before configure. Prime the cache before
     // the second case so that its first outbound request would transfer data.
     for (bool warmed : {false, true}) {
         if (warmed) {
             const uint8_t value = 0x42;
-            auto first = accessor.write(&value, 1);
+            auto first          = accessor.write(&value, 1);
             ASSERT_TRUE(first.has_value()) << error::toString(first.error());
         }
         class ExpiringSource : public data::MemorySource {
@@ -2089,7 +1358,7 @@ TEST(RemoteInterval, I2cGatherCannotEnqueueAfterTheLocalWaitExpires)
         const uint8_t value = 0x43;
         ExpiringSource source{{&value, 1}, accessor.context().runtime};
         const size_t calls = h.physical.calls;
-        auto expired = accessor.write(source, 1);
+        auto expired       = accessor.write(source, 1);
         ASSERT_FALSE(expired.has_value());
         EXPECT_EQ(expired.error(), error::error_t::TIMEOUT_ERROR);
         EXPECT_EQ(h.physical.calls, calls);
@@ -2103,10 +1372,10 @@ TEST(RemoteInterval, PeerAdmissionAndHostCompletionHaveSeparateBudgets)
         auto acquired = h.acquire();
         ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
         i2c::MasterAccessConfig cfg;
-        cfg.lock_wait = wait;
+        cfg.lock_wait   = wait;
         cfg.stall_limit = bus::WaitFor::us(100003);
         cfg.address     = 0x42;
-        i2c::MasterAccessor accessor{*acquired.value(), cfg};
+        i2c::MasterAccessor accessor{acquired.value(), cfg};
         uint32_t response_timeout = 0;
         h.physical.on_wire        = [&] { response_timeout = h.session.getConfig().response_timeout_ms; };
         uint8_t received[2]{};
@@ -2132,7 +1401,7 @@ TEST(RemoteInterval, PreservesAuthoritativeEndingAndUsableDataWhenOnlyEndingFail
         h.physical.ending       = ending;
         h.physical.ending_error = ending == bus::EndState::Stuck ? error::error_t::IO_ERROR : error::error_t::OK;
         i2c::MasterAccessConfig cfg{};
-        i2c::MasterAccessor accessor{*acquired.value(), cfg};
+        i2c::MasterAccessor accessor{acquired.value(), cfg};
         bus::ScopedAccess access{accessor};
         ASSERT_TRUE(access.has_value()) << error::toString(access.error());
         uint8_t received[2]{};
@@ -2140,7 +1409,8 @@ TEST(RemoteInterval, PreservesAuthoritativeEndingAndUsableDataWhenOnlyEndingFail
         EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::OK);
         auto ended = access.finish();
         EXPECT_EQ(m5hal_test_support::resultError(ended), h.physical.ending_error);
-        ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr) << m5hal_test_support::resultDescription(result);
+        ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr)
+            << m5hal_test_support::resultDescription(result);
         EXPECT_EQ(*m5hal_test_support::resultValuePointer(result), 2u);
         EXPECT_EQ(received[1], 0x5a);
     }
@@ -2152,7 +1422,7 @@ TEST(RemoteInterval, ConfigurationRoundTripConsumesBudgetBeforeExecutionRequest)
     auto acquired = h.acquire();
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
     i2c::MasterAccessConfig cfg{};
-    RemoteIntervalAccessor accessor{*acquired.value(), cfg};
+    RemoteIntervalAccessor accessor{acquired.value(), cfg};
     auto begun = accessor.beginAccess(bus::WaitFor::ms(1000));
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     accessor.context().runtime.budget = bus::WaitFor::ms(100);
@@ -2178,11 +1448,11 @@ TEST(RemoteInterval, CachedConfigurationStillSendsCurrentRemainder)
     auto acquired = h.acquire();
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
     i2c::MasterAccessConfig cfg{};
-    RemoteIntervalAccessor accessor{*acquired.value(), cfg};
+    RemoteIntervalAccessor accessor{acquired.value(), cfg};
     auto begun = accessor.beginAccess(bus::WaitFor::ms(1000));
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     accessor.context().runtime.budget = bus::WaitFor::ms(1000);
-    auto first = accessor.write(data::ConstDataSpan{});
+    auto first                        = accessor.write(data::ConstDataSpan{});
     ASSERT_TRUE(m5hal_test_support::resultCompleted(first)) << m5hal_test_support::resultDescription(first);
     accessor.context().runtime.started_us -= 500000;
     auto second = accessor.write(data::ConstDataSpan{});
@@ -2251,11 +1521,56 @@ TEST(RemoteBackend, RealServerCarriesWideI2cStallLimitToAcquiredBus)
     RemoteTestHal hal{&backend};
     auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
-    auto maximum = acquired.value()->maxStallLimit();
+    auto maximum = m5hal_test_support::peekBus(acquired.value())->maxStallLimit();
     ASSERT_TRUE(maximum.has_value()) << error::toString(maximum.error());
     EXPECT_EQ(maximum->microseconds(), uint64_t{1} << 40);
-    EXPECT_TRUE(acquired.value()->capabilities().supports(bus::BusFeature::MasterStallLimitConfigurable));
+    EXPECT_TRUE(m5hal_test_support::peekBus(acquired.value())
+                    ->capabilities()
+                    .supports(bus::BusFeature::MasterStallLimitConfigurable));
 }
+
+#if M5HAL_FRAMEWORK_HAS_POSIX && M5HAL_CONFIG_POSIX_UART
+// A native resource belongs to this process; the peer cannot adopt it. The
+// policy is refused before the session is asked to send anything.
+TEST(RemoteBackend, NativePolicyIsUnsupportedBeforeAnyWireIo)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    unsigned polls = 0;
+    session.setPeerPoll([](void* ctx) { ++*static_cast<unsigned*>(ctx); }, &polls);
+    remote::RemoteBackend backend{session};
+    RemoteTestHal hal{&backend};
+
+    auto by_path = hal.UART.acquire(uart::BusConfig{}, m5::hal::v2::native::managed(uart::NativePath{"/dev/null"}));
+    ASSERT_FALSE(by_path.has_value());
+    EXPECT_EQ(by_path.error(), error::error_t::UNSUPPORTED);
+    uart::NativeFd not_open{-1};
+    auto by_fd = hal.UART.acquire(uart::BusConfig{}, m5::hal::v2::native::borrowed(not_open));
+    ASSERT_FALSE(by_fd.has_value());
+    EXPECT_EQ(by_fd.error(), error::error_t::UNSUPPORTED);
+    // A native type no framework of this build accepts takes the same answer.
+    int not_a_bus = 0;
+    auto unknown =
+        hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21), m5::hal::v2::native::borrowed(not_a_bus));
+    ASSERT_FALSE(unknown.has_value());
+    EXPECT_EQ(unknown.error(), error::error_t::UNSUPPORTED);
+
+    // Nothing was queued for the peer: flushing the encoder puts no byte on
+    // the wire, and the session never waited for an answer.
+    const auto flushed_to_wire = [&pair]() {
+        pumpValue(pair.enc_a);
+        SessionPair::transfer(pair.enc_a.output(), pair.wire_ab.sink());
+        return pair.wire_ab.buffered();
+    };
+    EXPECT_EQ(flushed_to_wire(), 0u);
+    EXPECT_EQ(polls, 0u);
+    EXPECT_FALSE(session.lastRequestEnqueued());
+    // The same probe does see a frame once one is queued.
+    const uint8_t payload = 0;
+    ASSERT_TRUE(pair.enc_a.writeFrame(frame::Kind::Data, 1, data::ConstDataSpan{&payload, 1}).has_value());
+    EXPECT_GT(flushed_to_wire(), 0u);
+}
+#endif
 
 TEST(RemoteBackend, DynamicBusCreateBindsInstanceCapabilityToSessionAndTransportLimits)
 {
@@ -2267,14 +1582,13 @@ TEST(RemoteBackend, DynamicBusCreateBindsInstanceCapabilityToSessionAndTransport
     RemoteTestHal hal{&backend};
 
     i2c::LogicalBusConfig logical = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21);
-    auto acquired = hal.I2C.acquire(logical);
+    auto acquired                 = hal.I2C.acquire(logical);
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
     i2c::IBusConfig portable = i2c::IBusConfig{}.setPinScl(22).setPinSda(21);
-    auto reused = hal.I2C.acquire(portable);
+    auto reused              = hal.I2C.acquire(portable);
     ASSERT_TRUE(reused.has_value()) << error::toString(reused.error());
-    EXPECT_EQ(acquired->get(), reused->get());
-    reused->reset();
-    const auto snapshot            = acquired.value()->capabilities();
+    EXPECT_EQ(acquired.value(), reused.value());
+    const auto snapshot            = m5hal_test_support::peekBus(acquired.value())->capabilities();
     const auto snapshot_generation = snapshot.generation();
     EXPECT_TRUE(snapshot.supports(bus::BusFeature::MasterTransfer));
     EXPECT_TRUE(snapshot.supports(bus::BusFeature::Transmit));
@@ -2290,7 +1604,7 @@ TEST(RemoteBackend, DynamicBusCreateBindsInstanceCapabilityToSessionAndTransport
     EXPECT_EQ(tx.value(), remote::kMaxAtomicI2CTxBase);
     EXPECT_EQ(rx.value(), 64u);
 
-    acquired.value().reset();
+    ASSERT_TRUE(hal.I2C.close(acquired.value()).has_value());
     // Snapshot is an owned value and remains usable after remote release.
     EXPECT_TRUE(snapshot.supports(bus::BusFeature::MasterTransfer));
     EXPECT_EQ(snapshot.generation(), snapshot_generation);
@@ -2331,9 +1645,22 @@ TEST(RemoteServer, CapabilityRegistrationFailureCompensatesApplicationCreate)
     EXPECT_EQ(server.capabilityCount(), 0u);
 }
 
+TEST(RemoteServer, IncompleteI2cWaitReadyIsNotChargedAsAValidDelay)
+{
+    uint8_t scratch[remote::kMaxScriptSize]{};
+    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
+    // A complete timeout but no poll interval: the instruction has no valid delay estimate.
+    const uint8_t script[] = {6, static_cast<uint8_t>(bytecode::OpCode::I2cWaitReady), 0, 0xFF, 0xFF, 0, 0};
+    uint8_t response_buf[32]{};
+    data::MemorySink response{response_buf, sizeof(response_buf)};
+    auto processed = server.processScript({script, sizeof(script)}, response);
+    ASSERT_TRUE(processed.has_value()) << error::toString(processed.error());
+    EXPECT_EQ(processed.value(), error::error_t::PROTOCOL_ERROR);
+}
+
 TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
 {
-    std::shared_ptr<i2c::IBus> old_bus;
+    i2c::BusHandle old_bus;
     bus::BusCapabilities old_snapshot;
 
     {
@@ -2347,9 +1674,13 @@ TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
         auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
         ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
         old_bus      = acquired.value();
-        old_snapshot = old_bus->capabilities();
-        session.sharedHandle()->close();
+        old_snapshot = m5hal_test_support::peekBus(old_bus)->capabilities();
+        ASSERT_TRUE(session.sharedHandle()->close().has_value());
     }
+    // The backend's destructor closed its domain. With the session already
+    // gone there was no peer bus to release, so the proxy closed locally and
+    // freed its registry slot.
+    EXPECT_EQ(m5hal_test_support::peekBus(old_bus), nullptr);
 
     auto old_frequency = old_snapshot.limit(bus::BusLimit::MaxFrequencyHz);
     ASSERT_TRUE(old_frequency.has_value());
@@ -2357,7 +1688,7 @@ TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
 
     i2c::MasterAccessConfig cfg{};
     i2c::TransferDesc desc;
-    auto stale = transferI2cThroughAccessor(*old_bus, cfg, desc, nullptr, 0, nullptr, 0);
+    auto stale = transferI2cThroughAccessor(old_bus, cfg, desc, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), error::error_t::CLOSED);
 
@@ -2370,7 +1701,7 @@ TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
 
     auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
-    const auto new_snapshot = acquired.value()->capabilities();
+    const auto new_snapshot = m5hal_test_support::peekBus(acquired.value())->capabilities();
     auto new_frequency      = new_snapshot.limit(bus::BusLimit::MaxFrequencyHz);
     ASSERT_TRUE(new_frequency.has_value());
     EXPECT_EQ(new_frequency.value(), 100000u);
@@ -2393,7 +1724,7 @@ TEST(RemoteBackend, SpiFeatureIntentIsRejectedBeforeBusCreate)
     EXPECT_EQ(h.peer.create_count, 0u);
 }
 
-TEST(RemoteBackend, FailedDestructorReleaseQuarantinesBusId)
+TEST(RemoteBackend, FailedDomainCloseReleaseQuarantinesBusAndKeepsItsWireId)
 {
     RemoteConfigCompatHarness h;
     h.peer.fail_release = true;
@@ -2401,9 +1732,12 @@ TEST(RemoteBackend, FailedDestructorReleaseQuarantinesBusId)
     ASSERT_TRUE(first.has_value()) << "err=" << error::toString(first.error());
     ASSERT_EQ(h.peer.last_bus_id, 0u);
 
-    first.value().reset();
+    auto& registry = bus::GlobalBusRegistry::instance();
+    auto closed    = registry.closeDomain(h.backend.ownerDomainId());
+    ASSERT_FALSE(closed.has_value());
+    EXPECT_EQ(closed.error(), error::error_t::IO_ERROR);
     EXPECT_EQ(h.peer.release_count, 0u);
-    EXPECT_EQ(h.backend.busRegistry().liveCount(), 1u);
+    EXPECT_EQ(registry.occupiedCount(h.backend.ownerDomainId()), 1u);
 
     h.peer.fail_release = false;
     auto blocked        = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
@@ -2415,77 +1749,279 @@ TEST(RemoteBackend, FailedDestructorReleaseQuarantinesBusId)
     EXPECT_EQ(h.peer.last_bus_id, 1u);
 }
 
-TEST(RemoteBackend, ExplicitCloseClosesProxyRevivedFromWeakPointer)
+TEST(RemoteBackend, ExplicitCloseHidesTheProxyFromHandlesDuringAndAfterRelease)
 {
     RemoteConfigCompatHarness h;
     auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
 
-    std::weak_ptr<bus::IBus> weak = acquired.value();
-    std::shared_ptr<bus::IBus> revived;
-    h.peer.release_hook = [&]() { revived = weak.lock(); };
-    auto closed         = h.hal.I2C.close(acquired.value());
+    const i2c::BusHandle copy = acquired.value();
+    i2c::MasterAccessor dormant{copy, i2c::MasterAccessConfig{}};
+    bool seen_during_release = true;
+    h.peer.release_hook      = [&]() { seen_during_release = m5hal_test_support::peekBus(copy) != nullptr; };
+    auto closed              = h.hal.I2C.close(acquired.value());
     ASSERT_TRUE(closed.has_value()) << "err=" << error::toString(closed.error());
-    ASSERT_TRUE(revived);
+    EXPECT_FALSE(seen_during_release);
 
-    auto stale = std::static_pointer_cast<i2c::IBus>(revived);
-    i2c::MasterAccessConfig cfg{};
     i2c::TransferDesc desc;
-    auto operation = transferI2cThroughAccessor(*stale, cfg, desc, nullptr, 0, nullptr, 0);
+    auto operation = transferI2cThroughAccessor(dormant, desc, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(operation.has_value());
     EXPECT_EQ(operation.error(), error::error_t::CLOSED);
 }
 
-TEST(RemoteBackend, ExplicitCloseFailureRollsBackAndCanRetry)
+// The peer answered the release with an error. It may have dropped its side
+// of the binding while failing, so the proxy is not handed out again: the
+// registry quarantines it, and a retried close sends the release once more.
+TEST(RemoteBackend, ExplicitClosePeerErrorQuarantinesTheProxyAndCanRetry)
 {
     RemoteConfigCompatHarness h;
-    auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
+    const auto cfg = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21);
+    auto acquired  = h.hal.I2C.acquire(cfg);
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
+    auto& registry       = bus::GlobalBusRegistry::instance();
+    const uint8_t domain = h.backend.ownerDomainId();
 
     h.peer.fail_release = true;
     auto failed         = h.hal.I2C.close(acquired.value());
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), error::error_t::IO_ERROR);
-    ASSERT_TRUE(acquired.value());
+    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(registry.occupiedCount(domain), 1u);
+    auto blocked = h.hal.I2C.acquire(cfg);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error(), error::error_t::BUSY);
 
     h.peer.fail_release = false;
     auto retried        = h.hal.I2C.close(acquired.value());
     ASSERT_TRUE(retried.has_value()) << "err=" << error::toString(retried.error());
-    EXPECT_FALSE(acquired.value());
     EXPECT_EQ(h.peer.release_count, 1u);
+    EXPECT_EQ(registry.occupiedCount(domain), 0u);
+    // The identity and its wire id are free again.
+    auto again = h.hal.I2C.acquire(cfg);
+    ASSERT_TRUE(again.has_value()) << "err=" << error::toString(again.error());
+    EXPECT_EQ(h.peer.last_bus_id, 0u);
 }
 
-TEST(RemoteBackend, NaturalReleaseInsideSessionLeaseDoesNotDeadlockAndQuarantinesId)
+// A CLOSED status in the peer's answer says nothing about the session handle:
+// only a session that is really gone lets the proxy be closed locally.
+TEST(RemoteBackend, ClosedAnswerFromThePeerIsNotTakenForAClosedSession)
 {
     RemoteConfigCompatHarness h;
-    const i2c::LogicalBusConfig cfg = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21);
-    auto acquired = h.hal.I2C.acquire(cfg);
+    auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
-    ASSERT_EQ(h.peer.last_bus_id, 0u);
+    auto& registry       = bus::GlobalBusRegistry::instance();
+    const uint8_t domain = h.backend.ownerDomainId();
 
+    h.peer.fail_release  = true;
+    h.peer.release_error = error::error_t::CLOSED;
+    auto failed          = h.hal.I2C.close(acquired.value());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), error::error_t::CLOSED);
+    // Not freed as "nothing left to release": the proxy stays, quarantined.
+    EXPECT_EQ(registry.occupiedCount(domain), 1u);
+    EXPECT_EQ(h.peer.release_count, 0u);
+
+    h.peer.fail_release = false;
+    ASSERT_TRUE(h.hal.I2C.close(acquired.value()).has_value());
+    EXPECT_EQ(h.peer.release_count, 1u);
+    EXPECT_EQ(registry.occupiedCount(domain), 0u);
+}
+
+// The request left for the peer and no answer came back: the peer may or may
+// not have released the bus, so the proxy must not stay usable.
+TEST(RemoteBackend, ExplicitCloseTimeoutAfterTheRequestWasSentQuarantinesTheProxy)
+{
+    RemoteConfigCompatHarness h;
+    auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
+    auto& registry       = bus::GlobalBusRegistry::instance();
+    const uint8_t domain = h.backend.ownerDomainId();
+
+    const auto original           = h.session.getConfig();
+    auto impatient                = original;
+    impatient.response_timeout_ms = 5;
+    h.session.setConfig(impatient);
+    h.session.setPeerPoll(nullptr, nullptr);
+    auto failed = h.hal.I2C.close(acquired.value());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), error::error_t::TIMEOUT_ERROR);
+    EXPECT_TRUE(h.session.lastRequestEnqueued());
+    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(registry.occupiedCount(domain), 1u);
+
+    h.session.setConfig(original);
+    h.session.setPeerPoll([](void* ctx) { static_cast<SessionPair*>(ctx)->pump(); }, &h.pair);
+    auto retried = h.hal.I2C.close(acquired.value());
+    ASSERT_TRUE(retried.has_value()) << "err=" << error::toString(retried.error());
+    EXPECT_GE(h.peer.release_count, 1u);
+    EXPECT_EQ(registry.occupiedCount(domain), 0u);
+}
+
+// The release never reached the transmit queue, so the peer is unchanged:
+// the proxy stays usable and the close can simply be tried again.
+TEST(RemoteBackend, ExplicitCloseThatCouldNotBeSentLeavesTheProxyUsable)
+{
+    RemoteConfigCompatHarness h;
+    auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
+    auto& registry       = bus::GlobalBusRegistry::instance();
+    const uint8_t domain = h.backend.ownerDomainId();
+
+    // Fill the transmit queue with frames the peer has no use for.
+    size_t filled = 0;
+    while (h.pair.enc_a.writeFrame(frame::Kind::Pong, 0, {}).has_value()) {
+        ++filled;
+        ASSERT_LT(filled, 1000u);
+    }
+    ASSERT_GT(filled, 0u);
+    auto failed = h.hal.I2C.close(acquired.value());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_FALSE(h.session.lastRequestEnqueued());
+    EXPECT_NE(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(registry.occupiedCount(domain), 1u);
+    EXPECT_EQ(h.peer.release_count, 0u);
+
+    h.pair.pump();
+    auto retried = h.hal.I2C.close(acquired.value());
+    ASSERT_TRUE(retried.has_value()) << "err=" << error::toString(retried.error());
+    EXPECT_EQ(h.peer.release_count, 1u);
+    EXPECT_EQ(registry.occupiedCount(domain), 0u);
+}
+
+TEST(RemoteBackend, ExplicitCloseAfterTheSessionWasClosedFreesTheProxyLocally)
+{
+    RemoteConfigCompatHarness h;
+    auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
+    ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
+    ASSERT_TRUE(h.session.sharedHandle()->close().has_value());
+
+    auto closed = h.hal.I2C.close(acquired.value());
+    ASSERT_TRUE(closed.has_value()) << "err=" << error::toString(closed.error());
+    EXPECT_EQ(h.peer.release_count, 0u);
+    EXPECT_EQ(bus::GlobalBusRegistry::instance().occupiedCount(h.backend.ownerDomainId()), 0u);
+}
+
+// A backend that can be destroyed in the middle of a test.
+struct OwnedRemoteBackendHarness {
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    DynamicBusCreatePeer peer{pair};
+    std::unique_ptr<remote::RemoteBackend> backend;
+    uint8_t domain = 0;
+
+    OwnedRemoteBackendHarness()
+    {
+        session.setPeerPoll([](void* ctx) { static_cast<SessionPair*>(ctx)->pump(); }, &pair);
+        backend.reset(new remote::RemoteBackend(session));
+        domain = backend->ownerDomainId();
+    }
+    i2c::BusHandle acquireI2c(types::gpio_number_t scl, types::gpio_number_t sda)
+    {
+        RemoteTestHal hal{backend.get()};
+        auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(scl).setPinSda(sda));
+        EXPECT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
+        return acquired.has_value() ? acquired.value() : i2c::BusHandle{};
+    }
+};
+
+// The backend may be destroyed by a task that already holds the session
+// lease (from a session callback, or while it tears a connection down). Its
+// destructor must not wait for that lease: the release is skipped, and the
+// proxy is still destroyed so that no registry slot or domain id is left
+// behind without an owner.
+TEST(RemoteBackend, DestroyingTheBackendInsideASessionLeaseDoesNotDeadlockAndFreesItsProxies)
+{
+    OwnedRemoteBackendHarness h;
+    const auto handle = h.acquireI2c(22, 21);
+    ASSERT_TRUE(handle.valid());
+    auto& registry = bus::GlobalBusRegistry::instance();
+    ASSERT_NE(h.domain, 0u);
+    {
+        remote::RemoteSessionHandle::Lease session_lease{*h.session.sharedHandle()};
+        ASSERT_TRUE(session_lease);
+        h.backend.reset();
+    }
+    EXPECT_EQ(h.peer.release_count, 0u);
+    EXPECT_EQ(m5hal_test_support::peekBus(handle), nullptr);
+    EXPECT_EQ(registry.occupiedCount(h.domain), 0u);
+    EXPECT_FALSE(registry.domainIdAllocated(h.domain));
+}
+
+// One proxy in an Access must not keep the idle ones from being released
+// when their backend goes away.
+TEST(RemoteBackend, DestroyingTheBackendReleasesIdleProxiesWhileAnotherIsInAnAccess)
+{
+    OwnedRemoteBackendHarness h;
+    const auto idle = h.acquireI2c(22, 21);
+    const auto busy = h.acquireI2c(32, 33);
+    ASSERT_TRUE(idle.valid() && busy.valid());
+    auto& registry = bus::GlobalBusRegistry::instance();
+    // An Access in flight on the second proxy.
+    ASSERT_TRUE(registry.enterAccess(busy.token(), types::bus_kind_t::I2C, bus::BusRole::Master).has_value());
+
+    h.backend.reset();
+    EXPECT_EQ(h.peer.release_count, 1u);
+    EXPECT_EQ(m5hal_test_support::peekBus(idle), nullptr);
+    EXPECT_EQ(registry.occupiedCount(h.domain), 1u);
+    // The id stays reserved for as long as a bus of the domain exists.
+    EXPECT_TRUE(registry.domainIdAllocated(h.domain));
+
+    ASSERT_TRUE(registry.leaveAccess(busy.token()).has_value());
+    // The remaining proxy has no owner left; a registry close releases the
+    // peer bus without waiting and frees the slot and the domain id.
+    ASSERT_TRUE(registry.close(busy.token()).has_value());
+    EXPECT_EQ(h.peer.release_count, 2u);
+    EXPECT_EQ(registry.occupiedCount(h.domain), 0u);
+    EXPECT_FALSE(registry.domainIdAllocated(h.domain));
+}
+
+// Nobody can retry a release once the backend is gone, so a proxy whose
+// release fails is destroyed all the same instead of staying quarantined.
+TEST(RemoteBackend, DestroyingTheBackendDropsAProxyWhoseReleaseFails)
+{
+    OwnedRemoteBackendHarness h;
+    const auto handle = h.acquireI2c(22, 21);
+    ASSERT_TRUE(handle.valid());
+    auto& registry      = bus::GlobalBusRegistry::instance();
+    h.peer.fail_release = true;
+    h.backend.reset();
+    EXPECT_EQ(h.peer.release_count, 0u);
+    EXPECT_EQ(m5hal_test_support::peekBus(handle), nullptr);
+    EXPECT_EQ(registry.occupiedCount(h.domain), 0u);
+    EXPECT_FALSE(registry.domainIdAllocated(h.domain));
+}
+
+// A proxy destroyed without a close (its registry make step failed after the
+// lease was armed, ...) releases best-effort: a session lease already held on
+// the same thread makes it skip the release instead of deadlocking, and the
+// wire id stays reserved.
+TEST(RemoteBackend, UnclosedLeaseInsideSessionLeaseDoesNotDeadlockAndKeepsItsWireId)
+{
+    RemoteConfigCompatHarness h;
+    auto ids         = std::make_shared<remote::RemoteBusIdState>();
+    const uint8_t id = ids->reserve(types::bus_kind_t::I2C);
+    ASSERT_EQ(id, 0u);
+    std::shared_ptr<remote::BusLifecycle> lifecycle;
     auto handle = h.session.sharedHandle();
     {
         remote::RemoteSessionHandle::Lease session_lease{*handle};
         ASSERT_TRUE(session_lease);
-        acquired.value().reset();
+        auto lease = std::unique_ptr<remote::RemoteBusLease>{
+            new remote::RemoteBusLease(handle, ids, types::bus_kind_t::I2C, id)};
+        lease->arm();
+        lifecycle = lease->lifecycle();
+        lease.reset();
     }
     EXPECT_EQ(h.peer.release_count, 0u);
-
-    auto same_identity = h.hal.I2C.acquire(cfg);
-    ASSERT_FALSE(same_identity.has_value());
-    EXPECT_EQ(same_identity.error(), error::error_t::BUSY);
-    EXPECT_EQ(h.backend.busRegistry().liveCount(), 1u);
-
-    auto reacquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(32).setPinSda(33));
-    ASSERT_TRUE(reacquired.has_value()) << "err=" << error::toString(reacquired.error());
-    EXPECT_EQ(h.peer.last_bus_id, 1u);
+    EXPECT_EQ(lifecycle->state(), remote::BusLifecycle::State::Quarantined);
+    EXPECT_EQ(ids->reserve(types::bus_kind_t::I2C), 1u);
 }
 
-TEST(RemoteBackend, NaturalReleaseKeepsIdentityTombstonedThroughPeerCallback)
+TEST(RemoteBackend, CloseKeepsIdentityBusyThroughPeerCallback)
 {
     RemoteConfigCompatHarness h;
     const i2c::LogicalBusConfig cfg = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21);
-    auto acquired = h.hal.I2C.acquire(cfg);
+    auto acquired                   = h.hal.I2C.acquire(cfg);
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
 
     error::error_t callback_error = error::error_t::OK;
@@ -2494,7 +2030,7 @@ TEST(RemoteBackend, NaturalReleaseKeepsIdentityTombstonedThroughPeerCallback)
         ASSERT_FALSE(during_release.has_value());
         callback_error = during_release.error();
     };
-    acquired.value().reset();
+    ASSERT_TRUE(h.hal.I2C.close(acquired.value()).has_value());
     EXPECT_EQ(callback_error, error::error_t::BUSY);
     EXPECT_EQ(h.peer.release_count, 1u);
 
@@ -2630,6 +2166,136 @@ TEST(RemoteTransferWire, HelloInvalidatesConfigCache)
     EXPECT_TRUE(scriptContainsOpcode(peer.requests[3], bytecode::OpCode::BusConfigure));
 }
 
+TEST(RemoteTransferWire, ExclusiveStreamCachesConfigurationForItsHelloGeneration)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    ScriptCapturePeer peer{pair.enc_b};
+    attachScriptCapturePeer(pair, peer, session);
+    remote::RemoteConfigCache cache;
+    i2s::AccessConfig cfg{};
+    cfg.sample_rate_hz  = 16000;
+    cfg.bits_per_sample = 16;
+    cfg.channels        = 1;
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
+    const auto config      = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const uint8_t sample[] = {0x12, 0x34};
+    auto write             = [&] {
+        data::MemorySource source{sample, sizeof(sample)};
+        return remote::remoteTransferWire(&session, types::bus_kind_t::I2S, 0, config, {}, &source, sizeof(sample),
+                                                      nullptr, 0, 500, &cache);
+    };
+    ASSERT_TRUE(write().has_value());
+    ASSERT_TRUE(write().has_value());
+    ASSERT_TRUE(session.hello().has_value());
+    ASSERT_TRUE(write().has_value());
+    ASSERT_EQ(peer.requests.size(), 3u);
+    for (const auto& request : peer.requests)
+        EXPECT_TRUE(scriptContainsOpcode(request, bytecode::OpCode::BusStreamTransfer));
+    EXPECT_TRUE(scriptContainsOpcode(peer.requests[0], bytecode::OpCode::BusConfigure));
+    EXPECT_FALSE(scriptContainsOpcode(peer.requests[1], bytecode::OpCode::BusConfigure));
+    EXPECT_TRUE(scriptContainsOpcode(peer.requests[2], bytecode::OpCode::BusConfigure));
+}
+
+TEST(RemoteTransferWire, ConcurrentStreamFailureInvalidatesConfigurationDuringLookup)
+{
+    struct FailingI2SBus : RecordingI2SBus {
+        using RecordingI2SBus::RecordingI2SBus;
+        bool fail = false;
+        result_t<size_t> writeBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Source* src,
+                                      size_t len) override
+        {
+            if (fail) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return RecordingI2SBus::writeBackend(context, src, len);
+        }
+    } device{64};
+    i2s::AccessConfig cfg{};
+    cfg.sample_rate_hz  = 16000;
+    cfg.bits_per_sample = 16;
+    cfg.channels        = 1;
+    i2s::TxAccessor accessor{device, cfg};
+    SessionPair pair;
+    uint8_t scratch[remote::kMaxScriptSize];
+    remote::Server server{{scratch, sizeof(scratch)}};
+    ASSERT_TRUE(server.registerI2S(0, accessor).has_value());
+    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    remote::RemoteServerHandler handler{};
+    handler.advertise_liveness = true;
+    handler.max_inflight       = 2;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    attachRealServer(session, adapter, handler, server);
+    ASSERT_TRUE(session.hello().has_value());
+
+    remote::RemoteConfigCache cache;
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
+    const auto config = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto handle = session.sharedHandle();
+    auto write        = [&] {
+        const uint8_t sample[] = {0x12, 0x34};
+        data::MemorySource source{sample, sizeof(sample)};
+        return remote::remoteTransferWire(handle, types::bus_kind_t::I2S, 0, config, {}, &source, sizeof(sample),
+                                                 nullptr, 0, 500, &cache);
+    };
+    ASSERT_TRUE(write().has_value());
+    device.fail = true;
+    std::thread writer;
+    error::error_t status = error::error_t::OK;
+    {
+        remote::RemoteSessionHandle::ConcurrentLease reader{*handle};
+        ASSERT_TRUE(reader);
+        ASSERT_EQ(cache.pending(&reader.session(), config).size, 0u);
+        writer              = std::thread([&] {
+            auto result = write();
+            if (!result.has_value()) status = result.error();
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (cache.pending(&reader.session(), config).size == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(cache.pending(&reader.session(), config).size, config.size);
+    }
+    writer.join();
+    EXPECT_EQ(status, error::error_t::IO_ERROR);
+}
+
+TEST(RemoteSessionHandle, ExclusiveLeaseRejectedOnceCloseStarts)
+{
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    const auto handle = session.sharedHandle();
+    ASSERT_NE(handle, nullptr);
+
+    static std::atomic<bool> abort_entered{false};
+    static std::atomic<bool> release_abort{false};
+    abort_entered.store(false, std::memory_order_release);
+    release_abort.store(false, std::memory_order_release);
+    remote::RemoteSessionHandle closing_handle;
+    closing_handle.bind(session, [](void*) {
+        abort_entered.store(true, std::memory_order_release);
+        while (!release_abort.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread closer([&] { (void)closing_handle.close(); });
+    while (!abort_entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    // While close() is between _closing=true / abort_fn() and _mutex.lock(),
+    // a new exclusive Lease must be rejected with CLOSED immediately instead
+    // of slipping in ahead of close(). Scope the lease inside a block so even
+    // on a regression it releases _mutex before closer.join().
+    {
+        remote::RemoteSessionHandle::Lease exclusive{closing_handle, 500};
+        EXPECT_FALSE(static_cast<bool>(exclusive));
+        EXPECT_EQ(exclusive.error(), error::error_t::CLOSED);
+    }
+
+    release_abort.store(true, std::memory_order_release);
+    closer.join();
+}
+
 TEST(RemoteTransferWire, ErrorResponseDoesNotUpdateConfigCache)
 {
     SessionPair pair;
@@ -2679,7 +2345,7 @@ TEST(RemoteConfigCompat, LogicalSpiThenPortableRejectsWireOmittedDc)
     portable.pin_dc = -1;
     auto reacquired = h.hal.SPI.acquire(portable);
     ASSERT_TRUE(reacquired.has_value()) << "err=" << error::toString(reacquired.error());
-    EXPECT_EQ(logical.value().get(), reacquired.value().get());
+    EXPECT_EQ(logical.value(), reacquired.value());
     EXPECT_EQ(h.peer.create_count, 1u);
 }
 
@@ -2701,9 +2367,9 @@ TEST(RemoteConfigCompat, LogicalUartThenPortableRejectsWireOmittedFlowControl)
     EXPECT_EQ(h.peer.create_count, 1u);
 
     portable.pin_rts = -1;
-    auto reacquired = h.hal.UART.acquire(portable);
+    auto reacquired  = h.hal.UART.acquire(portable);
     ASSERT_TRUE(reacquired.has_value()) << "err=" << error::toString(reacquired.error());
-    EXPECT_EQ(logical.value().get(), reacquired.value().get());
+    EXPECT_EQ(logical.value(), reacquired.value());
     EXPECT_EQ(h.peer.create_count, 1u);
 }
 
@@ -2729,9 +2395,9 @@ TEST(RemoteConfigCompat, LogicalI2sThenPortableRejectsMclkAndNormalizesBuffers)
     EXPECT_EQ(h.peer.create_count, 1u);
 
     portable.pin_mclk = -1;
-    auto reacquired = h.hal.I2S.acquire(portable);
+    auto reacquired   = h.hal.I2S.acquire(portable);
     ASSERT_TRUE(reacquired.has_value()) << "err=" << error::toString(reacquired.error());
-    EXPECT_EQ(logical.value().get(), reacquired.value().get());
+    EXPECT_EQ(logical.value(), reacquired.value());
     EXPECT_EQ(h.peer.create_count, 1u);
 }
 
@@ -2824,6 +2490,27 @@ TEST(RemoteConfigCompat, PortableUartRejectsDifferentWireBufferUnit)
     ASSERT_FALSE(second.has_value());
     EXPECT_EQ(second.error(), error::error_t::INVALID_STATE) << "err=" << error::toString(second.error());
     EXPECT_EQ(h.peer.create_count, 1u);
+}
+
+// An oversize LEN must be rejected from its header: waiting for a full
+// pending buffer first would stall the valid frame queued behind it.
+TEST(MuxRemoteServerAdapter, OversizeLengthDoesNotStallFollowingFrame)
+{
+    SessionPair pair;
+    MuxFrameCapture capture;
+    pair.dec_b.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
+
+    // The oversize LEN arrives alone first, so the decoder parks it in
+    // the pending-frame buffer; the valid frame only arrives after.
+    putOnWire(pair.wire_ab.sink(), std::vector<uint8_t>{0xFF});
+    pair.pump();
+    const uint8_t script[] = {0x42};
+    ASSERT_TRUE(pair.enc_a.writeFrame(frame::Kind::Request, 0x07, {script, sizeof(script)}).has_value());
+    pair.pump();
+
+    ASSERT_FALSE(capture.frames.empty());
+    EXPECT_EQ(capture.frames.back().kind, frame::Kind::Request);
+    EXPECT_EQ(capture.frames.back().seq, 0x07);
 }
 
 TEST(MuxRemoteServerAdapter, DispatchesRequestToHandler)
@@ -2988,11 +2675,9 @@ TEST(RemoteServerHandler, GpioPollReadsSubscribedPortOnceAndEmitsPinEvents)
     pumpValue(dec, frames.source());
     ASSERT_FALSE(event_body.empty());
 
-    bytecode::BytecodeRunner runner{alloc};
-    runner.setReceiveOnly(true);
     GpioEventCapture capture;
-    runner.setGpioEventHandler(&GpioEventCapture::onEvent, &capture);
-    auto run = runner.runEvent({event_body.data(), event_body.size()});
+    auto run =
+        remote::EventDecoder::decode({event_body.data(), event_body.size()}, &GpioEventCapture::onEvent, &capture);
     ASSERT_TRUE(run.has_value()) << "err=" << error::toString(run.error());
 
     ASSERT_EQ(capture.events.size(), 2u);
@@ -3091,11 +2776,9 @@ TEST(RemoteServerHandler, GpioSubscriptionUsesIGPIOPortOrdinal)
     pumpValue(dec, frames.source());
     ASSERT_FALSE(event_body.empty());
 
-    bytecode::BytecodeRunner runner{alloc};
-    runner.setReceiveOnly(true);
     GpioEventCapture capture;
-    runner.setGpioEventHandler(&GpioEventCapture::onEvent, &capture);
-    auto run = runner.runEvent({event_body.data(), event_body.size()});
+    auto run =
+        remote::EventDecoder::decode({event_body.data(), event_body.size()}, &GpioEventCapture::onEvent, &capture);
     ASSERT_TRUE(run.has_value()) << "err=" << error::toString(run.error());
     ASSERT_EQ(capture.events.size(), 1u);
     EXPECT_EQ(capture.events[0].pin, pin);
@@ -3151,11 +2834,9 @@ TEST(RemoteServerHandler, GpioPollHandlesSubscribedPortOnePins)
     pumpValue(dec, frames.source());
     ASSERT_FALSE(event_body.empty());
 
-    bytecode::BytecodeRunner runner{alloc};
-    runner.setReceiveOnly(true);
     GpioEventCapture capture;
-    runner.setGpioEventHandler(&GpioEventCapture::onEvent, &capture);
-    auto run = runner.runEvent({event_body.data(), event_body.size()});
+    auto run =
+        remote::EventDecoder::decode({event_body.data(), event_body.size()}, &GpioEventCapture::onEvent, &capture);
     ASSERT_TRUE(run.has_value()) << "err=" << error::toString(run.error());
 
     ASSERT_EQ(capture.events.size(), 2u);
@@ -3278,8 +2959,9 @@ TEST(RemoteServerHandler, GpioSubscribeRequestEmitsInitialSnapshotEvent)
     remote::RemoteServerHandler handler;
     handler.server     = &srv;
     handler.gpio_group = &group;
-    srv.runner().setGpioSubscribeHandler(&remote::RemoteServerHandler::gpioSubscribe, &handler);
-    srv.runner().setGpioModeHandler(&remote::RemoteServerHandler::gpioModeSet, &handler);
+    remote::detail::RunnerAccess::setGpioSubscribeHandler(srv.runner(), &remote::RemoteServerHandler::gpioSubscribe,
+                                                          &handler);
+    remote::detail::RunnerAccess::setGpioModeHandler(srv.runner(), &remote::RemoteServerHandler::gpioModeSet, &handler);
 
     const types::gpio_number_t pins[] = {types::makeGpioNumber(0, 32), types::makeGpioNumber(0, 33)};
     uint8_t script_buf[remote::kMaxScriptSize];
@@ -3315,8 +2997,7 @@ TEST(RemoteServerHandler, GpioSubscribeRequestEmitsInitialSnapshotEvent)
         },
         &capture_frames);
 
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 7,
-                                                        {script_buf, script.written()}, enc, dec);
+    auto handled = handleScript(handler, 7, {script_buf, script.written()}, enc, dec);
     ASSERT_TRUE(handled.has_value());
 
     pumpValue(enc);
@@ -3329,11 +3010,9 @@ TEST(RemoteServerHandler, GpioSubscribeRequestEmitsInitialSnapshotEvent)
     EXPECT_EQ(capture_frames.response_count, 1u);
     ASSERT_FALSE(capture_frames.event_body.empty());
 
-    bytecode::BytecodeRunner runner{alloc};
-    runner.setReceiveOnly(true);
     GpioEventCapture capture;
-    runner.setGpioEventHandler(&GpioEventCapture::onEvent, &capture);
-    auto run = runner.runEvent({capture_frames.event_body.data(), capture_frames.event_body.size()});
+    auto run = remote::EventDecoder::decode({capture_frames.event_body.data(), capture_frames.event_body.size()},
+                                            &GpioEventCapture::onEvent, &capture);
     ASSERT_TRUE(run.has_value());
 
     ASSERT_EQ(capture.events.size(), 2u);
@@ -3356,7 +3035,8 @@ TEST(RemoteServerHandler, GpioSnapshotYieldsLastEncoderSlotToResponse)
     remote::RemoteServerHandler handler;
     handler.server     = &srv;
     handler.gpio_group = &group;
-    srv.runner().setGpioSubscribeHandler(&remote::RemoteServerHandler::gpioSubscribe, &handler);
+    remote::detail::RunnerAccess::setGpioSubscribeHandler(srv.runner(), &remote::RemoteServerHandler::gpioSubscribe,
+                                                          &handler);
 
     const types::gpio_number_t pin = types::makeGpioNumber(0, 32);
     uint8_t script_buf[remote::kMaxScriptSize];
@@ -3376,8 +3056,7 @@ TEST(RemoteServerHandler, GpioSnapshotYieldsLastEncoderSlotToResponse)
     }
     ASSERT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks - 1);
 
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 7,
-                                                        {script_buf, script.written()}, pair.enc_b, pair.dec_b);
+    auto handled = handleScript(handler, 7, {script_buf, script.written()}, pair.enc_b, pair.dec_b);
     ASSERT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
     EXPECT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks);
 
@@ -3392,3648 +3071,114 @@ TEST(RemoteServerHandler, GpioSnapshotYieldsLastEncoderSlotToResponse)
     EXPECT_EQ(response_count, 1u);
 }
 
-TEST(RemoteServerStreamTransfer, I2SWriteReachesRegisteredBusAndCompletes)
+// A fire-and-forget request has no response budget to protect: failing
+// to write its best-effort GPIO snapshot must not turn the successful
+// script into a handler failure (which the adapter would then latch,
+// suppressing the rest of the pump batch).
+TEST(RemoteServerHandler, NorespSnapshotFailureDoesNotFailHandler)
 {
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+    TwoPortMaskGPIO device;
+    device.ports[1].value = 1u << 0;
+    gpio::GPIOGroup group{&device};
+
+    uint8_t server_scratch[remote::kMaxScriptSize];
+    remote::Server srv{data::DataSpan{server_scratch, sizeof(server_scratch)}};
+    srv.setGPIOGroup(group);
+
     remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
+    handler.server     = &srv;
+    handler.gpio_group = &group;
+    remote::detail::RunnerAccess::setGpioSubscribeHandler(srv.runner(), &remote::RemoteServerHandler::gpioSubscribe,
+                                                          &handler);
 
-    i2s::AccessConfig cfg{};
-    cfg.sample_rate_hz  = 16000;
-    cfg.bits_per_sample = 16;
-    cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
-    RecordingI2SBus bus{37};
-    i2s::TxAccessor tx{bus, cfg};
-    auto reg = server.registerI2S(0, tx);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-
-    std::array<uint8_t, 513> payload{};
-    for (size_t i = 0; i < payload.size(); ++i) {
-        payload[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xFFu);
-    }
-    data::MemorySource src{payload.data(), payload.size()};
-    const uint8_t stream_id = session.attachStream(&src, nullptr);
-    ASSERT_NE(stream_id, 0xFF);
-
+    const types::gpio_number_t pin = types::makeGpioNumber(0, 32);
     uint8_t script_buf[remote::kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e = enc.i2sConfig(0, cfg);
-    if (e.has_value()) {
-        e = enc.busWait(types::bus_kind_t::I2S, 0, bus::WaitFor::ms(1000));
-        if (e.has_value())
-            e = enc.streamTransfer(types::bus_kind_t::I2S, 0, stream_id, static_cast<uint32_t>(payload.size()), 0, {});
+    bytecode::BytecodeEncoder script_enc{script};
+    auto encoded = script_enc.gpioSubscribe(&pin, 1);
+    if (encoded.has_value()) {
+        encoded = script_enc.end();
     }
-    if (e.has_value()) {
-        e = enc.end();
+    ASSERT_TRUE(encoded.has_value()) << "err=" << error::toString(encoded.error());
+
+    SessionPair pair;
+    for (size_t i = 0; i < data::BlockSource::kMaxBlocks; ++i) {
+        ASSERT_TRUE(pair.enc_b.writeFrame(frame::Kind::Ping, static_cast<uint8_t>(i), {}).has_value());
     }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
+    ASSERT_EQ(pair.enc_b.output().blockCount(), data::BlockSource::kMaxBlocks);
 
-    auto req = session.request({script_buf, script.written()});
-    session.detachStream(stream_id);
-    ASSERT_TRUE(req.has_value()) << "err=" << error::toString(req.error());
-    auto chk = session.checkResponse();
-    ASSERT_TRUE(chk.has_value()) << "err=" << error::toString(chk.error());
-
-    EXPECT_GT(bus.write_calls, 1u);
-    ASSERT_EQ(bus.bytes.size(), payload.size());
-    EXPECT_EQ(0, ::memcmp(bus.bytes.data(), payload.data(), payload.size()));
-    EXPECT_TRUE(src.eof());
+    auto handled = handleScript(handler, 0x87, {script_buf, script.written()}, pair.enc_b, pair.dec_b);
+    EXPECT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
 }
 
-TEST(RemoteTransferWire, OverlongSourceIsCappedAtRequestedTxLen)
+// Two tasks racing the first lazy negotiation must hello() exactly
+// once: a second Hello resets the server and would destroy the dynamic
+// bus the first task just created (visible here as a release).
+TEST(RemoteBackend, ConcurrentFirstAcquireNegotiatesOnce)
 {
     SessionPair pair;
     remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
+    DynamicBusCreatePeer peer{pair};
+    remote::RemoteBackend backend{session};
+    RemoteTestHal hal{&backend};
 
-    i2s::AccessConfig cfg{};
-    cfg.sample_rate_hz  = 16000;
-    cfg.bits_per_sample = 16;
-    cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
-    RecordingI2SBus device_bus{64};
-    i2s::TxAccessor tx{device_bus, cfg};
-    auto reg = server.registerI2S(0, tx);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
+    std::atomic<bool> gate_open{false};
+    std::pair<SessionPair*, std::atomic<bool>*> poll_ctx{&pair, &gate_open};
     session.setPeerPoll(
         [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
+            auto* self = static_cast<std::pair<SessionPair*, std::atomic<bool>*>*>(ctx);
+            if (self->second->load(std::memory_order_acquire)) {
+                self->first->pump();
+            }
         },
-        &adapter);
+        &poll_ctx);
 
-    std::array<uint8_t, 20> payload{};
-    for (size_t i = 0; i < payload.size(); ++i) {
-        payload[i] = static_cast<uint8_t>(i + 1);
-    }
-    data::MemorySource src{payload.data(), payload.size()};
-    i2s::Bus_remote host_bus{session, 0};
-    i2s::TxAccessor host_tx{host_bus, cfg};
+    std::optional<decltype(hal.I2C.acquire(i2c::LogicalBusConfig{}))> first;
+    std::optional<decltype(hal.I2C.acquire(i2c::LogicalBusConfig{}))> second;
+    std::thread t1{[&] { first = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21)); }};
+    // Let t1 reach the gated Hello, then start the racing acquire so it
+    // observes the unnegotiated state before blocking on the lease.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::thread t2{[&] { second = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(24).setPinSda(23)); }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    gate_open.store(true, std::memory_order_release);
+    t1.join();
+    t2.join();
 
-    auto written = host_tx.write(src, 8);
-    ASSERT_TRUE(written.has_value()) << "err=" << error::toString(written.error());
-    EXPECT_EQ(written.value(), 8u);
-
-    ASSERT_EQ(device_bus.bytes.size(), 8u);
-    EXPECT_EQ(0, ::memcmp(device_bus.bytes.data(), payload.data(), 8));
-    EXPECT_FALSE(src.eof());
-    auto rest = src.peek(payload.size());
-    ASSERT_TRUE(rest.has_value()) << "err=" << error::toString(rest.error());
-    ASSERT_EQ(rest.value().size, payload.size() - 8);
-    EXPECT_EQ(rest.value().data[0], payload[8]);
+    ASSERT_TRUE(first.has_value() && first->has_value()) << "first acquire failed";
+    ASSERT_TRUE(second.has_value() && second->has_value())
+        << "second acquire failed err="
+        << (second.has_value() && !second->has_value() ? error::toString(second->error()) : "none");
+    EXPECT_EQ(peer.create_count, 2u);
+    EXPECT_EQ(peer.release_count, 0u) << "a second Hello reset the first dynamic bus";
+    EXPECT_EQ(peer.hello_count, 1u) << "concurrent first acquires negotiated more than once";
 }
 
-TEST(RemoteTransferWire, I2SShortReadsReturnAfterOnePhysicalRead)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    i2s::AccessConfig cfg{};
-    cfg.lock_wait = bus::WaitFor::ms(0);
-    cfg.read_timeout = bus::WaitFor::ms(0);
-    RecordingI2SBus device_bus{64};
-    i2s::RxAccessor device_rx{device_bus, cfg};
-    auto registered = server.registerI2S(0, device_rx);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-
-    handler.server = &server;
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
-    session.setPeerPoll([](void* ctx) { (void)static_cast<remote::RemoteServerAdapter*>(ctx)->service(); }, &adapter);
-
-    i2s::Bus_remote host_bus{session, 0};
-    i2s::RxAccessor host_rx{host_bus, cfg};
-    uint8_t bytes[8] = {};
-    device_bus.read_available = 2;
-    auto partial = host_rx.read(bytes, sizeof(bytes));
-    ASSERT_TRUE(partial.has_value()) << error::toString(partial.error());
-    EXPECT_EQ(*partial, 2u);
-    EXPECT_EQ(device_bus.read_calls, 1u);
-    EXPECT_EQ(bytes[1], 0x39);
-
-    device_bus.read_available = 0;
-    auto empty = host_rx.read(bytes, sizeof(bytes));
-    ASSERT_TRUE(empty.has_value()) << error::toString(empty.error());
-    EXPECT_EQ(*empty, 0u);
-    EXPECT_EQ(device_bus.read_calls, 2u);
-}
-
-TEST(RemoteTransferWire, UARTHostTransferRoundtripThroughServer)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    uart::AccessConfig cfg{};
-    cfg.baud_rate          = 921600;
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
-    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(100);
-    EchoUARTBus device_bus;
-    uart::Accessor acc{device_bus, cfg};
-    auto reg = server.registerUART(0, acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-
-    uint8_t tx[]           = {0xE1, 0xE2, 0xE3, 0xE4, 0xE5};
-    uint8_t rx[sizeof(tx)] = {};
-    data::MemorySource src{tx, sizeof(tx)};
-    data::MemorySink dst{rx, sizeof(rx)};
-    uart::Bus_remote host_bus{session, 0, uart::IBusConfig{}};
-    uart::Accessor host_accessor{host_bus, cfg};
-
-    auto result = host_accessor.transfer(src, sizeof(tx), dst, sizeof(rx));
-    ASSERT_TRUE(result.has_value()) << "err=" << error::toString(result.error());
-    EXPECT_EQ(result->tx, sizeof(tx));
-    EXPECT_EQ(result->rx, sizeof(rx));
-    EXPECT_TRUE(src.eof());
-    EXPECT_EQ(0, ::memcmp(rx, tx, sizeof(tx)));
-    EXPECT_EQ(device_bus.last_cfg.baud_rate, 921600u);
-
-    device_bus.max_write_per_call = 2;
-    device_bus.timeout_after_writes = device_bus.write_calls + 1;
-    data::MemorySource partial_source{tx, sizeof(tx)};
-    auto partial = host_accessor.write(partial_source, sizeof(tx));
-    ASSERT_TRUE(partial.has_value()) << error::toString(partial.error());
-    EXPECT_EQ(*partial, 2u);
-    auto remaining = partial_source.peek(sizeof(tx));
-    ASSERT_TRUE(remaining.has_value()) << error::toString(remaining.error());
-    ASSERT_EQ(remaining->size, sizeof(tx) - 2u);
-    EXPECT_EQ(remaining->data[0], tx[2]);
-
-    auto empty = host_accessor.write(partial_source, remaining->size);
-    ASSERT_FALSE(empty.has_value());
-    EXPECT_EQ(empty.error(), error::error_t::TIMEOUT_ERROR);
-    device_bus.timeout_after_writes = SIZE_MAX;
-    device_bus.max_write_per_call = SIZE_MAX;
-    auto rest = host_accessor.write(partial_source, remaining->size);
-    ASSERT_TRUE(rest.has_value()) << error::toString(rest.error());
-    EXPECT_EQ(*rest, sizeof(tx) - 2u);
-    EXPECT_TRUE(partial_source.eof());
-
-    device_bus.tx_end_error = error::error_t::TIMEOUT_ERROR;
-    auto one_shot = host_accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
-    ASSERT_TRUE(one_shot.has_value()) << error::toString(one_shot.error());
-    EXPECT_EQ(*one_shot, sizeof(tx));
-    bus::ScopedAccess scope{host_accessor.tx(), bus::WaitFor::ms(0)};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
-    auto written = host_accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
-    ASSERT_TRUE(written.has_value()) << error::toString(written.error());
-    auto ended = scope.finish();
-    ASSERT_FALSE(ended.has_value());
-    EXPECT_EQ(ended.error(), error::error_t::TIMEOUT_ERROR);
-    device_bus.tx_end_error = error::error_t::OK;
-    auto resumed = host_accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
-    ASSERT_TRUE(resumed.has_value()) << error::toString(resumed.error());
-    EXPECT_EQ(*resumed, sizeof(tx));
-}
-
-TEST(RemoteTransferWire, UARTReadTimeoutReturnsActualShortLengthThroughServer)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    uart::AccessConfig cfg{};
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(30);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(5);
-    EchoUARTBus device_bus;
-    device_bus.rx_queue = {0x31, 0x32, 0x33};
-    uart::Accessor device_acc{device_bus, cfg};
-    ASSERT_TRUE(server.registerUART(0, device_acc).has_value());
-    attachRealServer(session, adapter, handler, server);
-
-    uart::Bus_remote host_bus{session, 0, uart::IBusConfig{}};
-    uart::RxAccessor host_rx{host_bus, cfg};
-    uint8_t rx[8] = {};
-    data::MemorySink dst{rx, sizeof(rx)};
-    auto read = host_rx.read(dst, sizeof(rx));
-
-    ASSERT_TRUE(read.has_value()) << "err=" << error::toString(read.error());
-    EXPECT_EQ(read.value(), 3u);
-    EXPECT_EQ(dst.written(), 3u);
-    EXPECT_EQ(device_bus.read_calls, 1u);
-    EXPECT_EQ(rx[0], 0x31);
-    EXPECT_EQ(rx[1], 0x32);
-    EXPECT_EQ(rx[2], 0x33);
-}
-
-TEST(RemoteTransferWire, UARTLargeReadUsesInterByteTimeoutForContinuationChunk)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    uart::AccessConfig cfg{};
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
-    EchoUARTBus device_bus;
-    device_bus.rx_queue.resize(frame::kMaxDataPayload + 8, 0x5A);
-    uart::Accessor device_acc{device_bus, cfg};
-    ASSERT_TRUE(server.registerUART(0, device_acc).has_value());
-    attachRealServer(session, adapter, handler, server);
-
-    uart::Bus_remote host_bus{session, 0, uart::IBusConfig{}};
-    uart::RxAccessor host_rx{host_bus, cfg};
-    std::array<uint8_t, frame::kMaxDataPayload + 32> rx{};
-    data::MemorySink dst{rx.data(), rx.size()};
-    auto read = host_rx.read(dst, rx.size());
-
-    ASSERT_TRUE(read.has_value()) << "err=" << error::toString(read.error());
-    EXPECT_EQ(read.value(), frame::kMaxDataPayload + 8);
-    ASSERT_EQ(device_bus.read_first_timeouts.size(), 2u);
-    EXPECT_EQ(device_bus.read_first_timeouts[0], bus::detail::waitMilliseconds(cfg.first_byte_timeout));
-    EXPECT_EQ(device_bus.read_first_timeouts[1], bus::detail::waitMilliseconds(cfg.inter_byte_timeout));
-    EXPECT_EQ(device_acc.rx().getConfig().first_byte_timeout, cfg.first_byte_timeout);
-}
-
-TEST(RemoteUARTTimeout, ResponseDeadlineIncludesConfiguredNominalTimeouts)
-{
-    EXPECT_EQ(remote::detail::remoteUartWriteResponseTimeoutMs(100, 5), 750u);
-    EXPECT_EQ(remote::detail::remoteUartReadResponseTimeoutMs(100, 20, 5), 430u);
-    EXPECT_EQ(remote::detail::remoteUartTransferResponseTimeoutMs(100, 100, 20, 5, 5), 930u);
-    EXPECT_EQ(remote::detail::remoteUartTransferResponseTimeoutMs(100, 100, 20, 0, 5), 430u);
-}
-
-TEST(RemoteBusTimeout, ResponseDeadlineDerivesFromAccessConfig)
-{
-    // I2C: ceil(10 bytes * 9 bits / 100 kHz) = 1 ms wire + 1000 ms stall
-    // allowance + 250 ms margin.
-    auto interval = remote::detail::remoteIntervalResponseTimeoutMs(bus::WaitFor::ms(1000), 5000);
-    ASSERT_TRUE(interval.has_value()) << error::toString(interval.error());
-    EXPECT_EQ(*interval, 1250u);
-    auto capped = remote::detail::remoteIntervalResponseTimeoutMs(bus::WaitForever{}, 1000);
-    ASSERT_TRUE(capped.has_value()) << error::toString(capped.error());
-    EXPECT_EQ(*capped, 1250u);
-    // SPI payload only: ceil(1000 bytes * 8 bits * 1000 / 1 MHz) = 8 ms wire
-    // + 250 ms margin.
-    EXPECT_EQ(remote::detail::remoteSpiResponseTimeoutMs(1000000, 500, 500, 0, 0, 0), 258u);
-    // Descriptor phases are also on the wire: 1 payload byte + 4 command
-    // bytes + 4 address bytes + 255 dummy clocks = 327 clocks at 1 kHz.
-    EXPECT_EQ(remote::detail::remoteSpiResponseTimeoutMs(1000, 1, 0, 4, 4, 255), 577u);
-    // Payload and phase clocks share one ceil operation.
-    EXPECT_EQ(remote::detail::remoteSpiResponseTimeoutMs(1000000, 1000, 0, 2, 3, 7), 259u);
-    // Independent lengths must saturate instead of wrapping their size_t sum.
-    EXPECT_EQ(remote::detail::remoteSpiResponseTimeoutMs(1, SIZE_MAX, SIZE_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX),
-              types::TIMEOUT_FOREVER - 1);
-    EXPECT_EQ(remote::detail::remoteWireBitDurationMs(UINT32_MAX - 1u, 1000), UINT32_MAX - 1u);
-    EXPECT_EQ(remote::detail::remoteWireBitDurationMs(UINT32_MAX, 1000), UINT32_MAX);
-    // PCM: 3200 bytes of 16-bit mono @ 16 kHz = 1600 frames = 100 ms.
-    EXPECT_EQ(remote::detail::remotePcmDurationMs(16000, 16, 1, 3200), 100u);
-    // 16-bit stereo @ 44.1 kHz: 4-byte frames.
-    EXPECT_EQ(remote::detail::remotePcmDurationMs(44100, 16, 2, 4410 * 4), 100u);
-    EXPECT_EQ(remote::detail::remotePcmResponseTimeoutMs(16000, 16, 1, 1000, 3200), 1350u);
-    // Saturation must clamp below the TIMEOUT_FOREVER sentinel.
-    EXPECT_EQ(remote::detail::remotePcmResponseTimeoutMs(16000, 16, 1, UINT32_MAX, 0), types::TIMEOUT_FOREVER - 1);
-}
-
-TEST(RemoteAtomicTransfer, OversizeI2CReadIsRejectedBeforeWireActivity)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    PatternI2CBus device_bus{0x42, frame::kMaxDataPayload};
-    i2c::MasterAccessConfig device_cfg{};
-    i2c::MasterAccessor device_acc{device_bus, device_cfg};
-    auto reg = server.registerI2C(0, device_acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-    attachRealServer(session, adapter, handler, server);
-
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote host_bus{session, 0, bus_cfg};
-    i2c::MasterAccessConfig cfg{};
-    cfg.address     = 0x42;
-    cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(100);
-    i2c::MasterAccessor host_acc{host_bus, cfg};
-
-    std::array<uint8_t, remote::kMaxTransferRx + 1> rx{};
-    data::MemorySink dst{rx.data(), rx.size()};
-
-    auto read = host_acc.read(dst, rx.size());
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(read));
-    EXPECT_EQ(m5hal_test_support::resultOperation(read), error::error_t::UNSUPPORTED);
-    EXPECT_EQ(dst.written(), 0u);
-    EXPECT_EQ(device_bus.transfer_calls, 0u);
-}
-
-TEST(RemoteAtomicTransfer, FragmentedHostSourceStillProducesOneI2CTransaction)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    PatternI2CBus device_bus{0x42, remote::kMaxTransferRx};
-    i2c::MasterAccessor device_acc{device_bus, i2c::MasterAccessConfig{}};
-    ASSERT_TRUE(server.registerI2C(0, device_acc).has_value());
-    attachRealServer(session, adapter, handler, server);
-
-    i2c::Bus_remote host_bus{session, 0, i2c::IBusConfig{}};
-    i2c::MasterAccessConfig cfg{};
-    cfg.address = 0x42;
-    i2c::TransferDesc desc;
-    desc.prefix_len = 2;
-    desc.prefix[0]  = 0x12;
-    desc.prefix[1]  = 0x34;
-    std::array<uint8_t, 200> tx{};
-    for (size_t i = 0; i < tx.size(); ++i) {
-        tx[i] = static_cast<uint8_t>(i);
-    }
-    FragmentedMemorySource src{{tx.data(), tx.size()}, 17};
-
-    auto transferred = transferI2cThroughAccessor(host_bus, cfg, desc, &src, tx.size(), nullptr, 0);
-    ASSERT_TRUE(transferred.has_value()) << "err=" << error::toString(transferred.error());
-    EXPECT_TRUE(src.eof());
-    EXPECT_EQ(device_bus.transfer_calls, 1u);
-    EXPECT_EQ(device_bus.tx_bytes, std::vector<uint8_t>(tx.begin(), tx.end()));
-}
-
-TEST(RemoteServer, RejectsUnconfiguredButAcceptsIntervalsAboveServerCap)
-{
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    i2c::IBus backend;
-    remote::I2CSlot slot;
-    EXPECT_FALSE(slot.acc_cfg.configured());
-    i2c::MasterAccessor unset{backend, slot.acc_cfg};
-    auto rejected = server.registerI2C(0, unset);
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), error::error_t::INVALID_STATE);
-    i2c::MasterAccessConfig cfg{};
-    cfg.stall_limit = bus::WaitFor::ms(17);
-    i2c::MasterAccessor infinite{backend, cfg};
-    auto infinite_registered = server.registerI2C(0, infinite);
-    ASSERT_TRUE(infinite_registered.has_value()) << error::toString(infinite_registered.error());
-    cfg.lock_wait = bus::WaitFor::ms(1001);
-    i2c::MasterAccessor over{backend, cfg};
-    auto over_registered = server.registerI2C(1, over);
-    ASSERT_TRUE(over_registered.has_value()) << error::toString(over_registered.error());
-    cfg.lock_wait = bus::WaitFor::ms(123);
-    i2c::MasterAccessor allowed{backend, cfg};
-    auto registered = server.registerI2C(2, allowed);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    EXPECT_EQ(allowed.getConfig().lock_wait.microseconds(), 123000u);
-}
-
-TEST(RemoteServer, ManualUartChecksRxWriteTimeoutUsedByCoalescedFlush)
-{
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    uart::IBus backend;
-    uart::Accessor acc{backend, uart::AccessConfig{}};
-    auto rx_cfg          = acc.rx().getConfig();
-    rx_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1001);
-    auto changed         = acc.rx().setConfig(rx_cfg);
-    ASSERT_TRUE(changed.has_value()) << error::toString(changed.error());
-    auto rejected = server.registerUART(0, acc);
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
-    rx_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1000);
-    changed              = acc.rx().setConfig(rx_cfg);
-    ASSERT_TRUE(changed.has_value()) << error::toString(changed.error());
-    auto accepted = server.registerUART(0, acc);
-    ASSERT_TRUE(accepted.has_value()) << error::toString(accepted.error());
-}
-
-TEST(RemoteServer, AllManualKindsAcceptTheirAcquisitionWait)
-{
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    spi::IBus spi_bus;
-    uart::IBus uart_bus;
-    i2s::IBus i2s_bus;
-    pdm::IBus pdm_bus;
-    spi::MasterAccessor unset_spi;
-    uart::Accessor unset_uart;
-    i2s::Accessor unset_i2s;
-    pdm::RxAccessor unset_pdm;
-    EXPECT_EQ(server.registerSPI(0, unset_spi).error(), error::error_t::INVALID_STATE);
-    EXPECT_EQ(server.registerUART(0, unset_uart).error(), error::error_t::INVALID_STATE);
-    EXPECT_EQ(server.registerI2S(0, unset_i2s).error(), error::error_t::INVALID_STATE);
-    EXPECT_EQ(server.registerPDM(0, unset_pdm).error(), error::error_t::INVALID_STATE);
-    uint8_t id = 0;
-    for (bus::Wait wait : {bus::Wait{bus::WaitForever{}}, bus::Wait{bus::WaitFor::ms(1001)}}) {
-        spi::MasterAccessConfig spi_cfg;
-        uart::AccessConfig uart_cfg;
-        i2s::AccessConfig i2s_cfg;
-        pdm::AccessConfig pdm_cfg;
-        spi_cfg.lock_wait = wait;
-        uart_cfg.lock_wait = wait;
-        i2s_cfg.lock_wait = wait;
-        pdm_cfg.lock_wait = wait;
-        spi::MasterAccessor spi_acc{spi_bus, spi_cfg};
-        uart::Accessor uart_acc{uart_bus, uart_cfg};
-        i2s::Accessor i2s_acc{i2s_bus, i2s_cfg};
-        pdm::RxAccessor pdm_acc{pdm_bus, pdm_cfg};
-        // Keep independent policy cases separate from the runner's eight-slot capacity.
-        uint8_t branch_scratch[remote::kMaxScriptSize];
-        remote::Server branch_server{{branch_scratch, sizeof(branch_scratch)}};
-        auto spi_registered = branch_server.registerSPI(id, spi_acc);
-        ASSERT_TRUE(spi_registered.has_value()) << error::toString(spi_registered.error());
-        auto uart_registered = branch_server.registerUART(id, uart_acc);
-        ASSERT_TRUE(uart_registered.has_value()) << error::toString(uart_registered.error());
-        auto i2s_registered = branch_server.registerI2S(id, i2s_acc);
-        ASSERT_TRUE(i2s_registered.has_value()) << error::toString(i2s_registered.error());
-        auto pdm_registered = branch_server.registerPDM(id, pdm_acc);
-        ASSERT_TRUE(pdm_registered.has_value()) << error::toString(pdm_registered.error());
-        ++id;
-    }
-    uart::Accessor uart_acc{uart_bus, uart::AccessConfig{}};
-    i2s::Accessor i2s_acc{i2s_bus, i2s::AccessConfig{}};
-    uart::AccessConfig uart_cfg;
-    uart_cfg.lock_wait = bus::WaitFor::ms(456);
-    i2s::AccessConfig i2s_cfg;
-    i2s_cfg.lock_wait = bus::WaitFor::ms(456);
-    ASSERT_TRUE(uart_acc.rx().setConfig(uart_cfg).has_value());
-    ASSERT_TRUE(i2s_acc.rx().setConfig(i2s_cfg).has_value());
-    EXPECT_TRUE(server.registerUART(2, uart_acc).has_value());
-    EXPECT_TRUE(server.registerI2S(2, i2s_acc).has_value());
-    EXPECT_EQ(uart_acc.rx().getConfig().lock_wait.microseconds(), 456000u);
-    EXPECT_EQ(i2s_acc.rx().getConfig().lock_wait.microseconds(), 456000u);
-}
-
-class UnopenedRemoteSpiBus : public spi::Bus_remote {
-public:
-    using spi::Bus_remote::Bus_remote;
-    using spi::Bus_remote::endOperationBackend;
-};
-class RemoteSpiContext : public spi::MasterAccessor {
-public:
-    using spi::MasterAccessor::MasterAccessor;
-    auto& context()
-    {
-        return _context;
-    }
-};
-TEST(RemoteAtomicTransfer, UnopenedSpiCloseOwnsNoTermination)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    UnopenedRemoteSpiBus backend{session, 0};
-    RemoteSpiContext accessor{backend, spi::MasterAccessConfig{}};
-    accessor.context().runtime.ending = bus::EndState::Unknown;
-    auto ended                        = backend.endOperationBackend(accessor.context());
-    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-    EXPECT_EQ(accessor.context().runtime.ending, bus::EndState::NotRun);
-}
-
-TEST(RemoteAtomicTransfer, SpiEndReportsLocalTransportAndPeerTimeouts)
-{
-    for (bool local_transport_timeout : {false, true}) {
-        SessionPair pair;
-        remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-        remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-        remote::RemoteServerHandler handler;
-        uint8_t scratch[remote::kMaxScriptSize];
-        remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-        SplitRxSPIBus device_bus{64};
-        spi::MasterAccessor device_acc{device_bus, spi::MasterAccessConfig{}};
-        ASSERT_TRUE(server.registerSPI(0, device_acc).has_value());
-        attachRealServer(session, adapter, handler, server);
-        spi::Bus_remote host_bus{session, 0};
-        spi::MasterAccessor host{host_bus, spi::MasterAccessConfig{}};
-        auto begun = host.beginAccess();
-        ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-        // Stop polling the real server only after opening the remote transaction.
-        if (local_transport_timeout) {
-            auto cfg                = session.getConfig();
-            cfg.response_timeout_ms = 5;
-            session.setConfig(cfg);
-            session.setPeerPoll(nullptr, nullptr);
-        } else {
-            device_bus.end_error = error::error_t::TIMEOUT_ERROR;
-        }
-        auto ended = host.endAccess();
-        EXPECT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::TIMEOUT_ERROR);
-        EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
-        if (local_transport_timeout) {
-            EXPECT_TRUE(device_acc.inAccess());
-            attachRealServer(session, adapter, handler, server);
-            auto reopened = host.beginAccess(bus::WaitFor::ms(1000));
-            ASSERT_TRUE(reopened.has_value()) << error::toString(reopened.error());
-            auto finished = host.endAccess();
-            ASSERT_TRUE(finished.has_value()) << error::toString(finished.error());
-            EXPECT_FALSE(device_acc.inAccess());
-        }
-    }
-}
-
-TEST(RemoteAtomicTransfer, EmptySourceDistinguishesWouldBlockFromFinalUnderflow)
+// A UART combined transfer whose TX source runs dry early must still
+// perform the read, like the common UART transfer does after a short
+// write, instead of succeeding with rx == 0.
+TEST(RemoteTransferWire, UartShortSourceStillReads)
 {
     SessionPair pair;
     remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
     ScriptCapturePeer peer{pair.enc_b};
     attachScriptCapturePeer(pair, peer, session);
-    spi::Bus_remote bus{session, 0};
-    spi::MasterAccessConfig cfg{};
-    spi::TransferDesc desc;
-    spi::MasterAccessor accessor{bus, cfg};
-    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
-    peer.requests.clear();
 
-    EmptyStateSource open{false};
-    auto waiting = accessor.transfer(desc, &open, 1, nullptr, 0);
-    ASSERT_FALSE(waiting.has_value());
-    EXPECT_EQ(waiting.error(), error::error_t::WOULD_BLOCK);
-    EXPECT_TRUE(peer.requests.empty());
-
-    EmptyStateSource closed{true};
-    auto drained = accessor.transfer(desc, &closed, 1, nullptr, 0);
-    ASSERT_FALSE(drained.has_value());
-    EXPECT_EQ(drained.error(), error::error_t::BUFFER_UNDERFLOW);
-    EXPECT_TRUE(peer.requests.empty());
-    auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
-}
-
-TEST(RemoteServerStreamTransfer, SPIProxySelectsInlineAndStreamsAFullDisplayUnderOneAccess)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{{scratch, sizeof(scratch)}};
-    remote::RemoteServerHandler handler;
-    attachRealServer(session, adapter, handler, server);
-    PacedSPIBus device_bus;
-    spi::MasterAccessor device{device_bus, spi::MasterAccessConfig{}};
-    auto registered = server.registerSPI(0, device);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    spi::Bus_remote proxy{session, 0};
-    spi::MasterAccessor accessor{proxy, spi::MasterAccessConfig{}};
-    auto begun = accessor.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
-    const auto limit              = remote::kMaxAtomicSPITx;
-    constexpr size_t screen_bytes = 320 * 240 * 2;
-    std::vector<uint8_t> tx;
-    spi::TransferDesc desc{};
-    size_t writes = 0;
-    for (const auto count : {limit, limit + 1, screen_bytes}) {
-        SCOPED_TRACE(count);
-        const size_t offset = tx.size();
-        tx.resize(offset + count);
-        for (size_t i = offset; i < tx.size(); ++i) {
-            tx[i] = static_cast<uint8_t>(23 * i + i / 32768);
-        }
-        desc.command          = static_cast<uint32_t>(0x2A + writes);
-        desc.command_bytes    = 1;
-        desc.address          = 0x1234;
-        desc.address_bytes    = 2;
-        desc.dummy_cycles     = 3;
-        desc.command_dc_level = 0;
-        desc.address_dc_level = 1;
-        desc.data_dc_level    = 1;
-        auto result           = accessor.transfer(desc, {tx.data() + offset, count}, {});
-        ASSERT_TRUE(result.has_value()) << error::toString(result.error());
-        EXPECT_EQ(result->tx, count);
-        EXPECT_EQ(device_bus.transfer_calls, ++writes);
-        EXPECT_EQ(device_bus.stream_calls, writes - 1);
-        EXPECT_TRUE(device.inAccess());
-    }
-    auto ended = accessor.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
-    EXPECT_FALSE(device.inAccess());
-    EXPECT_TRUE(device_bus.tx_bytes == tx);
-    ASSERT_EQ(device_bus.commands.size(), 3u);
-    for (size_t i = 0; i < device_bus.commands.size(); ++i) {
-        const auto& command = device_bus.commands[i];
-        EXPECT_EQ(command.command, 0x2Au + i);
-        EXPECT_EQ(command.command_bytes, 1u);
-        EXPECT_EQ(command.address, 0x1234u);
-        EXPECT_EQ(command.address_bytes, 2u);
-        EXPECT_EQ(command.dummy_cycles, 3u);
-        EXPECT_EQ(command.command_dc_level, 0);
-        EXPECT_EQ(command.address_dc_level, 1);
-        EXPECT_EQ(command.data_dc_level, 1);
-    }
-    EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::Begin), 1);
-    EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::End), 1);
-}
-
-TEST(RemoteServerStreamTransfer, RawI2CStreamTransferIsRejectedWithoutBusActivity)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    PatternI2CBus device_bus{0x42, frame::kMaxDataPayload};
-    i2c::MasterAccessConfig device_cfg{};
-    i2c::MasterAccessor device_acc{device_bus, device_cfg};
-    auto reg = server.registerI2C(0, device_acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-    handler.server = &server;
-
-    static constexpr uint8_t kStreamId = 1;
-    uint8_t meta[]                     = {0};
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e = enc.streamTransfer(types::bus_kind_t::I2C, 0, kStreamId, 0, 1, {meta, sizeof(meta)});
-    if (e.has_value()) {
-        e = enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 11,
-                                                        {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_FALSE(server.responseDeferred());
-    ASSERT_EQ(capture.frames.size(), 1u);
-    bytecode::BytecodeRunner response{mem::defaultAllocator()};
-    response.setReceiveOnly(true);
-    auto decoded = response.run({capture.frames[0].payload.data(), capture.frames[0].payload.size()});
-    ASSERT_TRUE(decoded.has_value());
-    EXPECT_EQ(response.reportedStatus(), error::error_t::UNSUPPORTED);
-    EXPECT_EQ(device_bus.transfer_calls, 0u);
-}
-
-TEST(RemoteTransferWire, ZeroLengthI2CProbeReachesRemoteBus)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    PatternI2CBus device_bus{0x42, frame::kMaxDataPayload};
-    i2c::MasterAccessConfig device_cfg{};
-    i2c::MasterAccessor device_acc{device_bus, device_cfg};
-    auto reg = server.registerI2C(0, device_acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-    attachRealServer(session, adapter, handler, server);
-
-    i2c::Bus_remote host_bus{session, 0, i2c::IBusConfig{}};
-
-    auto ack = host_bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50), 100000);
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ack)) << "err=" << error::toString(m5hal_test_support::resultError(ack));
-    EXPECT_EQ(device_bus.probe_calls, 1u);
-    EXPECT_EQ(device_bus.last_addr, 0x42u);
-
-    auto nack = host_bus.probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50), 100000);
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(nack));
-    EXPECT_EQ(m5hal_test_support::resultError(nack), error::error_t::I2C_NO_ACK)
-        << "err=" << error::toString(m5hal_test_support::resultError(nack));
-    EXPECT_EQ(device_bus.last_addr, 0x21u);
-}
-
-TEST(RemoteTransferWire, IndependentI2cProbeIgnoresUnrepresentableStallLimit)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    PatternI2CBus device_bus{0x42, frame::kMaxDataPayload};
-    i2c::MasterAccessor device{device_bus, i2c::MasterAccessConfig{}};
-    const auto registered = server.registerI2C(0, device);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    attachRealServer(session, adapter, handler, server);
-
-    i2c::Bus_remote proxy{session, 0, i2c::IBusConfig{}};
-    const auto cfg = i2c::MasterAccessConfig{}
-                         .setAddress(0x42)
-                         .setLockWait(bus::WaitFor::ms(50))
-                         .setStallLimit(bus::WaitFor::ms(UINT64_MAX));
-    i2c::MasterAccessor host{proxy, cfg};
-    auto probe = host.probe();
-    ASSERT_TRUE(probe.has_value()) << error::toString(probe.error());
-    EXPECT_EQ(device_bus.probe_calls, 1u);
-
-    const auto begun = host.beginAccess();
-    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-    const auto empty = host.transfer(i2c::TransferDesc{}, nullptr, 0, nullptr, 0);
-    const auto ended = host.endAccess();
-    ASSERT_FALSE(empty.has_value());
-    EXPECT_EQ(empty.error(), error::error_t::UNSUPPORTED);
-    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-    EXPECT_EQ(device_bus.probe_calls, 1u);
-}
-
-TEST(RemoteServerStreamTransfer, HelloAbortsPendingStream)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    i2s::AccessConfig cfg{};
-    cfg.sample_rate_hz  = 16000;
-    cfg.bits_per_sample = 16;
-    cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
-    RecordingI2SBus bus{37};
-    i2s::TxAccessor tx{bus, cfg};
-    auto reg = server.registerI2S(0, tx);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e = enc.busWait(types::bus_kind_t::I2S, 0, bus::WaitFor::ms(1000));
-    if (e.has_value()) e = enc.streamTransfer(types::bus_kind_t::I2S, 0, 1, 8, 0, {});
-    if (e.has_value()) {
-        e = enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto first = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 3, {script_buf, script.written()},
-                                                      pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(first.has_value()) << "err=" << error::toString(first.error());
-    EXPECT_TRUE(server.responseDeferred());
-
-    auto hello = remote::RemoteServerHandler::handler(&handler, frame::Kind::HelloReq, 4, {}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(hello.has_value()) << "err=" << error::toString(hello.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_EQ(capture.frames.size(), 1u);
-    EXPECT_EQ(capture.frames[0].kind, frame::Kind::HelloResp);
-    capture.frames.clear();
-
-    auto second = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 5,
-                                                       {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_TRUE(server.responseDeferred());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    server.abortPendingStream();
-}
-
-TEST(RemoteServerStreamTransfer, PendingStreamStallTimesOut)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    server.setPendingStreamTimeout(10);
-
-    i2s::AccessConfig cfg{};
-    cfg.sample_rate_hz  = 16000;
-    cfg.bits_per_sample = 16;
-    cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
-    RecordingI2SBus bus{37};
-    i2s::TxAccessor tx{bus, cfg};
-    auto reg = server.registerI2S(0, tx);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e = enc.busWait(types::bus_kind_t::I2S, 0, bus::WaitFor::ms(1000));
-    if (e.has_value()) e = enc.streamTransfer(types::bus_kind_t::I2S, 0, 2, 8, 0, {});
-    if (e.has_value()) {
-        e = enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 6,
-                                                        {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
-    EXPECT_TRUE(server.responseDeferred());
-
-    auto first_poll = server.poll(pair.enc_b, 100);
-    ASSERT_TRUE(first_poll.has_value()) << "err=" << error::toString(first_poll.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    auto edge_poll = server.poll(pair.enc_b, 110);
-    ASSERT_TRUE(edge_poll.has_value()) << "err=" << error::toString(edge_poll.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    for (size_t i = 0; i < data::BlockSource::kMaxBlocks; ++i) {
-        auto queued = pair.enc_b.writeDelimiter();
-        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
-    }
-    auto timed_out = server.poll(pair.enc_b, 111);
-    ASSERT_TRUE(timed_out.has_value()) << error::toString(timed_out.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    auto replied = server.poll(pair.enc_b, 112);
-    ASSERT_TRUE(replied.has_value()) << error::toString(replied.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_EQ(capture.frames.size(), 1u);
-    EXPECT_EQ(capture.frames[0].kind, frame::Kind::Response);
-    EXPECT_EQ(capture.frames[0].seq, 6);
-
-    bytecode::BytecodeRunner runner{mem::defaultAllocator()};
-    runner.setReceiveOnly(true);
-    auto run = runner.run({capture.frames[0].payload.data(), capture.frames[0].payload.size()});
-    ASSERT_TRUE(run.has_value()) << "err=" << error::toString(run.error());
-    ASSERT_TRUE(runner.statusReported());
-    EXPECT_EQ(runner.reportedStatus(), error::error_t::TIMEOUT_ERROR);
-    capture.frames.clear();
-
-    auto second = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 7,
-                                                       {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_TRUE(server.responseDeferred());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    server.abortPendingStream();
-}
-
-TEST(RemoteServerStreamTransfer, RawSPIStreamTransferIsRejectedWithoutBusActivity)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    SplitRxSPIBus bus{2};
-    spi::MasterAccessConfig cfg{};
-    spi::MasterAccessor acc{bus, cfg};
-    auto reg = server.registerSPI(0, acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    uint8_t spi_meta[15] = {};
-    auto e               = enc.streamTransfer(types::bus_kind_t::SPI, 0, 2, 3, 5, {spi_meta, sizeof(spi_meta)});
-    if (e.has_value()) {
-        e = enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 10,
-                                                        {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_FALSE(server.responseDeferred());
-    ASSERT_EQ(capture.frames.size(), 1u);
-    bytecode::BytecodeRunner response{mem::defaultAllocator()};
-    response.setReceiveOnly(true);
-    auto decoded = response.run({capture.frames[0].payload.data(), capture.frames[0].payload.size()});
-    ASSERT_TRUE(decoded.has_value());
-    EXPECT_EQ(response.reportedStatus(), error::error_t::UNSUPPORTED);
-    EXPECT_TRUE(bus.tx_bytes.empty());
-    EXPECT_EQ(bus.rx_cursor, 0u);
-}
-
-class SPIStreamRequests {
-public:
-    static constexpr uint8_t stream_id = 1;
-
-    SPIStreamRequests()
-    {
-        handler.server = &server;
-        pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &responses);
-    }
-
-    ~SPIStreamRequests()
-    {
-        (void)handler.resetConnection();
-    }
-
-    template <class Build>
-    result_t<void> request(Build build)
-    {
-        uint8_t buffer[remote::kMaxScriptSize];
-        data::MemorySink sink{buffer, sizeof(buffer)};
-        bytecode::BytecodeEncoder encoder{sink};
-        auto encoded = build(encoder);
-        if (encoded.has_value()) encoded = encoder.end();
-        if (!encoded.has_value()) return encoded;
-        return remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, ++_seq, {buffer, sink.written()},
-                                                    pair.enc_b, pair.dec_b);
-    }
-
-    result_t<void> start(size_t count, uint8_t bus_id = 0)
-    {
-        return request([&](auto& encoder) -> result_t<void> {
-            auto encoded = encoder.busWait(types::bus_kind_t::SPI, bus_id, bus::WaitFor::ms(1000));
-            if (!encoded.has_value()) return encoded;
-            const uint8_t meta[15] = {0, 0, 1, 1, 0x2c, 0, 0, 0, 0x12, 0x34, 0, 0, 1, 2, 3};
-            return encoder.streamTransfer(types::bus_kind_t::SPI, bus_id, stream_id, count, 0, {meta, sizeof(meta)});
-        });
-    }
-
-    result_t<void> begin()
-    {
-        return request([](auto& encoder) -> result_t<void> {
-            auto result = encoder.busWait(types::bus_kind_t::SPI, 0, bus::WaitFor::ms(1000));
-            if (!result.has_value()) return result;
-            return encoder.busBeginTransaction(types::bus_kind_t::SPI, 0);
-        });
-    }
-
-    result_t<void> end()
-    {
-        return request([](auto& encoder) { return encoder.busEndTransaction(types::bus_kind_t::SPI, 0); });
-    }
-
-    void receive(data::ConstDataSpan bytes, uint8_t id = stream_id)
-    {
-        auto queued = pair.enc_a.writeFrame(frame::Kind::Data, id, bytes);
-        ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
-        pumpEncoderToDecoder(pair.enc_a, pair.wire_ab, pair.dec_b);
-    }
-
-    void poll(uint32_t now)
-    {
-        auto pumped = server.poll(pair.enc_b, now);
-        ASSERT_TRUE(pumped.has_value()) << error::toString(pumped.error());
-    }
-
-    void expectResponse(error::error_t expected, std::optional<bus::EndState> ending = std::nullopt,
-                        error::error_t ending_error             = error::error_t::OK,
-                        std::optional<bus::TransferStage> stage = std::nullopt)
-    {
-        pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-        ASSERT_EQ(responses.frames.size(), 1u);
-        const auto& frame = responses.frames.front();
-        EXPECT_EQ(frame.kind, frame::Kind::Response);
-        EXPECT_EQ(frame.seq, _seq);
-        bytecode::BytecodeRunner response{mem::defaultAllocator()};
-        auto status = remote::detail::decodeResponseStatus({frame.payload.data(), frame.payload.size()}, &response);
-        EXPECT_EQ(m5hal_test_support::resultError(status), expected);
-        if (ending.has_value()) {
-            ASSERT_TRUE(response.outcomeReported());
-            EXPECT_EQ(response.reportedOutcome().operation(), expected);
-            EXPECT_EQ(response.reportedOutcome().ending(), *ending);
-            EXPECT_EQ(response.reportedOutcome().endingError(), ending_error);
-            if (stage.has_value()) EXPECT_EQ(response.reportedOutcome().stage(), *stage);
-        }
-        responses.frames.clear();
-    }
-
-    SessionPair pair;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{{scratch, sizeof(scratch)}};
-    remote::RemoteServerHandler handler;
-    MuxFrameCapture responses;
-
-private:
-    uint8_t _seq = 0;
-};
-
-TEST(RemoteServerStreamTransfer, SPIGapAllowsAnotherStreamAndRejectsCompetingSPIRequest)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-
-    auto started = rig.start(8);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    EXPECT_TRUE(rig.server.responseDeferred());
-    rig.poll(0);
-    EXPECT_TRUE(accessor.inAccess());
-    EXPECT_EQ(device.transfer_calls, 1u);
-    ASSERT_EQ(device.commands.size(), 1u);
-    EXPECT_EQ(device.commands[0].command, 0x2cu);
-
-    uint8_t aux_buffer[3]{};
-    data::MemorySink aux{aux_buffer, sizeof(aux_buffer)};
-    ASSERT_TRUE(rig.pair.dec_b.setSink(2, aux));
-    const uint8_t other[]{7, 3, 2};
-    rig.receive({other, sizeof(other)}, 2);
-    rig.poll(100);
-    EXPECT_EQ(aux.written(), sizeof(other));
-    EXPECT_TRUE(std::equal(std::begin(other), std::end(other), aux_buffer));
-    EXPECT_TRUE(accessor.inAccess());
-
-    auto competing = rig.request([](auto& encoder) -> result_t<void> {
-        auto encoded = encoder.busWait(types::bus_kind_t::SPI, 0, bus::WaitFor::ms(0));
-        if (!encoded.has_value()) return encoded;
-        return encoder.transfer(0, spi::TransferDesc{}, {}, 0);
-    });
-    ASSERT_TRUE(competing.has_value()) << error::toString(competing.error());
-    rig.expectResponse(error::error_t::BUSY);
-    EXPECT_EQ(device.transfer_calls, 1u);
-
-    const uint8_t payload[]{1, 4, 9, 16, 25, 36, 49, 64};
-    rig.receive({payload, 3});
-    rig.poll(101);
-    rig.poll(102);
-    EXPECT_EQ(device.tx_bytes, (std::vector<uint8_t>{1, 4, 9}));
-    EXPECT_TRUE(accessor.inAccess());
-    rig.receive({payload + 3, 5});
-    rig.poll(103);
-    rig.poll(104);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(device.tx_bytes, std::vector<uint8_t>(std::begin(payload), std::end(payload)));
-    EXPECT_EQ(device.transfer_calls, 1u);
-    EXPECT_EQ(device.events, (std::vector<PacedSPIBus::Event>{PacedSPIBus::Event::Begin, PacedSPIBus::Event::Start,
-                                                              PacedSPIBus::Event::Drain, PacedSPIBus::Event::Drain,
-                                                              PacedSPIBus::Event::End}));
-    rig.pair.dec_b.clearSink(2);
-}
-
-TEST(RemoteServerStreamTransfer, SPIIdleTimeoutDrainsAndTheSameBusIsReusable)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    rig.server.setPendingStreamTimeout(5);
-    auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    const uint8_t prefix[]{1, 2, 3};
-    rig.receive({prefix, sizeof(prefix)});
-    rig.poll(4);
-    rig.poll(10);
-    rig.poll(11);
-    rig.expectResponse(error::error_t::TIMEOUT_ERROR);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), nullptr);
-    EXPECT_EQ(device.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
-
-    auto again = rig.start(3);
-    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    rig.receive({prefix, sizeof(prefix)});
-    rig.poll(12);
-    rig.poll(13);
-    rig.expectResponse(error::error_t::OK);
-    EXPECT_EQ(device.tx_bytes, (std::vector<uint8_t>{1, 2, 3, 1, 2, 3}));
-    EXPECT_FALSE(accessor.inAccess());
-}
-
-TEST(RemoteServerStreamTransfer, SPITimeoutClearsNestedProtocolTransaction)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    const auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    rig.server.setPendingStreamTimeout(5);
-    for (int i = 0; i < 2; ++i) {
-        const auto begun = rig.begin();
-        ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-        rig.expectResponse(error::error_t::OK);
-    }
-    ASSERT_TRUE(accessor.inAccess());
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    rig.poll(4);
-    rig.poll(10);
-    rig.poll(11);
-    rig.expectResponse(error::error_t::TIMEOUT_ERROR, bus::EndState::Released);
-    EXPECT_FALSE(accessor.inAccess());
-
-    const auto again = rig.begin();
-    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    rig.expectResponse(error::error_t::OK);
-    EXPECT_TRUE(accessor.inAccess());
-    const auto ended = rig.end();
-    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-    rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(std::count(device.events.begin(), device.events.end(), PacedSPIBus::Event::Begin), 2);
-}
-
-TEST(RemoteServerStreamTransfer, SPIProxyRequiresNewAccessAfterPeerRelease)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    PacedSPIBus device_bus;
-    spi::MasterAccessor device{device_bus, spi::MasterAccessConfig{}};
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{{scratch, sizeof(scratch)}};
-    remote::RemoteServerHandler handler;
-    attachRealServer(session, adapter, handler, server);
-    server.setPendingStreamTimeout(100);
-    const auto registered = server.registerSPI(0, device);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    spi::Bus_remote proxy{session, 0};
-    spi::MasterAccessor host{proxy, spi::MasterAccessConfig{}};
-    const auto begun = host.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-    const std::array<uint8_t, 300> prefix{};
-    data::MemorySource source{prefix.data(), prefix.size()};
-    const auto failed = host.transfer(spi::TransferDesc{}, &source, 1000, nullptr, 0);
-    EXPECT_EQ(m5hal_test_support::resultError(failed), error::error_t::TIMEOUT_ERROR);
-    EXPECT_FALSE(device.inAccess());
-    EXPECT_EQ(device_bus.tx_bytes.size(), prefix.size());
-
-    const uint8_t small[10]{};
-    const auto calls    = device_bus.transfer_calls;
-    const auto rejected = host.transfer(spi::TransferDesc{}, {small, sizeof(small)}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
-    EXPECT_EQ(device_bus.transfer_calls, calls);
-    auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
-
-    device_bus.events.clear();
-    const auto again = host.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    EXPECT_TRUE(device.inAccess());
-    for (int i = 0; i < 2; ++i) {
-        const auto sent = host.transfer(spi::TransferDesc{}, {small, sizeof(small)}, {});
-        ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
-        EXPECT_TRUE(device.inAccess());
-    }
-    ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
-    EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::Begin), 1);
-    EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::End), 1);
-}
-
-TEST(RemoteServerStreamTransfer, SPIProxyFencesDataWhenTerminalResponseIsLost)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    PacedSPIBus device_bus;
-    spi::MasterAccessor device{device_bus, spi::MasterAccessConfig{}};
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server::Config config;
-    config.max_bus_timeout_ms = 250;
-    remote::Server server{{scratch, sizeof(scratch)}, config};
-    server.setPendingStreamTimeout(60);
-    remote::RemoteServerHandler handler;
-    attachRealServer(session, adapter, handler, server);
-    const auto registered = server.registerSPI(0, device);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    auto session_config                 = session.getConfig();
-    session_config.stream_quarantine_ms = 250;
-    session.setConfig(session_config);
-
-    struct Peer {
-        remote::RemoteServerAdapter& adapter;
-        remote::RemoteServerHandler& handler;
-        data::Source& response_wire;
-        data::MuxFrameDecoder discard{mem::defaultAllocator()};
-        bool drop                = false;
-        size_t requests          = 0;
-        size_t dropped_responses = 0;
-    } peer{adapter, handler, pair.wire_ba.source()};
-    peer.discard.setFrameHandler(
-        [](void* ctx, const frame::View& view) {
-            if (view.kind == frame::Kind::Response) ++static_cast<Peer*>(ctx)->dropped_responses;
-        },
-        &peer);
-    adapter.setHandler(
-        [](void* ctx, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload, data::MuxFrameEncoder& enc,
-           data::MuxFrameDecoder& dec) {
-            auto& peer = *static_cast<Peer*>(ctx);
-            if (kind == frame::Kind::Request) ++peer.requests;
-            return remote::RemoteServerHandler::handler(&peer.handler, kind, seq, payload, enc, dec);
-        },
-        &peer);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto& peer = *static_cast<Peer*>(ctx);
-            (void)peer.adapter.service();
-            if (peer.drop) (void)peer.discard.pump(peer.response_wire);
-        },
-        &peer);
-
-    const auto hello = session.hello();
-    ASSERT_TRUE(hello.has_value()) << error::toString(hello.error());
-    spi::Bus_remote proxy{session, 0};
-    spi::MasterAccessor host{proxy, spi::MasterAccessConfig{}};
-    const auto begun = host.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-    const uint8_t prefix[]{1, 2, 3};
-    data::MemorySource source{prefix, sizeof(prefix)};
-    peer.drop            = true;
-    const auto timed_out = host.transfer(spi::TransferDesc{}, &source, 1000, nullptr, 0);
-    peer.drop            = false;
-    EXPECT_EQ(m5hal_test_support::resultError(timed_out), error::error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(peer.dropped_responses, 1u);
-    EXPECT_FALSE(device.inAccess());
-    EXPECT_EQ(device_bus.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
-
-    const auto requests = peer.requests;
-    const auto rejected = host.transfer(spi::TransferDesc{}, {prefix, 1}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
-    EXPECT_EQ(peer.requests, requests);
-    EXPECT_EQ(device_bus.transfer_calls, 1u);
-    const auto released = host.endAccess();
-    EXPECT_EQ(m5hal_test_support::resultError(released), error::error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(peer.requests, requests + 1);
-    EXPECT_FALSE(host.inAccess());
-    const auto again = host.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    const auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
-}
-
-TEST(RemoteServerStreamTransfer, SPIProxyKeepsAccessAfterLocalAndUnsupportedStreamFailures)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    PacedSPIBus device_bus;
-    device_bus.supported = false;
-    spi::MasterAccessor device{device_bus, spi::MasterAccessConfig{}};
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{{scratch, sizeof(scratch)}};
-    remote::RemoteServerHandler handler;
-    attachRealServer(session, adapter, handler, server);
-    const auto registered = server.registerSPI(0, device);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    spi::Bus_remote proxy{session, 0};
-    spi::MasterAccessor host{proxy, spi::MasterAccessConfig{}};
-    const auto begun = host.beginAccess(bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-
-    std::array<uint8_t, remote::kMaxAtomicSPITx + 1> bytes{};
-    std::array<uint8_t, data::MuxFrameEncoder::kMaxStreams> slots{};
-    for (auto& id : slots) {
-        id = session.attachStream(nullptr, nullptr);
-        ASSERT_NE(id, 0xff);
-    }
-    const auto no_slot = host.transfer(spi::TransferDesc{}, {bytes.data(), bytes.size()}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(no_slot), error::error_t::OUT_OF_RESOURCE);
-    for (auto id : slots) session.detachStream(id);
-    const auto unsupported = host.transfer(spi::TransferDesc{}, {bytes.data(), bytes.size()}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(unsupported), error::error_t::UNSUPPORTED);
-    EXPECT_TRUE(device.inAccess());
-    const auto sent = host.transfer(spi::TransferDesc{}, {bytes.data(), 1}, {});
-    ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
-    EXPECT_EQ(sent->tx, 1u);
-    EXPECT_TRUE(device.inAccess());
-    const auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
-    EXPECT_FALSE(device.inAccess());
-    EXPECT_EQ(device_bus.events, (std::vector<PacedSPIBus::Event>{PacedSPIBus::Event::Begin, PacedSPIBus::Event::Start,
-                                                                  PacedSPIBus::Event::End}));
-}
-
-TEST(RemoteServerStreamTransfer, SPIRejectsAnAccessorRegisteredUnderAnotherBusId)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    const auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    EXPECT_EQ(m5hal_test_support::resultError(rig.server.registerSPI(1, accessor)), error::error_t::INVALID_STATE);
-    EXPECT_FALSE(rig.server.runner().hasBinding(types::bus_kind_t::SPI, 1));
-    EXPECT_EQ(device.transfer_calls, 1u);
-}
-
-TEST(RemoteServerStreamTransfer, SPITimeoutLetsAnotherStreamProgressWhileDmaDrains)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    const auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    rig.server.setPendingStreamTimeout(5);
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    const uint8_t prefix[]{1, 2, 3};
-    rig.receive({prefix, sizeof(prefix)});
-    rig.poll(4);
-    device.hold_dma = true;
-    auto* cancelled = static_cast<data::BlockSource*>(rig.pair.dec_b.source(SPIStreamRequests::stream_id));
-    ASSERT_NE(cancelled, nullptr);
-    rig.receive({prefix, sizeof(prefix)});
-    ASSERT_EQ(cancelled->totalBuffered(), sizeof(prefix));
-    rig.poll(10);
-    rig.poll(11);
-    EXPECT_TRUE(accessor.inAccess());
-    EXPECT_FALSE(device.waited_before_dma_returned);
-    EXPECT_EQ(rig.pair.enc_b.output().blockCount(), 0u);
-    EXPECT_EQ(cancelled->totalBuffered(), 0u);
-    EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), cancelled);
-    // A full window of in-flight Data must leave credit for a live stream.
-    for (size_t i = 0; i < data::BlockSource::kMaxBlocks; ++i) rig.receive({prefix, 1});
-    auto* other = rig.pair.dec_b.createBlockStream(2);
-    ASSERT_NE(other, nullptr);
-    EXPECT_EQ(rig.pair.dec_b.blockStreamFreeSlots(), data::BlockSource::kMaxBlocks);
-    EXPECT_EQ(cancelled->totalBuffered(), 0u);
-    rig.receive({prefix, sizeof(prefix)}, 2);
-    rig.poll(12);
-    auto received = other->peek(sizeof(prefix));
-    ASSERT_TRUE(received.has_value()) << error::toString(received.error());
-    EXPECT_EQ(received->size, sizeof(prefix));
-    rig.pair.dec_b.destroyStream(2);
-    EXPECT_TRUE(accessor.inAccess());
-    EXPECT_TRUE(device.tx_bytes.empty());
-    // Late SPI data must not stage any new DMA during cancellation.
-    rig.receive({prefix, sizeof(prefix)});
-    device.hold_dma = false;
-    rig.poll(13);
-    rig.expectResponse(error::error_t::TIMEOUT_ERROR, bus::EndState::Released);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(device.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
-}
-
-TEST(RemoteServerStreamTransfer, SPIPersistentDmaReapErrorRespondsAndLetsAnotherBusStream)
-{
-    PacedSPIBus device, other_device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    spi::MasterAccessor other{other_device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    registered = rig.server.registerSPI(1, other);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    rig.server.setPendingStreamTimeout(5);
-    auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    const uint8_t prefix[]{1, 2, 3};
-    rig.receive({prefix, sizeof(prefix)});
-    rig.poll(4);
-    device.hold_dma = true;
-    rig.poll(10);
-    device.reap_error = error::error_t::IO_ERROR;
-    rig.poll(11);
-    rig.expectResponse(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck, error::error_t::IO_ERROR);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(device.dmaBytes(), sizeof(prefix));
-    EXPECT_EQ(device.events.back(), PacedSPIBus::Event::Start);
-    EXPECT_FALSE(device.waited_before_dma_returned);
-    const auto end = rig.end();
-    ASSERT_TRUE(end.has_value()) << error::toString(end.error());
-    rig.expectResponse(error::error_t::IO_ERROR);
-    EXPECT_EQ(device.dmaBytes(), sizeof(prefix));
-
-    started = rig.start(sizeof(prefix), 1);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    rig.receive({prefix, sizeof(prefix)});
-    rig.poll(12);
-    rig.poll(13);
-    rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-    EXPECT_EQ(other_device.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
-    EXPECT_EQ(device.dmaBytes(), sizeof(prefix));
-}
-
-TEST(RemoteServerStreamTransfer, SPIChecksDeferredSupportUnderAccessLockBeforePhysicalBegin)
-{
-    PacedSPIBus device;
-    device.lose_deferred_on_lock = true;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    const auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    rig.expectResponse(error::error_t::UNSUPPORTED, bus::EndState::NotRun, error::error_t::OK,
-                       bus::TransferStage::Begin);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_TRUE(device.events.empty());
-    EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), nullptr);
-}
-
-TEST(RemoteServerStreamTransfer, SPIBeginFailureReportsStuckAndAllowsEndRecovery)
-{
-    for (bool explicit_begin : {false, true}) {
-        SCOPED_TRACE(explicit_begin);
-        PacedSPIBus device;
-        spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-        SPIStreamRequests rig;
-        const auto registered = rig.server.registerSPI(0, accessor);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        device.begin_error = error::error_t::IO_ERROR;
-        device.end_stuck   = true;
-        const auto started = explicit_begin ? rig.begin() : rig.start(12);
-        ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-        rig.expectResponse(error::error_t::IO_ERROR, bus::EndState::Stuck, error::error_t::INVALID_ARGUMENT,
-                           bus::TransferStage::Begin);
-        EXPECT_FALSE(accessor.inAccess());
-        EXPECT_EQ(device.transfer_calls, 0u);
-
-        const auto retry = explicit_begin ? rig.begin() : rig.start(12);
-        ASSERT_TRUE(retry.has_value()) << error::toString(retry.error());
-        rig.expectResponse(error::error_t::INVALID_ARGUMENT, bus::EndState::Stuck, error::error_t::INVALID_ARGUMENT,
-                           bus::TransferStage::Begin);
-        EXPECT_EQ(device.recoveries, 1u);
-        device.end_stuck = false;
-        const auto ended = rig.end();
-        ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-        rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-        EXPECT_EQ(device.recoveries, 2u);
-    }
-}
-
-TEST(RemoteServerStreamTransfer, SPIStartErrorKeepsReleasedAndStuckOutcomes)
-{
-    for (bool stuck : {false, true}) {
-        SCOPED_TRACE(stuck);
-        PacedSPIBus device;
-        spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-        SPIStreamRequests rig;
-        const auto registered = rig.server.registerSPI(0, accessor);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        device.start_error = error::error_t::IO_ERROR;
-        device.end_stuck   = stuck;
-        const auto started = rig.start(12);
-        ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-        rig.expectResponse(error::error_t::IO_ERROR, stuck ? bus::EndState::Stuck : bus::EndState::Released,
-                           stuck ? error::error_t::INVALID_ARGUMENT : error::error_t::OK);
-        EXPECT_FALSE(accessor.inAccess());
-        EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), nullptr);
-        if (stuck) {
-            device.end_stuck = false;
-            const auto ended = rig.end();
-            ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-            rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-            EXPECT_EQ(device.recoveries, 1u);
-        }
-    }
-}
-
-TEST(RemoteServerStreamTransfer, SPIUnconfiguredAccessorCannotStartStream)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor;
-    const auto bound = accessor.bind(device);
-    ASSERT_TRUE(bound.has_value()) << error::toString(bound.error());
-    SPIStreamRequests rig;
-    const auto registered = rig.server.runner().registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    rig.expectResponse(error::error_t::INVALID_STATE, bus::EndState::NotRun);
-    EXPECT_TRUE(device.events.empty());
-    EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), nullptr);
-}
-
-TEST(RemoteServerStreamTransfer, SPIStuckTransactionAllowsEndToRetryRecovery)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    SPIStreamRequests rig;
-    const auto registered = rig.server.registerSPI(0, accessor);
-    ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-    const auto begun = rig.begin();
-    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-    rig.expectResponse(error::error_t::OK);
-
-    device.start_error = error::error_t::IO_ERROR;
-    device.end_stuck   = true;
-    const auto started = rig.start(12);
-    ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    rig.expectResponse(error::error_t::IO_ERROR, bus::EndState::Stuck, error::error_t::INVALID_ARGUMENT);
-    EXPECT_FALSE(accessor.inAccess());
-    const auto rejected = rig.begin();
-    ASSERT_TRUE(rejected.has_value()) << error::toString(rejected.error());
-    rig.expectResponse(error::error_t::INVALID_STATE);
-
-    device.end_stuck = false;
-    const auto ended = rig.end();
-    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
-    rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-    EXPECT_EQ(device.recoveries, 1u);
-    const auto again = rig.begin();
-    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    rig.expectResponse(error::error_t::OK);
-    EXPECT_TRUE(accessor.inAccess());
-    const auto closed = rig.end();
-    ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
-    rig.expectResponse(error::error_t::OK, bus::EndState::Released);
-    EXPECT_FALSE(accessor.inAccess());
-}
-
-TEST(RemoteServerStreamTransfer, SPIServerDestructionClosesPendingAccess)
-{
-    PacedSPIBus device;
-    spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-    {
-        SPIStreamRequests rig;
-        device.observed_decoder   = &rig.pair.dec_b;
-        device.observed_stream_id = SPIStreamRequests::stream_id;
-        const auto registered     = rig.server.registerSPI(0, accessor);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        const auto started = rig.start(12);
-        ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-        const uint8_t prefix[]{1, 2, 3};
-        rig.receive({prefix, sizeof(prefix)});
-        rig.poll(4);
-        EXPECT_TRUE(accessor.inAccess());
-    }
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(device.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
-    EXPECT_EQ(device.events.back(), PacedSPIBus::Event::End);
-}
-
-TEST(RemoteServerStreamTransfer, SPIResetDrainsBeforeDestroyingStreamAndReleasingBus)
-{
-    enum class Cancel { Hello, Disconnect, BusRelease };
-    for (auto cancel : {Cancel::Hello, Cancel::Disconnect, Cancel::BusRelease}) {
-        SCOPED_TRACE(static_cast<int>(cancel));
-        PacedSPIBus device;
-        remote::ServerPhysicalBusPool physical_pool;
-        remote::ServerBusPool pool;
-        SPIStreamRequests rig;
-        pool.server      = &rig.server;
-        pool.phys        = &physical_pool;
-        rig.handler.pool = &pool;
-        rig.server.setBusCreateHandler(&remote::ServerBusPool::handler, &pool);
-        auto& slot      = pool.spi[0];
-        slot.acc        = new (slot.acc_buf) spi::MasterAccessor{device, spi::MasterAccessConfig{}};
-        slot.used       = true;
-        auto registered = rig.server.registerSPI(0, *slot.acc);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        device.observed_binding   = &slot;
-        device.observed_decoder   = &rig.pair.dec_b;
-        device.observed_stream_id = SPIStreamRequests::stream_id;
-
-        auto started = rig.start(8);
-        ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-        const uint8_t prefix[]{0x11, 0x22, 0x33};
-        rig.receive({prefix, sizeof(prefix)});
-        rig.poll(1);
-        EXPECT_TRUE(device.tx_bytes.empty());
-        const uint8_t buffered[]{0x44, 0x55};
-        rig.receive({buffered, sizeof(buffered)});
-
-        result_t<void> stopped;
-        if (cancel == Cancel::Hello) {
-            stopped = remote::RemoteServerHandler::handler(&rig.handler, frame::Kind::HelloReq, 11, {}, rig.pair.enc_b,
-                                                           rig.pair.dec_b);
-        } else if (cancel == Cancel::Disconnect) {
-            stopped = rig.handler.resetConnection();
-        } else {
-            stopped = rig.request([](auto& encoder) { return encoder.busRelease(types::bus_kind_t::SPI, 0); });
-        }
-        ASSERT_TRUE(stopped.has_value()) << error::toString(stopped.error());
-        EXPECT_EQ(device.events, (std::vector<PacedSPIBus::Event>{PacedSPIBus::Event::Begin, PacedSPIBus::Event::Start,
-                                                                  PacedSPIBus::Event::Drain, PacedSPIBus::Event::End}));
-        EXPECT_EQ(device.tx_bytes, std::vector<uint8_t>(std::begin(prefix), std::end(prefix)));
-        EXPECT_EQ(rig.pair.dec_b.source(SPIStreamRequests::stream_id), nullptr);
-        EXPECT_FALSE(slot.used);
-        EXPECT_FALSE(rig.server.runner().hasBinding(types::bus_kind_t::SPI, 0));
-    }
-}
-
-TEST(RemoteServerStreamTransfer, SPIPrescanRejectsUnsupportedStreamsBeforeEarlierInstructionsRun)
-{
-    struct Case {
-        types::bus_kind_t kind;
-        bool supported;
-        uint32_t tx_len;
-        uint32_t rx_len;
-    };
-    const Case cases[] = {{types::bus_kind_t::SPI, false, 3, 0},
-                          {types::bus_kind_t::SPI, true, 3, 5},
-                          {types::bus_kind_t::SPI, true, 0, 5},
-                          {types::bus_kind_t::I2C, true, 3, 0}};
-    for (const auto& c : cases) {
-        SCOPED_TRACE(c.rx_len);
-        PacedSPIBus device;
-        device.supported = c.supported;
-        spi::MasterAccessor accessor{device, spi::MasterAccessConfig{}};
-        SPIStreamRequests rig;
-        auto registered = rig.server.registerSPI(0, accessor);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        auto requested = rig.request([&](auto& encoder) -> result_t<void> {
-            auto encoded = encoder.busWait(types::bus_kind_t::SPI, 0, bus::WaitFor::ms(1000));
-            if (encoded.has_value()) encoded = encoder.transfer(0, spi::TransferDesc{}, {}, 0);
-            if (encoded.has_value()) encoded = encoder.busWait(c.kind, 0, bus::WaitFor::ms(1000));
-            if (!encoded.has_value()) return encoded;
-            const uint8_t meta[15]{};
-            return encoder.streamTransfer(c.kind, 0, SPIStreamRequests::stream_id, c.tx_len, c.rx_len,
-                                          {meta, sizeof(meta)});
-        });
-        ASSERT_TRUE(requested.has_value()) << error::toString(requested.error());
-        rig.expectResponse(error::error_t::UNSUPPORTED);
-        EXPECT_TRUE(device.events.empty());
-        EXPECT_FALSE(accessor.inAccess());
-    }
-}
-
-TEST(RemoteServerStreamTransfer, StreamTransferMustBeTerminal)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-
-    i2s::AccessConfig cfg{};
-    cfg.sample_rate_hz  = 16000;
-    cfg.bits_per_sample = 16;
-    cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
-    RecordingI2SBus bus{37};
-    i2s::TxAccessor tx{bus, cfg};
-    auto reg = server.registerI2S(0, tx);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    handler.server = &server;
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e                        = enc.streamTransfer(types::bus_kind_t::I2S, 0, 3, 8, 0, {});
-    const size_t configure_offset = script.written();
-    if (e.has_value()) {
-        e = enc.i2sConfig(0, cfg);
-    }
-    if (e.has_value()) {
-        e = enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 8,
-                                                        {script_buf, script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(handled.has_value()) << "err=" << error::toString(handled.error());
-    EXPECT_FALSE(server.responseDeferred());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_EQ(capture.frames.size(), 1u);
-    EXPECT_EQ(capture.frames[0].kind, frame::Kind::Response);
-    EXPECT_EQ(capture.frames[0].seq, 8);
-    EXPECT_EQ(bus.write_calls, 0u);
-
-    bytecode::BytecodeRunner runner{mem::defaultAllocator()};
-    runner.setReceiveOnly(true);
-    auto run = runner.run({capture.frames[0].payload.data(), capture.frames[0].payload.size()});
-    ASSERT_TRUE(run.has_value()) << "err=" << error::toString(run.error());
-    ASSERT_TRUE(runner.statusReported());
-    EXPECT_EQ(runner.reportedStatus(), error::error_t::INVALID_ARGUMENT);
-    EXPECT_EQ(runner.reportedOffset(), configure_offset);
-    capture.frames.clear();
-
-    // rx-only stream transfers defer the response the same way, so the
-    // terminal rule applies to them too: a later instruction's stored
-    // slots would be dropped from the deferred Response.
-    data::MemorySink rx_script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder rx_enc{rx_script};
-    e                           = rx_enc.streamTransfer(types::bus_kind_t::I2S, 0, 5, 0, 8, {});
-    const size_t rx_only_offset = rx_script.written();
-    if (e.has_value()) {
-        e = rx_enc.i2sConfig(0, cfg);
-    }
-    if (e.has_value()) {
-        e = rx_enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto rx_handled = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 10,
-                                                           {script_buf, rx_script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(rx_handled.has_value()) << "err=" << error::toString(rx_handled.error());
-    EXPECT_FALSE(server.responseDeferred());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_EQ(capture.frames.size(), 1u);
-    EXPECT_EQ(capture.frames[0].kind, frame::Kind::Response);
-    EXPECT_EQ(capture.frames[0].seq, 10);
-    bytecode::BytecodeRunner rx_runner{mem::defaultAllocator()};
-    rx_runner.setReceiveOnly(true);
-    auto rx_run = rx_runner.run({capture.frames[0].payload.data(), capture.frames[0].payload.size()});
-    ASSERT_TRUE(rx_run.has_value()) << "err=" << error::toString(rx_run.error());
-    ASSERT_TRUE(rx_runner.statusReported());
-    EXPECT_EQ(rx_runner.reportedStatus(), error::error_t::INVALID_ARGUMENT);
-    EXPECT_EQ(rx_runner.reportedOffset(), rx_only_offset);
-    capture.frames.clear();
-
-    data::MemorySink second_script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder second_enc{second_script};
-    e = second_enc.busWait(types::bus_kind_t::I2S, 0, bus::WaitFor::ms(1000));
-    if (e.has_value()) e = second_enc.streamTransfer(types::bus_kind_t::I2S, 0, 4, 8, 0, {});
-    if (e.has_value()) {
-        e = second_enc.end();
-    }
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-
-    auto second = remote::RemoteServerHandler::handler(&handler, frame::Kind::Request, 9,
-                                                       {script_buf, second_script.written()}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_TRUE(server.responseDeferred());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    EXPECT_TRUE(capture.frames.empty());
-
-    server.abortPendingStream();
-}
-
-TEST(MuxRemoteSession, AttachStreamTxOnly)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-
-    const uint8_t raw[] = {0x11, 0x22, 0x33};
-    data::MemorySource src{raw, sizeof(raw)};
-
-    uint8_t id = session.attachStream(&src, nullptr);
-    EXPECT_NE(id, 0xFF);
-
-    session.detachStream(id);
-}
-
-TEST(MuxRemoteSession, AttachStreamRxOnly)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-
-    uint8_t rx_buf[64] = {};
-    data::MemorySink sink{rx_buf, sizeof(rx_buf)};
-
-    uint8_t id = session.attachStream(nullptr, &sink);
-    EXPECT_NE(id, 0xFF);
-
-    session.detachStream(id);
-}
-
-TEST(MuxRemoteSession, AttachStreamBidirectional)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-
-    const uint8_t tx_data[] = {0xAA, 0xBB};
-    data::MemorySource tx_src{tx_data, sizeof(tx_data)};
-    uint8_t rx_buf[64] = {};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-
-    uint8_t id = session.attachStream(&tx_src, &rx_sink);
-    EXPECT_NE(id, 0xFF);
-
-    EXPECT_EQ(session.encoder().stream(id), &tx_src);
-
-    session.detachStream(id);
-    EXPECT_EQ(session.encoder().stream(id), nullptr);
-}
-
-TEST(MuxRemoteSession, AttachStreamDataRoundtrip)
-{
-    SessionPair pair;
-    remote::RemoteSession session_a{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-
-    const uint8_t tx_data[] = {0xDE, 0xAD, 0xBE, 0xEF};
-    data::MemorySource tx_src{tx_data, sizeof(tx_data)};
-    uint8_t rx_buf[64] = {};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-
-    uint8_t id = session_a.attachStream(&tx_src, &rx_sink);
-
-    auto* server_rx = pair.dec_b.createStream(id, 512);
-    ASSERT_NE(server_rx, nullptr);
-
-    pumpValue(pair.enc_a);
-    pair.pump();
-
-    auto peeked = server_rx->peek(256);
-    ASSERT_TRUE(peeked.has_value());
-    ASSERT_EQ(peeked.value().size, sizeof(tx_data));
-    EXPECT_EQ(::memcmp(peeked.value().data, tx_data, sizeof(tx_data)), 0);
-
-    const uint8_t reply[] = {0xCA, 0xFE};
-    (void)pair.enc_b.writeFrame(frame::Kind::Data, id, {reply, sizeof(reply)});
-    pair.pump();
-
-    EXPECT_EQ(rx_buf[0], 0xCA);
-    EXPECT_EQ(rx_buf[1], 0xFE);
-
-    session_a.detachStream(id);
-}
-
-// ---- RemoteSession stream_id quarantine (host-timeout resync) -------------
-//
-// A peer that captures a Request's seq/b3 but withholds its Response,
-// standing in for a device that is still mid-transfer when the host gives up
-// waiting (spec/design/remote.md §timeout / resync). sendPendingResponse()
-// releases it later on demand so tests can control exactly when the
-// "delayed terminal frame" arrives.
-struct DelayedResponsePeer {
-    data::MuxFrameEncoder* enc = nullptr;
-    bool captured              = false;
-    uint8_t seq                = 0;
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        auto* p = static_cast<DelayedResponsePeer*>(ctx);
-        if (view.kind == frame::Kind::Request) {
-            p->captured = true;
-            p->seq      = view.b3;
-        }
-    }
-
-    void sendPendingResponse()
-    {
-        const uint8_t payload[] = {0x00};
-        (void)enc->writeFrame(frame::Kind::Response, seq, {payload, sizeof(payload)});
-    }
-};
-
-// Answers the current Request normally, but first (once) replays a stale
-// Response for an earlier, already-quarantined seq — reproducing the
-// "mismatched frame observed while awaitResponse() is waiting on a *later*
-// request" release path.
-struct StaleThenCurrentResponsePeer {
-    data::MuxFrameEncoder* enc = nullptr;
-    bool has_stale             = false;
-    uint8_t stale_seq          = 0;
-
-    void queueStale(uint8_t seq)
-    {
-        has_stale = true;
-        stale_seq = seq;
-    }
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        auto* p = static_cast<StaleThenCurrentResponsePeer*>(ctx);
-        if (view.kind != frame::Kind::Request) {
-            return;
-        }
-        if (p->has_stale) {
-            const uint8_t stale_payload[] = {0x01};
-            (void)p->enc->writeFrame(frame::Kind::Response, p->stale_seq, {stale_payload, sizeof(stale_payload)});
-            p->has_stale = false;
-        }
-        const uint8_t resp[] = {0x02};
-        (void)p->enc->writeFrame(frame::Kind::Response, view.b3, {resp, sizeof(resp)});
-    }
-};
-
-// Answers every normal Request immediately (same seq echoed back), but
-// never answers a NORESP request (bit7 of B3 set) — matching the real
-// protocol contract for requestNoResponse() (spec/design/remote.md
-// "NORESP request").
-struct NorespAwareEchoPeer {
-    data::MuxFrameEncoder* enc = nullptr;
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        auto* p = static_cast<NorespAwareEchoPeer*>(ctx);
-        if (view.kind != frame::Kind::Request || (view.b3 & 0x80) != 0) {
-            return;
-        }
-        const uint8_t resp[] = {0x00};
-        (void)p->enc->writeFrame(frame::Kind::Response, view.b3, {resp, sizeof(resp)});
-    }
-};
-
-// A Source whose peek()/advance() always fail. Used to force a pumpWire()
-// error strictly after a Request has already been enqueued/flushed to a
-// separate, real TX sink — reproducing the "post-enqueue, non-timeout
-// pump error" case without needing a peer at all.
-class AlwaysFailingSource : public data::Source {
-public:
-    result_t<data::ConstDataSpan> peek(size_t) override
-    {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    }
-    result_t<void> advance(size_t) override
-    {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    }
-    bool eof() const override
-    {
-        return false;
-    }
-};
-
-class AlwaysFailingSink : public data::Sink {
-public:
-    result_t<data::DataSpan> reserve(size_t) override
-    {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    }
-    result_t<void> commit(size_t) override
-    {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    }
-    bool closed() const override
-    {
-        return false;
-    }
-};
-
-static void setPairPeerPoll(SessionPair& pair, remote::RemoteSession& session)
-{
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* p = static_cast<SessionPair*>(ctx);
-            p->pump();
-        },
-        &pair);
-}
-
-TEST(MuxRemoteSession, TxDrainHardErrorIsReturnedBeforeResponseTimeout)
-{
-    SessionPair pair;
-    AlwaysFailingSink failing_tx;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), failing_tx};
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 1000;
-    session.setConfig(cfg);
-
-    const uint8_t script[] = {0x00};
-    auto result            = session.request({script, sizeof(script)});
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), error::error_t::IO_ERROR);
-    EXPECT_TRUE(session.lastRequestEnqueued());
-}
-
-TEST(MuxRemoteSession, TimedOutStreamIsNotImmediatelyReused)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    EXPECT_EQ(timed_out.error(), error::error_t::TIMEOUT_ERROR);
-    ASSERT_TRUE(peer.captured);
-    session.quarantineStream(id0, seq0);
-
-    // The quarantined id must not come back out of allocateStreamId() while
-    // its release condition is still unmet.
-    const uint8_t next = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(next, 0xFF);
-    EXPECT_NE(next, id0);
-    session.detachStream(next);
-}
-
-TEST(MuxRemoteSession, DelayedResponseObservedViaPollReleasesQuarantineForReuse)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // Fill the rest of the pool so id0 is the only slot that a subsequent
-    // allocateStreamId() could hand out once released.
-    std::array<uint8_t, remote::RemoteSession::kMaxStreams> filled{};
-    size_t filled_count = 0;
-    for (;;) {
-        const uint8_t id = session.attachStream(nullptr, nullptr);
-        if (id == 0xFF) {
-            break;
-        }
-        filled[filled_count++] = id;
-    }
-    EXPECT_EQ(session.attachStream(nullptr, nullptr), 0xFF);
-
-    // The delayed terminal Response arrives and is observed purely through
-    // poll() — no awaitResponse() is pending at this point.
-    peer.sendPendingResponse();
-    auto polled = session.poll();
-    ASSERT_TRUE(polled.has_value());
-
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-
-    for (size_t i = 0; i < filled_count; ++i) {
-        session.detachStream(filled[i]);
-    }
-}
-
-TEST(MuxRemoteSession, MismatchedFrameDuringAwaitResponseReleasesQuarantine)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer stall_peer;
-    stall_peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &stall_peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // The next request's peer replays the stale Response for the timed-out
-    // seq before answering the new one, so awaitResponse() must observe the
-    // mismatch (b3 != its own awaiting seq) and still release id0.
-    StaleThenCurrentResponsePeer peer2;
-    peer2.enc = &pair.enc_b;
-    peer2.queueStale(stall_peer.seq);
-    pair.dec_b.setFrameHandler(&StaleThenCurrentResponsePeer::onFrame, &peer2);
-
-    cfg.response_timeout_ms = 2000;
-    session.setConfig(cfg);
-    const uint8_t script2[] = {0x01};
-    auto ok                 = session.request({script2, sizeof(script2)});
-    ASSERT_TRUE(ok.has_value()) << "err=" << error::toString(ok.error());
-
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-}
-
-TEST(MuxRemoteSession, ShortQuarantineTimerExpiresWithoutAnyResponse)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                 = session.getConfig();
-    cfg.response_timeout_ms  = 5;
-    cfg.stream_quarantine_ms = 5;  // shortened insurance timer
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // No Response ever arrives for this seq — only the insurance timer can
-    // release the entry.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-}
-
-TEST(MuxRemoteSession, AllStreamsQuarantinedExhaustsAttachPool)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t script[] = {0x00};
-    for (uint8_t i = 0; i < remote::RemoteSession::kMaxStreams; ++i) {
-        const uint8_t id = session.attachStream(nullptr, nullptr);
-        ASSERT_EQ(id, i);
-        uint8_t seq    = 0xFF;
-        auto timed_out = session.request({script, sizeof(script)}, &seq);
-        ASSERT_FALSE(timed_out.has_value());
-        session.quarantineStream(id, seq);
-    }
-
-    EXPECT_EQ(session.attachStream(nullptr, nullptr), 0xFF);
-}
-
-TEST(MuxRemoteSession, QuarantinedStreamDataFrameDoesNotLeakIntoNewSink)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    uint8_t rx_buf[64] = {};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-    const uint8_t id1 = session.attachStream(nullptr, &rx_sink);
-    ASSERT_EQ(id1, 1u);
-
-    // Stray Data for the still-quarantined id must not surface anywhere —
-    // it targets a stream whose Sink was cleared by quarantineStream(), so
-    // the decoder has to drop it (mux.inl deliverData() null-Sink path).
-    const uint8_t stray[] = {0xEE, 0xEE};
-    (void)pair.enc_b.writeFrame(frame::Kind::Data, id0, {stray, sizeof(stray)});
-
-    // Legitimate Data for the new transfer's id, in the same pump batch.
-    const uint8_t good[] = {0x01, 0x02};
-    (void)pair.enc_b.writeFrame(frame::Kind::Data, id1, {good, sizeof(good)});
-
-    pair.pump();
-
-    EXPECT_EQ(rx_buf[0], 0x01);
-    EXPECT_EQ(rx_buf[1], 0x02);
-    EXPECT_EQ(rx_buf[2], 0x00);  // untouched — the stray Data never reached this sink
-    session.detachStream(id1);
-}
-
-TEST(MuxRemoteSession, HelloClearsAllQuarantine)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // Switch the peer to answer HelloReq so hello() can succeed.
-    pair.dec_b.setFrameHandler(
-        [](void* ctx, const frame::View& view) {
-            auto* enc = static_cast<data::MuxFrameEncoder*>(ctx);
-            if (view.kind == frame::Kind::HelloReq) {
-                uint8_t caps[] = {remote::kProtocolVersion,
-                                  remote::kHelloFlagWaitAndOutcome,
-                                  0,
-                                  6,
-                                  remote::kHelloExtensionWaitAndOutcome,
-                                  4,
-                                  0xe8,
-                                  3,
-                                  0,
-                                  0};
-                (void)enc->writeFrame(frame::Kind::HelloResp, view.b3, {caps, sizeof(caps)});
-            }
-        },
-        &pair.enc_b);
-
-    cfg.response_timeout_ms = 2000;
-    session.setConfig(cfg);
-    auto hr = session.hello();
-    ASSERT_TRUE(hr.has_value()) << "err=" << error::toString(hr.error());
-
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-}
-
-TEST(MuxRemoteSession, ResetDoesNotClearQuarantine)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // reset() is fire-and-forget: the host never waits for the device's
-    // reset Response, so a successful send proves nothing about whether
-    // the device has stopped the old transfer (spec/design/remote.md
-    // §timeout / resync, item 3). Only a terminal-frame match, the
-    // insurance timer, or hello() may release the entry.
-    cfg.response_timeout_ms = 2000;
-    session.setConfig(cfg);
-    auto reset_result = session.reset();
-    ASSERT_TRUE(reset_result.has_value()) << "err=" << error::toString(reset_result.error());
-
-    const uint8_t next = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(next, 0xFF);
-    EXPECT_NE(next, id0);
-    session.detachStream(next);
-}
-
-TEST(MuxRemoteSession, StaleDataRefreshesQuarantineInactivityTimer)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    // Margins are deliberately wide (50ms refresh vs 250ms window): a loaded
-    // CI host can stall this thread for tens of ms, which must not read as
-    // "the producer went quiet".
-    cfg.stream_quarantine_ms = 250;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    // Keep delivering stray Data for the quarantined id across more wall
-    // time than one insurance-timer window (8 * 50ms > 250ms). Each arrival
-    // must reset the "last activity seen" clock via the stale-Data observer
-    // — mirroring the server's own inactivity semantics
-    // (Config::stream_quarantine_ms) instead of expiring on a fixed
-    // deadline.
-    const uint8_t stray[] = {0xEE};
-    for (int i = 0; i < 8; ++i) {
-        (void)pair.enc_b.writeFrame(frame::Kind::Data, id0, {stray, sizeof(stray)});
-        pair.pump();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-
-    const uint8_t still_quarantined = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(still_quarantined, 0xFF);
-    EXPECT_NE(still_quarantined, id0);
-    session.detachStream(still_quarantined);
-
-    // Once the stray Data stops, the insurance timer runs its course from
-    // its last refresh.
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-}
-
-TEST(MuxRemoteSession, StaleDataRefreshesQuarantineForRxBearingStream)
-{
-    // Same as above but the quarantined stream HAD an rx Sink (the common
-    // shape for the contamination hazard): after quarantineStream() the
-    // decoder stream stays `active` with its direct Sink cleared, which is
-    // a different deliverData() branch than the never-had-a-Sink case — it
-    // must feed the inactivity timer all the same.
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    // Same wide margins as the tx-only variant above (load tolerance).
-    cfg.stream_quarantine_ms = 250;
-    session.setConfig(cfg);
-
-    uint8_t rx_buf[32];
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-    const uint8_t id0 = session.attachStream(nullptr, &rx_sink);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    session.quarantineStream(id0, seq0);
-
-    const uint8_t stray[] = {0xEE};
-    for (int i = 0; i < 8; ++i) {
-        (void)pair.enc_b.writeFrame(frame::Kind::Data, id0, {stray, sizeof(stray)});
-        pair.pump();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-
-    const uint8_t still_quarantined = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(still_quarantined, 0xFF);
-    EXPECT_NE(still_quarantined, id0);
-    session.detachStream(still_quarantined);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    const uint8_t reused = session.attachStream(nullptr, nullptr);
-    EXPECT_EQ(reused, id0);
-    session.detachStream(reused);
-}
-
-// Calls remoteTransferWire() directly (the actual production integration
-// branch every Bus_remote::transfer()/write()/read() runs through) instead
-// of manually invoking quarantineStream() the way the RemoteSession-level
-// quarantine tests do. Reverting remote_transfer.inl's quarantine-vs-detach
-// decision to an unconditional detach would leave those tests green, but
-// must fail this one.
-TEST(RemoteTransferWire, TimedOutRequestAutoQuarantinesStreamIdThroughProductionPath)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    // Captures the Request but never answers it — the peer's device-side
-    // processing is still "in flight" from the host's point of view.
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    uint8_t tx[]  = {0x01, 0x02, 0x03};
-    uint8_t rx[4] = {};
+    uart::Bus_remote bus{session, 3, uart::IBusConfig{}};
+    uart::AccessConfig cfg{};
+    cfg.baud_rate = 115200;
+    uart::Accessor accessor{bus, cfg};
+    uint8_t tx[]  = {0x51, 0x52};
+    uint8_t rx[3] = {};
     data::MemorySource src{tx, sizeof(tx)};
     data::MemorySink dst{rx, sizeof(rx)};
 
-    auto r = remote::remoteTransferWire(&session, types::bus_kind_t::UART, 0, {}, {}, &src, sizeof(tx), &dst,
-                                        sizeof(rx), cfg.response_timeout_ms);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), error::error_t::TIMEOUT_ERROR);
-    ASSERT_TRUE(peer.captured);
-
-    // remoteTransferWire() attached stream_id 0 (fresh session) and must
-    // have quarantined it on this timeout, not freed it for immediate
-    // reuse.
-    const uint8_t next = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(next, 0xFF);
-    EXPECT_NE(next, 0u);
-    session.detachStream(next);
-}
-
-TEST(MuxRemoteSession, SeqWrapDuringQuarantineDoesNotMisreleaseIt)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    setPairPeerPoll(pair, session);
-
-    DelayedResponsePeer peer;
-    peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&DelayedResponsePeer::onFrame, &peer);
-
-    auto cfg                = session.getConfig();
-    cfg.response_timeout_ms = 5;
-    session.setConfig(cfg);
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto timed_out         = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(timed_out.has_value());
-    ASSERT_EQ(seq0, 0u);  // first seq issued by a fresh session
-    session.quarantineStream(id0, seq0);
-
-    // Switch to a peer that answers normal requests immediately (echoing
-    // their seq) but stays silent for NORESP ones, matching the protocol.
-    NorespAwareEchoPeer echo_peer;
-    echo_peer.enc = &pair.enc_b;
-    pair.dec_b.setFrameHandler(&NorespAwareEchoPeer::onFrame, &echo_peer);
-    cfg.response_timeout_ms = 2000;
-    session.setConfig(cfg);
-
-    // Cycle the seq counter across the full 7 bit space (128 values) via
-    // NORESP requests. Without nextSeq() skipping the quarantined seq
-    // the 128th call here would land back on seq 0 — id0's own
-    // quarantined seq — and a later unrelated Response for that reused seq
-    // would incorrectly release id0's quarantine.
-    const uint8_t norresp_script[] = {0x01};
-    for (int i = 0; i < 127; ++i) {
-        auto r = session.requestNoResponse({norresp_script, sizeof(norresp_script)});
-        ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error()) << " i=" << i;
-    }
-
-    // This normal request must NOT have been assigned seq 0 (skipped
-    // because it is still quarantined), and its Response must not release
-    // id0's entry.
-    const uint8_t script2[] = {0x02};
-    uint8_t seq1            = 0xFF;
-    auto ok                 = session.request({script2, sizeof(script2)}, &seq1);
-    ASSERT_TRUE(ok.has_value()) << "err=" << error::toString(ok.error());
-    EXPECT_NE(seq1, 0u);
-
-    const uint8_t next = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(next, 0xFF);
-    EXPECT_NE(next, id0);
-    session.detachStream(next);
-}
-
-TEST(MuxRemoteSession, NonTimeoutPumpErrorAfterEnqueueAlsoQuarantines)
-{
-    SessionPair pair;
-    AlwaysFailingSource failing_rx;
-    // wire_tx is a real, working sink (pair.wire_ab.sink()) so writeFrame()
-    // + flushTx() genuinely enqueue and drain the Request before the
-    // always-failing RX source is ever touched — reproducing "the Request
-    // left the host, but the failure that follows has nothing to do with a
-    // response timeout", the simplest peer-free form of this case.
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, failing_rx, pair.wire_ab.sink()};
-
-    const uint8_t id0 = session.attachStream(nullptr, nullptr);
-    ASSERT_EQ(id0, 0u);
-
-    const uint8_t script[] = {0x00};
-    uint8_t seq0           = 0xFF;
-    auto req               = session.request({script, sizeof(script)}, &seq0);
-    ASSERT_FALSE(req.has_value());
-    EXPECT_NE(req.error(), error::error_t::TIMEOUT_ERROR);
-    ASSERT_TRUE(session.lastRequestEnqueued());
-
-    session.quarantineStream(id0, seq0);
-    const uint8_t next = session.attachStream(nullptr, nullptr);
-    ASSERT_NE(next, 0xFF);
-    EXPECT_NE(next, id0);
-    session.detachStream(next);
-}
-
-struct CreditFlowPair {
-    mem::Allocator alloc_a;
-    mem::Allocator alloc_b;
-    uint8_t wire_ab_buf[8192], wire_ba_buf[8192];
-    data::RingFIFO wire_ab, wire_ba;
-    data::MuxFrameEncoder enc_a{alloc_a}, enc_b{alloc_b};
-    data::MuxFrameDecoder dec_a{alloc_a}, dec_b{alloc_b};
-
-    CreditFlowPair()
-    {
-        wire_ab.setBuf(wire_ab_buf, sizeof(wire_ab_buf));
-        wire_ba.setBuf(wire_ba_buf, sizeof(wire_ba_buf));
-    }
-};
-
-TEST(MuxRemoteCreditFlow, SenderStopsAtCreditAndResumesAfterBlockConsumption)
-{
-    CreditFlowPair pair;
-    constexpr size_t target_credit = 3;
-    std::array<void*, mem::Allocator::tempBlockCount()> held{};
-    for (size_t i = 0; i < mem::Allocator::tempBlockCount() - target_credit; ++i) {
-        held[i] = pair.alloc_b.allocate(frame::kMaxFrameSize, mem::usage_t::Temp);
-        ASSERT_NE(held[i], nullptr);
-    }
-
-    std::array<uint8_t, frame::kMaxDataPayload * 5> raw{};
-    for (size_t i = 0; i < raw.size(); ++i) {
-        raw[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    data::MemorySource tx_src{raw.data(), raw.size()};
-    auto* rx_src = pair.dec_b.createBlockStream(0);
-    ASSERT_NE(rx_src, nullptr);
-    auto* rx_blocks = static_cast<data::BlockSource*>(rx_src);
-
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-
-    auto initial_poll = session.poll();
-    ASSERT_TRUE(initial_poll.has_value());
-    EXPECT_TRUE(pair.enc_a.creditGated());
-    EXPECT_EQ(pair.enc_a.remoteCredit(), target_credit);
-
-    ASSERT_TRUE(pair.enc_a.attach(0, tx_src));
-    for (int i = 0; i < 8; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value());
-    }
-    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
-    EXPECT_EQ(rx_blocks->blockCount(), target_credit);
-    EXPECT_FALSE(tx_src.eof());
-
-    auto first = rx_src->peek(frame::kMaxDataPayload);
-    ASSERT_TRUE(first.has_value());
-    ASSERT_EQ(first.value().size, frame::kMaxDataPayload);
-    ASSERT_TRUE(rx_src->advance(first.value().size).has_value());
-    EXPECT_EQ(rx_blocks->blockCount(), target_credit - 1);
-
-    for (int i = 0; i < 8; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value());
-    }
-    EXPECT_EQ(rx_blocks->blockCount(), target_credit);
-    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
-    EXPECT_FALSE(tx_src.eof());
-
-    pair.enc_a.releaseAll();
-    pair.dec_b.releaseAll();
-    for (void* p : held) {
-        if (p != nullptr) {
-            pair.alloc_b.deallocate(p);
-        }
-    }
-}
-
-TEST(MuxRemoteCreditFlow, CreditResentAfterTempReleaseEvenWhenAbsoluteValueIsUnchanged)
-{
-    CreditFlowPair pair;
-    remote::detail::CreditNotifier credit_b;
-
-    struct CreditHandler {
-        static void onFrame(void* ctx, const frame::View& view)
-        {
-            if (view.kind == frame::Kind::Credit) {
-                static_cast<data::MuxFrameEncoder*>(ctx)->updateRemoteCredit(view.b3);
-            }
-        }
-    };
-    pair.dec_a.setFrameHandler(&CreditHandler::onFrame, &pair.enc_a);
-
-    auto* rx_src = pair.dec_b.createBlockStream(0);
-    ASSERT_NE(rx_src, nullptr);
-    auto* rx_blocks = static_cast<data::BlockSource*>(rx_src);
-
-    credit_b.pump(pair.enc_b, pair.dec_b);
-    SessionPair::transfer(pair.enc_b.output(), pair.wire_ba.sink());
-    EXPECT_EQ(pumpValue(pair.dec_a, pair.wire_ba.source()), 1u);
-    ASSERT_TRUE(pair.enc_a.creditGated());
-    const uint8_t advertised = pair.enc_a.remoteCredit();
-    ASSERT_GT(advertised, 0u);
-
-    constexpr size_t kCycles = 48;
-    std::array<uint8_t, frame::kMaxDataPayload * kCycles> raw{};
-    for (size_t i = 0; i < raw.size(); ++i) {
-        raw[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-
-    size_t consumed            = 0;
-    size_t last_release_count  = pair.alloc_b.tempReleaseCount();
-    size_t restored_credit_sum = 0;
-    for (size_t cycle = 0; cycle < kCycles; ++cycle) {
-        // Attach exactly one frame's worth per cycle: pump() batches until
-        // its source runs dry, and this test needs the one-frame-per-cycle
-        // cadence to sample the notifier when the absolute value recycles.
-        data::MemorySource tx_src{raw.data() + cycle * frame::kMaxDataPayload, frame::kMaxDataPayload};
-        ASSERT_TRUE(pair.enc_a.attach(0, tx_src));
-        ASSERT_EQ(pair.enc_a.remoteCredit(), advertised) << "cycle=" << cycle;
-        EXPECT_EQ(pumpValue(pair.enc_a), 1u) << "cycle=" << cycle;
-        SessionPair::transfer(pair.enc_a.output(), pair.wire_ab.sink());
-        EXPECT_EQ(pumpValue(pair.dec_b, pair.wire_ab.source()), 1u) << "cycle=" << cycle;
-        ASSERT_EQ(rx_blocks->blockCount(), 1u) << "cycle=" << cycle;
-
-        auto p = rx_src->peek(frame::kMaxDataPayload);
-        ASSERT_TRUE(p.has_value()) << "cycle=" << cycle;
-        ASSERT_GT(p.value().size, 0u) << "cycle=" << cycle;
-        consumed += p.value().size;
-        ASSERT_TRUE(rx_src->advance(p.value().size).has_value()) << "cycle=" << cycle;
-        ASSERT_EQ(rx_blocks->blockCount(), 0u) << "cycle=" << cycle;
-        ASSERT_GT(pair.alloc_b.tempReleaseCount(), last_release_count) << "cycle=" << cycle;
-        last_release_count = pair.alloc_b.tempReleaseCount();
-
-        credit_b.pump(pair.enc_b, pair.dec_b);
-        SessionPair::transfer(pair.enc_b.output(), pair.wire_ba.sink());
-        EXPECT_EQ(pumpValue(pair.dec_a, pair.wire_ba.source()), 1u) << "cycle=" << cycle;
-        EXPECT_EQ(pair.enc_a.remoteCredit(), advertised) << "cycle=" << cycle;
-        restored_credit_sum += pair.enc_a.remoteCredit();
-    }
-
-    EXPECT_EQ(consumed, raw.size());
-    EXPECT_EQ(restored_credit_sum, static_cast<size_t>(advertised) * kCycles);
-
-    pair.enc_a.releaseAll();
-    pair.enc_b.releaseAll();
-    pair.dec_b.releaseAll();
-}
-
-// Regression: the advertised credit must not exceed the block-stream
-// queue capacity (BlockSource::kMaxBlocks = 32, matching the default
-// 32-block temp pool).
-TEST(MuxRemoteCreditFlow, AdvertisedCreditCappedByBlockStreamSlots)
-{
-    CreditFlowPair pair;
-    ASSERT_EQ(mem::Allocator::tempBlockCount(), data::BlockSource::kMaxBlocks);
-
-    std::array<uint8_t, frame::kMaxDataPayload*(data::BlockSource::kMaxBlocks + 8)> raw{};
-    for (size_t i = 0; i < raw.size(); ++i) {
-        raw[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    data::MemorySource tx_src{raw.data(), raw.size()};
-    auto* rx_src = pair.dec_b.createBlockStream(0);
-    ASSERT_NE(rx_src, nullptr);
-    auto* rx_blocks = static_cast<data::BlockSource*>(rx_src);
-
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-
-    auto initial_poll = session.poll();
-    ASSERT_TRUE(initial_poll.has_value());
-    EXPECT_TRUE(pair.enc_a.creditGated());
-    EXPECT_EQ(pair.enc_a.remoteCredit(), data::BlockSource::kMaxBlocks);
-
-    // Without consumption the receiver queues at most kMaxBlocks frames.
-    ASSERT_TRUE(pair.enc_a.attach(0, tx_src));
-    for (int i = 0; i < 24; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value());
-    }
-    EXPECT_EQ(rx_blocks->blockCount(), data::BlockSource::kMaxBlocks);
-    EXPECT_EQ(pair.enc_a.remoteCredit(), 0u);
-    EXPECT_FALSE(tx_src.eof());
-
-    // Consuming everything recovers credit and lets the transfer finish.
-    size_t consumed = 0;
-    for (int i = 0; i < 200 && (consumed < raw.size() || !tx_src.eof()); ++i) {
-        auto p = rx_src->peek(frame::kMaxDataPayload);
-        if (p.has_value() && p.value().size > 0) {
-            consumed += p.value().size;
-            ASSERT_TRUE(rx_src->advance(p.value().size).has_value());
-        }
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value());
-    }
-    EXPECT_EQ(consumed, raw.size());
-    EXPECT_TRUE(tx_src.eof());
-
-    pair.enc_a.releaseAll();
-    pair.dec_b.releaseAll();
-}
-
-size_t g_credit_exhaust_fallback_allocs = 0;
-size_t g_credit_exhaust_fallback_frees  = 0;
-
-void* creditExhaustFallbackMalloc(size_t size, mem::usage_t)
-{
-    ++g_credit_exhaust_fallback_allocs;
-    return std::malloc(size);
-}
-
-void creditExhaustFallbackFree(void* ptr)
-{
-    if (ptr != nullptr) {
-        ++g_credit_exhaust_fallback_frees;
-    }
-    std::free(ptr);
-}
-
-TEST(MuxRemoteCreditFlow, Full32BlockStreamLetsOtherStreamWaitAndControlResponseFallbackToHeap)
-{
-    g_credit_exhaust_fallback_allocs = 0;
-    g_credit_exhaust_fallback_frees  = 0;
-
-    mem::Allocator alloc_a;
-    mem::Allocator alloc_b{mem::FallbackOps{creditExhaustFallbackMalloc, creditExhaustFallbackFree}};
-    ASSERT_EQ(data::BlockSource::kMaxBlocks, 32u);
-    ASSERT_EQ(mem::Allocator::tempBlockCount(), data::BlockSource::kMaxBlocks);
-
-    uint8_t wire_ab_buf[8192], wire_ba_buf[8192];
-    data::RingFIFO wire_ab, wire_ba;
-    wire_ab.setBuf(wire_ab_buf, sizeof(wire_ab_buf));
-    wire_ba.setBuf(wire_ba_buf, sizeof(wire_ba_buf));
-    data::MuxFrameEncoder enc_a{alloc_a}, enc_b{alloc_b};
-    data::MuxFrameDecoder dec_a{alloc_a}, dec_b{alloc_b};
-
-    auto* rx_src_0 = dec_b.createBlockStream(0);
-    auto* rx_src_1 = dec_b.createBlockStream(1);
-    ASSERT_NE(rx_src_0, nullptr);
-    ASSERT_NE(rx_src_1, nullptr);
-    auto* rx_blocks_0 = static_cast<data::BlockSource*>(rx_src_0);
-    auto* rx_blocks_1 = static_cast<data::BlockSource*>(rx_src_1);
-
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}, remote::Server::Config{}, alloc_b};
-    PatternI2CBus i2c_bus{0, remote::kMaxTransferRx};
-    i2c::MasterAccessor i2c_acc{i2c_bus, i2c::MasterAccessConfig{}};
-    auto reg = server.registerI2C(0, i2c_acc);
-    ASSERT_TRUE(reg.has_value()) << "err=" << error::toString(reg.error());
-
-    remote::RemoteServerHandler handler;
-    handler.server = &server;
-    remote::RemoteSession session{enc_a, dec_a, wire_ba.source(), wire_ab.sink()};
-    remote::RemoteServerAdapter adapter{enc_b, dec_b, wire_ab.source(), wire_ba.sink()};
-    adapter.setHandler(&remote::RemoteServerHandler::handler, &handler);
-    adapter.setPollHandler(&remote::RemoteServerHandler::poll, &handler);
-    session.setPeerPoll(
-        [](void* ctx) {
-            auto* a = static_cast<remote::RemoteServerAdapter*>(ctx);
-            (void)a->service();
-        },
-        &adapter);
-
-    auto initial_poll = session.poll();
-    ASSERT_TRUE(initial_poll.has_value()) << "err=" << error::toString(initial_poll.error());
-    EXPECT_TRUE(enc_a.creditGated());
-    EXPECT_EQ(enc_a.remoteCredit(), 32u);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, 0u);
-
-    // 1. Stream 0 consumes all 32 blocks of the 8 KiB temp pool.
-    std::array<uint8_t, frame::kMaxDataPayload * data::BlockSource::kMaxBlocks> raw_0{};
-    for (size_t i = 0; i < raw_0.size(); ++i) {
-        raw_0[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    data::MemorySource tx_src_0{raw_0.data(), raw_0.size()};
-    ASSERT_TRUE(enc_a.attach(0, tx_src_0));
-    for (int i = 0; i < 8; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    }
-    EXPECT_TRUE(tx_src_0.eof());
-    EXPECT_EQ(rx_blocks_0->blockCount(), 32u);
-    EXPECT_EQ(alloc_b.usedBlocks(), 32u);
-    EXPECT_EQ(alloc_b.freeTempBlocks(), 0u);
-    EXPECT_EQ(enc_a.remoteCredit(), 0u);
-    // Advertising Credit(0) while all 32 pool blocks were held used the heap fallback and freed it.
-    EXPECT_GT(g_credit_exhaust_fallback_allocs, 0u);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
-
-    // 2. Another stream (stream 1) waits at credit 0 without advancing or using heap fallback.
-    std::array<uint8_t, frame::kMaxDataPayload * 2> raw_1{};
-    for (size_t i = 0; i < raw_1.size(); ++i) {
-        raw_1[i] = static_cast<uint8_t>((0xA0 + i) & 0xFF);
-    }
-    data::MemorySource tx_src_1{raw_1.data(), raw_1.size()};
-    ASSERT_TRUE(enc_a.attach(1, tx_src_1));
-    const size_t fallback_before_wait = g_credit_exhaust_fallback_allocs;
-    for (int i = 0; i < 4; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    }
-    EXPECT_EQ(enc_a.remoteCredit(), 0u);
-    EXPECT_EQ(rx_blocks_1->blockCount(), 0u);
-    EXPECT_FALSE(tx_src_1.eof());
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, fallback_before_wait);
-
-    // 3. While all 32 pool blocks remain occupied by stream 0, control (Ping/Pong, Hello)
-    // and request/response (including runner TempBuffer store) succeed via heap fallback.
-    const size_t fallback_before_rpc = g_credit_exhaust_fallback_allocs;
-    auto ping_res                    = session.ping();
-    ASSERT_TRUE(ping_res.has_value()) << "err=" << error::toString(ping_res.error());
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script_sink{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder bc_enc{script_sink};
-    const uint8_t i2c_tx[] = {0x11, 0x22};
-    auto enc_r             = bc_enc.busWait(types::bus_kind_t::I2C, 0, bus::WaitFor::ms(100));
-    if (enc_r.has_value()) {
-        enc_r = bc_enc.transfer(0, i2c::TransferDesc{}, {i2c_tx, sizeof(i2c_tx)}, 4, remote::kDefaultStoreId);
-    }
-    if (enc_r.has_value()) {
-        enc_r = bc_enc.end();
-    }
-    ASSERT_TRUE(enc_r.has_value()) << "err=" << error::toString(enc_r.error());
-
-    auto req_res = session.request({script_buf, script_sink.written()});
-    ASSERT_TRUE(req_res.has_value()) << "err=" << error::toString(req_res.error());
-    auto chk_res = session.checkResponse();
-    ASSERT_TRUE(chk_res.has_value()) << "err=" << error::toString(chk_res.error());
-    server.runner().clearStored();
-
-    EXPECT_GT(g_credit_exhaust_fallback_allocs, fallback_before_rpc);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
-    EXPECT_EQ(rx_blocks_0->blockCount(), 32u);
-    EXPECT_EQ(alloc_b.freeTempBlocks(), 0u);
-    EXPECT_EQ(rx_blocks_1->blockCount(), 0u);
-
-    // 4. Releasing blocks from stream 0 restores credit and lets stream 1 complete from the pool.
-    for (int i = 0; i < 2; ++i) {
-        auto p = rx_src_0->peek(frame::kMaxDataPayload);
-        ASSERT_TRUE(p.has_value()) << "err=" << error::toString(p.error());
-        ASSERT_EQ(p.value().size, frame::kMaxDataPayload);
-        ASSERT_TRUE(rx_src_0->advance(p.value().size).has_value());
-    }
-    EXPECT_EQ(rx_blocks_0->blockCount(), 30u);
-    EXPECT_EQ(alloc_b.freeTempBlocks(), 2u);
-
-    for (int i = 0; i < 8; ++i) {
-        auto r = session.poll();
-        ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
-    }
-    EXPECT_TRUE(tx_src_1.eof());
-    EXPECT_EQ(rx_blocks_1->blockCount(), 2u);
-    EXPECT_EQ(alloc_b.usedBlocks(), 32u);
-    EXPECT_EQ(alloc_b.freeTempBlocks(), 0u);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
-
-    enc_a.releaseAll();
-    enc_b.releaseAll();
-    dec_a.releaseAll();
-    dec_b.releaseAll();
-    EXPECT_EQ(alloc_b.usedBlocks(), 0u);
-    EXPECT_EQ(g_credit_exhaust_fallback_allocs, g_credit_exhaust_fallback_frees);
-}
-
-// ============================================================================
-// E2E: Bus_remote stream transfer over virtual wire
-//
-// Server side uses a simple frame handler that processes Request frames
-// by running the bytecode and pumping data streams manually. This avoids
-// the complexity of RemoteServerAdapter and focuses on testing the
-// attachStream + BusStreamTransfer data path.
-// ============================================================================
-
-struct E2EServer;
-
-static E2EServer* g_active_e2e_server = nullptr;
-
-struct E2EServer {
-    data::MuxFrameEncoder* enc = nullptr;
-    data::MuxFrameDecoder* dec = nullptr;
-    PatternI2CBus i2c_bus{0, remote::kMaxTransferRx};
-    i2c::MasterAccessor i2c_acc{i2c_bus, i2c::MasterAccessConfig{}};
-    SplitRxSPIBus spi_bus{remote::kMaxTransferRx};
-    spi::MasterAccessor spi_acc{spi_bus, spi::MasterAccessConfig{}};
-    bytecode::BytecodeRunner runner{mem::defaultAllocator()};
-
-    struct PendingTransfer {
-        bool active           = false;
-        uint8_t seq           = 0;
-        error::error_t status = error::error_t::OK;
-        bytecode::BytecodeRunner::StreamTransferDesc desc{};
-        data::Source* rx_src = nullptr;
-        size_t tx_consumed   = 0;
-    };
-
-    PendingTransfer pending;
-
-    E2EServer(data::MuxFrameEncoder& e, data::MuxFrameDecoder& d) : enc{&e}, dec{&d}
-    {
-        g_active_e2e_server = this;
-        (void)runner.registerI2C(0, i2c_acc);
-        (void)runner.registerSPI(0, spi_acc);
-        runner.setStreamTransferHandler(onStreamTransfer, this);
-
-        dec->setFrameHandler(
-            [](void* ctx, const frame::View& view) {
-                auto* s = static_cast<E2EServer*>(ctx);
-                if (view.kind == frame::Kind::Request) {
-                    s->handleRequest(view.b3, view.payload);
-                }
-            },
-            this);
-    }
-
-    ~E2EServer()
-    {
-        if (g_active_e2e_server == this) {
-            g_active_e2e_server = nullptr;
-        }
-    }
-
-    void handleRequest(uint8_t seq, data::ConstDataSpan payload)
-    {
-        auto status = runner.run(payload);
-
-        auto err = status.has_value() ? error::error_t::OK : status.error();
-        if (pending.active) {
-            pending.seq    = seq;
-            pending.status = err;
-            if (error::isError(err)) {
-                completePending();
-            }
-            return;
-        }
-        writeResponse(seq, err);
-    }
-
-    void processPending()
-    {
-        if (!pending.active || error::isError(pending.status)) {
-            return;
-        }
-
-        while (pending.tx_consumed < pending.desc.tx_len && pending.rx_src != nullptr) {
-            const size_t remaining = static_cast<size_t>(pending.desc.tx_len) - pending.tx_consumed;
-            auto p                 = pending.rx_src->peek(remaining);
-            if (!p.has_value() || p.value().size == 0) {
-                return;
-            }
-
-            const size_t n = p.value().size;
-            writeEcho(p.value(), n);
-            (void)pending.rx_src->advance(n);
-            pending.tx_consumed += n;
-        }
-
-        if (pending.tx_consumed >= pending.desc.tx_len) {
-            completePending();
-        }
-    }
-
-    void writeResponse(uint8_t seq, error::error_t err)
-    {
-        // Mirror RemoteServerHandler: bit 7 of seq suppresses the Response.
-        if ((seq & 0x80) != 0) {
-            return;
-        }
-        uint8_t resp_buf[frame::kMaxPayload];
-        data::MemorySink resp_sink(resp_buf, sizeof(resp_buf));
-        (void)runner.writeResponse(resp_sink, err);
-        (void)enc->writeFrame(frame::Kind::Response, seq, {resp_buf, resp_sink.written()});
-    }
-
-    void writeEcho(data::ConstDataSpan bytes, size_t n)
-    {
-        if (pending.desc.rx_len == 0) {
-            return;
-        }
-
-        uint8_t echo[252];
-        size_t echo_remaining =
-            pending.desc.rx_len > pending.tx_consumed ? pending.desc.rx_len - pending.tx_consumed : 0;
-        size_t echo_total  = n < echo_remaining ? n : echo_remaining;
-        size_t echo_offset = 0;
-        while (echo_offset < echo_total) {
-            size_t echo_n = (echo_total - echo_offset) < sizeof(echo) ? (echo_total - echo_offset) : sizeof(echo);
-            ::memcpy(echo, bytes.data + echo_offset, echo_n);
-            for (size_t i = 0; i < echo_n; ++i) {
-                echo[i] ^= 0xFF;
-            }
-            (void)enc->writeFrame(frame::Kind::Data, pending.desc.stream_id, {echo, echo_n});
-            echo_offset += echo_n;
-        }
-    }
-
-    void completePending()
-    {
-        if (!pending.active) {
-            return;
-        }
-        dec->destroyStream(pending.desc.stream_id);
-        writeResponse(pending.seq, pending.status);
-        pending = PendingTransfer{};
-    }
-
-    static result_t<void> onStreamTransfer(void* ctx, const bytecode::BytecodeRunner::StreamTransferDesc& desc)
-    {
-        auto* s = static_cast<E2EServer*>(ctx);
-
-        if (desc.tx_len > 0) {
-            if (s->pending.active) {
-                return m5::stl::make_unexpected(error::error_t::BUSY);
-            }
-            auto* rx_src = s->dec->createStream(desc.stream_id, 4096);
-            if (rx_src == nullptr) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            s->pending.active = true;
-            s->pending.desc   = desc;
-            s->pending.rx_src = rx_src;
-            return {};
-        }
-
-        if (desc.rx_len > 0 && desc.tx_len == 0) {
-            uint8_t fill[252];
-            size_t remaining = desc.rx_len;
-            uint8_t val      = 0x42;
-            while (remaining > 0) {
-                size_t chunk = remaining < sizeof(fill) ? remaining : sizeof(fill);
-                ::memset(fill, val++, chunk);
-                (void)s->enc->writeFrame(frame::Kind::Data, desc.stream_id, {fill, chunk});
-                remaining -= chunk;
-            }
-        }
-
-        return {};
-    }
-};
-
-// E2E with two threads: client and server each pump their own encoder/decoder.
-
-struct TwoThreadWire {
-    mem::Allocator& alloc = mem::defaultAllocator();
-    uint8_t wire_ab_buf[8192], wire_ba_buf[8192];
-    data::RingFIFO wire_ab, wire_ba;
-    data::MuxFrameEncoder enc_a{alloc}, enc_b{alloc};
-    data::MuxFrameDecoder dec_a{alloc}, dec_b{alloc};
-    std::atomic<bool> server_running{true};
-
-    TwoThreadWire()
-    {
-        wire_ab.setBuf(wire_ab_buf, sizeof(wire_ab_buf));
-        wire_ba.setBuf(wire_ba_buf, sizeof(wire_ba_buf));
-    }
-
-    void clientPump()
-    {
-        pumpValue(enc_a);
-        SessionPair::transfer(enc_a.output(), wire_ab.sink());
-        pumpValue(dec_a, wire_ba.source());
-    }
-
-    void serverPump()
-    {
-        pumpValue(enc_b);
-        SessionPair::transfer(enc_b.output(), wire_ba.sink());
-        pumpValue(dec_b, wire_ab.source());
-        if (g_active_e2e_server != nullptr) {
-            g_active_e2e_server->processPending();
-        }
-    }
-};
-
-static void runServerLoop(TwoThreadWire* w)
-{
-    while (w->server_running.load(std::memory_order_acquire)) {
-        w->serverPump();
-        std::this_thread::yield();
-    }
-}
-
-TEST(E2EStreamTransfer, I2CWriteOnly)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    const uint8_t tx_data[] = {0x10, 0x20, 0x30, 0x40, 0x50};
-    data::MemorySource tx_src{tx_data, sizeof(tx_data)};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    auto r = transferI2cThroughAccessor(bus, cfg, desc, &tx_src, sizeof(tx_data), nullptr, 0);
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    EXPECT_TRUE(tx_src.eof());
-}
-
-TEST(E2EStreamTransfer, OversizeAtomicTransferIsRejectedWithoutConsumingSource)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    std::array<uint8_t, 1000> tx_data;
-    for (size_t i = 0; i < tx_data.size(); ++i) {
-        tx_data[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    data::MemorySource tx_src{tx_data.data(), tx_data.size()};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    auto r = transferI2cThroughAccessor(bus, cfg, desc, &tx_src, tx_data.size(), nullptr, 0);
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), error::error_t::UNSUPPORTED);
-    EXPECT_FALSE(tx_src.eof());
-    EXPECT_EQ(server.i2c_bus.transfer_calls, 0u);
-}
-
-// Regression: repeated small stream transfers on one session must not exhaust
-// a peer resource — a leak per transfer cycle surfaces as a late TIMEOUT after
-// ~100 cycles (observed on hardware at ~230 KB cumulative with 2 KiB writes).
-TEST(E2EStreamTransfer, RepeatedTransfersSoakDoesNotWedge)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    std::array<uint8_t, 64> tx_data;
-    for (size_t i = 0; i < tx_data.size(); ++i) {
-        tx_data[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    for (int cycle = 0; cycle < 100; ++cycle) {
-        data::MemorySource tx_src{tx_data.data(), tx_data.size()};
-        auto r = transferI2cThroughAccessor(bus, cfg, desc, &tx_src, tx_data.size(), nullptr, 0);
-        if (!r.has_value()) {
-            w.server_running.store(false, std::memory_order_release);
-            srv.join();
-            FAIL() << "transfer failed at cycle " << cycle << ": " << error::toString(r.error())
-                   << " src_eof=" << tx_src.eof() << " credit_gated=" << w.enc_a.creditGated()
-                   << " remote_credit=" << static_cast<int>(w.enc_a.remoteCredit());
-        }
-        EXPECT_TRUE(tx_src.eof()) << "cycle " << cycle;
-    }
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-    EXPECT_EQ(server.i2c_bus.transfer_calls, 100u);
-}
-
-TEST(E2EStreamTransfer, I2CWriteReadEchoMatches)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    const uint8_t tx_data[] = {0x10, 0x20, 0x30, 0x40, 0x50};
-    uint8_t rx_buf[sizeof(tx_data)]{};
-    data::MemorySource tx_src{tx_data, sizeof(tx_data)};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    auto r = transferI2cThroughAccessor(bus, cfg, desc, &tx_src, sizeof(tx_data), &rx_sink, sizeof(rx_buf));
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    EXPECT_TRUE(tx_src.eof());
-    ASSERT_EQ(rx_sink.written(), sizeof(rx_buf));
-    for (size_t i = 0; i < sizeof(tx_data); ++i) {
-        EXPECT_EQ(rx_buf[i], static_cast<uint8_t>(i)) << "i=" << i;
-    }
-}
-
-TEST(E2EStreamTransfer, I2CReadOnlyFillPattern)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    uint8_t rx_buf[200]{};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    auto r = transferI2cThroughAccessor(bus, cfg, desc, nullptr, 0, &rx_sink, sizeof(rx_buf));
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    ASSERT_EQ(rx_sink.written(), sizeof(rx_buf));
-    for (size_t i = 0; i < sizeof(rx_buf); ++i) {
-        const uint8_t expected = static_cast<uint8_t>(i);
-        EXPECT_EQ(rx_buf[i], expected) << "i=" << i;
-    }
-}
-
-TEST(E2EStreamTransfer, MaximumPracticalBidirectionalAtomicTransferStaysSingle)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    std::array<uint8_t, remote::kMaxAtomicI2CTxBase> tx_data;
-    std::array<uint8_t, remote::kMaxTransferRx> rx_buf{};
-    for (size_t i = 0; i < tx_data.size(); ++i) {
-        tx_data[i] = static_cast<uint8_t>(i & 0xFF);
-    }
-    data::MemorySource tx_src{tx_data.data(), tx_data.size()};
-    data::MemorySink rx_sink{rx_buf.data(), rx_buf.size()};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-
-    auto r = transferI2cThroughAccessor(bus, cfg, desc, &tx_src, tx_data.size(), &rx_sink, rx_buf.size());
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    EXPECT_TRUE(tx_src.eof());
-    ASSERT_EQ(rx_sink.written(), rx_buf.size());
-    for (size_t i = 0; i < rx_buf.size(); ++i) {
-        EXPECT_EQ(rx_buf[i], static_cast<uint8_t>(i & 0xFF)) << "i=" << i;
-    }
-    EXPECT_EQ(server.i2c_bus.transfer_calls, 1u);
-}
-
-TEST(E2EStreamTransfer, SPIFullDuplexEchoMatches)
-{
-    TwoThreadWire w;
-    E2EServer server{w.enc_b, w.dec_b};
-    std::thread srv{runServerLoop, &w};
-
-    remote::RemoteSession session{w.enc_a, w.dec_a, w.wire_ba.source(), w.wire_ab.sink()};
-    session.setPeerPoll([](void* ctx) { static_cast<TwoThreadWire*>(ctx)->clientPump(); }, &w);
-
-    const uint8_t tx_data[] = {0xA5, 0x5A, 0x00, 0xFF, 0x11, 0x22, 0x33, 0x44,
-                               0x55, 0x66, 0x77, 0x88, 0x99, 0xAB, 0xCD, 0xEF};
-    uint8_t rx_buf[sizeof(tx_data)]{};
-    data::MemorySource tx_src{tx_data, sizeof(tx_data)};
-    data::MemorySink rx_sink{rx_buf, sizeof(rx_buf)};
-    spi::Bus_remote bus{session, 0};
-
-    spi::MasterAccessConfig cfg{};
-    spi::TransferDesc desc;
-    spi::MasterAccessor accessor{bus, cfg};
-    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
-    ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
-    auto r     = accessor.transfer(desc, &tx_src, sizeof(tx_data), &rx_sink, sizeof(rx_buf));
-    auto ended = accessor.endAccess();
-    w.server_running.store(false, std::memory_order_release);
-    srv.join();
-
-    ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "end failed: " << error::toString(m5hal_test_support::resultOperation(ended));
-    EXPECT_TRUE(tx_src.eof());
-    ASSERT_EQ(rx_sink.written(), sizeof(rx_buf));
-    for (size_t i = 0; i < sizeof(tx_data); ++i) {
-        EXPECT_EQ(rx_buf[i], static_cast<uint8_t>(0xA0u + (i & 0x0Fu))) << "i=" << i;
-    }
-    EXPECT_EQ(server.spi_bus.transfer_calls, 1u);
-}
-
-// A peer that answers every Request with a Response carrying no terminal
-// Report (or an empty payload) — exercises RemoteSession::checkResponse's
-// protocol contract that a report-less response is a protocol violation.
-struct NoReportResponsePeer {
-    data::MuxFrameEncoder* enc = nullptr;
-    bool empty_response        = false;
-
-    void handle(const frame::View& view)
-    {
-        if (view.kind != frame::Kind::Request) {
-            return;
-        }
-        if (empty_response) {
-            (void)enc->writeFrame(frame::Kind::Response, view.b3, {});
-            return;
-        }
-        uint8_t resp_buf[frame::kMaxPayload];
-        data::MemorySink resp_sink{resp_buf, sizeof(resp_buf)};
-        bytecode::BytecodeEncoder resp{resp_sink};
-        // Terminator only: a well-formed script that reports nothing.
-        auto r = resp.end();
-        if (r.has_value()) {
-            (void)enc->writeFrame(frame::Kind::Response, view.b3, {resp_buf, resp_sink.written()});
-        }
-    }
-
-    static void onFrame(void* ctx, const frame::View& view)
-    {
-        static_cast<NoReportResponsePeer*>(ctx)->handle(view);
-    }
-};
-
-static void runNoReportCase(bool empty_response)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    NoReportResponsePeer peer;
-    peer.enc            = &pair.enc_b;
-    peer.empty_response = empty_response;
-    pair.dec_b.setFrameHandler(&NoReportResponsePeer::onFrame, &peer);
-    session.setPeerPoll([](void* ctx) { static_cast<SessionPair*>(ctx)->pump(); }, &pair);
-
-    uint8_t script_buf[remote::kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto e = enc.end();
-    ASSERT_TRUE(e.has_value()) << "err=" << error::toString(e.error());
-    auto req = session.request({script_buf, script.written()});
-    ASSERT_TRUE(req.has_value()) << "err=" << error::toString(req.error());
-
-    auto chk = session.checkResponse();
-    ASSERT_FALSE(chk.has_value()) << "expected PROTOCOL_ERROR for a report-less response";
-    EXPECT_EQ(chk.error(), error::error_t::PROTOCOL_ERROR);
-}
-
-TEST(RemoteSessionCheckResponse, MissingReportIsProtocolError)
-{
-    runNoReportCase(/*empty_response=*/false);
-}
-
-TEST(RemoteSessionCheckResponse, EmptyResponseIsProtocolError)
-{
-    runNoReportCase(/*empty_response=*/true);
-}
-
-// The remote I2C proxy encodes the transfer prefix into a fixed
-// meta_buf[1 + PREFIX_CAPACITY]; a prefix_len beyond capacity must be rejected
-// up front instead of overflowing the stack buffer in encodeI2cMeta.
-TEST(RemoteI2cProxy, TransferRejectsOverlongPrefix)
-{
-    SessionPair pair;
-    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-    i2c::IBusConfig bus_cfg;
-    i2c::Bus_remote host_bus{session, 0, bus_cfg};
-
-    i2c::MasterAccessConfig cfg{};
-    i2c::TransferDesc desc;
-    desc.prefix_len = static_cast<uint8_t>(i2c::TransferDesc::PREFIX_CAPACITY + 1);
-
-    auto r = transferI2cThroughAccessor(host_bus, cfg, desc, nullptr, 0, nullptr, 0);
-    ASSERT_FALSE(r.has_value()) << "expected INVALID_ARGUMENT for an over-length I2C prefix";
-    EXPECT_EQ(r.error(), error::error_t::INVALID_ARGUMENT);
-}
-
-// HelloResp must serialize the server's statically registered bus capabilities
-// as [proto_ver][flags][n]([bus_kind][bus_id])*n, and the host decoder must see
-// them (spec/design/remote.md §hello).
-static result_t<remote::Capabilities> decodeFrozenV1Hello(data::ConstDataSpan body)
-{
-    remote::Capabilities caps;
-    if (body.size == 0) {
-        caps.proto_ver           = 1;
-        caps.supports_bus_create = true;
-        return caps;
-    }
-    if (body.size < 3) {
-        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
-    }
-    caps.proto_ver = body.data[0];
-    if (caps.proto_ver != 1) {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    caps.has_gpio            = (body.data[1] & 0x01u) != 0;
-    caps.supports_bus_create = (body.data[1] & 0x02u) != 0;
-    const size_t count       = body.data[2];
-    const size_t prefix_size = 3 + count * 2;
-    if (count > remote::Capabilities::kMaxEntries || body.size < prefix_size) {
-        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
-    }
-    caps.bus_count = count;
-    for (size_t i = 0; i < count; ++i) {
-        caps.buses[i].kind   = static_cast<types::bus_kind_t>(body.data[3 + i * 2]);
-        caps.buses[i].bus_id = body.data[4 + i * 2];
-    }
-    if (caps.has_gpio && body.size >= prefix_size + 3) {
-        caps.gpio_port_count = body.data[prefix_size];
-        caps.gpio_pin_count  = static_cast<uint16_t>(static_cast<uint16_t>(body.data[prefix_size + 1]) |
-                                                     (static_cast<uint16_t>(body.data[prefix_size + 2]) << 8));
-    }
-    // The frozen decoder intentionally ignores every byte after its v1 prefix.
-    return caps;
-}
-
-TEST(RemoteHelloCompatibility, FrozenV1DecoderPreservesEmptyAndVersionMismatchBehavior)
-{
-    auto empty = decodeFrozenV1Hello({});
-    ASSERT_TRUE(empty.has_value()) << "err=" << error::toString(empty.error());
-    EXPECT_EQ(empty->proto_ver, 1);
-    EXPECT_TRUE(empty->supports_bus_create);
-    EXPECT_EQ(empty->bus_count, 0u);
-
-    const uint8_t future_body[] = {static_cast<uint8_t>(remote::kProtocolVersion + 1), 0, 0};
-    auto future                 = decodeFrozenV1Hello({future_body, sizeof(future_body)});
-    ASSERT_FALSE(future.has_value());
-    EXPECT_EQ(future.error(), error::error_t::UNSUPPORTED);
-}
-
-TEST(RemoteHelloCompatibility, FrozenV1DecoderSilentlyDefaultsATruncatedOptionalGpioTail)
-{
-    const uint8_t frozen_body[] = {1, 0x03, 0};
-    auto decoded                = decodeFrozenV1Hello({frozen_body, sizeof(frozen_body)});
-    ASSERT_TRUE(decoded.has_value()) << "err=" << error::toString(decoded.error());
-    EXPECT_TRUE(decoded->has_gpio);
-    EXPECT_TRUE(decoded->supports_bus_create);
-    EXPECT_EQ(decoded->gpio_port_count, 0u);
-    EXPECT_EQ(decoded->gpio_pin_count, 0u);
-}
-
-TEST(RemoteServerHandler, HelloRespReportsCapabilitiesAndRejectsFrozenV1Host)
-{
-    SessionPair pair;
-    MuxFrameCapture capture;
-    pair.dec_a.setFrameHandler(&MuxFrameCapture::onFrame, &capture);
-    remote::RemoteServerHandler handler;
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server::Config server_config;
-    server_config.max_transfer_rx = 64;
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}, server_config};
-
-    PatternI2CBus i2c_bus{0x42, 16};
-    i2c::MasterAccessConfig i2c_cfg{};
-    i2c::MasterAccessor i2c_acc{i2c_bus, i2c_cfg};
-    ASSERT_TRUE(server.registerI2C(0, i2c_acc).has_value());
-
-    uart::AccessConfig uart_cfg{};
-    EchoUARTBus uart_bus;
-    uart::Accessor uart_acc{uart_bus, uart_cfg};
-    ASSERT_TRUE(server.registerUART(2, uart_acc).has_value());
-
-    handler.server = &server;
-
-    auto hello = remote::RemoteServerHandler::handler(&handler, frame::Kind::HelloReq, 7, {}, pair.enc_b, pair.dec_b);
-    ASSERT_TRUE(hello.has_value()) << "err=" << error::toString(hello.error());
-    pumpEncoderToDecoder(pair.enc_b, pair.wire_ba, pair.dec_a);
-    ASSERT_EQ(capture.frames.size(), 1u);
-    ASSERT_EQ(capture.frames[0].kind, frame::Kind::HelloResp);
-
-    const auto& body = capture.frames[0].payload;
-    // Frozen v1 hosts consume only this prefix and ignore the tail.
-    ASSERT_GE(body.size(), 3u + 2u * 2u);
-    EXPECT_EQ(body[0], remote::kProtocolVersion);
-    EXPECT_EQ(body[2], 2u);
-    EXPECT_EQ(body[3], static_cast<uint8_t>(types::bus_kind_t::I2C));
-    EXPECT_EQ(body[4], 0u);
-    EXPECT_EQ(body[5], static_cast<uint8_t>(types::bus_kind_t::UART));
-    EXPECT_EQ(body[6], 2u);
-    EXPECT_GT(body.size(), 7u);
-    auto frozen = decodeFrozenV1Hello(data::ConstDataSpan{body.data(), body.size()});
-    ASSERT_FALSE(frozen.has_value());
-    EXPECT_EQ(frozen.error(), error::error_t::UNSUPPORTED);
-
-    auto caps = remote::detail::decodeHelloCaps(data::ConstDataSpan{body.data(), body.size()});
-    ASSERT_TRUE(caps.has_value()) << "err=" << error::toString(caps.error());
-    EXPECT_EQ(caps->proto_ver, remote::kProtocolVersion);
-    ASSERT_EQ(caps->bus_count, 2u);
-
-    bool saw_i2c = false, saw_uart = false;
-    for (size_t i = 0; i < caps->bus_count; ++i) {
-        if (caps->buses[i].kind == types::bus_kind_t::I2C && caps->buses[i].bus_id == 0) {
-            saw_i2c = true;
-            EXPECT_TRUE(caps->buses[i].capabilities.supports(bus::BusFeature::MasterTransfer));
-            EXPECT_TRUE(caps->buses[i].capabilities.supports(bus::BusFeature::Transmit));
-            auto frequency = caps->buses[i].capabilities.limit(bus::BusLimit::MaxFrequencyHz);
-            ASSERT_TRUE(frequency.has_value());
-            EXPECT_EQ(frequency.value(), 400000u);
-            auto rx = caps->buses[i].capabilities.limit(bus::BusLimit::MaxAtomicRxBytes);
-            ASSERT_TRUE(rx.has_value());
-            EXPECT_EQ(rx.value(), 64u);
-        }
-        if (caps->buses[i].kind == types::bus_kind_t::UART && caps->buses[i].bus_id == 2) {
-            saw_uart = true;
-            EXPECT_TRUE(caps->buses[i].capabilities.supports(bus::BusFeature::FullDuplex));
-        }
-    }
-    EXPECT_TRUE(saw_i2c) << "I2C(0) capability missing from HelloResp";
-    EXPECT_TRUE(saw_uart) << "UART(2) capability missing from HelloResp";
-    EXPECT_FALSE(caps->has_gpio);
-    EXPECT_TRUE(caps->has_bus_capabilities);
-}
-
-TEST(RemoteServerCapabilities, DirectionalI2SRegistrationMasksPhysicalBusSurface)
-{
-    uint8_t scratch[remote::kMaxScriptSize];
-    remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-    RecordingI2SBus physical_bus{64};
-    i2s::AccessConfig cfg{};
-    i2s::TxAccessor tx{physical_bus, cfg};
-    i2s::RxAccessor rx{physical_bus, cfg};
-
-    ASSERT_TRUE(server.registerI2S(0, tx).has_value());
-    ASSERT_TRUE(server.registerI2S(1, rx).has_value());
-    ASSERT_EQ(server.capabilityCount(), 2u);
-
-    const auto tx_caps = server.capabilityAt(0).capabilities;
-    EXPECT_TRUE(tx_caps.supports(bus::BusFeature::Transmit));
-    EXPECT_FALSE(tx_caps.supports(bus::BusFeature::Receive));
-    EXPECT_FALSE(tx_caps.supports(bus::BusFeature::FullDuplex));
-    EXPECT_TRUE(tx_caps.limit(bus::BusLimit::MaxAtomicTxBytes).has_value());
-    EXPECT_FALSE(tx_caps.limit(bus::BusLimit::MaxAtomicRxBytes).has_value());
-
-    const auto rx_caps = server.capabilityAt(1).capabilities;
-    EXPECT_FALSE(rx_caps.supports(bus::BusFeature::Transmit));
-    EXPECT_TRUE(rx_caps.supports(bus::BusFeature::Receive));
-    EXPECT_FALSE(rx_caps.supports(bus::BusFeature::FullDuplex));
-    EXPECT_FALSE(rx_caps.limit(bus::BusLimit::MaxAtomicTxBytes).has_value());
-    ASSERT_TRUE(rx_caps.limit(bus::BusLimit::MaxAtomicRxBytes).has_value());
-    EXPECT_EQ(rx_caps.limit(bus::BusLimit::MaxAtomicRxBytes).value(), remote::kMaxTransferRx);
-}
-
-TEST(RemoteHelloCompatibility, NewDecoderRequiresVersionFlagAndIntervalTlv)
-{
-    const uint8_t current[] = {2, 8, 0, 6, 2, 4, 0xe8, 3, 0, 0};
-    std::array<uint8_t, sizeof(current)> body{};
-    std::copy(std::begin(current), std::end(current), body.begin());
-    auto good = remote::detail::decodeHelloCaps({body.data(), body.size()});
-    ASSERT_TRUE(good.has_value()) << error::toString(good.error());
-    EXPECT_TRUE(good->supports_wait_outcome);
-    EXPECT_EQ(good->server_max_interval_ms, 1000u);
-    body[0]  = 1;
-    auto old = remote::detail::decodeHelloCaps({body.data(), body.size()});
-    ASSERT_FALSE(old.has_value());
-    EXPECT_EQ(old.error(), error::error_t::UNSUPPORTED);
-    body[0]      = 2;
-    body[1]      = 0;
-    auto no_flag = remote::detail::decodeHelloCaps({body.data(), body.size()});
-    ASSERT_FALSE(no_flag.has_value());
-    EXPECT_EQ(no_flag.error(), error::error_t::UNSUPPORTED);
-    const uint8_t no_tlv[] = {2, 8, 0, 0};
-    auto missing           = remote::detail::decodeHelloCaps({no_tlv, sizeof(no_tlv)});
-    ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(missing.error(), error::error_t::PROTOCOL_ERROR);
-    auto empty = remote::detail::decodeHelloCaps({});
-    ASSERT_FALSE(empty.has_value());
-    EXPECT_EQ(empty.error(), error::error_t::UNSUPPORTED);
-}
-
-TEST(RemoteHelloCompatibility, UnknownExtensionTagIsSkippedAndAdvertisedTruncationIsRejected)
-{
-    const uint8_t unknown[] = {remote::kProtocolVersion, 0x08, 0, 9, 2, 4, 0xe8, 3, 0, 0, 0x7F, 1, 0xA5};
-    auto skipped            = remote::detail::decodeHelloCaps({unknown, sizeof(unknown)});
-    ASSERT_TRUE(skipped.has_value()) << "err=" << error::toString(skipped.error());
-    EXPECT_TRUE(skipped->supports_wait_outcome);
-
-    const uint8_t truncated[] = {remote::kProtocolVersion, 0x08, 0, 10, 2, 4, 0xe8, 3, 0, 0, 0x7F, 1, 0xA5};
-    auto rejected             = remote::detail::decodeHelloCaps({truncated, sizeof(truncated)});
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), error::error_t::PROTOCOL_ERROR);
+    auto r = accessor.transfer(src, 4, dst, sizeof(rx));
+    ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
+    EXPECT_EQ(r->tx, sizeof(tx));
+    EXPECT_EQ(r->rx, sizeof(rx));
+    EXPECT_EQ(rx[0], 0x80);
+    EXPECT_EQ(rx[2], 0x82);
 }
 
 }  // namespace
@@ -7042,68 +3187,7 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
-}
-
-TEST(RemoteAtomicTransfer, SpiEndUsesTheSamePublicProjectionAsThePeer)
-{
-    class EndingSPIBus : public SplitRxSPIBus {
-    public:
-        EndingSPIBus() : SplitRxSPIBus{64}
-        {
-        }
-        bus::EndState ending     = bus::EndState::Unknown;
-        error::error_t operation = error::error_t::OK, ending_error = error::error_t::OK;
-        result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
-        {
-            context.runtime.ending       = ending;
-            context.runtime.ending_error = ending_error;
-            if (operation != error::error_t::OK) return m5::stl::make_unexpected(operation);
-            return {};
-        }
-    };
-    using E = error::error_t;
-    struct Case {
-        bus::EndState ending;
-        E operation;
-        E ending_error;
-        E expected;
-    };
-    const Case cases[] = {
-        {bus::EndState::Unknown, E::OK, E::OK, E::OK},
-        {bus::EndState::Released, E::OK, E::OK, E::OK},
-        {bus::EndState::Released, E::IO_ERROR, E::OK, E::IO_ERROR},
-        {bus::EndState::Stuck, E::OK, E::OK, E::UNKNOWN_ERROR},
-        {bus::EndState::Unknown, E::ASYNC_RUNNING, E::OK, E::UNKNOWN_ERROR},
-        {bus::EndState::Stuck, E::TIMEOUT_ERROR, E::IO_ERROR, E::TIMEOUT_ERROR},
-    };
-    for (const auto& item : cases) {
-        SCOPED_TRACE(::testing::Message()
-                     << "operation=" << static_cast<int>(item.operation) << " ending=" << static_cast<int>(item.ending)
-                     << " ending_error=" << static_cast<int>(item.ending_error));
-        SessionPair pair;
-        remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
-        remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-        remote::RemoteServerHandler handler;
-        uint8_t scratch[remote::kMaxScriptSize];
-        remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
-        EndingSPIBus device_bus;
-        device_bus.ending       = item.ending;
-        device_bus.operation    = item.operation;
-        device_bus.ending_error = item.ending_error;
-        spi::MasterAccessor device_acc{device_bus, spi::MasterAccessConfig{}};
-        auto registered = server.registerSPI(0, device_acc);
-        ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
-        attachRealServer(session, adapter, handler, server);
-        spi::Bus_remote host_bus{session, 0};
-        spi::MasterAccessor host{host_bus, spi::MasterAccessConfig{}};
-        auto begun = host.beginAccess();
-        ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-        const auto observed = bus::detail::AccessEnd::finish(host);
-        EXPECT_EQ(observed.ending(), item.ending);
-        auto ended = bus::detail::accessEndResult(observed);
-        EXPECT_EQ(ended.has_value(), item.expected == E::OK);
-        if (!ended.has_value()) EXPECT_EQ(ended.error(), item.expected);
-        EXPECT_FALSE(host.inAccess());
-    }
 }

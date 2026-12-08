@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: MIT
 // =============================================================================
-// M5HAL — HowToUseSPI
+// M5HAL — HowToUse / SPI
 //
-// Minimal SPI Bus / Accessor sketch. It does not require an SPI slave: plain
-// write, command+data, dummy clocks, and a ScopedAccess transaction all
-// produce wire activity that can be observed with a logic analyzer.
-//
-// Pin defaults match M5Stack Core BASIC LCD (ILI9342C) wiring:
-//   SCLK=18, MOSI=23, MISO=19, D/C=27, CS=14
-//
-// When M5HAL_EXAMPLE_SPI_LCD_DEMO=1 (default on ESP32), the sketch
-// also initialises the ILI9342C panel and paints colour bars — a visual
-// confirmation that writeCommand / writeCommandData / writeCommandAddress
-// actually reach the display. Define M5HAL_EXAMPLE_SPI_LCD_DEMO=0 to skip
-// the LCD part (e.g. when running on a board without an ILI9342C).
-//
-// BusConfig is portable and uses the provider selected by this build. To force
-// one, define M5HAL_CONFIG_VARIANT_SPI to its M5HAL_V2_VARIANT_ID_* value (see
-// spec/design/configuration.md).
+// Minimal SPI example: acquires the bus, creates a MasterAccessor, and sends
+// a plain write and a command+data transfer.
+// For framed transfers, dummy clocks, ScopedAccess, and LCD demos, see
+// examples/v2/Advanced/SPIFramed/.
 // =============================================================================
 
 #if !defined(ARDUINO) && defined(ESP_PLATFORM)
@@ -26,8 +14,6 @@
 #endif
 
 #include <M5HAL_v2.hpp>
-
-#include <memory>
 
 namespace m5hal = m5::hal::v2;
 
@@ -45,251 +31,40 @@ constexpr int PIN_SPI_DC   = 27;
 constexpr int PIN_SPI_CS   = 14;
 #endif
 
-#ifndef M5HAL_EXAMPLE_SPI_FREQUENCY_HZ
-#define M5HAL_EXAMPLE_SPI_FREQUENCY_HZ 40000000
-#endif
-
-#ifndef M5HAL_EXAMPLE_SPI_LCD_DEMO
-#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
-#define M5HAL_EXAMPLE_SPI_LCD_DEMO 1
-#else
-#define M5HAL_EXAMPLE_SPI_LCD_DEMO 0
-#endif
-#endif
-
-#if M5HAL_EXAMPLE_SPI_LCD_DEMO
-constexpr int PIN_LCD_RST = 33;
-constexpr int PIN_LCD_BL  = 32;
-constexpr int LCD_WIDTH   = 320;
-constexpr int LCD_HEIGHT  = 240;
-#endif
-
-// Shared owner, assigned in setup().
-// For ownership model details, see HowToUse/I2C and README.
-std::shared_ptr<m5hal::spi::IBus> spi_bus;
-
-static void printError(const char* label, m5hal::error::error_t error)
-{
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
-}
-
-static void demoPlainWrite(m5hal::spi::MasterAccessor& dev)
-{
-    static constexpr uint8_t payload[] = {0xA5, 0x5A, 0x3C, 0xC3};
-    auto r                             = dev.write(payload, sizeof(payload));
-    if (!r.has_value()) {
-        printError("plain write", r.error());
-        return;
-    }
-    // To observe CS release, use a ScopedAccess and check finish().
-    m5hal::console::printf("plain write: %u bytes\n", static_cast<unsigned>(r.value()));
-}
-
-static void demoCommandData(m5hal::spi::MasterAccessor& dev)
-{
-    static constexpr uint8_t data[] = {0x11, 0x22, 0x33};
-    auto r                          = dev.writeCommandData(0x9F, m5hal::data::ConstDataSpan{data, sizeof(data)});
-    if (!r.has_value()) {
-        printError("command+data", r.error());
-        return;
-    }
-    m5hal::console::print("command+data: sent\n");
-}
-
-static void demoDummyClock(m5hal::spi::MasterAccessor& dev)
-{
-    auto r = dev.sendDummyClock(16);
-    if (!r.has_value()) {
-        printError("dummy clock", r.error());
-        return;
-    }
-    m5hal::console::print("dummy clock: 16 cycles\n");
-}
-
-static void demoReadCommand(m5hal::spi::MasterAccessor& dev)
-{
-    uint8_t rx[4] = {};
-    auto r        = dev.readCommandData(0x04, m5hal::data::DataSpan{rx, sizeof(rx)});
-    if (!r.has_value()) {
-        printError("read command (RDDID 0x04)", r.error());
-        return;
-    }
-    m5hal::console::printf("RDDID (0x04): %02X %02X %02X %02X (%u bytes)\n", rx[0], rx[1], rx[2], rx[3],
-                           static_cast<unsigned>(r.value()));
-}
-
-static void demoScopedAccess(m5hal::spi::MasterAccessor& dev)
-{
-    // The device configuration supplies the acquisition wait. CS stays
-    // asserted until the scope closes, including on an early return.
-    m5hal::bus::ScopedAccess scope{dev};
-    if (!scope.has_value()) {
-        printError("ScopedAccess", scope.error());
-        return;
-    }
-
-    static constexpr uint8_t first[]  = {0x01, 0x02};
-    static constexpr uint8_t second[] = {0x03, 0x04};
-    auto a                            = dev.write(first, sizeof(first));
-    bool writes_ok                    = false;
-    if (!a.has_value()) {
-        printError("scoped write A", a.error());
-    } else {
-        auto b    = dev.write(second, sizeof(second));
-        writes_ok = b.has_value();
-        if (!writes_ok) printError("scoped write B", b.error());
-    }
-    auto ended = scope.finish();
-    if (!ended.has_value()) {
-        printError("ScopedAccess finish", ended.error());
-    } else if (writes_ok) {
-        m5hal::console::print("scoped access: two writes under one CS assertion\n");
-    }
-}
-
-#if M5HAL_EXAMPLE_SPI_LCD_DEMO
-static void demoLcdDraw(m5hal::spi::MasterAccessor& dev)
-{
-    m5hal::console::print("LCD demo: init + colour bars\n");
-
-    auto ok = [](const char* label, auto&& r) {
-        if (!r.has_value()) {
-            printError(label, r.error());
-            return false;
-        }
-        return true;
-    };
-
-    auto& gpio     = m5hal::M5_Hal.Gpio;
-    auto backlight = gpio.tryGetPin(PIN_LCD_BL);
-    auto reset     = gpio.tryGetPin(PIN_LCD_RST);
-    if (!ok("LCD backlight pin", backlight) || !ok("LCD reset pin", reset) ||
-        !ok("LCD backlight mode", backlight->setMode(m5hal::types::gpio_mode_t::Output)) ||
-        !ok("LCD reset mode", reset->setMode(m5hal::types::gpio_mode_t::Output))) {
-        return;
-    }
-    reset->writeLow();
-    m5hal::runtime::delayMs(20);
-    reset->writeHigh();
-    m5hal::runtime::delayMs(120);
-
-    if (!ok("SWRESET (0x01)", dev.writeCommand(0x01))) {
-        return;
-    }
-    m5hal::runtime::delayMs(120);
-    if (!ok("SLPOUT (0x11)", dev.writeCommand(0x11))) {
-        return;
-    }
-    m5hal::runtime::delayMs(120);
-    uint8_t colmod = 0x55;
-    if (!ok("INVON (0x21)", dev.writeCommand(0x21)) ||
-        !ok("COLMOD (0x3A)", dev.writeCommandData(0x3A, m5hal::data::ConstDataSpan{&colmod, 1})) ||
-        !ok("DISPON (0x29)", dev.writeCommand(0x29))) {
-        return;
-    }
-
-    backlight->writeHigh();
-
-    static constexpr uint16_t COLORS[] = {
-        0xF800, 0x07E0, 0x001F, 0xFFE0, 0xF81F, 0x07FF, 0xFFFF, 0x0000,
-    };
-    constexpr int BAR_H = LCD_HEIGHT / 8;
-
-    for (int bar = 0; bar < 8; ++bar) {
-        int y0          = bar * BAR_H;
-        int y1          = y0 + BAR_H - 1;
-        uint8_t caset[] = {0, 0, static_cast<uint8_t>((LCD_WIDTH - 1) >> 8),
-                           static_cast<uint8_t>((LCD_WIDTH - 1) & 0xFF)};
-        uint8_t raset[] = {static_cast<uint8_t>(y0 >> 8), static_cast<uint8_t>(y0 & 0xFF),
-                           static_cast<uint8_t>(y1 >> 8), static_cast<uint8_t>(y1 & 0xFF)};
-        if (!ok("CASET (0x2A)", dev.writeCommandData(0x2A, m5hal::data::ConstDataSpan{caset, sizeof(caset)})) ||
-            !ok("RASET (0x2B)", dev.writeCommandData(0x2B, m5hal::data::ConstDataSpan{raset, sizeof(raset)}))) {
-            return;
-        }
-
-        uint16_t c   = COLORS[bar];
-        uint16_t cbe = static_cast<uint16_t>((c >> 8) | (c << 8));
-        static uint16_t tile[LCD_WIDTH * BAR_H];
-        for (int i = 0; i < LCD_WIDTH * BAR_H; ++i) {
-            tile[i] = cbe;
-        }
-        // One CS window for RAMWR and its pixel rows. ScopedAccess closes it
-        // even when a write inside fails and we return early.
-        m5hal::bus::ScopedAccess scope{dev};
-        if (!scope.has_value()) {
-            printError("ScopedAccess", scope.error());
-            return;
-        }
-        if (!ok("RAMWR (0x2C)", dev.writeCommand(0x2C))) {
-            return;
-        }
-        auto pixels = reinterpret_cast<const uint8_t*>(tile);
-        for (int row = 0; row < BAR_H; ++row) {
-            if (!ok("pixel write", dev.write(pixels + row * LCD_WIDTH * 2, LCD_WIDTH * 2))) {
-                return;
-            }
-        }
-        auto ended = scope.finish();
-        if (!ended.has_value()) {
-            printError("ScopedAccess finish", ended.error());
-            return;
-        }
-    }
-
-    m5hal::console::print("LCD demo: colour bars drawn\n");
-}
-#endif
+m5hal::spi::BusHandle spi_bus;
 
 void setup()
 {
     (void)m5hal::console::begin();
-    m5hal::runtime::delayMs(500);
-
-    m5hal::console::print("M5HAL HowToUseSPI\n");
-    m5hal::console::printf("pins: SCLK=%d MOSI=%d MISO=%d DC=%d CS=%d freq=%u\n", PIN_SPI_CLK, PIN_SPI_MOSI,
-                           PIN_SPI_MISO, PIN_SPI_DC, PIN_SPI_CS, static_cast<unsigned>(M5HAL_EXAMPLE_SPI_FREQUENCY_HZ));
-
-    // BusConfig is portable; provider selection is independent of its C++ type.
-    m5hal::spi::BusConfig bus_cfg =
-        m5hal::spi::BusConfig{}.setPinClk(PIN_SPI_CLK).setPinMosi(PIN_SPI_MOSI).setPinMiso(PIN_SPI_MISO);
-
-    auto acquired = m5hal::M5_Hal.SPI.acquire(bus_cfg);
-    if (!acquired.has_value()) {
-        printError("SPI bus acquire", acquired.error());
+    if (!m5hal::M5_Hal.begin().has_value()) {
+        M5HAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
-    spi_bus = acquired.value();
 
-    // setupWithPinDc: the display-class preset — sets the device D/C pin,
-    // the matching data-path mode, and the 8-bit command phase that
-    // writeCommand* expects, in one call.
-    auto acc_cfg = m5hal::spi::MasterAccessConfig{}
-                       .setupWithPinDc(PIN_SPI_DC)
-                       .setPinCs(PIN_SPI_CS)
-                       .setFreq(M5HAL_EXAMPLE_SPI_FREQUENCY_HZ)
-                       .setSpiMode(m5hal::spi::Mode::Mode0)          // (default; shown for clarity)
-                       .setBitOrder(m5hal::spi::BitOrder::MsbFirst)  // MSB first is the default
-                       .setAddressBits(24)
-                       .setReadDummyCycles(8)
-                       .setWriteDummyCycles(0);  // (default; shown for clarity)
+    auto bus = m5hal::M5_Hal.SPI.acquire(
+        m5hal::spi::BusConfig{}.setPinClk(PIN_SPI_CLK).setPinMosi(PIN_SPI_MOSI).setPinMiso(PIN_SPI_MISO));
+    if (!bus.has_value()) {
+        M5HAL_LOGE("app", "SPI.acquire failed: %s", m5hal::error::toString(bus.error()));
+        return;
+    }
+    spi_bus = *bus;
 
-    m5hal::spi::MasterAccessor dev{spi_bus, acc_cfg};  // co-owns the acquired bus
+    auto cfg = m5hal::spi::MasterAccessConfig{}.setupWithPinDc(PIN_SPI_DC).setPinCs(PIN_SPI_CS).setFreq(10000000);
+    m5hal::spi::MasterAccessor dev{spi_bus, cfg};
 
-    m5hal::console::printf("backend: %s\n", spi_bus->backendKind() == m5hal::types::backend_kind_t::Hardware
-                                                ? "Hardware (dedicated SPI controller)"
-                                                : "Software (bit-bang)");
+    static constexpr uint8_t payload[] = {0xA5, 0x5A, 0x3C, 0xC3};
+    if (auto r = dev.write(payload, sizeof(payload)); r.has_value()) {
+        m5hal::console::printf("SPI write: %u bytes\n", static_cast<unsigned>(r.value()));
+    } else {
+        M5HAL_LOGE("app", "SPI write failed: %s", m5hal::error::toString(r.error()));
+    }
 
-    demoPlainWrite(dev);
-    demoCommandData(dev);
-    demoDummyClock(dev);
-    demoReadCommand(dev);
-    demoScopedAccess(dev);
-
-#if M5HAL_EXAMPLE_SPI_LCD_DEMO
-    demoLcdDraw(dev);
-#endif
-
-    m5hal::console::print("HowToUseSPI done.\n");
+    static constexpr uint8_t data[] = {0x11, 0x22, 0x33};
+    if (auto r = dev.writeCommandData(0x9F, m5hal::data::ConstDataSpan{data, sizeof(data)}); r.has_value()) {
+        m5hal::console::print("SPI command+data: sent\n");
+    } else {
+        M5HAL_LOGE("app", "SPI command+data failed: %s", m5hal::error::toString(r.error()));
+    }
 }
 
 void loop()
@@ -298,8 +73,7 @@ void loop()
 }
 
 #if !defined(ARDUINO) && defined(ESP_PLATFORM)
-extern "C" {
-void loopTask(void*)
+static void example_task(void*)
 {
     setup();
     for (;;) {
@@ -307,21 +81,18 @@ void loopTask(void*)
     }
 }
 
-void app_main()
+extern "C" void app_main(void)
 {
-    constexpr auto loop_core = portNUM_PROCESSORS > 1 ? 1 : 0;
-    if (xTaskCreatePinnedToCore(loopTask, "loopTask", 8192, nullptr, 1, nullptr, loop_core) != pdPASS) {
-        (void)m5hal::console::begin();
-        printError("xTaskCreatePinnedToCore", m5hal::error::error_t::OUT_OF_RESOURCE);
-    }
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+    xTaskCreate(example_task, "example", 4096, nullptr, 1, nullptr);
+#else
+    xTaskCreatePinnedToCore(example_task, "example", 4096, nullptr, 1, nullptr, 1);
+#endif
 }
-}
-#elif M5HAL_FRAMEWORK_HAS_POSIX
-int main()
+#elif !defined(ARDUINO)
+int main(void)
 {
     setup();
-    for (;;) {
-        loop();
-    }
+    return 0;
 }
 #endif

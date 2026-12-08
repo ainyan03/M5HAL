@@ -41,6 +41,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
     bus::BusCapabilities capabilities(void) const override
     {
         return bus::detail::BusCapabilitiesBuilder{i2s::IBus::capabilities()}
@@ -106,9 +110,8 @@ private:
     runtime::Mutex _operation_mutex;
     std::atomic<bus::IAccessor*> _active_tx_owner{nullptr};
     std::atomic<bus::IAccessor*> _active_rx_owner{nullptr};
-    i2s::AccessConfig _active_operation_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
-    bool _operation_configured = false;
+    i2s::AccessConfig _active_operation_cfg = makeUnconfiguredAccessConfig<i2s::AccessConfig>();
+    bool _operation_configured              = false;
 
     // Bytes of OUR data currently in the TX DMA pipeline. write() adds; the
     // on_sent callback subtracts with a clamp at zero. The clamp is what
@@ -173,7 +176,7 @@ private:
     bool _swap16 = false;
 
     // Last applied AccessConfig (used to detect when reconfiguration is needed).
-    i2s::AccessConfig _applied_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
+    i2s::AccessConfig _applied_cfg = makeUnconfiguredAccessConfig<i2s::AccessConfig>();
     bool _configured               = false;
 };
 
@@ -182,14 +185,6 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::Loc
 {
     return bus::makePortableBackend<IBus, Bus_espidf, IBusConfig>(resources, config);
 }
-
-template <class Policy>
-struct NativeProvider_espidf {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::i2s
 

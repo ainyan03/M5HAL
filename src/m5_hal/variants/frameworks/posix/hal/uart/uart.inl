@@ -232,33 +232,27 @@ bool borrowedFdReady(int fd)
            settings.c_cc[VMIN] == 0 && settings.c_cc[VTIME] == 0;
 }
 
-struct PendingNative {
-    int fd                                                                               = -1;
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* interner = nullptr;
-    bus::NativeToken token{};
+// The descriptor this acquisition owns until a backend adopts it.
+struct PendingFd {
+    int fd = -1;
 
-    ~PendingNative()
+    ~PendingFd()
     {
         if (fd >= 0) {
             ::close(fd);
-        }
-        if (interner != nullptr && token.valid()) {
-            (void)interner->release(token);
         }
     }
 
     void dismiss()
     {
-        fd       = -1;
-        interner = nullptr;
-        token    = {};
+        fd = -1;
     }
 };
 
-result_t<std::shared_ptr<IBus>> acquireBoundFd(bus::IHalBackend& hal_backend, const IBusConfig& cfg, int owned_fd,
-                                               bus::Ownership ownership, const NativeOptions& options)
+result_t<bus::BusHandleToken> acquireBoundFd(bus::IHalBackend& hal_backend, const IBusConfig& cfg, int owned_fd,
+                                             bus::Ownership ownership, const NativeOptions& options)
 {
-    PendingNative pending;
+    PendingFd pending;
     pending.fd = owned_fd;
     if (!portableConfigValid(cfg) || options.tx_coalesce_bytes > NativeOptions::kMaxTxCoalesceBytes) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -275,57 +269,44 @@ result_t<std::shared_ptr<IBus>> acquireBoundFd(bus::IHalBackend& hal_backend, co
     if (!identity.has_value()) {
         return m5::stl::make_unexpected(identity.error());
     }
-    auto& interner = domain->nativeInterner();
-    auto token     = interner.intern(identity.value());
-    if (!token.has_value()) {
-        return m5::stl::make_unexpected(token.error());
+    auto claimed = domain->claimNative(identity.value());
+    if (!claimed.has_value()) {
+        return m5::stl::make_unexpected(claimed.error());
     }
-    pending.interner = &interner;
-    pending.token    = token.value();
+    // Returned at scope exit unless the registry takes it for a new bus.
+    bus::NativeClaim claim = std::move(claimed.value());
 
-    auto key = bus::ResourceKey::makeToken(types::bus_kind_t::UART, bus::ResourceTag::Native, token.value(),
+    // The device fixes its own wiring, so the bus is always keyed by the device.
+    auto key = bus::ResourceKey::makeToken(types::bus_kind_t::UART, bus::ResourceTag::Native, claim.token(),
                                            static_cast<uint32_t>(bus::NativeIdentityKind::PosixDevice));
     if (!key.has_value()) {
         return m5::stl::make_unexpected(key.error());
     }
-    const auto binding = makeBinding(cfg, ownership, token.value(), options);
-    auto acquired      = hal_backend.busRegistry().acquireOrFind(
-        key.value(), binding,
-        [&cfg](const std::shared_ptr<bus::IBus>& existing) -> result_t<void> {
-            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing->getConfig()), cfg)) {
+    const auto binding = makeBinding(cfg, ownership, claim.token(), options);
+    auto acquired      = bus::detail::acquireInBackendDomain(
+        hal_backend, key.value(), binding, claim,
+        [&cfg](bus::IBus& existing) -> result_t<void> {
+            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing.getConfig()), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::shared_ptr<bus::IBus>> {
-            std::unique_ptr<Bus_posix> concrete{new (std::nothrow) Bus_posix()};
-            if (!concrete) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            concrete->bindLocalResources(hal_backend.localResources());
-            auto adopted_native = concrete->adoptOwnedNative(pending.fd, cfg, options.tx_coalesce_bytes, interner,
-                                                                  token.value(), ownership == bus::Ownership::Borrowed);
-            if (!adopted_native.has_value()) {
-                return m5::stl::make_unexpected(adopted_native.error());
-            }
-            pending.dismiss();
-
-            std::shared_ptr<Bus> facade{new (std::nothrow) Bus()};
-            if (!facade) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            facade->bindLocalResources(hal_backend.localResources());
-            std::unique_ptr<IBus> backend{concrete.release()};
-            auto adopted = facade->adoptPortableBackend(std::move(backend), cfg);
-            if (!adopted.has_value()) {
-                return m5::stl::make_unexpected(adopted.error());
-            }
-            return std::shared_ptr<bus::IBus>{std::move(facade)};
+        [&]() {
+            return bus::makeNativeFacade<Bus, Bus_posix, IBus, IBusConfig>(
+                hal_backend.localResources(), cfg, [&](Bus_posix& concrete) -> result_t<void> {
+                    auto adopted = concrete.adoptOwnedNative(pending.fd, cfg, options.tx_coalesce_bytes,
+                                                                  ownership == bus::Ownership::Borrowed);
+                    if (adopted.has_value()) {
+                        // The backend closes the descriptor from here on.
+                        pending.dismiss();
+                    }
+                    return adopted;
+                });
         });
     if (!acquired.has_value()) {
         return m5::stl::make_unexpected(acquired.error());
     }
-    return std::static_pointer_cast<IBus>(acquired.value());
+    return acquired.value();
 }
 
 }  // namespace impl_posix
@@ -377,9 +358,8 @@ result_t<void> Bus_posix::initOwnedDirect(int fd, const IBusConfig& config, cons
     _begun             = false;
     _tx_coalesce       = options.tx_coalesce_bytes;
 
-    uart::AccessConfig access_config =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
-    auto applied = applyConfig(nullptr, Channel::None, access_config);
+    uart::AccessConfig access_config = makeUnconfiguredAccessConfig<uart::AccessConfig>();
+    auto applied                     = applyConfig(nullptr, Channel::None, access_config);
     if (!applied.has_value()) {
         (void)resetForInitialization();
         return applied;
@@ -430,19 +410,18 @@ bus::CloseOutcome Bus_posix::teardownBackend(void)
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
 
-    bool mutated = false;
     if (_original_termios_valid && _fd >= 0) {
         if (::tcsetattr(_fd, TCSANOW, &_original_termios) != 0) {
             return bus::CloseOutcome::noMutation(impl_posix::posixIOError());
         }
         _original_termios_valid = false;
-        mutated                 = true;
     }
     if (_owns_fd && _fd >= 0) {
         if (::close(_fd) != 0) {
             // POSIX leaves descriptor state unspecified for some close
             // failures (notably EINTR). Never retry close on a number the OS
-            // may already have reused; retain the remaining token for retry.
+            // may already have reused. The registry keeps the device identity
+            // claimed while this bus stays quarantined.
             _fd      = -1;
             _owns_fd = false;
             _begun   = false;
@@ -450,29 +429,12 @@ bus::CloseOutcome Bus_posix::teardownBackend(void)
             resetReadDrainState();
             return bus::CloseOutcome::partialOrUnknown(impl_posix::posixIOError());
         }
-        mutated = true;
-    } else if (_fd >= 0) {
-        // A legacy attached descriptor remains caller-owned, but detaching it
-        // is still a teardown step before a native token can be released.
-        mutated = true;
     }
+    // A legacy attached descriptor remains caller-owned and is only detached.
     _fd      = -1;
     _owns_fd = false;
     _begun   = false;
     _co_used = 0;
-    if (_native_interner != nullptr && _native_token.valid()) {
-        auto token_released = _native_interner->release(_native_token);
-        if (!token_released.has_value()) {
-            if (mutated) {
-                resetReadDrainState();
-                return bus::CloseOutcome::partialOrUnknown(token_released.error());
-            }
-            return bus::CloseOutcome::noMutation(token_released.error());
-        }
-        mutated = true;
-    }
-    _native_interner = nullptr;
-    _native_token    = {};
     resetReadDrainState();
     // Preserve the init-time coalescing policy across attach(fd), as before.
     return bus::CloseOutcome::success();
@@ -490,12 +452,9 @@ result_t<void> Bus_posix::resetForInitialization(void)
     return m5::stl::make_unexpected(outcome.error_code);
 }
 
-result_t<void> Bus_posix::adoptOwnedNative(
-    int fd, const IBusConfig& config, size_t tx_coalesce_bytes,
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token,
-    bool borrowed)
+result_t<void> Bus_posix::adoptOwnedNative(int fd, const IBusConfig& config, size_t tx_coalesce_bytes, bool borrowed)
 {
-    if (fd < 0 || !token.valid() || tx_coalesce_bytes > kCoalesceCapacity) {
+    if (fd < 0 || tx_coalesce_bytes > kCoalesceCapacity) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     auto reset = resetForInitialization();
@@ -508,13 +467,12 @@ result_t<void> Bus_posix::adoptOwnedNative(
     _begun             = false;
     _config            = config;
     _tx_coalesce       = tx_coalesce_bytes;
-    _native_interner   = &interner;
-    _native_token      = token;
     return {};
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_posix<native::Borrowed<NativeFd>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<NativeFd> policy)
+result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<NativeFd>>::acquire(bus::IHalBackend& backend,
+                                                                                  const IBusConfig& cfg,
+                                                                                  native::Borrowed<NativeFd> policy)
 {
     if (backend.localResourceDomain() == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
@@ -526,15 +484,16 @@ result_t<std::shared_ptr<IBus>> NativeProvider_posix<native::Borrowed<NativeFd>>
     return impl_posix::acquireBoundFd(backend, cfg, duplicate, bus::Ownership::Borrowed, NativeOptions{});
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_posix<native::Managed<NativePath>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Managed<NativePath> policy)
+result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePath>>::acquire(bus::IHalBackend& backend,
+                                                                                   const IBusConfig& cfg,
+                                                                                   native::Managed<NativePath> policy)
 {
     auto arguments = std::move(policy).arguments();
-    return NativeProvider_posix<native::Managed<NativePath, NativeOptions>>::acquire(
+    return NativeProvider<native::Managed<NativePath, NativeOptions>>::acquire(
         backend, cfg, native::managed(std::get<0>(arguments), NativeOptions{}));
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_posix<native::Managed<NativePath, NativeOptions>>::acquire(
+result_t<bus::BusHandleToken> NativeProvider<native::Managed<NativePath, NativeOptions>>::acquire(
     bus::IHalBackend& backend, const IBusConfig& cfg, native::Managed<NativePath, NativeOptions> policy)
 {
     if (backend.localResourceDomain() == nullptr) {
@@ -601,7 +560,9 @@ result_t<void> Bus_posix::endOperationBackend(bus::OperationContext<uart::Access
         return flushed;
     }();
     if (context.runtime.ending != bus::EndState::Stuck) {
-        context.runtime.ending = result.has_value() ? bus::EndState::Released : bus::EndState::Unknown;
+        // Non-lock failures here are data-drain I/O errors; the bus itself
+        // remains usable for the next Access.
+        context.runtime.ending = bus::EndState::Released;
     }
     return result;
 }
@@ -793,7 +754,7 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
         return {};
     }
     const size_t pending = _co_used;
-    // B12: rawWrite runs while _state_mutex is still held (the accepted
+    // rawWrite runs while _state_mutex is still held (the accepted
     // trade-off — see spec/design/uart.md — a concurrent RX-side flush call
     // waits up to write_timeout behind this write instead of racing it).
     auto w = rawWrite(_co_buf, pending, timeout_ms);
@@ -859,7 +820,7 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
                 // Write-through (coalescing off, or the span alone fills a
                 // batch). flushCoalesced() (self-locking) drains any stale
                 // coalesced bytes first; this rawWrite of the NEW span is
-                // deliberately NOT under _state_mutex (B12: only
+                // deliberately NOT under _state_mutex (only
                 // _co_buf/_co_used need it).
                 auto f = flushCoalesced(bus::detail::waitMilliseconds(cfg.write_timeout));
                 if (!f.has_value()) {
@@ -874,7 +835,7 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
                 // report the short write instead of stacking another window.
                 return bus::StreamChunkOutcome{w.value(), w.value() < span.size};
             }
-            // Coalesce-buffer append (B12): capacity check + optional flush +
+            // Coalesce-buffer append: capacity check + optional flush +
             // memcpy + size update must be one atomic step against a
             // concurrent RX-side flushCoalesced() call.
             auto locked = _state_mutex.lock(bus::detail::waitMilliseconds(cfg.write_timeout));

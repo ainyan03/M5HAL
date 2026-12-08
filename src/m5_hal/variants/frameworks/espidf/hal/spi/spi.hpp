@@ -153,6 +153,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
     int8_t controllerId(void) const override
     {
         int8_t controller = -1;
@@ -174,7 +178,9 @@ public:
             .enable(bus::BusFeature::Transmit, has_mosi)
             .enable(bus::BusFeature::Receive, has_miso || has_mosi)
             .enable(bus::BusFeature::FullDuplex, has_mosi && has_miso)
-            .enable(bus::BusFeature::MosiSharedRx, has_mosi && !has_miso)
+            // A MOSI-shared receive is chosen per device (DataPath::HalfDuplexSharedMosi),
+            // so a bus that also wires MISO still offers it.
+            .enable(bus::BusFeature::MosiSharedRx, has_mosi)
             .build();
     }
 
@@ -227,35 +233,54 @@ private:
     ::spi_device_handle_t _device = nullptr;
     // Last accessor-level D/C pin switched to output (-1 = none yet);
     // avoids a gpio reconfig per transfer on the override path.
-    types::gpio_number_t _last_acc_dc      = -1;
-    bool _owns_bus                         = false;
-    bool _transaction_active               = false;
-    types::gpio_number_t _active_cs_pin    = -1;
-    uint32_t _device_freq                  = 0;
-    size_t _polling_max_bytes              = 0;
-    Mode _device_mode                      = Mode::Mode0;
-    BitOrder _device_order                 = BitOrder::MsbFirst;
-    spi::spi_data_mode_t _device_data_mode = spi::spi_data_mode_t::FullDuplex;
-    bool _device_used_interrupts           = false;
+    types::gpio_number_t _last_acc_dc   = -1;
+    bool _owns_bus                      = false;
+    bool _transaction_active            = false;
+    types::gpio_number_t _active_cs_pin = -1;
+    uint32_t _device_freq               = 0;
+    size_t _polling_max_bytes           = 0;
+    Mode _device_mode                   = Mode::Mode0;
+    BitOrder _device_order              = BitOrder::MsbFirst;
+    spi::DataPath _device_data_path     = spi::DataPath::FullDuplex;
+    bool _device_used_interrupts        = false;
 
-    // Driver-owned descriptors and DMA buffers share a lifetime. TX-only
-    // chunks can occupy both slots. A full-duplex chunk uses both buffers,
-    // and every RX chunk retains the Sink's single outstanding lend.
+    // Two transactions may be queued. A full-duplex chunk borrows a second
+    // slot's bounce for RX and keeps the Sink's single outstanding lend.
+    // TX-only DMA-capable runs pass the source pointer through with no bounce.
     static constexpr size_t kMaxDmaChunk  = 1280;
     static constexpr size_t kDmaSlotCount = 2;
     struct DmaSlot {
-        alignas(memory::detail::kTempAlignment) uint8_t buffer[kMaxDmaChunk];
         ::spi_transaction_t transaction{};
         espidf_detail::DataChunk chunk{};
+        void* bounce_buf = nullptr;
+        data::detail::DmaLease lease{};
+        data::Source* lease_source = nullptr;
+        // Storage of a lease the Source gave up after a failed transfer.
+        data::detail::DetachedDmaStorage detached{};
     };
+    // The driver keeps pointers to these descriptors until it returns them.
+    // They live in their own internal DMA-capable allocation so that a bus
+    // destroyed with descriptors still queued can leave them, and every
+    // buffer they reference, to the driver.
     struct DmaSlots {
         DmaSlot slots[kDmaSlotCount];
+        // Set only when the bus leaves queued descriptors to the driver:
+        // keeps the pool behind their bounce buffers allocated after the
+        // resource domain is gone. Detached runs carry their own owner.
+        memory::AllocatorRef bounce_owner;
     };
     struct DmaSlotsDeleter {
         void operator()(DmaSlots* slots) const;
     };
     void _completeChunk(const DmaSlot& slot);
+    void _releaseSlot(size_t index, bool commit_lease);
+    void _detachLeases();
+    result_t<void> _waitForBuffers();
+    memory::Allocator& _bounceAllocator() const;
 
+    // Allocated by the first Access and kept for the bus lifetime. Bounce
+    // storage comes from the bus's resource domain and DMA leases from the
+    // Source, each only while a transaction holds them.
     std::unique_ptr<DmaSlots, DmaSlotsDeleter> _dma_slots;
     size_t _max_dma_chunk          = kMaxDmaChunk;
     size_t _queue_head             = 0;
@@ -312,14 +337,6 @@ inline spi::IBus* makeHardwareBackendForSPI(const bus::LocalResourceContext& res
 // Tells M5HALCore that this build has a poolable hardware SPI backend, so the
 // SPI BusView is wired with the hardware factory + controller pool.
 #define M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_ 1
-
-template <class Policy>
-struct NativeProvider_espidf {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::spi
 

@@ -2,10 +2,14 @@
 #include "support/transfer_result_assert.hpp"
 
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
+
+#include <string>
 #include <m5_hal/hal/v2/remote/server_handler.hpp>
 #include <m5_hal/variants/frameworks/posix/hal/remote/tcp_connection.hpp>
+#include <m5_hal/variants/frameworks/posix/hal/tcp/tcp.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -30,7 +34,8 @@ TEST(PosixTcpEndpointParse, RejectsOutOfRangeAndOverflowingPorts)
     cfg.response_timeout_ms = 50;
 
     const char* bad_endpoints[] = {
-        "127.0.0.1:0", "127.0.0.1:65536",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
         "127.0.0.1:4294967297",            // wraps 32-bit unsigned long to 1
         "127.0.0.1:18446744073709551617",  // wraps 64-bit unsigned long to 1
     };
@@ -39,6 +44,51 @@ TEST(PosixTcpEndpointParse, RejectsOutOfRangeAndOverflowingPorts)
         ASSERT_FALSE(r.has_value()) << ep;
         EXPECT_EQ(r.error(), error::error_t::INVALID_ARGUMENT) << ep;
     }
+}
+
+// The host connection reads with read_timeout_ms = 0: an idle socket
+// answers 0 bytes (not an error) without blocking, and bytes already
+// received come back from the same call.
+TEST(PosixTcpStream, ZeroTimeoutReadReturnsPendingBytesOrNothingAtOnce)
+{
+    namespace tcp = m5::variants::frameworks::posix::hal::v2::tcp;
+    tcp::TcpListener listener;
+    ASSERT_EQ(listener.listen(0, "127.0.0.1"), error::error_t::OK);
+    tcp::TcpStream client;
+    ASSERT_EQ(client.connect("127.0.0.1", listener.boundPort()), error::error_t::OK);
+    tcp::TcpStream server;
+    const int fd = listener.accept(1000);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(server.attach(fd), error::error_t::OK);
+    client.read_timeout_ms = 0;
+
+    uint8_t rx[8]    = {};
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 200; ++i) {
+        auto idle = client.read({rx, sizeof(rx)});
+        ASSERT_TRUE(idle.has_value()) << "err=" << error::toString(idle.error());
+        EXPECT_EQ(idle.value(), 0u);
+    }
+    // 200 reads with even a 1 ms wait each would take 200 ms; the old
+    // 2 ms wait, 400 ms. Without a wait they take well under a millisecond
+    // each, so the bound leaves room for a loaded machine.
+    const std::chrono::duration<double, std::milli> idle_time = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(idle_time.count(), 200.0);
+    EXPECT_TRUE(client.isOpen());
+
+    const uint8_t pat[] = {0x41, 0x42, 0x43};
+    auto sent           = server.write({pat, sizeof(pat)});
+    ASSERT_TRUE(sent.has_value());
+    ASSERT_EQ(sent.value(), sizeof(pat));
+    size_t got_total = 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (got_total < sizeof(pat) && std::chrono::steady_clock::now() < until) {
+        auto got = client.read({rx + got_total, sizeof(rx) - got_total});
+        ASSERT_TRUE(got.has_value()) << "err=" << error::toString(got.error());
+        got_total += got.value();
+    }
+    ASSERT_EQ(got_total, sizeof(pat));
+    EXPECT_EQ(::memcmp(rx, pat, sizeof(pat)), 0);
 }
 
 #define ASSERT_OK_RESULT(expr)                                                           \
@@ -66,28 +116,22 @@ public:
 // assertions are about requests that must stop before they reach the wire.
 class StaticIntentTransportSpy : public bus::IHalBackend {
 public:
-    bus::BusRegistry& busRegistry() override
+    uint8_t ownerDomainId(void) const override
     {
-        return _registry;
-    }
-    const bus::BusRegistry& busRegistry() const override
-    {
-        return _registry;
+        // Never reaches the registry: every acquire stops before transport.
+        return 0;
     }
     result_t<void> commitBuses(types::bus_kind_t, bus::Wait) override
     {
         return {};
     }
-    result_t<std::shared_ptr<bus::IBus>> acquireBusLogical(types::bus_kind_t, const bus::ResourceKey&,
-                                                           const bus::AllocationRequest&) override
+    result_t<bus::BusHandleToken> acquireBusLogical(types::bus_kind_t, const bus::ResourceKey&,
+                                                    const bus::AllocationRequest&) override
     {
         ++requests;
         return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
     }
     unsigned requests = 0;
-
-private:
-    bus::BusRegistry _registry;
 };
 
 TEST(RemoteLogicalAcquire, StaticKindsRejectUnsupportedIntentsBeforeTransport)
@@ -135,14 +179,14 @@ ConnectOutcome connectClient(remote::BsdTcpRemoteServer& server)
     cfg.response_timeout_ms = 200;
 
     std::atomic<bool> done{false};
-    posix_remote::PosixTcpConnection* raw = nullptr;
-    error::error_t err                    = error::error_t::UNKNOWN_ERROR;
+    std::unique_ptr<posix_remote::PosixTcpConnection> conn;
+    error::error_t err = error::error_t::UNKNOWN_ERROR;
 
     std::thread worker([&]() {
         auto r = posix_remote::PosixTcpConnection::create(endpoint, cfg);
         if (r.has_value()) {
-            raw = r.value();
-            err = error::error_t::OK;
+            conn = std::move(r.value());
+            err  = error::error_t::OK;
         } else {
             err = r.error();
         }
@@ -162,8 +206,8 @@ ConnectOutcome connectClient(remote::BsdTcpRemoteServer& server)
 
     ConnectOutcome out;
     out.err = err;
-    if (raw != nullptr) {
-        out.conn.reset(raw);
+    if (conn != nullptr) {
+        out.conn = std::move(conn);
         out.conn->session().setPeerPoll(&peerPollServer, &server);
     }
     return out;
@@ -172,29 +216,29 @@ ConnectOutcome connectClient(remote::BsdTcpRemoteServer& server)
 size_t usedI2CSlots(const remote::ServerPhysicalBusPool& phys)
 {
     size_t count = 0;
-    for (size_t i = 0; i < remote::kServerBusPoolSlots; ++i) {
-        if (phys.i2c[i].used) {
+    for (const auto& slot : phys.slots) {
+        if (slot.used && slot.kind == types::bus_kind_t::I2C) {
             ++count;
         }
     }
     return count;
 }
 
-const remote::PhysI2CSlot* firstUsedI2CSlot(const remote::ServerPhysicalBusPool& phys)
+const remote::PhysBusSlot* firstUsedI2CSlot(const remote::ServerPhysicalBusPool& phys)
 {
-    for (size_t i = 0; i < remote::kServerBusPoolSlots; ++i) {
-        if (phys.i2c[i].used) {
-            return &phys.i2c[i];
+    for (const auto& slot : phys.slots) {
+        if (slot.used && slot.kind == types::bus_kind_t::I2C) {
+            return &slot;
         }
     }
     return nullptr;
 }
 
-const remote::PhysI2CSlot* findI2CSlotByRefcount(const remote::ServerPhysicalBusPool& phys, uint8_t refcount)
+const remote::PhysBusSlot* findI2CSlotByRefcount(const remote::ServerPhysicalBusPool& phys, uint8_t refcount)
 {
-    for (size_t i = 0; i < remote::kServerBusPoolSlots; ++i) {
-        if (phys.i2c[i].used && phys.i2c[i].refcount == refcount) {
-            return &phys.i2c[i];
+    for (const auto& slot : phys.slots) {
+        if (slot.used && slot.kind == types::bus_kind_t::I2C && slot.refcount == refcount) {
+            return &slot;
         }
     }
     return nullptr;
@@ -289,7 +333,7 @@ class TcpRemoteServerE2E : public ::testing::Test {
 protected:
     void SetUp() override
     {
-        ASSERT_OK_RESULT(M5_Hal.init());
+        ASSERT_OK_RESULT(M5_Hal.begin());
         ASSERT_OK_RESULT(server.begin(0, "127.0.0.1"));
         ASSERT_NE(server.boundPort(), 0u);
     }
@@ -441,7 +485,10 @@ TEST_F(TcpRemoteServerE2E, ConnectionExposesRemoteGpioAfterSubscribeRoundTrip)
     EXPECT_EQ(a.conn->gpio()->getPortCount(), 1);
 }
 
-TEST_F(TcpRemoteServerE2E, HalRemoteGpioUsesLowestFreeSlotBeyondOne)
+// ---- Hal bound to the server over TCP ----------------------------------------
+
+// The device end exposes its GPIO to the clients that connect from here on.
+void exposeServerGpio(remote::BsdTcpRemoteServer& server)
 {
     server.setConnectionSetupHandler(
         [](void*, remote::Server& srv) -> result_t<void> {
@@ -449,287 +496,359 @@ TEST_F(TcpRemoteServerE2E, HalRemoteGpioUsesLowestFreeSlotBeyondOne)
             return {};
         },
         nullptr);
-
-    const gpio::IGPIO* filler = M5_Hal.Gpio.getGPIO(0);
-    ASSERT_NE(filler, nullptr);
-
-    Hal hal;
-    ASSERT_OK_RESULT(hal.Gpio.addGPIO(filler, 0));
-    ASSERT_OK_RESULT(hal.Gpio.addGPIO(filler, 1));
-
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
-
-    ServerPump pump{server};
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
-    EXPECT_EQ(hal.remoteGpioSlot(), 2);
-    ASSERT_NE(hal.Gpio.getGPIO(2), nullptr);
-    EXPECT_NE(hal.Gpio.getGPIO(2), filler);
 }
 
-TEST_F(TcpRemoteServerE2E, HalRemoteGpioFullGroupFailurePreservesRemoteBinding)
+std::string tcpEndpoint(const remote::BsdTcpRemoteServer& server)
 {
-    std::atomic<bool> expose_gpio{false};
-    server.setConnectionSetupHandler(
-        [](void* ctx, remote::Server& srv) -> result_t<void> {
-            if (static_cast<std::atomic<bool>*>(ctx)->load(std::memory_order_acquire)) {
-                srv.setGPIOGroup(M5_Hal.Gpio);
-            }
-            return {};
-        },
-        &expose_gpio);
+    return "tcp:127.0.0.1:" + std::to_string(static_cast<unsigned>(server.boundPort()));
+}
 
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
+remote::DeviceConfig quickDevice(uint32_t response_timeout_ms = 500)
+{
+    remote::DeviceConfig cfg;
+    cfg.response_timeout_ms = response_timeout_ms;
+    return cfg;
+}
+
+// A pin number without a slot means a pin of the device the Hal talks to:
+// the remote device's GPIO is slot 0, and expanders of the application sit
+// next to it in the slots above.
+TEST_F(TcpRemoteServerE2E, HalRemoteGpioIsSlotZero)
+{
+    exposeServerGpio(server);
+    const gpio::IGPIO* local_gpio = M5_Hal.Gpio.getGPIO(0);
+    ASSERT_NE(local_gpio, nullptr);
 
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteConnection());
-    ASSERT_FALSE(hal.hasRemoteGpio());
-    auto* old_backend         = hal.backend();
-    auto* old_session         = hal.session();
-    const gpio::IGPIO* filler = M5_Hal.Gpio.getGPIO(0);
-    ASSERT_NE(old_backend, nullptr);
-    ASSERT_NE(old_session, nullptr);
-    ASSERT_NE(filler, nullptr);
-    for (size_t slot = 0; slot < gpio::GPIOGroup::kMaxEntries; ++slot) {
-        ASSERT_OK_RESULT(hal.Gpio.addGPIO(filler, static_cast<types::gpio_slot_t>(slot)));
-    }
+    EXPECT_EQ(m5hal_test_support::resultError(hal.Gpio.tryGetPin(0)), error::error_t::NOT_CONNECTED);
+    ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice()));
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Remote);
+    ASSERT_TRUE(hal.Gpio.hasGPIO(0));
+    EXPECT_NE(hal.Gpio.getGPIO(0), local_gpio);
 
-    expose_gpio.store(true, std::memory_order_release);
+    auto pin = hal.Gpio.tryGetPin(0);
+    ASSERT_TRUE(pin.has_value()) << "err=" << error::toString(pin.error());
+    auto port = hal.Gpio.getPort(0, 0);
+    ASSERT_TRUE(port.has_value()) << "err=" << error::toString(port.error());
+    EXPECT_EQ(pin.value().getPort(), port.value().port);
 
-    auto connected = hal.connect(remote_endpoint, cfg);
-    ASSERT_FALSE(connected.has_value());
-    EXPECT_EQ(connected.error(), error::error_t::INVALID_ARGUMENT);
-    EXPECT_EQ(hal.backend(), old_backend);
-    EXPECT_EQ(hal.session(), old_session);
-    EXPECT_TRUE(hal.hasRemoteConnection());
-    EXPECT_FALSE(hal.hasRemoteGpio());
-    for (size_t slot = 0; slot < gpio::GPIOGroup::kMaxEntries; ++slot) {
-        EXPECT_TRUE(hal.Gpio.hasGPIO(static_cast<types::gpio_slot_t>(slot)));
+    ASSERT_OK_RESULT(hal.Gpio.addGPIO(local_gpio, 1));
+    EXPECT_NE(hal.Gpio.getGPIO(1), hal.Gpio.getGPIO(0));
+    ASSERT_OK_RESULT(hal.Gpio.removeGPIO(1));
+}
+
+// A device that exposes no GPIO leaves slot 0 empty.
+TEST_F(TcpRemoteServerE2E, HalRemoteWithoutGpioLeavesSlotZeroEmpty)
+{
+    ServerPump pump{server};
+    Hal hal;
+    ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice()));
+    EXPECT_TRUE(remote::hasRemoteConnection(hal));
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
+    EXPECT_EQ(m5hal_test_support::resultError(hal.Gpio.tryGetPin(0)), error::error_t::NOT_CONNECTED);
+}
+
+// The binding is decided once: no form of begin replaces it, and the domain
+// of a remote binding takes no second Hal.
+TEST_F(TcpRemoteServerE2E, HalBoundToARemoteDeviceRefusesEveryOtherBegin)
+{
+    exposeServerGpio(server);
+    const auto endpoint = tcpEndpoint(server);
+
+    ServerPump pump{server};
+    Hal hal;
+    const auto cfg = quickDevice();
+    ASSERT_OK_RESULT(remote::connect(hal, endpoint.c_str(), cfg));
+    ASSERT_TRUE(remote::hasRemoteConnection(hal));
+    auto* backend         = hal.backend();
+    auto* session         = remote::session(hal);
+    const auto* device_io = hal.Gpio.getGPIO(0);
+    ASSERT_NE(backend, nullptr);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_EQ(m5hal_test_support::resultError(remote::connect(hal, endpoint.c_str(), cfg)),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(m5hal_test_support::resultError(remote::connect(hal, "local")), error::error_t::INVALID_STATE);
+    EXPECT_EQ(m5hal_test_support::resultError(hal.begin()), error::error_t::INVALID_STATE);
+
+    Hal sharing{hal.resourceDomain()};
+    EXPECT_EQ(m5hal_test_support::resultError(sharing.begin()), error::error_t::INVALID_STATE);
+    EXPECT_EQ(m5hal_test_support::resultError(remote::connect(sharing, endpoint.c_str(), cfg)),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(sharing.backend(), nullptr);
+    // A local bus cannot be built on the resources of this domain either:
+    // the pins its GPIO group resolves are the remote device's.
+    {
+        i2c::Bus_software software;
+        software.bindLocalResources(hal.resourceDomain().localResources());
+        EXPECT_EQ(m5hal_test_support::resultError(software.init(i2c::BusConfig{}.setPinScl(22).setPinSda(21))),
+                  error::error_t::INVALID_STATE);
     }
-    auto pumped = hal.pumpRemote();
+    // A Hal that never bound has nothing to end, and ends nothing of the other.
+    ASSERT_OK_RESULT(sharing.end());
+
+    EXPECT_EQ(hal.backend(), backend);
+    EXPECT_EQ(remote::session(hal), session);
+    EXPECT_EQ(hal.Gpio.getGPIO(0), device_io);
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Remote);
+    auto pumped = remote::pump(hal);
     ASSERT_TRUE(pumped.has_value()) << "err=" << error::toString(pumped.error());
 }
 
 TEST_F(TcpRemoteServerE2E, HalKeepsRemoteOwnershipSnapshotAfterTransportCloses)
 {
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
-
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 200;
     {
         ServerPump pump{server};
-        ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
+        ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice(200)));
     }
-    ASSERT_TRUE(hal.hasRemoteConnection());
-    ASSERT_NE(hal.session(), nullptr);
+    ASSERT_TRUE(remote::hasRemoteConnection(hal));
+    ASSERT_NE(remote::session(hal), nullptr);
 
     server.end();
-    auto ping = hal.session()->ping();
+    auto ping = remote::session(hal)->ping();
     EXPECT_FALSE(ping.has_value());
-    EXPECT_TRUE(hal.hasRemoteConnection());
+    EXPECT_TRUE(remote::hasRemoteConnection(hal));
 }
 
-TEST_F(TcpRemoteServerE2E, HalRemoteToLocalClearsOwnershipAndClosesOldProxy)
+// end() closes the idle proxies, drops the connection and empties slot 0;
+// the same Hal can then be bound to another device, here the local one.
+TEST_F(TcpRemoteServerE2E, HalEndClosesProxiesAndAllowsAnotherBegin)
 {
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
-
+    exposeServerGpio(server);
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 200;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteConnection());
+    ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice(200)));
+    ASSERT_TRUE(remote::hasRemoteConnection(hal));
+    ASSERT_EQ(hal.Services.size(), 1u);
 
     auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(old_bus.has_value()) << "err=" << error::toString(old_bus.error());
 
-    ASSERT_OK_RESULT(hal.connect("local"));
-    EXPECT_FALSE(hal.hasRemoteConnection());
+    ASSERT_OK_RESULT(hal.end());
+    EXPECT_FALSE(remote::hasRemoteConnection(hal));
+    EXPECT_EQ(hal.backend(), nullptr);
+    EXPECT_EQ(remote::session(hal), nullptr);
+    EXPECT_EQ(hal.Services.size(), 0u);
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Unbound);
+    EXPECT_EQ(m5hal_test_support::resultError(remote::pump(hal)), error::error_t::NOT_CONNECTED);
+    EXPECT_EQ(m5hal_test_support::resultError(hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21))),
+              error::error_t::NOT_CONNECTED);
 
-    auto stale = old_bus.value()->probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
+    auto stale = old_bus.value().probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
     ASSERT_FALSE(m5hal_test_support::resultCompleted(stale));
     EXPECT_EQ(m5hal_test_support::resultOperation(stale), error::error_t::CLOSED);
+
+    // Ending again changes nothing.
+    ASSERT_OK_RESULT(hal.end());
+
+    ASSERT_OK_RESULT(remote::connect(hal, "local"));
+    EXPECT_FALSE(remote::hasRemoteConnection(hal));
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Local);
+    EXPECT_EQ(hal.Gpio.getGPIO(0), M5_Hal.Gpio.getGPIO(0));
 }
 
-TEST_F(TcpRemoteServerE2E, HalReconnectReclaimsRemoteGpioSlotWhenGroupIsFull)
+// What the application registered is not taken away: an expander next to
+// the device keeps end() from doing anything until it is removed.
+TEST_F(TcpRemoteServerE2E, HalEndIsBusyWhileAnExpanderIsRegistered)
 {
-    server.setConnectionSetupHandler(
-        [](void*, remote::Server& srv) -> result_t<void> {
-            srv.setGPIOGroup(M5_Hal.Gpio);
-            return {};
-        },
-        nullptr);
-
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
-
+    exposeServerGpio(server);
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
-    const auto old_slot       = hal.remoteGpioSlot();
-    const gpio::IGPIO* filler = M5_Hal.Gpio.getGPIO(0);
-    ASSERT_NE(filler, nullptr);
+    ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice()));
+    auto* backend = hal.backend();
+    ASSERT_OK_RESULT(hal.Gpio.addGPIO(M5_Hal.Gpio.getGPIO(0), 1));
 
-    size_t added = 0;
-    for (size_t candidate = 0; candidate < gpio::GPIOGroup::kSlotCount && added < gpio::GPIOGroup::kMaxEntries - 1;
-         ++candidate) {
-        const auto slot = static_cast<types::gpio_slot_t>(candidate);
-        if (slot == old_slot) {
-            continue;
-        }
-        ASSERT_OK_RESULT(hal.Gpio.addGPIO(filler, slot));
-        ++added;
-    }
-    ASSERT_EQ(added, gpio::GPIOGroup::kMaxEntries - 1);
+    EXPECT_EQ(m5hal_test_support::resultError(hal.end()), error::error_t::BUSY);
+    EXPECT_EQ(hal.backend(), backend);
+    EXPECT_TRUE(remote::hasRemoteConnection(hal));
+    EXPECT_TRUE(hal.Gpio.hasGPIO(0));
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Remote);
+    auto pumped = remote::pump(hal);
+    ASSERT_TRUE(pumped.has_value()) << "err=" << error::toString(pumped.error());
 
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
-    EXPECT_EQ(hal.remoteGpioSlot(), old_slot);
+    ASSERT_OK_RESULT(hal.Gpio.removeGPIO(1));
+    ASSERT_OK_RESULT(hal.end());
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
 }
 
 #if defined(M5HAL_TEST_REMOTE_ADOPTION_FAULTS)
-TEST_F(TcpRemoteServerE2E, HalReconnectRollbackFailureQuarantinesAndPreservesOriginalError)
+// A begin that fails after the transport is up leaves nothing behind: no
+// GPIO in slot 0, no service, no binding. The Hal can begin again.
+void expectFailedRemoteBeginLeavesNothing(remote::BsdTcpRemoteServer& server, Hal::RemoteAdoptionStep step)
 {
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
-
+    exposeServerGpio(server);
+    const auto endpoint = tcpEndpoint(server);
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteConnection());
-    ASSERT_EQ(hal.Services.size(), 1u);
-    auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
-    ASSERT_TRUE(old_bus.has_value()) << "err=" << error::toString(old_bus.error());
-
-    using Step = Hal::RemoteAdoptionStep;
-    hal.setRemoteAdoptionFaults(Step::AddNewService, error::error_t::OUT_OF_RESOURCE, Step::AddOldServiceRollback,
-                                error::error_t::INVALID_STATE);
-    auto replaced = hal.connect(remote_endpoint, cfg);
-    ASSERT_FALSE(replaced.has_value());
-    EXPECT_EQ(replaced.error(), error::error_t::OUT_OF_RESOURCE)
-        << "rollback error must not mask the connection-swap error";
-    EXPECT_FALSE(hal.hasRemoteConnection());
-    EXPECT_FALSE(hal.hasRemoteGpio());
+    hal.setRemoteAdoptionFault(step, error::error_t::OUT_OF_RESOURCE);
+    auto failed = remote::connect(hal, endpoint.c_str(), quickDevice());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_FALSE(remote::hasRemoteConnection(hal));
     EXPECT_EQ(hal.backend(), nullptr);
-    EXPECT_EQ(hal.session(), nullptr);
+    EXPECT_EQ(remote::session(hal), nullptr);
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
     EXPECT_EQ(hal.Services.size(), 0u);
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Unbound);
     auto idle_pass = hal.Services.runOnce();
     ASSERT_TRUE(idle_pass.has_value()) << "err=" << error::toString(idle_pass.error());
     EXPECT_FALSE(idle_pass.value());
-    auto stale = old_bus.value()->probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(stale));
-    EXPECT_EQ(m5hal_test_support::resultOperation(stale), error::error_t::CLOSED);
-    auto pumped = hal.pumpRemote();
-    ASSERT_FALSE(pumped.has_value());
-    EXPECT_EQ(pumped.error(), error::error_t::NOT_CONNECTED);
 
-    // Quarantine is a recoverable unbound state; consumed one-shot faults
-    // must not poison a later clean connection.
+    // The fault is consumed: a later clean begin goes through.
     ASSERT_TRUE(waitForConnectionCount(server, 0u));
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    EXPECT_TRUE(hal.hasRemoteConnection());
-    EXPECT_NE(hal.backend(), nullptr);
+    ASSERT_OK_RESULT(remote::connect(hal, endpoint.c_str(), quickDevice()));
+    EXPECT_TRUE(remote::hasRemoteConnection(hal));
+    EXPECT_TRUE(hal.Gpio.hasGPIO(0));
+    EXPECT_EQ(hal.Services.size(), 1u);
 }
 
-TEST_F(TcpRemoteServerE2E, HalReconnectGpioRollbackFailureNeverLeavesDanglingRegistration)
+TEST_F(TcpRemoteServerE2E, HalBeginThatFailsAtTheGpioLeavesNothingRegistered)
 {
-    server.setConnectionSetupHandler(
-        [](void*, remote::Server& srv) -> result_t<void> {
-            srv.setGPIOGroup(M5_Hal.Gpio);
-            return {};
-        },
-        nullptr);
+    expectFailedRemoteBeginLeavesNothing(server, Hal::RemoteAdoptionStep::AddGpio);
+}
 
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:127.0.0.1:%u",
-                  static_cast<unsigned>(server.boundPort()));
+TEST_F(TcpRemoteServerE2E, HalBeginThatFailsAtTheServiceLeavesNothingRegistered)
+{
+    expectFailedRemoteBeginLeavesNothing(server, Hal::RemoteAdoptionStep::AddService);
+}
 
+void countWatchEdges(void* ctx, types::gpio_number_t, bool, gpio::GPIOGroup::Edge)
+{
+    static_cast<std::atomic<int>*>(ctx)->fetch_add(1);
+}
+
+// A failed begin takes back only what it added. An expander in slot 1, its
+// watch and the sink were there before the attempt, and are still served.
+TEST_F(TcpRemoteServerE2E, HalBeginThatFailsAtTheServiceKeepsTheExpanderWatches)
+{
+    exposeServerGpio(server);
+    const auto endpoint = tcpEndpoint(server);
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
-    const auto slot = hal.remoteGpioSlot();
+    // Use an independent stub GPIO so expander writes never race with the
+    // server pump polling the MCU GPIO on its background thread.
+    gpio::GPIO_stub expander;
+    const auto pin = types::makeGpioNumber(1, 3);
+    std::atomic<int> edges{0};
+    ASSERT_OK_RESULT(hal.Gpio.addGPIO(&expander, 1));
+    hal.Gpio.getPin(pin).write(false);
+    ASSERT_OK_RESULT(hal.Gpio.setWatchSink(&countWatchEdges, &edges));
+    ASSERT_OK_RESULT(hal.Gpio.watch(pin));
+    ASSERT_EQ(hal.Services.size(), 1u);
 
-    using Step = Hal::RemoteAdoptionStep;
-    hal.setRemoteAdoptionFaults(Step::AddNewService, error::error_t::OUT_OF_RESOURCE, Step::RemoveNewGpioRollback,
-                                error::error_t::INVALID_STATE);
-    auto replaced = hal.connect(remote_endpoint, cfg);
-    ASSERT_FALSE(replaced.has_value());
-    EXPECT_EQ(replaced.error(), error::error_t::OUT_OF_RESOURCE);
-    EXPECT_FALSE(hal.hasRemoteConnection());
-    EXPECT_FALSE(hal.hasRemoteGpio());
-    EXPECT_FALSE(hal.Gpio.hasGPIO(slot));
-    EXPECT_EQ(hal.backend(), nullptr);
+    hal.setRemoteAdoptionFault(Hal::RemoteAdoptionStep::AddService, error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(m5hal_test_support::resultError(remote::connect(hal, endpoint.c_str(), quickDevice())),
+              error::error_t::OUT_OF_RESOURCE);
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
+    EXPECT_TRUE(hal.Gpio.hasGPIO(1));
+    EXPECT_EQ(hal.Services.size(), 1u) << "the poll service of the sink";
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Unbound);
 
-    ASSERT_TRUE(waitForConnectionCount(server, 0u));
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    EXPECT_TRUE(hal.hasRemoteConnection());
-    EXPECT_TRUE(hal.hasRemoteGpio());
+    hal.Gpio.getPin(pin).write(true);
+    for (int i = 0; i < 50 && edges.load() == 0; ++i) {
+        (void)hal.Services.runOnce();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(edges.load(), 1) << "the watch of slot 1 and the sink survived the failed begin";
+
+    hal.Gpio.getPin(pin).write(false);
+    ASSERT_OK_RESULT(hal.Gpio.setWatchSink(nullptr, nullptr));
+    ASSERT_OK_RESULT(hal.Gpio.removeGPIO(1));
 }
 #endif
 
-TEST_F(TcpRemoteServerE2E, HalReconnectKeepsOldGpioPinStorageClosedAndDistinct)
-{
-    server.setConnectionSetupHandler(
-        [](void*, remote::Server& srv) -> result_t<void> {
-            srv.setGPIOGroup(M5_Hal.Gpio);
-            return {};
-        },
-        nullptr);
+// A bus of the remote binding whose teardown result the test chooses.
+class ChosenTeardownBus : public i2c::IBus {
+public:
+    bus::CloseOutcome close_outcome = bus::CloseOutcome::success();
+    int* close_calls                = nullptr;
 
-    char endpoint[80];
-    std::snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%u", static_cast<unsigned>(server.boundPort()));
-    char remote_endpoint[96];
-    std::snprintf(remote_endpoint, sizeof(remote_endpoint), "tcp:%s", endpoint);
+protected:
+    bus::CloseOutcome closeBackend(void) override
+    {
+        ++*close_calls;
+        return close_outcome;
+    }
+};
+
+// end() drops the session only for a peer that did not confirm a release.
+// A teardown that failed here, on this side, leaves the session alone and
+// the domain in Ending; the peer is still there for the retry.
+TEST_F(TcpRemoteServerE2E, HalEndDropsTheSessionOnlyForAnUnconfirmedPeer)
+{
+    exposeServerGpio(server);
+    ServerPump pump{server};
+    Hal hal;
+    ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice()));
+    const uint8_t domain      = hal.backend()->ownerDomainId();
+    int close_calls           = 0;
+    ChosenTeardownBus* chosen = nullptr;
+    const auto key            = bus::ResourceKey::fromPins(types::bus_kind_t::I2C, {40, 41});
+    auto filed                = bus::GlobalBusRegistry::instance().acquireOrFind(
+        domain, types::bus_kind_t::I2C, bus::BusRole::Master, key, [&]() -> result_t<std::unique_ptr<bus::IBus>> {
+            auto made         = std::unique_ptr<ChosenTeardownBus>(new ChosenTeardownBus());
+            made->close_calls = &close_calls;
+            chosen            = made.get();
+            return std::unique_ptr<bus::IBus>(std::move(made));
+        });
+    ASSERT_TRUE(filed.has_value()) << "err=" << error::toString(filed.error());
+
+    // A local failure: one close, no second pass after dropping anything.
+    chosen->close_outcome = bus::CloseOutcome::partialOrUnknown(error::error_t::IO_ERROR);
+    EXPECT_EQ(m5hal_test_support::resultError(hal.end()), error::error_t::IO_ERROR);
+    EXPECT_EQ(close_calls, 1);
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Ending);
+    EXPECT_TRUE(remote::hasRemoteConnection(hal));
+
+    // The same failure reported as the peer's: the session is dropped and
+    // the buses are closed once more, without the peer.
+    chosen->close_outcome =
+        bus::CloseOutcome::peerUnconfirmed(bus::CloseOutcome::partialOrUnknown(error::error_t::TIMEOUT_ERROR));
+    EXPECT_EQ(m5hal_test_support::resultError(hal.end()), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(close_calls, 3);
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Ending);
+
+    chosen->close_outcome = bus::CloseOutcome::success();
+    ASSERT_OK_RESULT(hal.end());
+    EXPECT_EQ(close_calls, 4);
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Unbound);
+    EXPECT_FALSE(remote::hasRemoteConnection(hal));
+    EXPECT_EQ(bus::GlobalBusRegistry::instance().occupiedCount(domain), 0u);
+}
+
+// A pin kept across end() is never rebound to the next device: its port
+// storage stays valid, its session is closed.
+TEST_F(TcpRemoteServerE2E, HalPinKeptAcrossEndStaysClosedAndDistinctFromTheNextBinding)
+{
+    exposeServerGpio(server);
+    const auto endpoint = tcpEndpoint(server);
 
     ServerPump pump{server};
     Hal hal;
-    remote::DeviceConfig cfg;
-    cfg.response_timeout_ms = 500;
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
+    ASSERT_OK_RESULT(remote::connect(hal, endpoint.c_str(), quickDevice()));
+    ASSERT_TRUE(hal.Gpio.hasGPIO(0));
 
-    const auto old_number = types::makeGpioNumber(hal.remoteGpioSlot(), 0);
-    auto old_result       = hal.Gpio.tryGetPin(old_number);
+    auto old_result = hal.Gpio.tryGetPin(0);
     ASSERT_TRUE(old_result.has_value());
     auto old_pin                = old_result.value();
     auto* old_port              = old_pin.getPort();
     const bool old_cached_level = old_pin.read();
-    auto old_port_result        = hal.Gpio.getPort(hal.remoteGpioSlot(), 0);
+    auto old_port_result        = hal.Gpio.getPort(0, 0);
     ASSERT_TRUE(old_port_result.has_value());
     auto old_port_access          = old_port_result.value();
     const uint32_t old_port_cache = old_port_access.port->readPort();
 
-    ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
-    ASSERT_TRUE(hal.hasRemoteGpio());
-    auto new_result = hal.Gpio.tryGetPin(types::makeGpioNumber(hal.remoteGpioSlot(), 0));
+    ASSERT_OK_RESULT(hal.end());
+    ASSERT_TRUE(waitForConnectionCount(server, 0u));
+    ASSERT_OK_RESULT(remote::connect(hal, endpoint.c_str(), quickDevice()));
+    ASSERT_TRUE(hal.Gpio.hasGPIO(0));
+    auto new_result = hal.Gpio.tryGetPin(0);
     ASSERT_TRUE(new_result.has_value());
     EXPECT_NE(new_result.value().getPort(), old_port);
-    auto new_port_result = hal.Gpio.getPort(hal.remoteGpioSlot(), 0);
+    auto new_port_result = hal.Gpio.getPort(0, 0);
     ASSERT_TRUE(new_port_result.has_value());
     EXPECT_NE(new_port_result.value().port, old_port_access.port);
 
@@ -743,6 +862,97 @@ TEST_F(TcpRemoteServerE2E, HalReconnectKeepsOldGpioPinStorageClosedAndDistinct)
     EXPECT_EQ(old_pin.read(), old_cached_level);
     old_port_access.port->writePort(~old_port_cache, old_port_cache);
     EXPECT_EQ(old_port_access.port->readPort(), old_port_cache);
+}
+
+// The peer is gone and cannot confirm that it released its buses. end()
+// does not wait for it: the proxies are closed locally, the Hal is unbound
+// and can begin again.
+TEST_F(TcpRemoteServerE2E, HalEndAfterThePeerIsGoneStillUnbinds)
+{
+    exposeServerGpio(server);
+    Hal hal;
+    i2c::BusHandle held;
+    {
+        ServerPump pump{server};
+        ASSERT_OK_RESULT(remote::connect(hal, tcpEndpoint(server).c_str(), quickDevice(200)));
+        auto bus = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
+        ASSERT_TRUE(bus.has_value()) << "err=" << error::toString(bus.error());
+        held = bus.value();
+    }
+    const uint8_t proxy_domain = hal.backend()->ownerDomainId();
+    ASSERT_EQ(bus::GlobalBusRegistry::instance().occupiedCount(proxy_domain), 1u);
+    server.end();
+
+    ASSERT_OK_RESULT(hal.end());
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Unbound);
+    EXPECT_EQ(hal.backend(), nullptr);
+    EXPECT_FALSE(remote::hasRemoteConnection(hal));
+    EXPECT_FALSE(hal.Gpio.hasGPIO(0));
+    EXPECT_EQ(hal.Services.size(), 0u);
+    EXPECT_EQ(bus::GlobalBusRegistry::instance().occupiedCount(proxy_domain), 0u);
+    auto stale = held.probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
+    EXPECT_EQ(m5hal_test_support::resultOperation(stale), error::error_t::CLOSED);
+
+    ASSERT_OK_RESULT(remote::connect(hal, "local"));
+    EXPECT_EQ(hal.resourceDomain().binding(), DomainBinding::Local);
+    ASSERT_OK_RESULT(hal.end());
+}
+
+// A bus built directly resolves its pins through the default Hal. While that
+// Hal talks to a remote device the pin numbers are not this MCU's, so the
+// bus is refused instead of driving the wrong pins.
+TEST_F(TcpRemoteServerE2E, DirectlyBuiltBusIsRefusedWhileTheDefaultHalIsRemote)
+{
+    // Whatever happens below, the following tests get a local default Hal.
+    struct RestoreLocal {
+        ~RestoreLocal()
+        {
+            (void)M5_Hal.end();
+            (void)M5_Hal.begin();
+        }
+    } restore;
+
+    ServerPump pump{server};
+    ASSERT_OK_RESULT(M5_Hal.end());
+    ASSERT_OK_RESULT(remote::connect(M5_Hal, tcpEndpoint(server).c_str(), quickDevice()));
+    ASSERT_EQ(M5_Hal.resourceDomain().binding(), DomainBinding::Remote);
+
+    const auto wiring = i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+    {
+        i2c::Bus facade;
+        EXPECT_EQ(m5hal_test_support::resultError(facade.init(wiring)), error::error_t::INVALID_STATE);
+        i2c::Bus_software software;
+        EXPECT_EQ(m5hal_test_support::resultError(software.init(wiring)), error::error_t::INVALID_STATE);
+    }
+
+    ASSERT_OK_RESULT(M5_Hal.end());
+    ASSERT_OK_RESULT(M5_Hal.begin());
+    i2c::Bus_software local;
+    ASSERT_OK_RESULT(local.init(wiring));
+    ASSERT_OK_RESULT(local.close());
+}
+
+TEST(TcpRemoteSpiAccessor, MasterAccessorWithCsDoesNotTouchUnboundLocalGpio)
+{
+    ASSERT_OK_RESULT(M5_Hal.end());
+    struct RestoreDefaultHal {
+        ~RestoreDefaultHal()
+        {
+            (void)M5_Hal.begin();
+        }
+    } restore;
+
+    SessionPair pair;
+    remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+    spi::IBusConfig bus_cfg = spi::IBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19);
+    spi::Bus_remote bus{session, 0, bus_cfg};
+    EXPECT_FALSE(bus.managesLocalCsPin());
+
+    spi::MasterAccessConfig access_cfg{};
+    access_cfg.pin_cs = 5;
+    access_cfg.freq   = 1000000;
+    spi::MasterAccessor accessor{bus, access_cfg};
+    EXPECT_EQ(accessor.getConfig().pin_cs, 5);
 }
 
 TEST(TcpRemoteStreamSoak, UartWriteCompletesBeyondCreditDriftWindow)
@@ -798,11 +1008,63 @@ TEST(TcpRemoteStreamSoak, UartWriteCompletesBeyondCreditDriftWindow)
     EXPECT_EQ(0, ::memcmp(sink.bytes.data(), tx_data.data(), tx_data.size()));
 }
 
+TEST(BsdTcpStreamTest, ConnectErrorStateReconnectAndMultiAddrinfoFallback)
+{
+    m5::hal::v2::detail::BsdTcpStream stream;
+    EXPECT_EQ(stream.connect("127.0.0.1", 1, 200), error::error_t::IO_ERROR);
+    EXPECT_FALSE(stream.isOpen());
+
+    m5::hal::v2::detail::BsdTcpListener listener;
+    ASSERT_EQ(listener.listen(0, "127.0.0.1", 2), error::error_t::OK);
+    const uint16_t port = listener.boundPort();
+    ASSERT_NE(port, 0u);
+
+    // First connection, then reconnect on the same stream (replaces held socket).
+    ASSERT_EQ(stream.connect("127.0.0.1", port, 500), error::error_t::OK);
+    EXPECT_TRUE(stream.isOpen());
+    const int accepted1 = listener.accept(500);
+    ASSERT_GE(accepted1, 0);
+    m5::hal::v2::detail::BsdTcpStream peer1;
+    ASSERT_EQ(peer1.attach(accepted1), error::error_t::OK);
+
+    ASSERT_EQ(stream.connect("127.0.0.1", port, 500), error::error_t::OK);
+    EXPECT_TRUE(stream.isOpen());
+    const int accepted2 = listener.accept(500);
+    ASSERT_GE(accepted2, 0);
+    m5::hal::v2::detail::BsdTcpStream peer2;
+    ASSERT_EQ(peer2.attach(accepted2), error::error_t::OK);
+
+    // Verify new socket exchanges data cleanly after replacement.
+    const uint8_t ping = 0x5A;
+    auto wr            = stream.write(data::ConstDataSpan{&ping, 1});
+    ASSERT_TRUE(wr.has_value());
+    EXPECT_EQ(wr.value(), 1u);
+    uint8_t got = 0;
+    auto rd     = peer2.read(data::DataSpan{&got, 1});
+    ASSERT_TRUE(rd.has_value());
+    EXPECT_EQ(rd.value(), 1u);
+    EXPECT_EQ(got, ping);
+    peer1.close();
+    peer2.close();
+
+    // Multi-addrinfo fallback: "localhost" typically tries ::1 before 127.0.0.1.
+    ASSERT_EQ(stream.connect("localhost", port, 500), error::error_t::OK);
+    EXPECT_TRUE(stream.isOpen());
+    const int accepted3 = listener.accept(500);
+    ASSERT_GE(accepted3, 0);
+    m5::hal::v2::detail::BsdTcpStream peer3;
+    ASSERT_EQ(peer3.attach(accepted3), error::error_t::OK);
+    peer3.close();
+    stream.close();
+    listener.close();
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

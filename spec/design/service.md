@@ -208,7 +208,7 @@ ESP/Arduino では最初の `add()` が専用タスクを自動起動し、以�
   コールバックはブロッキング禁止。unwatch 系の解除 API は in-flight のコールバックの完了を
   待ってから返る (コールバック内からの自己解除は待たない — R3 と同じ自己判定)。
   **remote push event は明示的な例外**で、frame decode と応答状態を一体に保つため canonical
-  session lease 内で同期 dispatch する。同じ session の transaction / `Hal::pumpRemote()` /
+  session lease 内で同期 dispatch する。同じ session の transaction / `remote::pump()` /
   reconnect へは再入不可 ([remote.md](remote.md) §Hal facade)。
 - **R7 (ロック階層)**: bus channel lock → bus state mutex (最内) の一方向のみ許可する。
   ServiceRunner の制御 mutex・GPIOGroup の mutex は「保持中に他のいかなるロックも取らない」
@@ -254,8 +254,9 @@ R1/R2/R3/R8検証)。実行は `pio test -e test_native_tsan`
   (`bindServiceRunner`)。コールバック契約は R6、mutex は R7 の leaf lock。詳細は
   [gpio.md](gpio.md) §watcher API。
 - **リモートバス**: `RemoteWireService` が frame mux の wire I/O を service poll ループの中で
-  駆動する。host の標準 `RemoteSession` は 1 in-flight で、complete RPC と push callback を
-  canonical session gate 内で直列化する。proxy 経路のロック順序は bus/channel → session。
+  駆動する。host の標準 `RemoteSession` は排他 lease 経路で 1 in-flight となり、complete RPC と push callback を
+  canonical session gate 内で直列化する (並列 lease の条件は [remote.md](remote.md) §SEQ)。
+  proxy 経路のロック順序は bus/channel → session。
   callback の R6 例外と再入禁止を含む詳細は [remote.md](remote.md)。
 - **UART**: 現状 auto-run 上のサービスとしては駆動しない (再設定の静止条件は
   [uart.md](uart.md) §state mutex と再設定を参照)。R1-R8 のうち R5 (Gate) はチャネル状態の

@@ -20,18 +20,20 @@
 //                                  (free functions + Mutex, see runtime.md)
 //   M5HAL_OFFER_KIND_FACADE_     — defined: the unsuffixed `Bus` is a runtime
 // facade class in the kind header, so the winner binds only its portable
-// factory and NativeProvider (emitting `using Bus` would redefine the
-// facade). Set for all facade-backed
-//                                  kinds (i2c / spi / i2s / uart).
+// factory (emitting `using Bus` would redefine the facade). Set for all
+// facade-backed kinds (i2c / spi / i2s / uart).
 // Plus the current _offer.hpp's M5HAL_VARIANT_CURRENT_ALIAS_ (the variant
 // short name, used as the provider-symbol suffix) and
 // M5HAL_VARIANT_CURRENT_BASE_NS_ (used by the runtime injection only).
 //
-// Winner binding contract: facade bus variants define `Bus_<variant>`,
-// `makePortableBackend_<variant>`, and `NativeProvider_<variant>` directly in
-// m5::hal::v2::<kind>. The first eligible variant binds those provider seams;
-// public `Bus` and portable `BusConfig` remain kind-level types. GPIO and the
-// non-facade legacy path continue to use the aliases emitted below.
+// Winner binding contract: facade bus variants define `Bus_<variant>` and
+// `makePortableBackend_<variant>` directly in m5::hal::v2::<kind>. The first
+// eligible variant binds the portable factory; public `Bus` and portable
+// `BusConfig` remain kind-level types. Native policies are not part of the
+// winner: every enabled variant specializes `<kind>::NativeProvider` for its
+// own native types, so they are dispatched by type whichever variant wins.
+// GPIO and the non-facade legacy path continue to use the aliases emitted
+// below.
 
 #ifdef M5HAL_OFFER_KIND_EMIT_FLAT_
 #undef M5HAL_OFFER_KIND_EMIT_FLAT_
@@ -60,17 +62,26 @@ namespace m5 { namespace hal { namespace v2 { namespace M5HAL_OFFER_KIND_NS_ {
 #elif defined(M5HAL_OFFER_KIND_FACADE_)
     // Facade kinds expose one portable BusConfig from the kind header.
     // The winner selects a provider, never a configuration type.
-    template <class Policy>
-    struct NativeProvider : M5HAL_OFFER_PASTE_(NativeProvider_, M5HAL_VARIANT_CURRENT_ALIAS_)<Policy> {};
-
     inline result_t<std::unique_ptr<IBus>> makeSelectedPortableBackend(
         const bus::LocalResourceContext& resources, const IBusConfig& config)
     {
         return M5HAL_OFFER_PASTE_(makePortableBackend_, M5HAL_VARIANT_CURRENT_ALIAS_)(resources, config);
     }
+    // The native resource the winner's portable bus uses without being told, if any.
+    inline bus::NativeIdentity selectedPortableNativeIdentity(const IBusConfig& config)
+    {
+        return bus::portableNativeIdentity<M5HAL_OFFER_PASTE_(Bus_, M5HAL_VARIANT_CURRENT_ALIAS_), IBusConfig>(config);
+    }
     inline result_t<void> Bus::init(const IBusConfig& config)
     {
-        const auto& resources = bus::defaultLocalResources();
+        // Resources given with bindLocalResources() are the ones to use; the
+        // default Hal's are only the fallback. A copy, because binding them
+        // below writes the member this would otherwise refer to.
+        const bus::LocalResourceContext resources = localResourceContext();
+        auto usable = resources.usable();
+        if (!usable.has_value()) {
+            return usable;
+        }
         auto backend = makeSelectedPortableBackend(resources, config);
         if (!backend.has_value()) {
             return m5::stl::make_unexpected(backend.error());

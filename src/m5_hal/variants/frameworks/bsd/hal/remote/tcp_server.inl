@@ -159,7 +159,11 @@ result_t<void> BsdTcpRemoteServer::activateSlot(ConnectionSlot& slot, int fd)
     // service() polls every connection in turn; a blocking first-byte wait on
     // one idle socket would stall all the others (measured 100-300 ms per
     // call with the 100 ms default). The hub is poll-driven: never wait.
-    slot.stream.read_timeout_ms = 0;
+    // The same holds in reverse for a client that stops reading: the
+    // 1000 ms default write wait would stall every other connection for
+    // up to that long per drain attempt in each service() pass.
+    slot.stream.read_timeout_ms  = 0;
+    slot.stream.write_timeout_ms = 0;
     slot.enc.~MuxFrameEncoder();
     new (&slot.enc) data::MuxFrameEncoder{memory::defaultAllocator()};
     slot.dec.~MuxFrameDecoder();

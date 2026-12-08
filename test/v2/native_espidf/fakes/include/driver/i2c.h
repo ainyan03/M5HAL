@@ -74,3 +74,11 @@ inline esp_err_t i2c_master_write_read_device(i2c_port_t, uint8_t, const uint8_t
 {
     return m5hal_hostharness::completeI2c("restart", ticks);
 }
+inline esp_err_t i2c_reset_tx_fifo(i2c_port_t)
+{
+    return ESP_OK;
+}
+inline esp_err_t i2c_reset_rx_fifo(i2c_port_t)
+{
+    return ESP_OK;
+}

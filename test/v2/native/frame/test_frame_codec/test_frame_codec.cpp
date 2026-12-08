@@ -601,6 +601,37 @@ TEST(FrameReader, TruncatedTailOnClosedSourceEndsInsteadOfLivelocking)
     EXPECT_EQ(lone_result.error(), error_t::END_OF_STREAM);
 }
 
+// An out-of-range LEN (255) asks for 257 wire bytes, more than the
+// max-frame scratch can ever hold: the reader must reject it from the
+// header instead of returning NeedMore forever on an open stream.
+TEST(FrameReader, OversizeLengthIsRejectedFromHeaderAlone)
+{
+    FakeStreamReader stream;
+    const uint8_t bytes[] = {0xFF, 0x01, 0x00, 0x09, 0xAA};
+    stream.feed(bytes, sizeof(bytes));
+    std::array<uint8_t, frame::kMaxFrameSize> scratch{};
+    StreamSource source{stream, DataSpan{scratch.data(), scratch.size()}};
+    frame::FrameReader reader{source};
+    frame::View view;
+    auto result = reader.next(view);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value().status, frame::DecodeStatus::InvalidSize);
+}
+
+TEST(FrameReader, RejectsOversizeLengthBeforeFinalDelimiter)
+{
+    const uint8_t bytes[]{0xff, 0, static_cast<uint8_t>(frame::Kind::Delimiter)};
+    MemorySource source{ConstDataSpan{bytes, sizeof(bytes)}};
+    frame::FrameReader reader{source};
+    frame::View view;
+    auto result = reader.next(view);
+    ASSERT_TRUE(result.has_value()) << m5::hal::v2::error::toString(result.error());
+    EXPECT_EQ(result->status, frame::DecodeStatus::InvalidSize);
+    result = reader.next(view);
+    ASSERT_TRUE(result.has_value()) << m5::hal::v2::error::toString(result.error());
+    EXPECT_EQ(result->status, frame::DecodeStatus::Delimiter);
+}
+
 TEST(FrameReader, HandlesSplitArrivalAcrossPeeks)
 {
     std::array<uint8_t, 32> buf{};

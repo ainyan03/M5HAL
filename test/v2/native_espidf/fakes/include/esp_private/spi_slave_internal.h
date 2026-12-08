@@ -11,7 +11,9 @@ inline esp_err_t spi_slave_queue_reset(spi_host_device_t)
     if (!state.active || state.enabled || state.fail_reset) {
         return ESP_ERR_INVALID_STATE;
     }
-    state.retired          = state.queued != nullptr ? state.queued : state.completed;
+    state.retired = state.queued != nullptr ? state.queued : state.completed;
+    if (state.installed) state.retired = state.installed;
+    state.installed        = nullptr;
     state.retired_callback = state.callback;
     state.queued           = nullptr;
     state.completed        = nullptr;

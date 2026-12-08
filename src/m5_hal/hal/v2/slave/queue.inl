@@ -174,9 +174,10 @@ inline void SlaveQueue::invalidateReservation(FrameReservation& reservation)
     reservation.first  = {};
     reservation.second = {};
     reservation.token.invalidate();
-    reserved_byte_count_ = 0;
-    reserved_byte_tail_  = 0;
-    reserved_sequence_   = 0;
+    reserved_byte_count_.store(0, std::memory_order_release);
+    reserved_frame_count_.store(0, std::memory_order_release);
+    reserved_byte_tail_ = 0;
+    reserved_sequence_  = 0;
 }
 
 inline uint32_t SlaveQueue::nextSequence()
@@ -353,16 +354,27 @@ inline result_t<void> SlaveQueue::popBytes(size_t count)
 
 inline size_t SlaveQueue::readable() const
 {
-    const uint32_t head = byte_head_.load(std::memory_order_relaxed);
+    // Exact for the consumer thread; bounded best-effort estimate in
+    // [0, byte_capacity_] when observed from a third thread.
+    const uint32_t head = byte_head_.load(std::memory_order_acquire);
     const uint32_t tail = byte_tail_.load(std::memory_order_acquire);
-    return used(tail, head);
+    const uint32_t u    = used(tail, head);
+    return u > byte_capacity_ ? byte_capacity_ : u;
 }
 
 inline size_t SlaveQueue::writable() const
 {
-    const uint32_t head = byte_head_.load(std::memory_order_acquire);
-    const uint32_t tail = byte_tail_.load(std::memory_order_relaxed);
-    return byte_capacity_ - used(tail, head) - reserved_byte_count_;
+    // Read the reserved count FIRST: commit stores byte_tail (release)
+    // before clearing the count (release), so an acquire load that
+    // observes 0 also makes the new tail visible below. The reverse
+    // order could pair a pre-commit tail with the cleared count and
+    // over-report free space; this order's only skew (stale count with
+    // a new tail) under-reports and saturates at 0.
+    const uint32_t reserved = reserved_byte_count_.load(std::memory_order_acquire);
+    const uint32_t head     = byte_head_.load(std::memory_order_acquire);
+    const uint32_t tail     = byte_tail_.load(std::memory_order_acquire);
+    const size_t occupied   = static_cast<size_t>(used(tail, head)) + reserved;
+    return occupied >= byte_capacity_ ? size_t{0} : byte_capacity_ - occupied;
 }
 
 inline result_t<FrameReservation> SlaveQueue::reserveFrame(size_t payload_size)
@@ -383,15 +395,17 @@ inline result_t<FrameReservation> SlaveQueue::reserveFrame(size_t payload_size)
         return detail::queueError<FrameReservation>(error::error_t::WOULD_BLOCK);
     }
 
-    reserved_byte_tail_  = byte_tail;
-    reserved_byte_count_ = static_cast<uint32_t>(payload_size);
-    reserved_sequence_   = nextSequence();
+    reserved_byte_tail_ = byte_tail;
+    reserved_byte_count_.store(static_cast<uint32_t>(payload_size), std::memory_order_release);
+    reserved_frame_count_.store(1, std::memory_order_release);
+    reserved_sequence_ = nextSequence();
 
     FrameReservation reservation;
-    reservation.first  = mutableSpan(byte_tail, reserved_byte_count_);
-    reservation.second = mutableSpan(byte_tail + static_cast<uint32_t>(reservation.first.size),
-                                     reserved_byte_count_ - static_cast<uint32_t>(reservation.first.size));
-    reservation.token  = FrameToken{ownerCookie(this), generation_, reserved_sequence_};
+    reservation.first = mutableSpan(byte_tail, static_cast<uint32_t>(payload_size));
+    reservation.second =
+        mutableSpan(byte_tail + static_cast<uint32_t>(reservation.first.size),
+                    static_cast<uint32_t>(payload_size) - static_cast<uint32_t>(reservation.first.size));
+    reservation.token = FrameToken{ownerCookie(this), generation_, reserved_sequence_};
     return result_t<FrameReservation>{m5::stl::in_place, std::move(reservation)};
 }
 
@@ -413,13 +427,14 @@ inline result_t<size_t> SlaveQueue::appendObservedFrame(FrameReservation& reserv
     }
 
     const uint32_t byte_head = byte_head_.load(std::memory_order_acquire);
-    const uint32_t available = byte_capacity_ - used(reserved_byte_tail_ + reserved_byte_count_, byte_head);
+    const uint32_t reserved  = reserved_byte_count_.load(std::memory_order_relaxed);
+    const uint32_t available = byte_capacity_ - used(reserved_byte_tail_ + reserved, byte_head);
     const uint32_t accepted  = static_cast<uint32_t>(std::min<size_t>(payload.size, available));
     if (accepted == 0) {
         return detail::queueError<size_t>(error::error_t::WOULD_BLOCK);
     }
-    copyInto(byte_storage_, byte_capacity_, reserved_byte_tail_ + reserved_byte_count_, payload.data, accepted);
-    reserved_byte_count_ += accepted;
+    copyInto(byte_storage_, byte_capacity_, reserved_byte_tail_ + reserved, payload.data, accepted);
+    reserved_byte_count_.store(reserved + accepted, std::memory_order_release);
     return static_cast<size_t>(accepted);
 }
 
@@ -430,14 +445,15 @@ inline result_t<void> SlaveQueue::commitFrame(FrameReservation& reservation, con
     }
 
     const uint32_t desc_tail    = descriptor_tail_.load(std::memory_order_relaxed);
+    const uint32_t reserved     = reserved_byte_count_.load(std::memory_order_relaxed);
     FrameDescriptor& descriptor = descriptor_storage_[desc_tail % descriptor_capacity_];
     descriptor.offset           = reserved_byte_tail_;
-    descriptor.length           = reserved_byte_count_;
+    descriptor.length           = reserved;
     descriptor.metadata         = metadata;
 
     // Publish payload before the descriptor index. A consumer acquiring the
     // descriptor tail therefore observes both descriptor and payload bytes.
-    byte_tail_.store(reserved_byte_tail_ + reserved_byte_count_, std::memory_order_release);
+    byte_tail_.store(reserved_byte_tail_ + reserved, std::memory_order_release);
     descriptor_tail_.store(desc_tail + 1, std::memory_order_release);
     invalidateReservation(reservation);
     return {};
@@ -551,16 +567,24 @@ inline result_t<void> SlaveQueue::popFrame()
 
 inline size_t SlaveQueue::readableFrames() const
 {
-    const uint32_t head = descriptor_head_.load(std::memory_order_relaxed);
+    // Exact for the consumer thread; bounded best-effort estimate in
+    // [0, descriptor_capacity_] when observed from a third thread.
+    const uint32_t head = descriptor_head_.load(std::memory_order_acquire);
     const uint32_t tail = descriptor_tail_.load(std::memory_order_acquire);
-    return used(tail, head);
+    const uint32_t u    = used(tail, head);
+    return u > descriptor_capacity_ ? descriptor_capacity_ : u;
 }
 
 inline size_t SlaveQueue::writableFrames() const
 {
-    const uint32_t head = descriptor_head_.load(std::memory_order_acquire);
-    const uint32_t tail = descriptor_tail_.load(std::memory_order_relaxed);
-    return descriptor_capacity_ - used(tail, head) - (hasReservation() ? 1u : 0u);
+    // Same release/acquire ordering as writable(): read the atomic reservation
+    // count before the descriptor indices so a post-commit 0 cannot pair with
+    // a stale tail and over-report free frame slots.
+    const uint32_t reserved = reserved_frame_count_.load(std::memory_order_acquire);
+    const uint32_t head     = descriptor_head_.load(std::memory_order_acquire);
+    const uint32_t tail     = descriptor_tail_.load(std::memory_order_acquire);
+    const size_t occupied   = static_cast<size_t>(used(tail, head)) + reserved;
+    return occupied >= descriptor_capacity_ ? size_t{0} : descriptor_capacity_ - occupied;
 }
 
 inline bool SlaveQueue::hasReservation() const
@@ -573,9 +597,10 @@ inline result_t<void> SlaveQueue::cancelReservation()
     if (!hasReservation()) {
         return detail::queueError<void>(error::error_t::INVALID_STATE);
     }
-    reserved_byte_tail_  = 0;
-    reserved_byte_count_ = 0;
-    reserved_sequence_   = 0;
+    reserved_byte_tail_ = 0;
+    reserved_byte_count_.store(0, std::memory_order_release);
+    reserved_frame_count_.store(0, std::memory_order_release);
+    reserved_sequence_ = 0;
     return {};
 }
 
@@ -594,10 +619,11 @@ inline void SlaveQueue::reset(uint32_t new_generation)
     byte_tail_.store(0, std::memory_order_relaxed);
     descriptor_head_.store(0, std::memory_order_relaxed);
     descriptor_tail_.store(0, std::memory_order_relaxed);
-    generation_          = new_generation;
-    reserved_byte_tail_  = 0;
-    reserved_byte_count_ = 0;
-    reserved_sequence_   = 0;
+    generation_         = new_generation;
+    reserved_byte_tail_ = 0;
+    reserved_byte_count_.store(0, std::memory_order_release);
+    reserved_frame_count_.store(0, std::memory_order_release);
+    reserved_sequence_ = 0;
 }
 
 inline uint32_t SlaveQueue::generation() const

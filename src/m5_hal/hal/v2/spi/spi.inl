@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "spi.hpp"
+#include "../bus/global_registry.hpp"
 #include "../bus/transfer_drain.hpp"
 #include "../data/memory.hpp"
 #include "../error.hpp"
@@ -11,11 +12,14 @@ namespace {
 
 void initIdlePin(IBus& bus, types::gpio_number_t pin)
 {
+    if (pin < 0 || !bus.managesLocalCsPin()) {
+        return;
+    }
     auto* gpio = bus.localResourceContext().gpio;
-    if (pin >= 0 && gpio != nullptr) {
-        auto p = gpio->getPin(pin);
-        if (p.isValid() && p.setMode(types::gpio_mode_t::Output).has_value()) {
-            p.writeHigh();
+    if (gpio != nullptr) {
+        auto p = gpio->tryGetPin(pin);
+        if (p.has_value() && p->isValid() && p->setMode(types::gpio_mode_t::Output).has_value()) {
+            p->writeHigh();
         }
     }
 }
@@ -83,6 +87,28 @@ MasterAccessor::MasterAccessor(std::shared_ptr<IBus> bus, const MasterAccessConf
     initIdlePin(getBus(), access_config.pin_cs);
 }
 
+MasterAccessor::MasterAccessor(const BusHandle& bus, const MasterAccessConfig& access_config)
+    : _context{makeOperationContext(access_config)}
+{
+    _handle = bus.token();
+    initIdlePinThroughHandle();
+}
+
+MasterAccessor::~MasterAccessor()
+{
+    // Every binding (handle, reference, shared_ptr) holds the bus lock for
+    // an open Access; ending it here keeps a destroyed accessor from
+    // leaking the lock (and, for a handle, the registry gate entry). A
+    // refused end (BUSY from this accessor's own callback) fences the bus
+    // as broken instead of leaving it silently locked.
+    if (_inOperationAccess()) {
+        (void)endAccessInternal();
+        if (_inOperationAccess()) {
+            _markBusBrokenOnDestroy();
+        }
+    }
+}
+
 IBus& MasterAccessor::getBus(void) const
 {
     return static_cast<IBus&>(*_bus);
@@ -93,6 +119,12 @@ result_t<void> MasterAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     // Configuration is valid before binding; initialize pins only once a bus
     // supplies their resource context, including when binding to a new bus.
@@ -100,9 +132,35 @@ result_t<void> MasterAccessor::bind(IBus& bus)
     return {};
 }
 
+result_t<void> MasterAccessor::bind(const BusHandle& bus)
+{
+    auto bound = _bindHandle(bus.token());
+    if (bound.has_value()) {
+        initIdlePinThroughHandle();
+    }
+    return bound;
+}
+
+result_t<void> MasterAccessor::unbind(void)
+{
+    return _unbindAny();
+}
+
+void MasterAccessor::initIdlePinThroughHandle(void)
+{
+    if (!_handleBound() || _inOperationAccess() || _bus != nullptr) {
+        return;
+    }
+    if (_enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Master).has_value()) {
+        HandleGateExit<> gate_exit{*this};
+        initIdlePin(getBus(), _context.config.pin_cs);
+    }
+}
+
 bool MasterAccessor::transferBusy(void)
 {
-    if (!_inOperationAccess()) {
+    // A handle-bound accessor has no bus outside an Access.
+    if (!_inOperationAccess() || _bus == nullptr) {
         return false;
     }
     if (_advancing_transfer) {
@@ -122,12 +180,41 @@ bool MasterAccessor::transferBusy(void)
     return false;
 }
 
+result_t<void> detail::DeferredTx::requireSupport(MasterAccessor& accessor)
+{
+    if (accessor._bus != nullptr) {
+        if (!supported(accessor.getBus())) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+        return {};
+    }
+    if (!accessor._handleBound()) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    auto entered = accessor._enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    // Leaves the gate (and clears the bus set for it) even if the query throws.
+    MasterAccessor::HandleGateExit<> gate_exit{accessor};
+    if (!supported(accessor.getBus())) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    return {};
+}
+
 result_t<void> detail::DeferredTx::begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending)
+{
+    return begin(accessor, deferred_tx, ending, accessor.getConfig().lock_wait);
+}
+
+result_t<void> detail::DeferredTx::begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending,
+                                         bus::Wait wait)
 {
     const auto& runtime = accessor._context.runtime;
     const auto previous = runtime.generation;
     ending              = bus::EndResult::notRun();
-    auto begun          = accessor.beginAccessInternal(accessor.getConfig().lock_wait, deferred_tx);
+    auto begun          = accessor.beginAccessInternal(wait, deferred_tx);
     if (!begun.has_value() && runtime.generation != previous) {
         ending = bus::EndResult::failure(begun.error(), runtime.ending, runtime.ending_error);
         if (runtime.stage == bus::TransferStage::Recover && runtime.ending != bus::EndState::Stuck) {
@@ -159,7 +246,7 @@ bus::EndResult detail::DeferredTx::finishStuck(MasterAccessor& accessor, error::
 {
     // The backend has detached caller storage. Retire the Access without
     // waiting on the descriptors it must keep for recovery.
-    return accessor._endTransferAccess(accessor._context, [&](auto& context) {
+    auto ended = accessor._endTransferAccess(accessor._context, [&](auto& context) {
         accessor.getBus()._operation_slot.invalidate(context);
         accessor._last_transfer_status.completion = bus::CompletionLevel::Aborted;
         accessor._last_transfer_status.error      = error;
@@ -167,16 +254,26 @@ bus::EndResult detail::DeferredTx::finishStuck(MasterAccessor& accessor, error::
         accessor._completion_error_pending = false;
         return bus::EndResult::failure(error, bus::EndState::Stuck, error);
     });
+    accessor._leaveHandleGateAfterAccess();
+    return ended;
 }
 
 bus::EndResult detail::DeferredTx::recover(MasterAccessor& accessor)
 {
+    // Recovery runs after the Access has ended, so a handle-bound accessor
+    // enters the registry gate again for its duration.
+    auto entered = accessor._enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, entered.error());
+    }
     auto& bus = accessor.getBus();
-    if (bus.accessBroken()) {
+    if (bus.isBroken()) {
+        accessor._leaveHandleGateNow();
         return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, error::error_t::INVALID_STATE);
     }
     auto locked = bus.acquireAccessLock(accessor, 0);
     if (!locked.has_value()) {
+        accessor._leaveHandleGateNow();
         return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, locked.error());
     }
     bus::OperationRuntime runtime;
@@ -185,8 +282,13 @@ bus::EndResult detail::DeferredTx::recover(MasterAccessor& accessor)
     auto unlocked  = bus.releaseAccessLock(accessor);
     if (!unlocked.has_value()) {
         bus.markAccessBroken();
+        // The lock may still be held: keep the gate entered so the bus is
+        // not closed under it (same rule as a failed Access unlock), and
+        // record it so a later end attempt does not leave the gate either.
+        accessor._access_unlock_failed = true;
         return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, unlocked.error());
     }
+    accessor._leaveHandleGateNow();
     if (!recovered.has_value()) {
         return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, recovered.error());
     }
@@ -198,13 +300,17 @@ m5::hal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& 
     if (inAccess()) {
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
     }
-    if (!detail::validModeAndBitOrder(cfg.spi_mode, cfg.bit_order)) {
+    if (!detail::validAccessConfig(cfg)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if (_bus != nullptr && cfg.pin_cs != _context.config.pin_cs) {
+    const bool cs_changed = cfg.pin_cs != _context.config.pin_cs;
+    if (_bus != nullptr && cs_changed) {
         initIdlePin(getBus(), cfg.pin_cs);
     }
     _context.config = cfg;
+    if (cs_changed) {
+        initIdlePinThroughHandle();
+    }
     return {};
 }
 
@@ -220,10 +326,16 @@ m5::hal::v2::result_t<void> MasterAccessor::beginAccess(bus::Wait wait)
 
 result_t<void> MasterAccessor::beginAccessInternal(bus::Wait wait, bool deferred_tx)
 {
-    if (!detail::validModeAndBitOrder(_context.config.spi_mode, _context.config.bit_order)) {
+    if (!detail::validAccessConfig(_context.config)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    return _beginOperationAccess(_context, wait, bus::OperationMode::TxRx, [&](auto& context) -> result_t<void> {
+    // The gate is entered before waiting for the bus lock, so a waiting
+    // Access also keeps the bus from being closed underneath it.
+    auto entered = _enterHandleGate(types::bus_kind_t::SPI, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return entered;
+    }
+    auto begun = _beginOperationAccess(_context, wait, bus::OperationMode::TxRx, [&](auto& context) -> result_t<void> {
         // Hold the Access lock during the capability check and physical begin
         // so the provider cannot be replaced between them.
         if (deferred_tx && !detail::DeferredTx::supported(getBus())) {
@@ -231,6 +343,11 @@ result_t<void> MasterAccessor::beginAccessInternal(bus::Wait wait, bool deferred
         }
         return getBus().beginOperation(context);
     });
+    if (!begun.has_value()) {
+        // Leaves only when the bus lock is known to be free.
+        _leaveHandleGateAfterAccess();
+    }
+    return begun;
 }
 
 result_t<void> MasterAccessor::endAccess()
@@ -243,7 +360,10 @@ bus::EndResult MasterAccessor::endAccessInternal()
     if (_advancing_transfer) {
         return bus::EndResult::failure(error::error_t::BUSY, bus::EndState::NotRun);
     }
-    return _endTransferAccess(_context, [&](auto& context) {
+    if (!_inOperationAccess()) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    }
+    auto result = _endTransferAccess(_context, [&](auto& context) {
         auto waited = finishPendingTransfer();
         auto ended  = getBus().endOperation(context);
         // Waiting belongs to the operation axis. Keep the backend's report
@@ -253,6 +373,10 @@ bus::EndResult MasterAccessor::endAccessInternal()
         return bus::detail::observedEndOperation(ended.has_value() ? error::error_t::OK : ended.error(),
                                                  context.runtime.ending, context.runtime.ending_error);
     });
+    // The registry may consider the bus idle only once its lock is known to
+    // be released; a failed unlock keeps the gate entered.
+    _leaveHandleGateAfterAccess();
+    return result;
 }
 
 m5::hal::v2::result_t<bus::TransferStatus> MasterAccessor::getLastTransferStatus(void) const
@@ -647,7 +771,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::sendDummyClock(size_t count)
 
 m5::hal::v2::result_t<void> IBus::beginOperation(bus::OperationContext<MasterAccessConfig>& context)
 {
-    if (!detail::validModeAndBitOrder(context.config.spi_mode, context.config.bit_order)) {
+    if (!detail::validAccessConfig(context.config)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     auto registered = _operation_slot.registerContext(context, this, _lock_owner);
@@ -682,6 +806,11 @@ m5::hal::v2::result_t<void> IBus::transfer(bus::OperationContext<MasterAccessCon
 {
     if (!_operation_slot.valid(context, this, _lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    // Structural errors stay in the common layer so every backend, local or
+    // remote, rejects them before touching the wire or the Source.
+    if (!detail::validTransferShape(context.config, desc)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     return transferBackend(context, desc, src, tx_len, dst, rx_len);
 }

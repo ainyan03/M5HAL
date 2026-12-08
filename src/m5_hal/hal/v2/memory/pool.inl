@@ -52,17 +52,50 @@ void* FixedBlockPool<BlockSize, BlockCount>::reallocate(void* ptr, size_t preser
             auto* dst = storage_ + found * BlockSize;
             const size_t copy_size =
                 std::min(std::min(preserve_size, new_size), static_cast<size_t>(count) * BlockSize);
-            bitmap_              = released_bitmap | (poolLowMask(needed) << found);
+            const uint32_t new_mask = poolLowMask(needed) << found;
+            // Reserve both runs until the overlapping move is complete. Neither
+            // start denotes a live allocation while the copy is in progress.
+            bitmap_ |= new_mask;
             block_counts_[index] = 0;
-            block_counts_[found] = static_cast<uint8_t>(needed);
             if (dst != ptr && copy_size != 0) {
+                unlockPool();
                 std::memmove(dst, ptr, copy_size);
+                lockPool();
             }
-            result = dst;
+            bitmap_ &= ~(old_mask & ~new_mask);
+            block_counts_[found] = static_cast<uint8_t>(needed);
+            result               = dst;
         }
         unlockPool();
     }
     return result;
+}
+
+template <size_t BlockSize, size_t BlockCount>
+bool FixedBlockPool<BlockSize, BlockCount>::resizeInPlace(void* ptr, size_t new_size)
+{
+    if (new_size == 0 || new_size > kPoolSize || !containsPointer(ptr)) {
+        return false;
+    }
+    const size_t offset = static_cast<size_t>(static_cast<uint8_t*>(ptr) - storage_);
+    if ((offset % BlockSize) != 0) {
+        return false;
+    }
+    const size_t needed = (new_size + BlockSize - 1) / BlockSize;
+    const size_t index  = offset / BlockSize;
+    bool resized        = false;
+    lockPool();
+    const uint8_t count = block_counts_[index];
+    if (count != 0 && index + count <= BlockCount) {
+        const uint32_t released_bitmap = bitmap_ & ~(poolLowMask(count) << index);
+        if (isRunFree(released_bitmap, index, needed)) {
+            bitmap_              = released_bitmap | (poolLowMask(needed) << index);
+            block_counts_[index] = static_cast<uint8_t>(needed);
+            resized              = true;
+        }
+    }
+    unlockPool();
+    return resized;
 }
 
 template <size_t BlockSize, size_t BlockCount>
@@ -183,7 +216,9 @@ size_t FixedBlockPool<BlockSize, BlockCount>::largestFreeRun() const
 template <size_t BlockSize, size_t BlockCount>
 void FixedBlockPool<BlockSize, BlockCount>::lockPool() const
 {
-#if defined(PICO_RP2040)
+#if M5HAL_POOL_FREERTOS_CRITICAL_
+    portENTER_CRITICAL_SAFE(&_mux);
+#elif defined(PICO_RP2040)
     noInterrupts();
     while (_lock) {
         interrupts();
@@ -200,7 +235,9 @@ void FixedBlockPool<BlockSize, BlockCount>::lockPool() const
 template <size_t BlockSize, size_t BlockCount>
 void FixedBlockPool<BlockSize, BlockCount>::unlockPool() const
 {
-#if defined(PICO_RP2040)
+#if M5HAL_POOL_FREERTOS_CRITICAL_
+    portEXIT_CRITICAL_SAFE(&_mux);
+#elif defined(PICO_RP2040)
     noInterrupts();
     _lock = false;
     interrupts();

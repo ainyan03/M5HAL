@@ -8,6 +8,13 @@
 
 #if defined(ESP_PLATFORM)
 #include <esp_heap_caps.h>
+#if __has_include(<freertos/FreeRTOS.h>)
+#include <freertos/FreeRTOS.h>
+#define M5HAL_POOL_FREERTOS_CRITICAL_ 1
+#endif
+#endif
+#ifndef M5HAL_POOL_FREERTOS_CRITICAL_
+#define M5HAL_POOL_FREERTOS_CRITICAL_ 0
 #endif
 
 namespace m5::hal::v2::memory::detail {
@@ -42,6 +49,10 @@ public:
 
     void* allocate(size_t size);
     void* reallocate(void* ptr, size_t preserve_size, size_t new_size);
+    /// Grows or shrinks the run starting at `ptr` without moving it.
+    /// Returns false, leaving the run unchanged, when the blocks after it
+    /// are taken or `ptr` is not a live run start.
+    bool resizeInPlace(void* ptr, size_t new_size);
     bool deallocate(void* ptr);
     bool owns(const void* ptr) const;
     /// Byte capacity of the block run starting at `ptr` (0 when `ptr` is
@@ -110,12 +121,21 @@ private:
     /*!
       Task-context only. Calling from an ISR on a single-core system will
       deadlock immediately because the ISR preempts the task that holds the
-      flag and then spins forever waiting for itself. Equally, this is a
-      no-yield busy-wait, so any priority-inversion scenario (a low-priority
-      task holds the lock while a high-priority task spins) will stall the
-      high-priority task for the full allocation duration.
+      lock and then waits forever for itself.
+
+      On ESP targets the lock is a FreeRTOS critical section instead of a
+      plain spinlock: while a task is inside one of these short operations
+      (metadata operations over at most 32 blocks) it cannot be preempted on its own core, so a
+      higher-priority task on a single-core chip can never spin waiting
+      for a holder that cannot run; on dual-core chips the waiter spins
+      on its own core while the holder finishes on the other. Other
+      targets keep the atomic_flag spin below: hosted OSes timeslice the
+      spinning thread, and the remaining bare-metal cores run no
+      preemptive fixed-priority tasks against this pool.
      */
-#if defined(PICO_RP2040)
+#if M5HAL_POOL_FREERTOS_CRITICAL_
+    mutable ::portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+#elif defined(PICO_RP2040)
     // RP2040's Cortex-M0+ (ARMv6-M) has no hardware atomic
     // read-modify-write instruction, and arduino-pico ships no libatomic,
     // so std::atomic_flag is unlinkable there (undefined reference to

@@ -42,7 +42,8 @@ authoritative in [`.github/workflows/`](../.github/workflows/).
 
 Verification envs use a version and purpose prefix such as `v0_check_*`,
 `v0v2_check_*`, `v2_check_*`, `v2_test_*`, and `v2_hil_*`. Public examples use
-`HowToUse_*`, `RemoteServer_*`, and `RemoteTest_*` so they remain easy to find
+`HowToUse_*`, `Advanced_*`, and `Remote*` (`RemoteClient_*`, `RemoteI2S_*`,
+`RemoteServer*`, `RemoteTest_*`) so they remain easy to find
 in the GUI. Board and framework suffixes are defined by the owning config; do
 not infer support from a similar env name.
 

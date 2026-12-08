@@ -16,6 +16,7 @@
 // The contract is defined in spec/design/gpio.md §GPIOGroup.
 
 #include <gtest/gtest.h>
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
 
@@ -206,9 +207,9 @@ TEST(GPIOGroup, PinAndPortRejectUnknownModeBits)
     ASSERT_NE(gpio, nullptr);
     auto* port = gpio->getPort(0);
     ASSERT_NE(port, nullptr);
-    auto pin = port->getPin(0);
+    auto pin           = port->getPin(0);
     const auto invalid = static_cast<gpio_mode_t>(0x80);
-    auto from_pin = pin.setMode(invalid);
+    auto from_pin      = pin.setMode(invalid);
     ASSERT_FALSE(from_pin.has_value());
     EXPECT_EQ(from_pin.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
     auto from_port = port->setMode(0, invalid);
@@ -259,7 +260,7 @@ TEST(GPIOGroup, AddGPIOAtNonZeroSlot)
 TEST(GPIOGroup, AddGPIORejectsNullptr)
 {
     ::m5::hal::v2::gpio::GPIOGroup g{};
-    auto r = g.addGPIO(nullptr, 0);
+    auto r = g.addGPIO(nullptr, 1);
     EXPECT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 }
@@ -428,6 +429,66 @@ TEST(GPIOGroup, TryGetPinReturnsExpected)
     EXPECT_EQ(r4.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
+// Slot 0 belongs to the device the group talks to. An application registers
+// its expanders in the slots above and can neither fill nor empty slot 0.
+TEST(GPIOGroup, Slot0IsReservedForTheDevice)
+{
+    using ::m5::hal::v2::error::error_t;
+    TinyGPIO mcu{32};
+    TinyGPIO expander{8};
+
+    ::m5::hal::v2::gpio::GPIOGroup empty{};
+    auto added = empty.addGPIO(&expander, 0);
+    ASSERT_FALSE(added.has_value());
+    EXPECT_EQ(added.error(), error_t::INVALID_ARGUMENT);
+    EXPECT_FALSE(empty.hasGPIO(0));
+    EXPECT_FALSE(empty.hasExpander());
+    auto removed_empty = empty.removeGPIO(0);
+    ASSERT_FALSE(removed_empty.has_value());
+    EXPECT_EQ(removed_empty.error(), error_t::INVALID_ARGUMENT);
+
+    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    auto replaced = g.addGPIO(&expander, 0);
+    ASSERT_FALSE(replaced.has_value());
+    EXPECT_EQ(replaced.error(), error_t::INVALID_ARGUMENT);
+    auto removed = g.removeGPIO(0);
+    ASSERT_FALSE(removed.has_value());
+    EXPECT_EQ(removed.error(), error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(g.getGPIO(0), &mcu);
+    EXPECT_FALSE(g.hasExpander());
+
+    ASSERT_TRUE(g.addGPIO(&expander, 1).has_value());
+    EXPECT_TRUE(g.hasExpander());
+    ASSERT_TRUE(g.removeGPIO(1).has_value());
+    EXPECT_FALSE(g.hasExpander());
+}
+
+// A pin number without a slot asks for a pin of the device. With no device
+// the answer is "not connected", which is not the answer for a bad number.
+TEST(GPIOGroup, TryGetPinWithoutADeviceReportsNotConnected)
+{
+    using ::m5::hal::v2::error::error_t;
+    TinyGPIO expander{8};
+    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ASSERT_TRUE(g.addGPIO(&expander, 1).has_value());
+
+    auto device_pin = g.tryGetPin(5);
+    ASSERT_FALSE(device_pin.has_value());
+    EXPECT_EQ(device_pin.error(), error_t::NOT_CONNECTED);
+    auto far_pin = g.tryGetPin(makeGpioNumber(0, 200));
+    ASSERT_FALSE(far_pin.has_value());
+    EXPECT_EQ(far_pin.error(), error_t::NOT_CONNECTED);
+
+    // The expander is reachable, and the other refusals keep their code.
+    EXPECT_TRUE(g.tryGetPin(makeGpioNumber(1, 3)).has_value());
+    auto unregistered = g.tryGetPin(makeGpioNumber(2, 0));
+    ASSERT_FALSE(unregistered.has_value());
+    EXPECT_EQ(unregistered.error(), error_t::INVALID_ARGUMENT);
+    auto sentinel = g.tryGetPin(-1);
+    ASSERT_FALSE(sentinel.has_value());
+    EXPECT_EQ(sentinel.error(), error_t::INVALID_ARGUMENT);
+}
+
 TEST(GPIOGroup, Slot0MCUCompatibility)
 {
     // Slot 0 is reserved for the MCU, so an existing-caller literal
@@ -492,12 +553,12 @@ TEST(GPIOGroup, AddGPIORejectsWhenFull)
     constexpr size_t kMax = ::m5::hal::v2::gpio::GPIOGroup::kMaxEntries;
     TinyGPIO gpio{8};
     ::m5::hal::v2::gpio::GPIOGroup g{};
-    for (gpio_slot_t s = 0; s < kMax; ++s) {
+    for (gpio_slot_t s = 1; s <= kMax; ++s) {
         EXPECT_TRUE(g.addGPIO(&gpio, s).has_value()) << "slot " << static_cast<int>(s);
     }
-    // The first `kMax` entries succeeded; the next one (slot = kMax,
-    // in range but past the storage cap) must be rejected.
-    auto r = g.addGPIO(&gpio, static_cast<gpio_slot_t>(kMax));
+    // The first `kMax` entries succeeded; the next one (a slot in range
+    // but past the storage cap) must be rejected.
+    auto r = g.addGPIO(&gpio, static_cast<gpio_slot_t>(kMax + 1));
     EXPECT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 }
@@ -511,17 +572,17 @@ TEST(GPIOGroup, RemoveRestoresCapacity)
     TinyGPIO gpio{8};
     TinyGPIO extra{8};
     ::m5::hal::v2::gpio::GPIOGroup g{};
-    for (gpio_slot_t s = 0; s < kMax; ++s) {
+    for (gpio_slot_t s = 1; s <= kMax; ++s) {
         ASSERT_TRUE(g.addGPIO(&gpio, s).has_value());
     }
-    EXPECT_FALSE(g.addGPIO(&extra, static_cast<gpio_slot_t>(kMax)).has_value());  // Full.
+    EXPECT_FALSE(g.addGPIO(&extra, static_cast<gpio_slot_t>(kMax + 1)).has_value());  // Full.
 
     ASSERT_TRUE(g.removeGPIO(7).has_value());
     EXPECT_FALSE(g.hasGPIO(7));
 
     // Capacity has been freed, so `addGPIO` succeeds again.
-    ASSERT_TRUE(g.addGPIO(&extra, static_cast<gpio_slot_t>(kMax)).has_value());
-    EXPECT_EQ(g.getGPIO(static_cast<gpio_slot_t>(kMax)), &extra);
+    ASSERT_TRUE(g.addGPIO(&extra, static_cast<gpio_slot_t>(kMax + 1)).has_value());
+    EXPECT_EQ(g.getGPIO(static_cast<gpio_slot_t>(kMax + 1)), &extra);
 }
 
 TEST(GPIOGroup, RemoveMiddleKeepsOthersResolvable)
@@ -551,6 +612,16 @@ TEST(GPIOGroup, RemoveMiddleKeepsOthersResolvable)
     auto pin = g.getPin(makeGpioNumber(30, 1));
     EXPECT_TRUE(pin.isValid());
     EXPECT_EQ(pin.getPort(), &c._port);
+}
+
+// ----- Death tests -----
+
+// Asking for a pin of a device that is not connected stops with the reason
+// in every build: a release build must not hand out a pin of nothing.
+TEST(GPIOGroupDeathTest, GetPinStopsWithoutADeviceInEveryBuild)
+{
+    ::m5::hal::v2::gpio::GPIOGroup g{};
+    EXPECT_DEATH({ (void)g.getPin(5); }, "no device is connected");
 }
 
 // ----- Death tests: assert behaviour on contract violations (debug builds) -----
@@ -1271,5 +1342,6 @@ int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

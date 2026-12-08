@@ -34,6 +34,9 @@ src/
   M5HAL.hpp
   M5HAL_v0.{hpp,cpp}
   M5HAL_v2.{hpp,cpp}
+  M5HAL_v2_bytecode.cpp
+  M5HAL_v2_peripherals.cpp
+  M5HAL_v2_remote.{hpp,cpp}
   m5_hal_config.hpp
   m5_hal/
     _macro/                         variant勝者binding
@@ -43,7 +46,9 @@ src/
     hal/
       v2/
         <kind>/<kind>.{hpp,inl}      kindの契約と共通実装
-        bus/                        Bus共通基盤、registry、ownership
+        bus/                        Bus共通基盤
+          bus_handle.hpp            種別・役割・世代付きの値型ハンドル
+          global_registry.hpp       全domain共通のBus実体の所有・寿命管理
         data/                       Source / Sink具象
         remote/                     remote protocolとserver
         memory/                     allocator / pool
@@ -95,8 +100,8 @@ src/
 
 | マニフェスト | エコシステム | examples | 除外する主なもの |
 |---|---|---|---|
-| `idf_component.yml` (`files.exclude`) | ESP-IDF Component Registry | **除外** | docs / examples / test / pio_envs / .github / boards / platformio.ini / library.json / library.properties |
-| `library.json` (`export.exclude`) | PlatformIO Registry | **残す** | test / pio_envs / .github / platformio.ini / idf_component.yml |
+| `idf_component.yml` (`files.exclude`) | ESP-IDF Component Registry | **除外** | docs / examples / test / pio_envs / scripts / .github / boards / platformio.ini / library.json / library.properties |
+| `library.json` (`export.exclude`) | PlatformIO Registry | **残す** | test / pio_envs / scripts / .github / platformio.ini / idf_component.yml |
 
 **spec/ を残す理由**: レジストリ経由の利用者が README から仕様文書へ辿れるようにする (除外するとパッケージ内のリンクが行き止まりになる)。 `spec/` は確定仕様のみを置く公開文書ツリーであり、 開発専用物ではない。
 

@@ -36,7 +36,7 @@ constexpr Borrowed<Resource> borrowed(Resource& resource) noexcept
     return Borrowed<Resource>{resource};
 }
 
-/*! @brief Arguments from which the selected provider creates an owned native resource. */
+/*! @brief Arguments from which the provider of that native type creates an owned native resource. */
 template <class... Args>
 class Managed {
 public:
@@ -61,7 +61,7 @@ private:
     friend constexpr Managed<std::decay_t<T>...> managed(T&&... args);
 };
 
-/*! @brief Ask the selected provider to create and own a native resource. */
+/*! @brief Ask the provider of the given native type to create and own a native resource. */
 template <class... Args>
 constexpr Managed<std::decay_t<Args>...> managed(Args&&... args)
 {

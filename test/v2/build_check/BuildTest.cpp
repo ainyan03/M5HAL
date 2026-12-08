@@ -13,7 +13,9 @@
 // The same file is included by the official ESP-IDF and SPRESENSE CI wrappers.
 // =============================================================================
 
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
+#include <m5_hal/hal/v2/data/limited.hpp>
+#include <m5_hal/hal/v2/data/ring.hpp>
 
 #include <type_traits>
 
@@ -317,7 +319,9 @@ static void checkSPI()
                        .setPinCs(5)
                        .setPinDc(27)
                        .setFreq(40000000)
-                       .setSpiDataMode(m5hal::spi::spi_data_mode_t::FullDuplex)
+                       .setDataPath(m5hal::spi::DataPath::FullDuplex)
+                       .setDcMode(m5hal::spi::DcMode::Pin)
+                       .setLineWidths(m5hal::spi::PhaseWidths{})
                        .setSpiMode(m5hal::spi::Mode::Mode0)
                        .setBitOrder(m5hal::spi::BitOrder::MsbFirst)
                        .setCommandBits(8)
@@ -332,18 +336,13 @@ static void checkSPI()
     (void)acc_cfg.setupWithPinDc(27);
     (void)acc_cfg.setupWithDcBit();
     (void)acc_cfg.getBusKind();
-    (void)m5hal::spi::spi_data_mode_t::HalfDuplex;
-    (void)m5hal::spi::spi_data_mode_t::FullDuplex;
-    (void)m5hal::spi::spi_data_mode_t::HalfDuplexWithPinDc;
-    (void)m5hal::spi::spi_data_mode_t::FullDuplexWithPinDc;
-    (void)m5hal::spi::spi_data_mode_t::HalfDuplexWithDcBit;
-    (void)m5hal::spi::spi_data_mode_t::FullDuplexWithDcBit;
-    (void)m5hal::spi::spi_data_mode_t::DualOutput;
-    (void)m5hal::spi::spi_data_mode_t::DualIo;
-    (void)m5hal::spi::spi_data_mode_t::QuadOutput;
-    (void)m5hal::spi::spi_data_mode_t::QuadIo;
-    (void)m5hal::spi::spi_data_mode_t::OctalOutput;
-    (void)m5hal::spi::spi_data_mode_t::OctalIo;
+    (void)m5hal::spi::MasterAccessConfig{}
+        .setDataPath(m5hal::spi::DataPath::HalfDuplex)
+        .setDataPath(m5hal::spi::DataPath::HalfDuplexSharedMosi)
+        .setDcMode(m5hal::spi::DcMode::None)
+        .setDcMode(m5hal::spi::DcMode::Bit)
+        .setLineWidths(m5hal::spi::LaneWidth::Single, m5hal::spi::LaneWidth::Dual, m5hal::spi::LaneWidth::Quad)
+        .setLineWidths(m5hal::spi::LaneWidth::Octal, m5hal::spi::LaneWidth::Octal, m5hal::spi::LaneWidth::Octal);
 
     m5hal::spi::TransferDesc desc;
     desc.dc_level_valid   = true;
@@ -356,6 +355,10 @@ static void checkSPI()
     desc.command_dc_level = 0;
     desc.address_dc_level = 1;
     desc.data_dc_level    = 1;
+    desc.setLineWidths(m5hal::spi::LaneWidth::Single, m5hal::spi::LaneWidth::Single, m5hal::spi::LaneWidth::Quad)
+        .setLineWidths(m5hal::spi::PhaseWidths{});
+    (void)desc.override_line_widths;
+    (void)desc.line_widths.allSingle();
     (void)desc;
 
     m5hal::spi::MasterAccessor accessor;
@@ -710,8 +713,9 @@ static void checkGPIO()
     (void)access.deny_mask;
 
     if (false) {
-        (void)group.addGPIO(gpio, 0);
-        (void)group.removeGPIO(0);
+        (void)group.addGPIO(gpio, 1);
+        (void)group.removeGPIO(1);
+        (void)group.hasExpander();
         (void)group.getGPIO(0);
         (void)group.hasGPIO(0);
         (void)group.setDenyMask(0, 0, 0);
@@ -886,16 +890,10 @@ static void checkBytecode()
     (void)m5hal::bytecode::OpCode::GpioAllowlist;
     (void)m5hal::bytecode::OpCode::GpioPortRead;
     (void)m5hal::bytecode::OpCode::GpioPortWrite;
-    (void)m5hal::bytecode::OpCode::StoreData;
-    (void)m5hal::bytecode::OpCode::ReportError;
-    (void)m5hal::bytecode::OpCode::ReportComplete;
-    (void)m5hal::bytecode::OpCode::EvtGpioState;
     (void)m5hal::bytecode::OpCode::BusCreate;
     (void)m5hal::bytecode::OpCode::BusRelease;
-    (void)m5hal::bytecode::OpCode::BusBeginTransaction;
-    (void)m5hal::bytecode::OpCode::BusEndTransaction;
-    (void)m5hal::bytecode::OpCode::BusWait;
-    (void)m5hal::bytecode::OpCode::ReportOutcome;
+    (void)m5hal::bytecode::OpCode::BusAccessBegin;
+    (void)m5hal::bytecode::OpCode::BusAccessEnd;
 
     (void)m5hal::bytecode::kCriticalOpcodeBit;
     (void)m5hal::bytecode::kDiscardStoreId;
@@ -931,7 +929,6 @@ static void checkBytecode()
     m5hal::i2c::TransferDesc i2c_desc;
     m5hal::spi::TransferDesc spi_desc;
     m5hal::types::gpio_number_t pins[2] = {1, 2};
-    bool levels[2]                      = {false, true};
     if (false) {
         (void)enc.delayMs(1);
         (void)enc.configure(0, i2c_cfg);
@@ -950,30 +947,26 @@ static void checkBytecode()
         (void)enc.gpioPortWrite(0, 0, 1, 2);
         (void)enc.gpioSubscribe(pins, 2);
         (void)enc.gpioUnsubscribe(pins, 2);
-        (void)enc.evtGpioState(pins, levels, 2);
         (void)enc.busCreate(m5hal::types::bus_kind_t::I2C, 0, 0, m5hal::data::ConstDataSpan{buf, 2});
         (void)enc.busRelease(m5hal::types::bus_kind_t::I2C, 0);
-        (void)enc.busBeginTransaction(m5hal::types::bus_kind_t::SPI, 0);
-        (void)enc.busEndTransaction(m5hal::types::bus_kind_t::SPI, 0);
-        (void)enc.storeData(0, m5hal::data::ConstDataSpan{buf, 1});
-        (void)enc.reportError(m5hal::error::error_t::IO_ERROR, 0);
-        (void)enc.reportComplete(m5hal::error::error_t::OK);
+        (void)enc.busAccessBegin(m5hal::types::bus_kind_t::SPI, 0);
+        (void)enc.busAccessEnd(m5hal::types::bus_kind_t::SPI, 0);
         (void)enc.end();
 
         (void)runner.run(m5hal::data::ConstDataSpan{buf, 0});
-        (void)runner.runEvent(m5hal::data::ConstDataSpan{buf, 0});
-        (void)runner.receiveOnly();
-        runner.setReceiveOnly(true);
         (void)runner.storedData(0);
         (void)runner.storedCount();
         (void)runner.storedIdAt(0);
         runner.clearStored();
-        (void)runner.statusReported();
-        (void)runner.reportedStatus();
-        (void)runner.reportedOffset();
         (void)runner.lastOffset();
         (void)runner.unknownSkipped();
-        (void)runner.writeResponse(sink, m5hal::error::error_t::OK);
+
+        m5hal::remote::ResponseEncoder response_encoder;
+        (void)response_encoder.addStore(0, m5hal::data::ConstDataSpan{buf, 1});
+        (void)response_encoder.encode(sink, m5hal::error::error_t::OK, 0);
+        m5hal::remote::ResponseDecoder response_decoder;
+        (void)response_decoder.decode(m5hal::data::ConstDataSpan{buf, 0});
+        (void)response_decoder.storedData(0);
     }
 }
 
@@ -1238,11 +1231,9 @@ static void checkSlaveTypes()
                        .setPinSda(21)
                        .setAddress(0x42)
                        .setAddressIs10Bit(false)
-                       .setTxUnderrun(m5hal::i2c::TxUnderrun::Fill)
-                       .setTxFillByte(0xFF)
-                       .setStretchTimeoutMs(100);
+                       .setTxUnderrun(m5hal::i2c::TxUnderrunPolicy::fill(0xFF));
     (void)i2c_cfg.getBusKind();
-    (void)m5hal::i2c::TxUnderrun::Stretch;
+    (void)m5hal::i2c::TxUnderrunPolicy::stretchThenFill(m5hal::bus::WaitFor::ms(100), 0xFF);
 
     auto spi_cfg = m5hal::spi::SlaveBusConfig{}
                        .setPinClk(18)
@@ -1261,7 +1252,7 @@ static void checkSlaveTypes()
     if (false) {
         (void)i2c_bus->init(i2c_cfg);
         (void)i2c_bus->service();
-        (void)i2c_bus->waitForActivity(nullptr, 1);
+        (void)i2c_bus->waitForActivity(nullptr, m5hal::bus::WaitFor::ms(1));
 
         m5hal::slave::StaticSlaveQueueStorage<8, 8, 2, 2> i2c_storage;
         m5hal::i2c::StaticI2cSegmentStorage<2> i2c_segments;
@@ -1271,10 +1262,12 @@ static void checkSlaveTypes()
         (void)i2c_queue_acc.getConfig();
         (void)i2c_queue_acc.getBus();
         (void)i2c_queue_acc.write(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)i2c_queue_acc.beginAccess();
+        (void)i2c_queue_acc.startListening();
+        (void)i2c_queue_acc.isListening();
+        (void)i2c_queue_acc.waitForActivity(m5hal::bus::WaitFor::ms(1));
         (void)i2c_queue_acc.dispatchEvents();
         (void)i2c_queue_acc.acknowledgeEvents(m5hal::slave::SlaveEvent::FrameCompleted);
-        (void)i2c_queue_acc.endAccess();
+        (void)i2c_queue_acc.stopListening(m5hal::bus::WaitFor::ms(0));
         (void)i2c_queue_acc.read(m5hal::data::DataSpan{buf, sizeof(buf)});
         (void)i2c_queue_acc.clearRx();
 
@@ -1284,9 +1277,9 @@ static void checkSlaveTypes()
         (void)reg_map.pointer();
         (void)reg_map.setOnRead(nullptr, nullptr);
         (void)reg_map.setOnWrite(nullptr, nullptr);
-        (void)reg_map.beginAccess();
-        (void)reg_map.inAccess();
-        (void)reg_map.endAccess();
+        (void)reg_map.startListening();
+        (void)reg_map.isListening();
+        (void)reg_map.stopListening(m5hal::bus::WaitFor::ms(0));
         reg_map.beginExchange();
         reg_map.ingest(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
         (void)reg_map.composeReply(m5hal::data::DataSpan{buf, sizeof(buf)}, 0);
@@ -1306,10 +1299,11 @@ static void checkSlaveTypes()
         (void)spi_acc.getConfig();
         (void)spi_acc.getBus();
         (void)spi_acc.write(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)spi_acc.beginAccess();
+        (void)spi_acc.startListening();
+        (void)spi_acc.isListening();
         (void)spi_acc.dispatchEvents();
         (void)spi_acc.acknowledgeEvents(m5hal::slave::SlaveEvent::FrameCompleted);
-        (void)spi_acc.endAccess();
+        (void)spi_acc.stopListening(m5hal::bus::WaitFor::ms(0));
         (void)spi_acc.rxFrames().peekFrame();
         (void)spi_acc.clearRx();
     }
@@ -1338,20 +1332,24 @@ static void checkHal()
     (void)hal.I2S;
     (void)hal.PDM;
     (void)hal.backend();
-    (void)hal.hasRemoteConnection();
-    (void)hal.remoteGpioSlot();
-    (void)hal.hasRemoteGpio();
+    (void)m5hal::remote::hasRemoteConnection(hal);
+    (void)hal.resourceDomain().binding();
+    (void)m5hal::DomainBinding::Unbound;
+    (void)m5hal::DomainBinding::Local;
+    (void)m5hal::DomainBinding::Remote;
+    (void)m5hal::DomainBinding::Ending;
     (void)m5hal::getM5_Hal();
     (void)m5hal::M5_Hal;
 
     m5hal::remote::DeviceConfig remote_cfg;
     if (false) {
-        (void)hal.connect(nullptr);
-        (void)hal.init();
-        (void)hal.initUart(nullptr, remote_cfg);
-        (void)hal.initTcp(nullptr, remote_cfg);
-        (void)hal.session();
-        (void)hal.capabilities();
+        (void)hal.begin();
+        (void)m5hal::remote::connect(hal, nullptr);
+        (void)m5hal::remote::connect(hal, "local", remote_cfg);
+        (void)hal.end();
+        (void)m5hal::remote::pump(hal);
+        (void)m5hal::remote::session(hal);
+        (void)m5hal::remote::capabilities(hal);
     }
 }
 

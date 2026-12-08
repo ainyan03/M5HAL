@@ -3,7 +3,7 @@
 // POSIX host half of the remote adopted-bus HIL. Run one mode per target
 // responder: `program uart:/dev/cu.usbserial-... i2c|spi`.
 
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 
 #include <array>
 #include <cstdio>
@@ -48,7 +48,7 @@ bool pumpFor(m5hal::Hal& remote, uint32_t duration_ms)
     while (m5hal::runtime::millis() - start < duration_ms) {
         m5hal::remote::PumpConfig cfg;
         cfg.keepalive = true;
-        if (!remote.pumpRemote(cfg).has_value()) {
+        if (!m5hal::remote::pump(remote, cfg).has_value()) {
             return false;
         }
         m5hal::runtime::delayMs(1);
@@ -128,10 +128,10 @@ bool runSpi(m5hal::Hal& remote)
         int transfer_error = 0;
         {
             m5hal::spi::MasterAccessConfig access_cfg{};
-            access_cfg.pin_cs        = kSpiCs;
-            access_cfg.freq          = 1000000;
-            access_cfg.spi_mode      = m5hal::spi::Mode::Mode1;
-            access_cfg.spi_data_mode = m5hal::spi::spi_data_mode_t::FullDuplex;
+            access_cfg.pin_cs    = kSpiCs;
+            access_cfg.freq      = 1000000;
+            access_cfg.spi_mode  = m5hal::spi::Mode::Mode1;
+            access_cfg.data_path = m5hal::spi::DataPath::FullDuplex;
             m5hal::spi::MasterAccessor target{bus.value(), access_cfg};
 
             std::array<uint8_t, kLength> tx{};
@@ -148,7 +148,7 @@ bool runSpi(m5hal::Hal& remote)
                                                    m5hal::data::DataSpan{rx.data(), rx.size()});
                 auto ended       = target.endAccess();
                 transfer_ok      = transferred.has_value() && ended.has_value() && transferred.value().tx == kLength &&
-                              transferred.value().rx == kLength;
+                                   transferred.value().rx == kLength;
                 if (!transferred.has_value()) {
                     transfer_error = static_cast<int>(transferred.error());
                 } else if (!ended.has_value()) {
@@ -176,12 +176,13 @@ bool runSpi(m5hal::Hal& remote)
 
 bool runGpio(m5hal::Hal& remote)
 {
-    if (!remote.hasRemoteGpio()) {
+    if (!remote.Gpio.hasGPIO(0)) {
         ::fprintf(stderr, "FAIL mode=gpio step=capabilities gpio=0\n");
         return false;
     }
 
-    const auto pin_number = m5hal::types::makeGpioNumber(remote.remoteGpioSlot(), kGpioPin);
+    // The device's pins are the ones without a slot.
+    const auto pin_number = static_cast<m5hal::types::gpio_number_t>(kGpioPin);
     auto pin_result       = remote.Gpio.tryGetPin(pin_number);
     if (!pin_result.has_value()) {
         ::fprintf(stderr, "FAIL mode=gpio step=get_pin error=%d\n", static_cast<int>(pin_result.error()));
@@ -242,13 +243,13 @@ int main(int argc, char** argv)
     m5hal::remote::DeviceConfig connection_cfg;
     connection_cfg.baud_rate           = 115200;
     connection_cfg.response_timeout_ms = 5000;
-    auto connected                     = remote.connect(argv[1], connection_cfg);
+    auto connected                     = m5hal::remote::connect(remote, argv[1], connection_cfg);
     if (!connected.has_value()) {
         ::fprintf(stderr, "FAIL mode=%s step=connect error=%d\n", argv[2], static_cast<int>(connected.error()));
         return 1;
     }
 
-    const auto* caps = remote.capabilities();
+    const auto* caps = m5hal::remote::capabilities(remote);
     if (caps == nullptr || (::strcmp(argv[2], "gpio") != 0 && !caps->supports_bus_create)) {
         ::fprintf(stderr, "FAIL mode=%s step=capabilities bus_create=0\n", argv[2]);
         return 1;

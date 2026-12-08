@@ -14,17 +14,16 @@
 // Written against the BSD socket API only, so the SAME implementation
 // backs every variant that exposes it: the posix host (macOS / Linux /
 // BSD libc) and the ESP device (lwIP through the ESP-IDF VFS, which
-// also covers arduino-esp32). Each variant's `hal/tcp/tcp.hpp` wraps
-// these types under its own namespace — the posix side adds the
-// client-only `connect`, the device side stays server-only
-// (listen / accept / attach).
+// also covers arduino-esp32). Each variant's `hal/tcp/tcp.hpp` aliases
+// these types under its own namespace, and both host and ESP-IDF/lwIP
+// share `BsdTcpStream::connect` as well as `listen / accept / attach`.
 //
 // Availability self-gate: on platforms without <sys/socket.h> this
 // header (and the matching .inl) compile to nothing;
 // `M5HAL_DETAIL_BSD_TCP_AVAILABLE` tells the includer which way it
 // went. The variant headers additionally keep their own gates.
 
-#if __has_include(<sys/socket.h>) && __has_include(<netinet/tcp.h>)
+#if __has_include(<sys/socket.h>) && __has_include(<netinet/tcp.h>) && __has_include(<netdb.h>)
 #define M5HAL_DETAIL_BSD_TCP_AVAILABLE 1
 #else
 #define M5HAL_DETAIL_BSD_TCP_AVAILABLE 0
@@ -70,6 +69,16 @@ public:
     // (SerialRemoteEndpoint::makeHostConfig). Plain members: tune freely.
     uint32_t read_timeout_ms  = 100;   ///< max wait for the first byte of a `read`.
     uint32_t write_timeout_ms = 1000;  ///< max wait for send-buffer space per `write`.
+
+    /*!
+      @brief Connect to `host:port` (numeric address or DNS name, IPv4/IPv6).
+      @param timeout_ms bound on the whole attempt (resolve excluded: getaddrinfo
+             has no portable timeout; numeric addresses never block there).
+      On ESP-IDF / arduino-esp32, the caller must have initialized the platform
+      network stack (e.g. esp_netif / lwIP tcpip task) before calling connect().
+      Replaces any previously held socket.
+     */
+    ::m5::hal::v2::error::error_t connect(const char* host, uint16_t port, uint32_t timeout_ms = 3000);
 
     /*!
       @brief Adopt an already-connected socket (e.g. from `BsdTcpListener::accept`).

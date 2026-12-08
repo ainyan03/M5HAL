@@ -13,28 +13,37 @@ namespace m5::hal::v2::i2c {
 /*!
   @brief Long-lived I2C slave endpoint backed by caller-owned SPSC queues.
 
-  `beginAccess()` starts accepting START-to-STOP frames and `endAccess()`
-  stops slave acceptance before releasing the bus. Local queue I/O remains
-  available while inactive for TX preload and post-stop RX drain. Exact I2C
-  segment details, when a backend can observe them, are consumed atomically
-  with their common frame descriptor through `rxFrames()`.
+  `startListening()` starts accepting START-to-STOP frames and
+  `stopListening(frame_grace)` stops slave acceptance before releasing the bus.
+  Local queue I/O remains available while inactive for TX preload and post-stop
+  RX drain. Exact I2C segment details, when a backend can observe them, are
+  consumed atomically with their common frame descriptor through `rxFrames()`.
  */
 class SlaveAccessor : public bus::IAccessor {
 public:
     SlaveAccessor(ISlaveBus& bus, slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
                   I2cSegmentStorage segment_storage, const SlaveAccessConfig& config = {});
+    SlaveAccessor(SlaveBusHandle bus, slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
+                  I2cSegmentStorage segment_storage, const SlaveAccessConfig& config = {});
+    ~SlaveAccessor();
+    SlaveAccessor(const SlaveAccessor&)            = delete;
+    SlaveAccessor& operator=(const SlaveAccessor&) = delete;
+
+    result_t<void> bind(SlaveBusHandle bus);
+    result_t<void> unbind();
 
     const SlaveAccessConfig& getConfig() const override;
     result_t<void> setConfig(const SlaveAccessConfig& config);
     ISlaveBus& getBus() const;
 
-    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
-    result_t<void> beginAccess();
-    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
-    result_t<void> beginAccess(bus::Wait wait);
-    result_t<void> endAccess();
-    result_t<void> endAccess(bus::Wait wait);
-    bool inAccess() const;
+    /*! @brief Start reception without waiting for a contending lock (returns BUSY if contended). */
+    result_t<void> startListening();
+    /*! @brief Stop reception, waiting up to `frame_grace` for an in-flight master transaction. */
+    bus::EndResult stopListening(bus::Wait frame_grace);
+    bool isListening() const;
+
+    /*! @brief Wait for wire activity up to `wait`. Expiry returns `false` (not an error). */
+    result_t<bool> waitForActivity(bus::Wait wait);
 
     result_t<size_t> write(data::ConstDataSpan src);
     [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
@@ -66,7 +75,9 @@ public:
     slave::SlaveEventEndpoint& backendEvents();
 
 private:
-    result_t<void> _beginAccess(std::optional<bus::Wait> wait);
+    void initQueues(slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
+                    I2cSegmentStorage segment_storage, const SlaveAccessConfig& config);
+    result_t<void> _startListeningLocked();
     static slave::SlaveEventInfo probeEventLevel(void* user, uint32_t generation);
 
     bus::OperationContext<SlaveAccessConfig> context_;

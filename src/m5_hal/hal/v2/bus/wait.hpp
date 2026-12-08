@@ -93,7 +93,6 @@ private:
 
 namespace detail {
 inline constexpr Wait kDefaultLockWait{WaitForever{}};
-inline constexpr Wait kDefaultSlaveEndWait{WaitFor::ms(1000)};
 constexpr Wait shorterWait(Wait first, Wait second)
 {
     if (!first.representable()) {

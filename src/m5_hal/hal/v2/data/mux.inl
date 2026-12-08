@@ -10,7 +10,9 @@ MuxFrameEncoder::MuxFrameEncoder() : MuxFrameEncoder{memory::defaultAllocator()}
 {
 }
 
-MuxFrameEncoder::MuxFrameEncoder(memory::Allocator& alloc) : _output{alloc}, _alloc{&alloc}
+// The output queue is read only through BlockSource itself, so a DMA
+// transport may send its frames in place.
+MuxFrameEncoder::MuxFrameEncoder(memory::Allocator& alloc) : _output{alloc, BlockSource::DmaLending::On}, _alloc{&alloc}
 {
 }
 
@@ -19,14 +21,16 @@ bool MuxFrameEncoder::attach(uint8_t stream_id, Source& src)
     if (stream_id >= kMaxStreams) {
         return false;
     }
-    _streams[stream_id].source = &src;
+    _streams[stream_id].source     = &src;
+    _peer_stream_queued[stream_id] = 0;
     return true;
 }
 
 void MuxFrameEncoder::detach(uint8_t stream_id)
 {
     if (stream_id < kMaxStreams) {
-        _streams[stream_id].source = nullptr;
+        _streams[stream_id].source     = nullptr;
+        _peer_stream_queued[stream_id] = 0;
     }
 }
 
@@ -42,6 +46,102 @@ void MuxFrameEncoder::updateRemoteCredit(uint8_t blocks)
 {
     _remote_credit = blocks;
     _credit_gated  = true;
+    _peer_uses_ack = false;
+}
+
+void MuxFrameEncoder::updateRemoteCredit(uint8_t free_blocks, uint16_t consumed_ack)
+{
+    // Both differences below are taken modulo 2^16 and read as negative from
+    // 0x8000 up, which keeps them exact across a 0xFFFF -> 0x0000 wrap while
+    // fewer than 2^15 frames are in flight. 0x8000 itself counts as negative:
+    // read as positive, a peer count that restarts from exactly half the
+    // range away would hold the grant at zero.
+    if (_has_ack_base && static_cast<uint16_t>(consumed_ack - _last_ack) >= 0x8000u) {
+        // On an ordered wire the peer's count never goes backwards; it did, so
+        // the peer restarted counting. Without this a count that restarts
+        // below the old one reads as a large in-flight count and holds the
+        // grant at zero, and no further Credit comes while nothing is sent.
+        _has_ack_base     = false;
+        _anchor_at_resync = false;
+    }
+    _last_ack = consumed_ack;
+    if (!_has_ack_base) {
+        // The peer's count may include frames of an earlier connection, so it
+        // is anchored to this encoder's count instead of being used as is.
+        // After a resync that held pump() (_anchor_at_resync), the anchor is
+        // the sent count at that point: only writeFrame() Data can have been
+        // queued since, and it is in flight below. Otherwise (first Credit of
+        // an encoder that sent ungated, or a peer restart) it is the current
+        // count, with nothing in flight: this report may already include
+        // every frame sent so far, and anchoring them as unconsumed would
+        // hold a grant that no later report could release.
+        // Frames taken as consumed but still in flight make the estimate run
+        // ahead of the peer by that many until it would pass
+        // _data_frames_sent, where the re-anchor below takes over.
+        const uint16_t anchor = _anchor_at_resync ? _sent_at_resync : _data_frames_sent;
+        _ack_base             = static_cast<uint16_t>(consumed_ack - anchor);
+        _has_ack_base         = true;
+        _anchor_at_resync     = false;
+    }
+    const uint16_t peer_consumed = static_cast<uint16_t>(consumed_ack - _ack_base);
+    uint16_t in_flight           = static_cast<uint16_t>(_data_frames_sent - peer_consumed);
+    if (in_flight >= 0x8000u) {
+        // The peer reports more frames consumed than were sent: it restarted
+        // its count, or the base was anchored with frames in flight. Re-anchor
+        // on this report rather than keep a negative in-flight count, which
+        // would read as a huge one and hold the grant at zero for good.
+        _ack_base = static_cast<uint16_t>(consumed_ack - _data_frames_sent);
+        in_flight = 0;
+    }
+    _remote_credit = free_blocks > in_flight ? static_cast<uint8_t>(free_blocks - in_flight) : uint8_t{0};
+    _credit_gated  = true;
+    _peer_uses_ack = true;
+}
+
+void MuxFrameEncoder::updatePeerStreamQueued(const uint8_t* stream_ids, const uint8_t* queued, size_t count)
+{
+    const bool has_depths = stream_ids != nullptr && queued != nullptr && count > 0 && count <= kMaxStreams;
+    // A stream omitted from a depth report may be discarding data. Give
+    // ready streams with a reported depth the first chance to use credit.
+    for (auto& depth : _peer_stream_queued) {
+        depth = has_depths ? 0xFFFFu : 0u;
+    }
+    if (!has_depths) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (stream_ids[i] < kMaxStreams) {
+            _peer_stream_queued[stream_ids[i]] = queued[i];
+        }
+    }
+}
+
+void MuxFrameEncoder::resyncRemoteCredit()
+{
+    _has_ack_base = false;
+    // Hold Data until the anchoring Credit arrives: a frame queued now would
+    // be anchored as consumed and granted a second time. Only a peer known to
+    // send acknowledged Credit is held. An encoder that has never seen a
+    // Credit stays ungated, so a peer that sends none is not stalled; and a
+    // peer that sends the older form readvertises only when its own state
+    // changes, so its last grant is kept rather than dropped to a zero that
+    // nothing would lift.
+    if (_credit_gated && _peer_uses_ack) {
+        _remote_credit    = 0;
+        _sent_at_resync   = _data_frames_sent;
+        _anchor_at_resync = true;
+    } else {
+        _anchor_at_resync = false;
+    }
+}
+
+void MuxFrameEncoder::countDataFrameSent()
+{
+    // Every Data frame takes one receive slot at the peer whichever path
+    // queued it, so writeFrame() Data is counted too: leaving it out would
+    // make the peer's consumed count run ahead of this one.
+    _data_frames_sent = static_cast<uint16_t>(_data_frames_sent + 1u);
+    if (_credit_gated && _remote_credit > 0) {
+        --_remote_credit;
+    }
 }
 
 uint8_t MuxFrameEncoder::remoteCredit() const
@@ -65,15 +165,31 @@ m5::hal::v2::result_t<size_t> MuxFrameEncoder::pump()
         return size_t{0};
     }
     // Drain attached sources until credit, allocation, or data runs out.
-    // The outer loop keeps per-stream fairness round-robin (one frame per
-    // stream per pass); producing a single frame per call would cap
-    // throughput at the caller's pump cadence.
-    size_t frames   = 0;
-    bool progressed = true;
-    while (progressed) {
-        progressed = false;
-        for (uint8_t i = 0; i < kMaxStreams; ++i) {
-            auto* src = _streams[i].source;
+    // Pick the ready stream with the lowest estimated peer receive queue depth
+    // (ties broken round-robin from _rr_cursor), so a near-underrun stream
+    // (e.g. I2S audio) naturally preempts a bulk stream (e.g. SPI LCD) until
+    // its peer queue builds backpressure.
+    size_t frames = 0;
+    for (;;) {
+        if (_credit_gated && _remote_credit == 0) {
+            return frames;
+        }
+        // buildDataFrame() consumes the source, so make sure the output
+        // queue can take the block *before* building — a post-build
+        // addBlock failure would silently drop consumed payload.
+        // Reserve 2 output slots for control frames (Request/Ping/Credit)
+        // so concurrent RPCs can interleave immediately between Data
+        // packets without stalling behind a saturated stream.
+        constexpr size_t kReservedControlBlocks = 2;
+        if (_output.blockCount() + kReservedControlBlocks >= BlockSource::kMaxBlocks) {
+            return frames;
+        }
+
+        uint8_t chosen      = kMaxStreams;
+        uint16_t best_depth = 0xFFFFu;
+        for (uint8_t step = 0; step < kMaxStreams; ++step) {
+            const uint8_t i = static_cast<uint8_t>((_rr_cursor + step) % kMaxStreams);
+            auto* src       = _streams[i].source;
             if (src == nullptr || src->eof()) {
                 continue;
             }
@@ -88,40 +204,38 @@ m5::hal::v2::result_t<size_t> MuxFrameEncoder::pump()
             if (peeked->size == 0) {
                 continue;
             }
-            if (_credit_gated && _remote_credit == 0) {
-                return frames;
-            }
-            // buildDataFrame() consumes the source, so make sure the output
-            // queue can take the block *before* building — a post-build
-            // addBlock failure would silently drop consumed payload.
-            if (_output.blockCount() >= BlockSource::kMaxBlocks) {
-                return frames;
-            }
-            auto* block = static_cast<uint8_t*>(_alloc->allocate(frame::kMaxFrameSize, memory::usage_t::Temp));
-            if (block == nullptr) {
-                return frames;
-            }
-            auto frame_size = frame::buildDataFrame(block, i, *src);
-            if (!frame_size.has_value()) {
-                _alloc->deallocate(block);
-                return m5::stl::make_unexpected(frame_size.error());
-            }
-            if (frame_size.value() == 0) {
-                _alloc->deallocate(block);
-                continue;
-            }
-            if (!_output.addBlock(block, frame_size.value())) {
-                _alloc->deallocate(block);
-                return frames;
-            }
-            ++frames;
-            progressed = true;
-            if (_credit_gated && _remote_credit > 0) {
-                --_remote_credit;
+            if (chosen >= kMaxStreams || _peer_stream_queued[i] < best_depth) {
+                best_depth = _peer_stream_queued[i];
+                chosen     = i;
             }
         }
+        if (chosen >= kMaxStreams) {
+            return frames;
+        }
+        auto* block = static_cast<uint8_t*>(_alloc->allocate(frame::kMaxFrameSize, memory::usage_t::Temp));
+        if (block == nullptr) {
+            return frames;
+        }
+        auto frame_size = frame::buildDataFrame(block, chosen, *_streams[chosen].source);
+        if (!frame_size.has_value()) {
+            _alloc->deallocate(block);
+            return m5::stl::make_unexpected(frame_size.error());
+        }
+        if (frame_size.value() == 0) {
+            _alloc->deallocate(block);
+            return frames;
+        }
+        if (!_output.addBlock(block, frame_size.value())) {
+            _alloc->deallocate(block);
+            return frames;
+        }
+        ++frames;
+        if (_peer_stream_queued[chosen] < 0xFFFFu) {
+            ++_peer_stream_queued[chosen];
+        }
+        _rr_cursor = static_cast<uint8_t>((chosen + 1u) % kMaxStreams);
+        countDataFrameSent();
     }
-    return frames;
 }
 
 m5::hal::v2::result_t<void> MuxFrameEncoder::writeFrame(frame::Kind kind, uint8_t b3, ConstDataSpan payload)
@@ -141,6 +255,9 @@ m5::hal::v2::result_t<void> MuxFrameEncoder::writeFrame(frame::Kind kind, uint8_
     if (!_output.addBlock(block, encoded.value())) {
         _alloc->deallocate(block);
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
+    }
+    if (kind == frame::Kind::Data) {
+        countDataFrameSent();
     }
     return {};
 }
@@ -178,6 +295,9 @@ m5::hal::v2::result_t<void> MuxFrameEncoder::writeFrameWithOptionalPrefix(
             auto prefix_encoded =
                 frame::encodeChecked({prefix_block, frame::kMaxFrameSize}, prefix_kind, prefix_b3, prefix_payload);
             if (prefix_encoded.has_value() && _output.addBlock(prefix_block, prefix_encoded.value())) {
+                if (prefix_kind == frame::Kind::Data) {
+                    countDataFrameSent();
+                }
                 if (prefix_written != nullptr) {
                     *prefix_written = true;
                 }
@@ -192,6 +312,9 @@ m5::hal::v2::result_t<void> MuxFrameEncoder::writeFrameWithOptionalPrefix(
     if (!_output.addBlock(required_block, required_encoded.value())) {
         _alloc->deallocate(required_block);
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
+    }
+    if (required_kind == frame::Kind::Data) {
+        countDataFrameSent();
     }
     return {};
 }
@@ -225,6 +348,9 @@ BlockSource& MuxFrameEncoder::output()
 void MuxFrameEncoder::releaseAll()
 {
     _output.releaseAll();
+    // Dropped queued Data never reaches the peer, and a reused encoder may
+    // next face a different peer: re-anchor on the next acknowledged Credit.
+    resyncRemoteCredit();
     for (auto& s : _streams) {
         s.source = nullptr;
     }
@@ -434,6 +560,16 @@ size_t MuxFrameDecoder::blockStreamReleasedTotal() const
     return total;
 }
 
+size_t MuxFrameDecoder::dataFramesConsumedTotal() const
+{
+    return _data_frames_consumed;
+}
+
+size_t MuxFrameDecoder::receiveProgressTotal() const
+{
+    return _rx_progress;
+}
+
 m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
 {
     size_t count = 0;
@@ -450,6 +586,11 @@ m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
             if (!filled.value()) {
                 break;
             }
+            if (finishSplitDelimiter(_pending_frame[0])) {
+                consumePendingFrame(1);
+                _after_zero = false;
+                continue;
+            }
             result = frame::decode({_pending_frame, _pending_len}, view);
         } else {
             auto peeked = wire_in.peek(frame::kMaxFrameSize);
@@ -458,6 +599,16 @@ m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
             }
             if (peeked.value().size == 0) {
                 break;
+            }
+            if (finishSplitDelimiter(peeked.value().data[0])) {
+                auto advanced = wire_in.advance(1);
+                if (!advanced.has_value()) {
+                    // Still owed: the retry sees the same 0x55 again.
+                    return m5::stl::make_unexpected(advanced.error());
+                }
+                _after_zero = false;
+                ++_rx_progress;
+                continue;
             }
             result = frame::decode(peeked.value(), view);
             if (result.status == frame::DecodeStatus::NeedMore) {
@@ -484,7 +635,11 @@ m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
                     if (!advanced.has_value()) {
                         return m5::stl::make_unexpected(advanced.error());
                     }
+                    _rx_progress += result.consumed;
                 }
+                // A zero byte that ended the input may be the first half
+                // of a Delimiter whose 0x55 has not arrived yet.
+                _after_zero = result.status == frame::DecodeStatus::Padding;
                 continue;
             case frame::DecodeStatus::InvalidPrefix:
             case frame::DecodeStatus::InvalidSize:
@@ -496,13 +651,15 @@ m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
                     if (!advanced.has_value()) {
                         return m5::stl::make_unexpected(advanced.error());
                     }
+                    _rx_progress += result.consumed;
                 }
                 continue;
             case frame::DecodeStatus::Ok:
                 break;
         }
 
-        if (view.kind == frame::Kind::Data) {
+        const bool is_data = view.kind == frame::Kind::Data;
+        if (is_data) {
             if (!deliverData(view.b3, view.payload)) {
                 return count;
             }
@@ -517,6 +674,14 @@ m5::hal::v2::result_t<size_t> MuxFrameDecoder::pump(Source& wire_in)
             if (!advanced.has_value()) {
                 return m5::stl::make_unexpected(advanced.error());
             }
+            _rx_progress += result.consumed;
+        }
+        if (is_data) {
+            // Counted only once the frame is fully delivered or dropped and
+            // has left the wire: a Sink that took part of it, or a failed
+            // advance, retries the same frame next pump(), and the Credit
+            // acknowledgement must not count it twice.
+            ++_data_frames_consumed;
         }
         ++count;
     }
@@ -535,6 +700,7 @@ m5::hal::v2::result_t<bool> MuxFrameDecoder::beginPendingFrame(Source& wire_in, 
         return m5::stl::make_unexpected(advanced.error());
     }
     _pending_len = bytes.size;
+    _rx_progress += bytes.size;
     updatePendingFrameNeed();
     return true;
 }
@@ -561,6 +727,7 @@ m5::hal::v2::result_t<bool> MuxFrameDecoder::fillPendingFrame(Source& wire_in)
             return m5::stl::make_unexpected(advanced.error());
         }
         _pending_len += n;
+        _rx_progress += n;
         updatePendingFrameNeed();
     }
     return true;
@@ -579,6 +746,13 @@ void MuxFrameDecoder::updatePendingFrameNeed()
         return;
     }
     if (_pending_len < frame::kPrefixSize) {
+        _pending_need = frame::kPrefixSize;
+        return;
+    }
+    // An oversize LEN is rejected by decode() from the header alone;
+    // waiting for a full buffer first would stall every following frame
+    // behind bytes that can never complete a valid frame.
+    if (len_byte > frame::kMaxLen) {
         _pending_need = frame::kPrefixSize;
         return;
     }
@@ -606,9 +780,23 @@ void MuxFrameDecoder::clearPendingFrame()
     _pending_need = 0;
 }
 
+bool MuxFrameDecoder::finishSplitDelimiter(uint8_t first)
+{
+    if (!_after_zero) {
+        return false;
+    }
+    if (first == static_cast<uint8_t>(frame::Kind::Delimiter)) {
+        // The caller clears the flag once it has consumed this byte.
+        return true;
+    }
+    _after_zero = false;
+    return false;
+}
+
 void MuxFrameDecoder::releaseAll()
 {
     clearPendingFrame();
+    _after_zero = false;
     for (uint8_t i = 0; i < kMaxStreams; ++i) {
         destroyStream(i);
     }
@@ -691,9 +879,11 @@ bool MuxFrameDecoder::deliverData(uint8_t stream_id, ConstDataSpan payload)
                 accepted = n;
             }
             s.partial_offset = offset + accepted;
+            _rx_progress += accepted;
             return false;
         }
         offset += n;
+        _rx_progress += n;
     }
     s.partial_offset = 0;
     return true;
@@ -701,23 +891,10 @@ bool MuxFrameDecoder::deliverData(uint8_t stream_id, ConstDataSpan payload)
 
 bool MuxFrameDecoder::deliverBlockData(MuxFrameDecoder::Stream& s, ConstDataSpan payload)
 {
-    if (_alloc == nullptr || payload.size > memory::Allocator::tempBlockSize()) {
+    if (_alloc == nullptr) {
         return false;
     }
-    auto* block = static_cast<uint8_t*>(_alloc->allocate(payload.size, memory::usage_t::Temp));
-    if (block == nullptr) {
-        return false;
-    }
-    if (!_alloc->isTempPoolAllocation(block)) {
-        _alloc->deallocate(block);
-        return false;
-    }
-    ::memcpy(block, payload.data, payload.size);
-    if (!s.blocks.addBlock(block, payload.size)) {
-        _alloc->deallocate(block);
-        return false;
-    }
-    return true;
+    return s.blocks.appendPayload(payload.data, payload.size);
 }
 
 }  // namespace m5::hal::v2::data

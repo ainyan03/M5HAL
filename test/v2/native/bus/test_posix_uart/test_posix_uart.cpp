@@ -12,8 +12,11 @@
 // than openpty(3) so the test links without -lutil on both macOS and Linux.
 
 #include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 #include <m5_hal/variants/frameworks/posix/hal/uart/write_drain.hpp>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <csignal>
@@ -27,6 +30,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <future>
 #include <thread>
@@ -40,6 +44,7 @@ namespace {
 namespace uart         = ::m5::hal::v2::uart;
 namespace data         = ::m5::hal::v2::data;
 namespace error        = ::m5::hal::v2::error;
+namespace remote       = ::m5::hal::v2::remote;
 namespace native       = ::m5::hal::v2::native;
 namespace v2           = ::m5::hal::v2;
 namespace posix_detail = ::m5::hal::v2::uart::posix_detail;
@@ -226,22 +231,19 @@ TEST(PosixUARTClose, TermiosRestoreFailureIsNoMutationAndRetries)
     EXPECT_EQ(retried.error(), error::error_t::IO_ERROR);
 }
 
-TEST(PosixUARTClose, AmbiguousOwnedFdCloseQuarantinesAndRetainsTokenForRetry)
+// The device identity is not the bus's to return: the registry holds it for
+// as long as the slot of the bus is occupied, a quarantined one included
+// (see GlobalBusRegistryNative.* in test_bus_handle).
+TEST(PosixUARTClose, AmbiguousOwnedFdCloseQuarantinesAndARetryCloses)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open()) << "failed to open pty pair";
     const int owned_fd = ::dup(pty.slave);
     ASSERT_GE(owned_fd, 0);
 
-    v2::bus::FixedNativeInterner<v2::bus::NativeIdentity, v2::bus::BusRegistry::kCapacity> interner;
-    auto identity = v2::bus::NativeIdentity::make(v2::bus::NativeIdentityKind::PosixDevice, {1, 2, 3});
-    ASSERT_TRUE(identity.has_value()) << "err=" << error::toString(identity.error());
-    auto token = interner.intern(identity.value());
-    ASSERT_TRUE(token.has_value()) << "err=" << error::toString(token.error());
-
     uart::Bus_posix bus;
     uart::IBusConfig cfg;
-    auto adopted = bus.adoptOwnedNative(owned_fd, cfg, 0, interner, token.value());
+    auto adopted = bus.adoptOwnedNative(owned_fd, cfg, 0);
     ASSERT_TRUE(adopted.has_value()) << "err=" << error::toString(adopted.error());
     ASSERT_EQ(::close(owned_fd), 0);
 
@@ -256,9 +258,6 @@ TEST(PosixUARTClose, AmbiguousOwnedFdCloseQuarantinesAndRetainsTokenForRetry)
 
     auto retried = bus.close();
     ASSERT_TRUE(retried.has_value()) << "err=" << error::toString(retried.error());
-    auto released = interner.resolve(token.value());
-    ASSERT_FALSE(released.has_value());
-    EXPECT_EQ(released.error(), error::error_t::INVALID_STATE);
 }
 
 TEST(PosixUARTClose, ManagedAndBorrowedInitCanReopenAClosedDirectBus)
@@ -371,6 +370,56 @@ TEST(PosixUART, ReadTimesOutWhenIdle)
     EXPECT_EQ(got.value(), static_cast<size_t>(0));
 }
 
+TEST(PosixUART, ZeroWaitReadReturnsPendingBytesOrNothingAtOnce)
+{
+    // The remote session reads with no first-byte or inter-byte wait: an
+    // empty line answers 0 (not an error) without blocking, and pending
+    // bytes come back from the same call.
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+
+    uart::Bus_posix bus;
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
+    auto cfg               = makeConfig();
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+    uart::Accessor dev{bus, cfg};
+    ASSERT_TRUE(dev.setConfig(cfg).has_value());
+
+    uint8_t rx[8]    = {};
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 200; ++i) {
+        auto idle = dev.read(data::DataSpan{rx, sizeof(rx)});
+        ASSERT_TRUE(idle.has_value()) << "err=" << error::toString(idle.error());
+        EXPECT_EQ(idle.value(), 0u);
+    }
+    // 200 reads with even a 1 ms wait each would take 200 ms; the old
+    // 2 ms wait, 400 ms. Without a wait they take well under a millisecond
+    // each, so the bound leaves room for a loaded machine.
+    const std::chrono::duration<double, std::milli> idle_time = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(idle_time.count(), 200.0);
+
+    const uint8_t pat[] = {0x31, 0x32, 0x33};
+    ASSERT_EQ(::write(pty.master, pat, sizeof(pat)), static_cast<ssize_t>(sizeof(pat)));
+    ASSERT_TRUE(waitReadable(bus.nativeHandle(), 1000)) << "slave never saw the bytes";
+    size_t got_total = 0;
+    for (int i = 0; i < 100 && got_total < sizeof(pat); ++i) {
+        auto got = dev.read(data::DataSpan{rx + got_total, sizeof(rx) - got_total});
+        ASSERT_TRUE(got.has_value()) << "err=" << error::toString(got.error());
+        got_total += got.value();
+    }
+    ASSERT_EQ(got_total, sizeof(pat));
+    EXPECT_EQ(::memcmp(rx, pat, sizeof(pat)), 0);
+
+    // The same through the StreamSource the session decodes from.
+    uint8_t scratch[16] = {};
+    data::StreamSource src{dev.rx(), data::DataSpan{scratch, sizeof(scratch)}};
+    auto empty = src.peek(8);
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_EQ(empty->size, 0u);
+    EXPECT_FALSE(src.eof());
+}
+
 TEST(PosixUART, ManagedInitOwnsDevicePathInput)
 {
     PtyPair pty;
@@ -406,13 +455,13 @@ TEST(PosixUARTNativeAcquire, ManagedPathReusesThePhysicalDevice)
     ASSERT_NE(slave_name, nullptr);
 
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
     auto first = hal.UART.acquire(cfg, native::managed(uart::NativePath{slave_name}));
     ASSERT_TRUE(first.has_value()) << "err=" << error::toString(first.error());
     auto second = hal.UART.acquire(cfg, native::managed(uart::NativePath{slave_name}));
     ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_EQ(first.value().get(), second.value().get());
+    EXPECT_EQ(first.value(), second.value());
 }
 
 TEST(PosixUARTNativeAcquire, BorrowedFdValidatesWithoutChangingFlagsOrLineSettings)
@@ -420,7 +469,7 @@ TEST(PosixUARTNativeAcquire, BorrowedFdValidatesWithoutChangingFlagsOrLineSettin
     PtyPair pty;
     ASSERT_TRUE(pty.open());
     v2::Hal hal;
-    auto initialized = hal.init();
+    auto initialized = hal.begin();
     ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
     uart::NativeFd resource{pty.slave};
     auto refused = hal.UART.acquire(uart::BusConfig{}, native::borrowed(resource));
@@ -466,7 +515,7 @@ TEST(PosixUARTNativeAcquire, BorrowedFdIsDuplicatedAndSurvivesCallerClose)
     ASSERT_TRUE(pty.prepareBorrowed());
 
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
     uart::NativeFd caller_fd{pty.slave};
     auto acquired = hal.UART.acquire(cfg, native::borrowed(caller_fd));
@@ -493,14 +542,14 @@ TEST(PosixUARTNativeAcquire, BorrowedFdReusesThePhysicalDevice)
     ASSERT_TRUE(pty.prepareBorrowed());
 
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
     uart::NativeFd caller_fd{pty.slave};
     auto first = hal.UART.acquire(cfg, native::borrowed(caller_fd));
     ASSERT_TRUE(first.has_value()) << "err=" << error::toString(first.error());
     auto second = hal.UART.acquire(cfg, native::borrowed(caller_fd));
     ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_EQ(first.value().get(), second.value().get());
+    EXPECT_EQ(first.value(), second.value());
 }
 
 TEST(PosixUARTNativeAcquire, BusKeepsNativeInternerAliveAfterHalAndDomainDestruction)
@@ -508,16 +557,18 @@ TEST(PosixUARTNativeAcquire, BusKeepsNativeInternerAliveAfterHalAndDomainDestruc
     PtyPair pty;
     ASSERT_TRUE(pty.open());
     ASSERT_TRUE(pty.prepareBorrowed());
-    std::shared_ptr<uart::IBus> acquired;
+    uart::BusHandle acquired;
+    uint8_t owner = 0;
     {
         v2::ResourceDomain domain;
         v2::Hal hal{domain};
-        ASSERT_TRUE(hal.init().has_value());
+        ASSERT_TRUE(hal.begin().has_value());
         uart::BusConfig cfg;
         uart::NativeFd caller_fd{pty.slave};
         auto result = hal.UART.acquire(cfg, native::borrowed(caller_fd));
         ASSERT_TRUE(result.has_value()) << "err=" << error::toString(result.error());
-        acquired = std::move(result.value());
+        acquired = result.value();
+        owner    = domain.ownerDomainId();
     }
 
     {
@@ -532,9 +583,11 @@ TEST(PosixUARTNativeAcquire, BusKeepsNativeInternerAliveAfterHalAndDomainDestruc
         EXPECT_EQ(received, byte);
     }
 
-    // Destruction dereferences the saved interner pointer to release its
-    // token. ASan and this non-crashing teardown fix the lifetime contract.
-    acquired.reset();
+    // Closing destroys the bus, which dereferences the saved interner pointer
+    // to release its token. ASan and this non-crashing teardown fix the
+    // lifetime contract.
+    auto closed = v2::bus::GlobalBusRegistry::instance().closeInDomain(owner, acquired.token());
+    ASSERT_TRUE(closed.has_value()) << "err=" << error::toString(closed.error());
 }
 
 TEST(PosixUARTNativeAcquire, ReusedDescriptorNumberDoesNotAliasTheOldDevice)
@@ -547,7 +600,7 @@ TEST(PosixUARTNativeAcquire, ReusedDescriptorNumberDoesNotAliasTheOldDevice)
     ASSERT_TRUE(second_pty.prepareBorrowed());
 
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
     const int reused_number = first_pty.slave;
     uart::NativeFd descriptor{reused_number};
@@ -559,7 +612,7 @@ TEST(PosixUARTNativeAcquire, ReusedDescriptorNumberDoesNotAliasTheOldDevice)
     ASSERT_EQ(::dup2(second_pty.slave, reused_number), reused_number);
     auto second = hal.UART.acquire(cfg, native::borrowed(descriptor));
     ASSERT_TRUE(second.has_value()) << "err=" << error::toString(second.error());
-    EXPECT_NE(first.value().get(), second.value().get());
+    EXPECT_NE(first.value(), second.value());
     ASSERT_EQ(::close(reused_number), 0);
 }
 
@@ -572,7 +625,7 @@ TEST(PosixUARTNativeAcquire, OwnershipAndOptionsAreExactBindingInputs)
     ASSERT_NE(slave_name, nullptr);
 
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
     auto managed = hal.UART.acquire(cfg, native::managed(uart::NativePath{slave_name}, uart::NativeOptions{64}));
     ASSERT_TRUE(managed.has_value()) << "err=" << error::toString(managed.error());
@@ -598,7 +651,7 @@ TEST(PosixUARTNativeAcquire, OwnershipAndOptionsAreExactBindingInputs)
 TEST(PosixUARTNativeAcquire, RejectsInvalidNativeInputs)
 {
     v2::Hal hal;
-    ASSERT_TRUE(hal.init().has_value());
+    ASSERT_TRUE(hal.begin().has_value());
     uart::BusConfig cfg;
 
     uart::NativeFd invalid_fd{-1};
@@ -806,15 +859,15 @@ TEST(PosixUART, BytecodeRoundtripOverFramedUART)
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
-    // Host side: a command script (store_data keeps the test HW-free),
+    // Host side: a command script that remains hardware-free,
     // framed as kind=data and written raw to the pty master.
     uint8_t script[32] = {};
     data::MemorySink script_sink{data::DataSpan{script, sizeof(script)}};
     bytecode::BytecodeEncoder enc{script_sink};
     const uint8_t payload[] = {0xAB, 0xCD};
-    ASSERT_TRUE(enc.storeData(3, {payload, sizeof(payload)}).has_value());
+    ASSERT_TRUE(enc.delayMs(0).has_value());
     ASSERT_TRUE(enc.end().has_value());
-    const size_t script_len = 1 + (1 + 1 + sizeof(payload)) + 1;  // lenvar+opcode+id+data, terminator
+    const size_t script_len = script_sink.written();
 
     uint8_t wire[frame::kMaxFrameSize] = {};
     auto framed                        = frame::encodeData({wire, sizeof(wire)}, 0x01, {script, script_len});
@@ -838,15 +891,10 @@ TEST(PosixUART, BytecodeRoundtripOverFramedUART)
 
     uint8_t resp_script[64] = {};
     data::MemorySink resp_sink{data::DataSpan{resp_script, sizeof(resp_script)}};
-    ASSERT_TRUE(device_runner.writeResponse(resp_sink, error::error_t::OK).has_value());
-    // Trim to the encoded length: scan to the terminator the response ends with.
-    size_t resp_len = 0;
-    {
-        bytecode::BytecodeRunner probe;  // length probe via a dry parse
-        auto parsed = probe.run(data::ConstDataSpan{resp_script, sizeof(resp_script)});
-        ASSERT_TRUE(parsed.has_value());
-        resp_len = parsed.value();
-    }
+    remote::ResponseEncoder response_encoder;
+    ASSERT_TRUE(response_encoder.addStore(3, {payload, sizeof(payload)}).has_value());
+    ASSERT_TRUE(response_encoder.encode(resp_sink, error::error_t::OK, 0).has_value());
+    const size_t resp_len = resp_sink.written();
 
     uint8_t tx_scratch[frame::kMaxFrameSize] = {};
     data::StreamSink tx_snk{dev.tx(), data::DataSpan{tx_scratch, sizeof(tx_scratch)}};
@@ -864,13 +912,12 @@ TEST(PosixUART, BytecodeRoundtripOverFramedUART)
     ASSERT_EQ(resp_view.kind, frame::Kind::Data);
     EXPECT_EQ(resp_view.b3, stream_id);
 
-    bytecode::BytecodeRunner host_runner;
-    auto host_run = host_runner.run(resp_view.payload);
+    remote::ResponseDecoder host_runner;
+    auto host_run = host_runner.decode(resp_view.payload);
     ASSERT_TRUE(host_run.has_value());
     auto stored = host_runner.storedData(3);
     ASSERT_EQ(stored.size, sizeof(payload));
     EXPECT_EQ(::memcmp(stored.data, payload, sizeof(payload)), 0);
-    EXPECT_TRUE(host_runner.statusReported());
     EXPECT_EQ(host_runner.reportedStatus(), error::error_t::OK);
 }
 
@@ -1624,6 +1671,8 @@ int main(int argc, char** argv)
     ::signal(SIGHUP, SIG_IGN);
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }
 

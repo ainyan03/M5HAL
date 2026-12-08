@@ -5,11 +5,11 @@
 #include "types.hpp"
 #include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/hal_backend.hpp"
 #include "../bus/managed_bus.hpp"
 #include "../bus/managed_facade.hpp"
-#include "../bus/registry.hpp"
 #include "../data.hpp"
 #include "../data/memory.hpp"
 #include "../types.hpp"
@@ -27,23 +27,31 @@
 
   Buses are obtained from a `Hal` facade instance — `M5_Hal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
-  backend type yourself. Remote instances are connected via
-  `Hal::connect(endpoint)`; see m5_hal.hpp.
+  backend type yourself. A `Hal` hands out buses once it is bound:
+  `begin()` binds it to the local device, `begin(endpoint)` to a remote
+  one; see m5_hal.hpp.
 
   @code
+  auto begun = m5hal::M5_Hal.begin();  // once, before the first acquire
   m5hal::spi::BusConfig cfg = m5hal::spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19);
-  auto bus = m5hal::M5_Hal.SPI.acquire(cfg);  // result_t<shared_ptr<IBus>>
+  auto bus = m5hal::M5_Hal.SPI.acquire(cfg);  // result_t<BusHandle>
   if (!bus.has_value()) {
       // handle bus.error()
   }
   @endcode
 
-  Acquiring the same wiring twice returns the same instance (identity
-  acquire; see spec/design/bus_accessor.md). The concrete backend is
+  Acquiring the same wiring twice returns a handle to the same bus (identity
+  acquire; see spec/design/bus_accessor.md). The bus stays open until
+  `M5_Hal.SPI.close(handle)`. The concrete backend is
   selected by the build variant through the config type. Direct
   construction (`spi::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace m5::hal::v2::spi {
+
+/*! @brief Opaque 8-byte handle to an SPI bus owned by the global bus registry. */
+using BusHandle = bus::TypedBusHandle<types::bus_kind_t::SPI, bus::BusRole::Master>;
+/*! @brief Handle type reserved for an SPI slave bus owned by the global bus registry. */
+using SlaveBusHandle = bus::TypedBusHandle<types::bus_kind_t::SPI, bus::BusRole::Slave>;
 
 namespace detail {
 struct TransferCompletion;
@@ -364,7 +372,7 @@ struct LogicalBusConfig {
  */
 namespace caps {
 constexpr types::backend_caps_t HARDWARE = types::backend_caps::HARDWARE;
-/*! @brief Backend can receive on MOSI during a MISO-less half-duplex transfer. */
+/*! @brief Backend can receive on MOSI (`DataPath::HalfDuplexSharedMosi`). */
 constexpr types::backend_caps_t MOSI_SHARED_RX = 1u << 2;
 }  // namespace caps
 
@@ -379,7 +387,7 @@ using bus::requireHardware;
 using bus::software;
 
 /*!
-  @brief Require MISO-less half-duplex RX on the MOSI pin.
+  @brief Require half-duplex RX on the MOSI pin (`DataPath::HalfDuplexSharedMosi`).
 
   Composes with the ordinary allocation helpers. For example,
   `requireMosiSharedRx(preferHardware())` prefers a capable hardware
@@ -397,23 +405,91 @@ constexpr types::AllocationIntent requireMosiSharedRx(types::AllocationIntent in
 }
 
 /*!
-  @brief Data-path mode of an SPI transfer.
+  @brief Data path of an SPI transfer: which lines carry TX and RX, and whether
+         they run at the same time.
+
+  The receive line is part of the device contract, not inferred from the bus
+  wiring: a bus without MISO does not silently turn `HalfDuplex` into a
+  MOSI-shared receive. Name `HalfDuplexSharedMosi` explicitly for a device that
+  answers on its data-in line.
  */
-enum class SpiDataMode {
-    HalfDuplex,           ///< Half duplex; with no MISO, supported backends receive on MOSI.
-    FullDuplex,           ///< Full duplex.
-    HalfDuplexWithPinDc,  ///< Half duplex with separate D/C; with no MISO, receive on MOSI.
-    FullDuplexWithPinDc,  ///< Full duplex with a separate D/C pin.
-    HalfDuplexWithDcBit,  ///< Half duplex with in-band D/C; with no MISO, receive on MOSI.
-    FullDuplexWithDcBit,  ///< Full duplex with an in-band D/C bit (9-bit SPI).
-    DualOutput,
-    DualIo,
-    QuadOutput,
-    QuadIo,
-    OctalOutput,
-    OctalIo,
+enum class DataPath : uint8_t {
+    FullDuplex           = 0,  ///< MOSI TX + MISO RX simultaneously (Single lane only).
+    HalfDuplex           = 1,  ///< Sequential TX then RX (MISO for Single, shared lanes for Dual/Quad/Octal).
+    HalfDuplexSharedMosi = 2,  ///< Half-duplex with bidirectional RX on MOSI (ESP-IDF SPI_DEVICE_3WIRE; Single only).
 };
-typedef SpiDataMode spi_data_mode_t;
+
+/*!
+  @brief How the device separates command bytes from data bytes.
+
+  Only `Pin` drives a D/C line. `None` and `Bit` leave both the accessor and
+  the bus-default `pin_dc` untouched, so a device without D/C cannot disturb
+  the D/C level of a display sharing the bus.
+ */
+enum class DcMode : uint8_t {
+    None = 0,  ///< No D/C signaling; never drives bus-default pin_dc.
+    Pin  = 1,  ///< Dedicated D/C pin (accessor pin_dc overrides bus pin_dc).
+    Bit  = 2,  ///< In-band 9th D/C bit (Single lane only).
+};
+
+/*! @brief Number of data lines one phase uses per clock. */
+enum class LaneWidth : uint8_t {
+    Single = 0,  ///< 1 bit/clk (SDR).
+    Dual   = 1,  ///< 2 bit/clk (SDR, HalfDuplex only).
+    Quad   = 2,  ///< 4 bit/clk (SDR, HalfDuplex only).
+    Octal  = 3,  ///< 8 bit/clk (SDR, HalfDuplex only).
+};
+
+/*!
+  @brief Lane width of each transfer phase.
+
+  Flash-style command sets mix widths per phase (for example 1-1-4 or 1-4-4),
+  so the three phases are independent. The set travels as one unit: a
+  `TransferDesc` either inherits all three or overrides all three.
+ */
+struct PhaseWidths {
+    LaneWidth command = LaneWidth::Single;
+    LaneWidth address = LaneWidth::Single;
+    LaneWidth data    = LaneWidth::Single;
+
+    constexpr bool operator==(const PhaseWidths& o) const
+    {
+        return command == o.command && address == o.address && data == o.data;
+    }
+    constexpr bool operator!=(const PhaseWidths& o) const
+    {
+        return !(*this == o);
+    }
+    constexpr bool allSingle() const
+    {
+        return command == LaneWidth::Single && address == LaneWidth::Single && data == LaneWidth::Single;
+    }
+};
+
+namespace detail {
+
+constexpr bool validLaneWidths(const PhaseWidths& widths)
+{
+    return widths.command <= LaneWidth::Octal && widths.address <= LaneWidth::Octal && widths.data <= LaneWidth::Octal;
+}
+
+/*!
+  @brief Structural check of the data-path axes.
+
+  Rejects values outside each enum and combinations no backend could honor:
+  multi-lane phases need the sequential multi-line `HalfDuplex` path, and the
+  in-band D/C bit is a single-lane framing. Missing wires and unimplemented
+  shapes are a backend's `UNSUPPORTED`, not a structural error.
+ */
+constexpr bool validDataShape(DataPath data_path, DcMode dc_mode, const PhaseWidths& widths)
+{
+    if (data_path > DataPath::HalfDuplexSharedMosi || dc_mode > DcMode::Bit || !validLaneWidths(widths)) {
+        return false;
+    }
+    return widths.allSingle() || (data_path == DataPath::HalfDuplex && dc_mode != DcMode::Bit);
+}
+
+}  // namespace detail
 
 /*!
   @brief Accessor-level configuration for an SPI master target.
@@ -421,16 +497,19 @@ typedef SpiDataMode spi_data_mode_t;
 struct MasterAccessConfig : public bus::IWaitAccessConfig {
     types::gpio_number_t pin_cs = -1;
     /*!
-      @brief Per-device D/C pin override.
+      @brief Per-device D/C pin override, used only with `DcMode::Pin`.
 
       `-1` (the default) falls back to the bus-level `pin_dc` — the
       common single-display wiring. Set a non-negative pin to give this
       device its own D/C line, so two display-class devices with
-      different D/C wiring can share one bus.
+      different D/C wiring can share one bus. Other `dc_mode` values
+      ignore both pins.
      */
-    types::gpio_number_t pin_dc   = -1;
-    uint32_t freq                 = 1000000;                      ///< Bus clock frequency in Hz. Default 1 MHz.
-    spi_data_mode_t spi_data_mode = spi_data_mode_t::FullDuplex;  ///< Default full duplex.
+    types::gpio_number_t pin_dc = -1;
+    uint32_t freq               = 1000000;               ///< Bus clock frequency in Hz. Default 1 MHz.
+    DataPath data_path          = DataPath::FullDuplex;  ///< TX/RX line usage.
+    DcMode dc_mode              = DcMode::None;          ///< D/C signaling; only `Pin` drives a D/C line.
+    PhaseWidths line_widths{};                           ///< Lane width of each phase; all Single by default.
     // Keep the full enum values so the access boundary can reject invalid casts.
     Mode spi_mode              = Mode::Mode0;         ///< Clock polarity and phase.
     BitOrder bit_order         = BitOrder::MsbFirst;  ///< Bit transmission order.
@@ -495,17 +574,56 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
         return std::move(setFreq(value));
     }
 
-    /*! @brief Set the SPI data path mode. */
-    constexpr MasterAccessConfig& setSpiDataMode(spi_data_mode_t value) &
+    /*! @brief Set the TX/RX data path. */
+    constexpr MasterAccessConfig& setDataPath(DataPath value) &
     {
-        spi_data_mode = value;
+        data_path = value;
         return *this;
     }
 
     /*! @overload */
-    constexpr MasterAccessConfig setSpiDataMode(spi_data_mode_t value) &&
+    constexpr MasterAccessConfig setDataPath(DataPath value) &&
     {
-        return std::move(setSpiDataMode(value));
+        return std::move(setDataPath(value));
+    }
+
+    /*! @brief Set how D/C is signaled. */
+    constexpr MasterAccessConfig& setDcMode(DcMode value) &
+    {
+        dc_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setDcMode(DcMode value) &&
+    {
+        return std::move(setDcMode(value));
+    }
+
+    /*! @brief Set the lane width of every phase. */
+    constexpr MasterAccessConfig& setLineWidths(PhaseWidths value) &
+    {
+        line_widths = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setLineWidths(PhaseWidths value) &&
+    {
+        return std::move(setLineWidths(value));
+    }
+
+    /*! @brief Set the command, address and data lane widths. */
+    constexpr MasterAccessConfig& setLineWidths(LaneWidth command, LaneWidth address, LaneWidth data) &
+    {
+        line_widths = PhaseWidths{command, address, data};
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setLineWidths(LaneWidth command, LaneWidth address, LaneWidth data) &&
+    {
+        return std::move(setLineWidths(command, address, data));
     }
 
     /*! @brief Set the SPI clock polarity and phase mode. */
@@ -597,13 +715,17 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
       @{
      */
     /*! @brief D/C on a dedicated pin (datasheet: 4-wire / 4-line serial).
-               Sets the per-device D/C pin, the matching data-path mode,
-               and the 8-bit command phase `writeCommand` expects. */
+               Sets the per-device D/C pin, `DcMode::Pin`, the half-duplex
+               data path and the 8-bit command phase `writeCommand` expects.
+               Receive stays on MISO; add
+               `.setDataPath(DataPath::HalfDuplexSharedMosi)` for a panel
+               that answers on its data-in line. */
     constexpr MasterAccessConfig& setupWithPinDc(types::gpio_number_t pin_dc_) &
     {
-        pin_dc        = pin_dc_;
-        spi_data_mode = spi_data_mode_t::HalfDuplexWithPinDc;
-        command_bits  = 8;
+        pin_dc       = pin_dc_;
+        dc_mode      = DcMode::Pin;
+        data_path    = DataPath::HalfDuplex;
+        command_bits = 8;
         return *this;
     }
 
@@ -613,12 +735,13 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
         return std::move(setupWithPinDc(pin_dc_));
     }
     /*! @brief D/C as the 9th in-band bit (datasheet: 3-wire / 3-line
-               serial). No D/C pin; the data-path mode carries the bit. */
+               serial). No D/C pin is driven, including the bus default. */
     constexpr MasterAccessConfig& setupWithDcBit(void) &
     {
-        pin_dc        = -1;
-        spi_data_mode = spi_data_mode_t::HalfDuplexWithDcBit;
-        command_bits  = 8;
+        pin_dc       = -1;
+        dc_mode      = DcMode::Bit;
+        data_path    = DataPath::HalfDuplex;
+        command_bits = 8;
         return *this;
     }
 
@@ -629,6 +752,17 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
     }
     /*! @} */
 };
+
+namespace detail {
+
+/*! @brief Structural check of every enumerated access setting. */
+constexpr bool validAccessConfig(const MasterAccessConfig& cfg)
+{
+    return validModeAndBitOrder(cfg.spi_mode, cfg.bit_order) &&
+           validDataShape(cfg.data_path, cfg.dc_mode, cfg.line_widths);
+}
+
+}  // namespace detail
 
 }  // namespace m5::hal::v2::spi
 
@@ -645,9 +779,15 @@ struct WireCodec<spi::MasterAccessConfig> {
         wire::putU16(dst + 0, static_cast<uint16_t>(cfg.pin_cs));
         wire::putU16(dst + 2, static_cast<uint16_t>(cfg.pin_dc));
         wire::putU32(dst + 4, cfg.freq);
-        dst[8]  = static_cast<uint8_t>(cfg.spi_data_mode);
-        dst[9]  = static_cast<uint8_t>(static_cast<uint8_t>(cfg.spi_mode) |
-                                       (cfg.bit_order == spi::BitOrder::LsbFirst ? 0x04 : 0x00));
+        // dst[8]: command/address/data lane widths and D/C mode, 2 bits each.
+        dst[8] = static_cast<uint8_t>((static_cast<uint8_t>(cfg.line_widths.command) & 0x03) |
+                                      ((static_cast<uint8_t>(cfg.line_widths.address) & 0x03) << 2) |
+                                      ((static_cast<uint8_t>(cfg.line_widths.data) & 0x03) << 4) |
+                                      ((static_cast<uint8_t>(cfg.dc_mode) & 0x03) << 6));
+        // dst[9]: SPI mode (bits 0-1), LSB-first (bit 2), data path (bits 3-4).
+        dst[9]  = static_cast<uint8_t>((static_cast<uint8_t>(cfg.spi_mode) & 0x03) |
+                                       (cfg.bit_order == spi::BitOrder::LsbFirst ? 0x04 : 0x00) |
+                                       ((static_cast<uint8_t>(cfg.data_path) & 0x03) << 3));
         dst[10] = cfg.command_bits;
         dst[11] = cfg.address_bits;
         dst[12] = cfg.read_dummy_cycles;
@@ -667,26 +807,44 @@ struct WireCodec<spi::MasterAccessConfig> {
     static void decodePrefix(data::ConstDataSpan src, Config& cfg)
     {
         wire::FieldReader r{src};
-        uint8_t data_mode = 0;
-        uint8_t mode_bits = 0;
+        uint8_t shape_bits = 0;
+        uint8_t mode_bits  = 0;
         // pin_cs/pin_dc default to the registered (server-side) values: the remote
         // SPI proxy sends -1 because it does not know the device's physical wiring
         // (spec/design/remote.md §SPI — CS is realized server-side). A host that
         // sets them explicitly (>= 0) still overrides.
-        int16_t pin_cs = cfg.pin_cs;
-        int16_t pin_dc = cfg.pin_dc;
-        if (!r.i16(pin_cs) || !r.i16(pin_dc) || !r.u32(cfg.freq) || !r.u8(data_mode) || !r.u8(mode_bits)) {
+        int16_t pin_cs = -1;
+        if (!r.i16(pin_cs)) {
             return;
         }
         if (pin_cs >= 0) {
             cfg.pin_cs = static_cast<types::gpio_number_t>(pin_cs);
         }
+        int16_t pin_dc = -1;
+        if (!r.i16(pin_dc)) {
+            return;
+        }
         if (pin_dc >= 0) {
             cfg.pin_dc = static_cast<types::gpio_number_t>(pin_dc);
         }
-        cfg.spi_data_mode = static_cast<spi::spi_data_mode_t>(data_mode);
-        cfg.spi_mode      = static_cast<spi::Mode>(mode_bits & 0x03);
-        cfg.bit_order     = (mode_bits & 0x04) ? spi::BitOrder::LsbFirst : spi::BitOrder::MsbFirst;
+        if (!r.u32(cfg.freq) || !r.u8(shape_bits)) {
+            return;
+        }
+        // Every 2-bit LaneWidth value is defined (Octal == 3). A 2-bit DcMode
+        // or DataPath can still carry the undefined value 3; the receiving
+        // accessor's structural check rejects it.
+        cfg.line_widths.command = static_cast<spi::LaneWidth>(shape_bits & 0x03);
+        cfg.line_widths.address = static_cast<spi::LaneWidth>((shape_bits >> 2) & 0x03);
+        cfg.line_widths.data    = static_cast<spi::LaneWidth>((shape_bits >> 4) & 0x03);
+        cfg.dc_mode             = static_cast<spi::DcMode>((shape_bits >> 6) & 0x03);
+        // A prefix that ends after the shape byte still applies the shape
+        // (and the pins before it), like every other field present.
+        if (!r.u8(mode_bits)) {
+            return;
+        }
+        cfg.spi_mode  = static_cast<spi::Mode>(mode_bits & 0x03);
+        cfg.bit_order = (mode_bits & 0x04) ? spi::BitOrder::LsbFirst : spi::BitOrder::MsbFirst;
+        cfg.data_path = static_cast<spi::DataPath>((mode_bits >> 3) & 0x03);
         if (!r.u8(cfg.command_bits) || !r.u8(cfg.address_bits)) {
             return;
         }
@@ -703,7 +861,9 @@ private:
         decltype(Config::pin_cs) pin_cs;
         decltype(Config::pin_dc) pin_dc;
         decltype(Config::freq) freq;
-        decltype(Config::spi_data_mode) spi_data_mode;
+        decltype(Config::data_path) data_path;
+        decltype(Config::dc_mode) dc_mode;
+        decltype(Config::line_widths) line_widths;
         decltype(Config::spi_mode) spi_mode;
         decltype(Config::bit_order) bit_order;
         decltype(Config::command_bits) command_bits;
@@ -754,7 +914,71 @@ struct TransferDesc : public bus::ITransferDesc {
     int8_t command_dc_level = -1;
     int8_t address_dc_level = -1;
     int8_t data_dc_level    = -1;
+    /*!
+      @brief Replace the accessor's `line_widths` for this call only.
+
+      `false` (the default) inherits `MasterAccessConfig::line_widths` as a
+      whole. There is no per-phase inherit: a phase set is overridden as one
+      unit so the effective shape is always a set the caller wrote down.
+     */
+    bool override_line_widths = false;
+    PhaseWidths line_widths{};  ///< Used only when `override_line_widths` is true.
+
+    /*! @brief Override all three phase widths for this call. */
+    constexpr TransferDesc& setLineWidths(PhaseWidths value)
+    {
+        override_line_widths = true;
+        line_widths          = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr TransferDesc& setLineWidths(LaneWidth command_width, LaneWidth address_width, LaneWidth data_width)
+    {
+        return setLineWidths(PhaseWidths{command_width, address_width, data_width});
+    }
 };
+
+namespace detail {
+
+/*! @brief Phase widths a transfer actually uses after the per-call override. */
+constexpr PhaseWidths effectiveLineWidths(const MasterAccessConfig& cfg, const TransferDesc& desc)
+{
+    return desc.override_line_widths ? desc.line_widths : cfg.line_widths;
+}
+
+/*! @brief Structural check of a transfer against its accessor configuration. */
+constexpr bool validTransferShape(const MasterAccessConfig& cfg, const TransferDesc& desc)
+{
+    return validDataShape(cfg.data_path, cfg.dc_mode, effectiveLineWidths(cfg, desc));
+}
+
+/*!
+  @brief Local backends implement single-lane transfers with D/C on a pin.
+
+  Multi-lane phases and the in-band D/C bit are valid shapes that no local
+  backend drives yet; they must fail with `UNSUPPORTED` before any clock.
+ */
+constexpr bool unimplementedTransferShape(const MasterAccessConfig& cfg, const TransferDesc& desc)
+{
+    return cfg.dc_mode == DcMode::Bit || !effectiveLineWidths(cfg, desc).allSingle();
+}
+
+/*!
+  @brief Resolve the D/C pin a transfer drives.
+
+  Returns `-1` unless the accessor selected `DcMode::Pin`; with `Pin`, a
+  non-negative accessor `pin_dc` beats the bus default.
+ */
+constexpr types::gpio_number_t resolveDcPin(const MasterAccessConfig& cfg, types::gpio_number_t bus_pin_dc)
+{
+    if (cfg.dc_mode != DcMode::Pin) {
+        return -1;
+    }
+    return cfg.pin_dc >= 0 ? cfg.pin_dc : bus_pin_dc;
+}
+
+}  // namespace detail
 
 struct IBus;
 
@@ -770,14 +994,28 @@ struct MasterAccessor : public bus::IAccessor {
     MasterAccessor(IBus& bus, const MasterAccessConfig& access_config);
 
     /*!
-      @brief Co-owning construction from an acquired shared bus.
+      @brief Co-owning construction from a shared bus the caller owns.
 
-      `M5_Hal.SPI.acquire(cfg)` returns a `shared_ptr<IBus>`; constructing
-      the accessor from it shares ownership so the bus outlives the
-      accessor. Kind-typed (`spi::IBus`) so a non-SPI bus is a compile
-      error.
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.SPI.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+      Kind-typed (`spi::IBus`) so a non-SPI bus is a compile error.
      */
     MasterAccessor(std::shared_ptr<IBus> bus, const MasterAccessConfig& access_config);
+
+    /*!
+      @brief Construct an accessor bound to a registry-owned bus through its handle.
+
+      Same contract as the I2C accessor: only the handle is kept, and every
+      Access enters the registry's lifetime gate, so after the bus is closed
+      `beginAccess()` returns `CLOSED`, and so does every one-shot sugar that
+      passes its own argument and command checks and reaches the Access open.
+      The CS pin is set to its idle level if the bus is still open.
+     */
+    MasterAccessor(const BusHandle& bus, const MasterAccessConfig& access_config);
+
+    /*! @brief Ends an Access still open on a handle-bound accessor (see the I2C accessor). */
+    ~MasterAccessor() override;
 
     /*!
       @name Unbound construction + typed bind.
@@ -795,6 +1033,20 @@ struct MasterAccessor : public bus::IAccessor {
     }
     /*! @brief Bind (or rebind) to an SPI bus; rejected while a window is open. */
     [[nodiscard]] m5::hal::v2::result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) to a registry-owned bus through its handle.
+
+      `INVALID_ARGUMENT` for an invalid handle, `INVALID_STATE` while a window
+      is open. A closed bus is reported as `CLOSED` at the next Access.
+     */
+    [[nodiscard]] m5::hal::v2::result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while a window is open. */
+    [[nodiscard]] m5::hal::v2::result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     const MasterAccessConfig& getConfig(void) const override
@@ -862,6 +1114,9 @@ private:
     friend struct detail::DeferredTx;
     result_t<void> beginAccessInternal(bus::Wait wait, bool deferred_tx);
     bus::EndResult endAccessInternal();
+    // Drives CS to its idle level through a brief registry gate entry when
+    // handle-bound and outside an Access; a closed bus is skipped.
+    void initIdlePinThroughHandle(void);
     result_t<bus::TransferTotals> finishTransfer();
     result_t<void> finishPendingTransfer();
     bool _completion_error_pending = false;
@@ -965,6 +1220,11 @@ struct IBus : public bus::IBus {
     const IBusConfig& getConfig(void) const override
     {
         return _config;
+    }
+    /*! @brief Whether CS idle-high pre-init belongs to this host's local GPIO. */
+    virtual bool managesLocalCsPin(void) const
+    {
+        return true;
     }
 
     m5::hal::v2::result_t<void> beginOperation(bus::OperationContext<MasterAccessConfig>& context);
@@ -1110,15 +1370,44 @@ struct DeferredTx {
     {
         return bus.supportsDeferredTx();
     }
+    /*!
+      @brief Whether the accessor's bus supports deferred TX, callable outside an Access.
+
+      A handle-bound accessor has no bus outside an Access, so this passes
+      the registry's lifetime gate for the check. `UNSUPPORTED` when the bus
+      lacks deferred TX or nothing is bound, `CLOSED` when the handle's bus
+      has been closed. The answer may change before the Access opens;
+      `begin(accessor, true, ...)` checks again under the bus lock.
+     */
+    static result_t<void> requireSupport(MasterAccessor& accessor);
     static result_t<void> begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending);
+    static result_t<void> begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending, bus::Wait wait);
     static result_t<bool> poll(MasterAccessor& accessor);
     static bus::EndResult finishStuck(MasterAccessor& accessor, error::error_t error);
     static bus::EndResult recover(MasterAccessor& accessor);
 };
 }  // namespace detail
 
+/*!
+  @brief Provider behind `BusView::acquire(cfg, native::borrowed(...))` and
+         `BusView::acquire(cfg, native::managed(...))`.
+
+  Chosen by the type of the native resource alone, not by the provider that
+  serves the portable `acquire(cfg)`. Every framework header enabled in the
+  build specializes this template for the native types it accepts, so the
+  native resources of several frameworks can be acquired in one build. A
+  policy that no enabled framework accepts uses this definition and returns
+  `UNSUPPORTED`.
+ */
 template <class Policy>
-struct NativeProvider;
+struct NativeProvider {
+    /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
+    using primary_template = void;
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+};
 
 /*!
   @brief Per-kind Traits for the shared facade and local backend adapter.
@@ -1133,6 +1422,7 @@ struct Bus;  // the facade, defined just below
 
 struct BusTraits {
     using IBus               = spi::IBus;
+    using BusHandle          = spi::BusHandle;
     using IBusConfig         = spi::IBusConfig;
     using LogicalBusConfig   = spi::LogicalBusConfig;
     using MasterAccessConfig = spi::MasterAccessConfig;
@@ -1171,6 +1461,27 @@ struct BusTraits {
     static bus::ResourceKey identityFromLogical(const LogicalBusConfig& req)
     {
         return bus::ResourceKey::fromPins(KIND, {req.pin_clk, req.pin_mosi, req.pin_miso});
+    }
+    /*! @brief Wiring rule for native policies: the clock pin names the
+               wiring (data pins are optional); any data pin (`pin_mosi`,
+               `pin_miso`, `pin_d2`..`pin_d7`) without a clock pin is not a
+               wiring. `pin_dc` is driven by the HAL and is not part of the
+               bus wiring, so it may be given alone. A pin below `-1` is
+               invalid. */
+    static bus::NativeWiring nativeWiring(const IBusConfig& cfg)
+    {
+        if (bus::detail::anyPinBelowUnset({cfg.pin_clk, cfg.pin_dc, cfg.pin_mosi, cfg.pin_miso, cfg.pin_d2, cfg.pin_d3,
+                                           cfg.pin_d4, cfg.pin_d5, cfg.pin_d6, cfg.pin_d7})) {
+            return bus::NativeWiring::Invalid;
+        }
+        if (cfg.pin_clk >= 0) {
+            return bus::NativeWiring::Pins;
+        }
+        if (cfg.pin_mosi < 0 && cfg.pin_miso < 0 && cfg.pin_d2 < 0 && cfg.pin_d3 < 0 && cfg.pin_d4 < 0 &&
+            cfg.pin_d5 < 0 && cfg.pin_d6 < 0 && cfg.pin_d7 < 0) {
+            return bus::NativeWiring::Omitted;
+        }
+        return bus::NativeWiring::Invalid;
     }
     static bool configCompatible(const IBusConfig& current, const IBusConfig& requested)
     {
@@ -1257,9 +1568,30 @@ private:
   allowing the same BusView surface to point at local or future remote
   backends.
  */
+struct SlaveBusConfig;
+
 class BusView : public bus::BusViewCore<BusTraits> {
 public:
     using bus::BusViewCore<BusTraits>::BusViewCore;
+    using bus::BusViewCore<BusTraits>::close;
+    using bus::BusViewCore<BusTraits>::isBroken;
+    using bus::BusViewCore<BusTraits>::backendName;
+    using bus::BusViewCore<BusTraits>::backendKind;
+
+    /*! @brief Acquire a registry-owned SPI slave bus handle. */
+    result_t<SlaveBusHandle> acquireSlave(const SlaveBusConfig& cfg);
+
+    /*! @brief Close a slave bus acquired via acquireSlave(). */
+    [[nodiscard]] result_t<void> close(SlaveBusHandle handle);
+
+    /*! @brief Query whether a slave bus is quarantined as broken. */
+    [[nodiscard]] result_t<bool> isBroken(SlaveBusHandle handle) const;
+
+    /*! @brief Return the backend identifier for a slave bus handle. */
+    [[nodiscard]] result_t<const char*> backendName(SlaveBusHandle handle) const;
+
+    /*! @brief Return the backend category for a slave bus handle. */
+    [[nodiscard]] result_t<types::BackendKind> backendKind(SlaveBusHandle handle) const;
 };
 
 /*!

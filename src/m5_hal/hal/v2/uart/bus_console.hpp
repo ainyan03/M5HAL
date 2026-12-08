@@ -45,6 +45,22 @@ public:
                                                                                  : types::backend_kind_t::Software;
 #endif
     }
+    const char* backendName(void) const override
+    {
+#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+        return "console";
+#else
+        return _delegate != nullptr ? _delegate->backendName() : "console";
+#endif
+    }
+    uint32_t effectiveFrequency(void) const override
+    {
+#if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))
+        return Bus_streaming::effectiveFrequency();
+#else
+        return _delegate != nullptr ? _delegate->effectiveFrequency() : Bus_streaming::effectiveFrequency();
+#endif
+    }
     bus::BusCapabilities capabilities(void) const override
     {
 #if defined(_WIN32) || (defined(ARDUINO) && !defined(ESP_PLATFORM))

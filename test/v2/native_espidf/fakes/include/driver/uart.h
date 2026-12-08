@@ -25,14 +25,25 @@ struct uart_config_t {
 using QueueHandle_t = void*;
 namespace m5hal_hostharness {
 inline esp_err_t uartInstallStatus = ESP_OK;
-}
+// One driver per controller, as in the SDK: a second install on a port fails.
+inline bool uartInstalled[UART_NUM_MAX] = {};
+inline unsigned uartInstallCalls        = 0;
+}  // namespace m5hal_hostharness
 
-inline esp_err_t uart_driver_install(uart_port_t, int, int, int, QueueHandle_t*, int)
+inline esp_err_t uart_driver_install(uart_port_t port, int, int, int, QueueHandle_t*, int)
 {
-    return m5hal_hostharness::uartInstallStatus;
+    using namespace m5hal_hostharness;
+    ++uartInstallCalls;
+    if (uartInstallStatus != ESP_OK) return uartInstallStatus;
+    if (port < UART_NUM_0 || port >= UART_NUM_MAX || uartInstalled[port]) return ESP_FAIL;
+    uartInstalled[port] = true;
+    return ESP_OK;
 }
-inline esp_err_t uart_driver_delete(uart_port_t)
+inline esp_err_t uart_driver_delete(uart_port_t port)
 {
+    using namespace m5hal_hostharness;
+    if (port < UART_NUM_0 || port >= UART_NUM_MAX || !uartInstalled[port]) return ESP_FAIL;
+    uartInstalled[port] = false;
     return ESP_OK;
 }
 inline esp_err_t uart_set_rx_full_threshold(uart_port_t, int)

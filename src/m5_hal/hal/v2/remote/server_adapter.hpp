@@ -69,6 +69,7 @@ public:
 private:
     static void frameHandlerThunk(void* ctx, const frame::View& view);
     void onFrame(const frame::View& view);
+    result_t<void> decodeWire();
     void sendCreditIfChanged();
 
     data::MuxFrameEncoder* _enc;

@@ -116,10 +116,11 @@ facade bus kind (I2C / SPI / UART / I2S / PDM) を申告するvariantは、
 
 - provider実体`Bus_<variant>`
 - portable `IBusConfig`からprovider backendを作る`makePortableBackend_<variant>`
-- native ownership policyを提供する場合だけ`NativeProvider_<variant><Policy>`の対応specialization
+- native ownership policyを提供する場合だけ`NativeProvider<Policy>`の対応specialization
 
 公開`BusConfig`はkind headerが定義するportable configであり、variant suffixを持たない。
-勝者選択はconfig型ではなく、portable factoryと`NativeProvider`をbindする。従って通常利用者は
+勝者選択は portable factory を bind する。native policy は有効な framework の
+明示特殊化 `NativeProvider<Policy>` から型で選ぶ。従って通常利用者は
 どのproviderでも`BusConfig cfg; Hal.<kind>.acquire(cfg)`と書き、provider名を覚えない。
 既存native resourceを使う場合も、対応providerに限り同じ`acquire`へ
 `native::borrowed(...)` / `native::managed(...)`を追加する。
@@ -149,7 +150,7 @@ arduino/espidf が time functions を供給する構成が自然に成立する�
 
 **facade kind (I2C / SPI / UART / I2S / PDM) の無印 `Bus` は runtime facade クラス** ([i2c.md](i2c.md)
 §Bus 他)。offer scanは`Bus` / `BusConfig` aliasを張らず、勝者のportable factoryを
-`makeSelectedPortableBackend`へ、native policy templateを`NativeProvider`へbindする。
+`makeSelectedPortableBackend` へ bind する。
 facadeの`init(const IBusConfig&)`はportable factoryを通じて勝者`Bus_<variant>`を選ぶ。
 マクロ機構では各 facade kind 分岐が `M5HAL_OFFER_KIND_FACADE_` を立て、 `offer_kind.inl` がその kind の
 `using Bus` を抑止する。 **全 bus kind (I2C/SPI/UART/I2S/PDM) が facade 化済**。
@@ -159,7 +160,7 @@ static-backend policy。
 facadeの`init`はportable `IBusConfig`を直接受ける非virtualメンバである。基底`bus::IBus`に
 virtual `init`やpublic `close`は置かない。local providerのdirect concrete/facade wrapperだけがpublic `close()`を持ち、
 成功後は同じobjectを`init()`で再利用できる。registry-bound busは
-`Hal.<kind>.close(shared_ptr&)`だけでconsuming final closeする。provider終了hookはprotected
+`hal.<KIND>.close(handle)` または `hal.end()` で閉じる。provider終了hookはprotected
 `closeBackend()`で、`NoMutation`失敗はrollback、`PartialOrUnknown`失敗はquarantineへ分類する。
 remoteの`Bus_remote`は`RemoteBackend`が生成するconnection-bound proxyおよびprotocol test seamであり、
 local direct provider escape hatchではない。利用者のremote取得・終了は常にremote `Hal`の
@@ -188,8 +189,7 @@ local direct provider escape hatchではない。利用者のremote取得・終�
 1. `M5HAL_VARIANT_CURRENT_HAS_HAL_<KIND>_` の有無と、kind別selectorが`NONE`または
    `M5HAL_VARIANT_CURRENT_ID_`に一致することを確認
 2. 条件を満たすその kind の **first hit のみ**、 勝者bindingを `m5::hal::v2::<kind>` に生成:
-   - **facade kind (i2c / spi / i2s / uart / pdm)**: `makeSelectedPortableBackend`と
-     `NativeProvider<Policy>`を勝者providerへbindする。`Bus` / `BusConfig` aliasは張らない
+   - **facade kind (i2c / spi / i2s / uart / pdm)**: `makeSelectedPortableBackend` を勝者providerへbindする。`Bus` / `BusConfig` aliasは張らない
    - gpio: `using Port = Port_<ALIAS>; using GPIO = GPIO_<ALIAS>;` +
      `getMCUGPIO()` / `getGPIO()` の inline wrapper
    - runtime (time): `using namespace ::m5::<BASE_NS>::hal::v2::runtime;` (型 alias で
@@ -399,7 +399,7 @@ framework variant、HAL kind、chip capabilityの追加手順とチェックリ�
 | frameworks | `arduino/` | allowlist対象Arduino coreのHAL具象 + runtime time (Arduino core millis/micros/delay) |
 | frameworks | `espidf/` | ESP-IDF framework の HAL 具象 + runtime time (esp_timer + vTaskDelay) |
 | frameworks | `posix/` | POSIX host の UART 具象 (termios serial。 opt-out = 既定有効、 `M5HAL_CONFIG_POSIX_UART=0` で UART kind のみ抑止) + runtime (CLOCK_MONOTONIC + std::timed_mutex) |
-| frameworks | `remote/` | I2C/SPI/UART/I2S/PDM の remote proxy 型。 `Hal::connect` 経由の remote acquire 自体はフラグ不要 (proxy と backend は umbrella `M5HAL_v2.hpp` と `M5HAL_v2.cpp` が無条件に include / コンパイルする)。 `M5HAL_CONFIG_REMOTE_VARIANT=1` は winner scan への参加 (remote variant の型 alias compile fence / host-side remote build) だけを opt-in する |
+| frameworks | `remote/` | I2C/SPI/UART/I2S/PDM の remote proxy 型。 `remote::connect` 経由の remote acquire には opt-in 入口 `<M5HAL_v2_remote.hpp>` をインクルードする (実装は専用 TU `M5HAL_v2_remote.cpp` でコンパイルされる)。 `M5HAL_CONFIG_REMOTE_VARIANT=1` は winner scan への参加 (remote variant の型 alias compile fence / host-side remote build) を opt-in する |
 | frameworks | `software/` | software bit-bang による I2C / SPI の framework 中立具象 |
 | frameworks | `stub/` | 実装済み kind の no-op / フェイク fallback (現行は GPIO と runtime、 test 用) |
 | platforms | `espressif/esp32/` | ESP32 family (`esp32` / `s2` / `s3` / `c2` / `c3` / `c5` / `c6` / `c61` / `h2` / `p4`) のレジスタ直叩き具象 |

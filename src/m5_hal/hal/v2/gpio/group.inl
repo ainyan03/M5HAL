@@ -14,6 +14,28 @@ namespace group_detail {
 
 using Guard = runtime::MutexGuard;
 
+// MutexGuard that is skipped when `skip` is set.
+class GuardUnless {
+public:
+    GuardUnless(runtime::Mutex& mutex, bool skip) : _mutex{skip ? nullptr : &mutex}
+    {
+        if (_mutex != nullptr && !_mutex->lock(types::TIMEOUT_FOREVER).has_value()) {
+            std::abort();
+        }
+    }
+    ~GuardUnless()
+    {
+        if (_mutex != nullptr && !_mutex->unlock().has_value()) {
+            std::abort();
+        }
+    }
+    GuardUnless(const GuardUnless&)            = delete;
+    GuardUnless& operator=(const GuardUnless&) = delete;
+
+private:
+    runtime::Mutex* _mutex;
+};
+
 }  // namespace group_detail
 
 void GPIOGroup::initWatchState()
@@ -46,6 +68,66 @@ GPIOGroup::GPIOGroup(const IGPIO* mcu_gpio) noexcept
 
 result_t<void> GPIOGroup::addGPIO(const IGPIO* gpio, types::gpio_slot_t slot)
 {
+    if (slot == 0) {
+        // Reserved for the connected device (see attachDevice).
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return addEntry(gpio, slot);
+}
+
+result_t<void> GPIOGroup::removeGPIO(types::gpio_slot_t slot)
+{
+    if (slot == 0) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return removeEntry(slot);
+}
+
+result_t<void> GPIOGroup::attachDevice(const IGPIO* gpio)
+{
+    return addEntry(gpio, 0);
+}
+
+result_t<void> GPIOGroup::detachDevice(void)
+{
+    return removeEntry(0);
+}
+
+void GPIOGroup::holdExpanders(bool held)
+{
+    _expanders_held.store(held, std::memory_order_release);
+}
+
+bool GPIOGroup::dispatchingOnThisTask(void) const
+{
+    const auto id = runtime::currentTaskId();
+    if (id == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < kMaxSinkDispatchers; ++i) {
+        if (_sink_dispatch_tasks[i].load(std::memory_order_acquire) == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GPIOGroup::hasExpander(void) const
+{
+    // From inside the sink the table cannot change under this task (a
+    // change is refused there), and the poll pass that called the sink is
+    // holding the lock.
+    group_detail::GuardUnless guard{_entries_mutex, dispatchingOnThisTask()};
+    for (size_t i = 0; i < _count; ++i) {
+        if (_entries[i].slot != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+result_t<void> GPIOGroup::addEntry(const IGPIO* gpio, types::gpio_slot_t slot)
+{
     if (gpio == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -55,6 +137,16 @@ result_t<void> GPIOGroup::addGPIO(const IGPIO* gpio, types::gpio_slot_t slot)
     const uint16_t pin_count = gpio->getPinCount();
     if (pin_count == 0 || pin_count > 256) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (dispatchingOnThisTask()) {
+        // The poll pass that called the sink holds the slot table.
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    group_detail::Guard guard{_entries_mutex};
+    if (slot != 0 && _expanders_held.load(std::memory_order_acquire)) {
+        // Read under the lock: Hal::end() sets the hold and then looks for
+        // expanders under the same lock, so it sees this one or refuses it.
+        return m5::stl::make_unexpected(error::error_t::BUSY);
     }
     // Reject duplicate slot (single linear scan).
     for (size_t i = 0; i < _count; ++i) {
@@ -76,17 +168,23 @@ result_t<void> GPIOGroup::addGPIO(const IGPIO* gpio, types::gpio_slot_t slot)
     return {};
 }
 
-result_t<void> GPIOGroup::removeGPIO(types::gpio_slot_t slot)
+result_t<void> GPIOGroup::removeEntry(types::gpio_slot_t slot)
 {
     if (slot >= kSlotCount) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    if (dispatchingOnThisTask()) {
+        // The poll pass that called the sink holds the slot table.
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    group_detail::Guard guard{_entries_mutex};
     for (size_t i = 0; i < _count; ++i) {
         if (_entries[i].slot == slot) {
             const size_t last = _count - 1;
             _entries[i]       = _entries[last];
-            // startup-only contract: no concurrent watcher access, so
-            // plain relaxed load/store is enough to move the row.
+            // The poll pass is locked out; watch()/unwatch() on other tasks
+            // are not (startup-only contract), so plain relaxed load/store
+            // is enough to move the row.
             for (size_t p = 0; p < kMaxPortsPerEntry; ++p) {
                 _watch_mask[i][p].store(_watch_mask[last][p].load(std::memory_order_relaxed),
                                         std::memory_order_relaxed);
@@ -345,6 +443,10 @@ bool GPIOGroup::isValid(types::gpio_number_t gpio_num) const
 result_t<Pin> GPIOGroup::tryGetPin(types::gpio_number_t gpio_num) const
 {
     if (!isValid(gpio_num)) {
+        if (gpio_num >= 0 && types::extractSlot(gpio_num) == 0 && _find(0) == nullptr) {
+            // A pin of the connected device, and no device is connected.
+            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     return getPin(gpio_num);
@@ -354,6 +456,13 @@ Pin GPIOGroup::getPin(types::gpio_number_t gpio_num) const
 {
     M5HAL_ASSERT(gpio_num >= 0, "GPIOGroup::getPin: invalid sentinel (negative gpio_number_t)");
     const Entry* e = _find(types::extractSlot(gpio_num));
+    if (e == nullptr && gpio_num >= 0 && types::extractSlot(gpio_num) == 0) {
+        // Checked in release builds too: this is what a pin fetched before
+        // Hal::begin() looks like, and continuing would dereference nothing.
+        ::m5::hal::v2::detail::assertFail(__FILE__, __LINE__, __func__,
+                                          "GPIOGroup::getPin(%d): no device is connected (call Hal::begin() first)",
+                                          static_cast<int>(gpio_num));
+    }
     M5HAL_ASSERT(e != nullptr, "GPIOGroup::getPin: slot unregistered");
     const types::gpio_local_pin_t local = types::extractLocalPin(gpio_num);
     M5HAL_ASSERT(e->gpio->isValid(local), "GPIOGroup::getPin: local pin out of range");
@@ -483,6 +592,10 @@ service::ServicePoll GPIOGroup::serviceImpl(const service::ServiceContext& ctx)
 
     bool progressed = false;
 
+    // Held for the whole pass, sink callbacks included: an entry that is
+    // attached or removed meanwhile would move the rows this loop indexes,
+    // and a removed device's ports must not be read after its removal returns.
+    group_detail::Guard entries_guard{_entries_mutex};
     for (size_t i = 0; i < _count; ++i) {
         const auto& e = _entries[i];
         if (e.push_events) {

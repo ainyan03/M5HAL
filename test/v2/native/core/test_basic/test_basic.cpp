@@ -4,7 +4,7 @@
 // PlatformIO + googletest are wired up before the rest of the v2 suite.
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 
 namespace {
 

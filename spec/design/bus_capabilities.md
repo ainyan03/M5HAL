@@ -49,7 +49,7 @@ enumの数値はremote schemaのstable IDである。既存値を改番せず、
 | `Transmit` | 4 | 送信方向を提供する |
 | `Receive` | 5 | 受信方向を提供する |
 | `FullDuplex` | 6 | 一つのoperationで送受信を同時に進められる |
-| `MosiSharedRx` | 7 | SPI half-duplexでMOSIを受信線として共用できる |
+| `MosiSharedRx` | 7 | SPI half-duplexでMOSIを受信線として共用できる (`DataPath::HalfDuplexSharedMosi`。MISO配線済みバスでも使える) |
 | `SlaveByteTx` | 8 | slave Byte queueの送信方向を提供する |
 | `SlaveByteRx` | 9 | slave Byte queueの受信方向を提供する |
 | `SlaveFrameTx` | 10 | slave Frame queueの送信方向を提供する |
@@ -57,7 +57,7 @@ enumの数値はremote schemaのstable IDである。既存値を改番せず、
 | `RetiredSlaveLegacyWireFrame` | 12 | 予約 (旧legacy wire-frame window面の退役ID)。encoderは送出せず、decoderは旧peerからの受信を無視する。再利用・renumber禁止 |
 | `ClockStretch` | 13 | slave TX underrun時のclock stretchを提供する |
 | `IsrRegMap` | 14 | slave ISR register-map engineを提供する (regmap Accessの前提) |
-| `SlaveRxBackPressure` | 15 | slave RXのoverrunをaddress / 取引途中のwire保持とtail reserveで防ぐ。不在 = backlog超過分はdropされoverflow counterに現れる。正常終了のSTOP / `endAccess`境界を含む条件は[slave_queue.md](slave_queue.md#queue容量を超えるstreaming)に従う |
+| `SlaveRxBackPressure` | 15 | slave RXのoverrunをaddress / 取引途中のwire保持とtail reserveで防ぐ。不在 = backlog超過分はdropされoverflow counterに現れる。正常終了のSTOP / `stopListening`境界を含む条件は[slave_queue.md](slave_queue.md#queue容量を超えるstreaming)に従う |
 | `MasterProbe` | 16 | 副作用なしのmaster address probe (`ADDR\|W` + ACK確認) を提供する。申告しないbackendのprobeは`UNSUPPORTED` ([i2c.md](i2c.md) §probe path。DesignWare系のようにゼロ長writeを発行できないcontrollerが該当) |
 | `RetiredMasterWireTimeout` | 17 | 旧転送全体timeoutの予約ID。送出・再利用禁止 |
 | `MasterStallLimitConfigurable` | 18 | I2Cの連続した1回のSCL停止許容を設定できる。実効上限Hは `i2c::IBus::maxStallLimit()` の64bit `WaitFor` で照会する |
@@ -96,9 +96,9 @@ hot-swap時は全fieldを一つのcommitとしてmirrorし、generationを増や
 | instance | feature / limit |
 |---|---|
 | software I2C master | `MasterTransfer`, `Transmit`, `Receive`, `MasterStallLimitConfigurable`, `MasterProbe` (副作用なしprobeを打てるI2C masterは他backendも同様に申告する) |
-| software SPI master | `MasterTransfer` + 配線済み方向。MOSI/MISO両方なら`FullDuplex`、MISOなしMOSIありなら`MosiSharedRx` |
+| software SPI master | `MasterTransfer` + 配線済み方向。MOSI/MISO両方なら`FullDuplex`、MOSIありなら(MISOの有無によらず)`MosiSharedRx` |
 | Arduino I2C/SPI master | hardware + 実装するmaster/方向/full-duplex feature。I2Cはcore の TX/RX buffer 容量 (ESP32 の借用は取得時に読んだ容量、照会できない core は保証値)を `MaxAtomicTxBytes` / `MaxAtomicRxBytes` へ射影 |
-| ESP-IDF I2C/SPI master | hardware + master + 配線済み方向。I2C LPは`LowPowerBackend`、SCL停止許容を設定できる I2C は `MasterStallLimitConfigurable`、SPIの`FullDuplex`/`MosiSharedRx`は配線で決まる |
+| ESP-IDF I2C/SPI master | hardware + master + 配線済み方向。I2C LPは`LowPowerBackend`、SCL停止許容を設定できる I2C は `MasterStallLimitConfigurable`、SPIの`FullDuplex`はMOSI/MISO両方、`MosiSharedRx`はMOSIの配線で決まる |
 | UART streaming backend | `Transmit`, `Receive`, `FullDuplex`; native peripheral providerはhardware |
 | ESP-IDF I2S | configのDOUT/DINに応じた`Transmit` / `Receive` / `FullDuplex` |
 | ESP-IDF PDM | hardware + `Receive` |
@@ -125,7 +125,7 @@ record自体のschemaは次のlength-bounded列である。
 保守的な空snapshotとして扱える`UNSUPPORTED`、truncate、count不整合、矛盾する既知limitの重複、余剰byteは
 `PROTOCOL_ERROR`である。encode/decodeはcallerの固定bufferを使いheap allocationしない。
 
-静的登録BusはHello extension、動的Busは`BusCreate`の`StoreData`でrecordを交換する。wire layoutと旧新互換は
+静的登録BusはHello extension、動的Busは`BusCreate`の応答storeレコードでrecordを交換する。wire layoutと旧新互換は
 [remote.md](remote.md)と[bytecode.md](bytecode.md)を参照する。旧serverまたは未知recordから能力を得られない
 場合、hostはfeature/limitを推測せず空snapshotを使う。ただしhost自身が確定できるremote transportの
 `MaxAtomicTxBytes`は追加する。RXはserver recordで実効上限が申告された場合だけwire上限との小さい方を採る。
@@ -144,7 +144,7 @@ reconnect後に取得したBusは新generationと新能力を持つ。旧Busのo
 
 ## connection capabilityとの区別
 
-`Hal::capabilities()`が返す`remote::Capabilities`は、Helloで得た接続全体のGPIO公開、動的Bus生成、静的Bus一覧を
+`remote::capabilities(hal)`が返す`remote::Capabilities`は、Helloで得た接続全体のGPIO公開、動的Bus生成、静的Bus一覧を
 表す。`IBus::capabilities()`が返す`bus::BusCapabilities`は、取得済みの一Bus instanceのoperation能力とlimitで
 ある。同名でも対象範囲が異なり、前者をper-operation preflightには使わない。
 

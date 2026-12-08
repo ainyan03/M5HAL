@@ -26,7 +26,7 @@ IAccessor::IAccessor(std::shared_ptr<IBus> owner) : _bus{owner.get()}, _owner{st
 
 bool IAccessor::isBound(void) const
 {
-    return _bus != nullptr;
+    return _bus != nullptr || _handle.valid();
 }
 
 IBus& IAccessor::getBus(void) const
@@ -43,6 +43,15 @@ void IAccessor::_bindBus(IBus& bus)
 {
     _bus = &bus;
     _owner.reset();
+    _handle = {};
+}
+
+void IAccessor::_markBusBrokenOnDestroy(void)
+{
+    if (_bus != nullptr) {
+        _bus->markAccessBroken();
+        _bus->markWireStuck();
+    }
 }
 
 types::bus_kind_t IBus::getBusKind(void) const
@@ -58,8 +67,6 @@ CloseOutcome IBus::closeBackend(void)
 result_t<void> IBus::close(void)
 {
     // Registry retirement must reserve and update the slot around teardown.
-    // A permanent non-virtual marker prevents custom buses from bypassing
-    // that ordering by declining bindRegistryRegistration().
     if (_registry_bound.load(std::memory_order_acquire)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -103,7 +110,23 @@ CloseOutcome IBus::closeWithOutcome(void)
         }
         return CloseOutcome::noMutation(mapped);
     }
-    auto outcome = closeBackend();
+    // A teardown that throws stopped at an unknown point. Without this the
+    // lifecycle would stay in Closing with the barrier held, and every later
+    // close would be told BUSY: leave it quarantined and unlocked instead, so
+    // that a retried close runs the teardown again.
+    struct Unwound {
+        IBus& bus;
+        bool armed;
+        ~Unwound()
+        {
+            if (armed) {
+                bus._close_state.store(CloseState::Quarantined, std::memory_order_release);
+                (void)bus.releaseCloseBarrier();
+            }
+        }
+    } unwound{*this, true};
+    auto outcome  = closeBackend();
+    unwound.armed = false;
     switch (outcome.disposition) {
         case CloseDisposition::Success:
             _close_state.store(CloseState::Closed, std::memory_order_release);
@@ -147,6 +170,14 @@ bool IBus::initializationAllowed(bool registry_bound) const
     return state == CloseState::Closed && !registry_bound;
 }
 
+result_t<void> IBus::checkInitialization(bool registry_bound) const
+{
+    if (!initializationAllowed(registry_bound)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    return localResources().usable();
+}
+
 result_t<void> IBus::markInitializationSucceeded(bool registry_bound)
 {
     auto state = _close_state.load(std::memory_order_acquire);
@@ -181,7 +212,10 @@ void IBus::markWireStuck()
 
 void IBus::resetWireState()
 {
-    _wire_state.fetch_and(~uint32_t{1}, std::memory_order_release);
+    auto state = _wire_state.load(std::memory_order_relaxed);
+    while (!_wire_state.compare_exchange_weak(state, state & ~uint32_t{1}, std::memory_order_release,
+                                              std::memory_order_relaxed)) {
+    }
 }
 
 result_t<void> IBus::recoverAccess(OperationRuntime& runtime)
@@ -248,6 +282,11 @@ types::backend_kind_t IBus::backendKind(void) const
     return types::backend_kind_t::Software;
 }
 
+const char* IBus::backendName(void) const
+{
+    return "unknown";
+}
+
 int8_t IBus::controllerId(void) const
 {
     return -1;
@@ -256,6 +295,11 @@ int8_t IBus::controllerId(void) const
 uint32_t IBus::maxFrequency(void) const
 {
     return 0;
+}
+
+uint32_t IBus::effectiveFrequency(void) const
+{
+    return _effective_frequency.load(std::memory_order_acquire);
 }
 
 uint32_t IBus::backendGeneration(void) const

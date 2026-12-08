@@ -7,6 +7,7 @@
 #include "begin_result.hpp"
 #include "../../../../../hal/v2/bus/bus.hpp"
 #include "../../../../../hal/v2/resource_domain.hpp"
+#include "../../../../../hal/v2/runtime/runtime.hpp"
 #include <M5Utility.hpp>
 
 #include <algorithm>
@@ -39,6 +40,9 @@
 #endif
 #if defined(ESP_PLATFORM) && __has_include(<esp_clk_tree.h>)
 #include <esp_clk_tree.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
+#include <driver/gpio.h>
 #endif
 #if defined(ESP_PLATFORM) && __has_include(<esp_private/esp_clk.h>)
 #include <esp_private/esp_clk.h>
@@ -165,23 +169,13 @@ error::error_t mapWireEndTransmission(uint8_t code)
 
 constexpr uint16_t kNativeProvider = 0x0101;
 
-struct PendingNativeToken {
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* interner = nullptr;
-    bus::NativeToken token{};
-
-    ~PendingNativeToken()
-    {
-        if (interner != nullptr && token.valid()) {
-            (void)interner->release(token);
-        }
-    }
-
-    void dismiss()
-    {
-        interner = nullptr;
-        token    = {};
-    }
-};
+// The identity of a TwoWire object in a domain: the portable path (the
+// default Wire) and the borrowed path must name one object the same way.
+bus::NativeIdentity wireIdentity(::TwoWire& wire)
+{
+    return bus::NativeIdentity::single(bus::NativeIdentityKind::ObjectAddress,
+                                       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&wire)));
+}
 
 bus::BindingDescriptor makeNativeBinding(const IBusConfig& cfg, bus::NativeToken token)
 {
@@ -271,13 +265,10 @@ size_t Bus_arduino::rxBufferCapacity() const
     return arduino_i2c_capability_detail::wireRxBufferLength();
 }
 
-result_t<void> Bus_arduino::adoptBorrowedNative(
-    ::TwoWire& wire, const IBusConfig& config,
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token)
+result_t<void> Bus_arduino::adoptBorrowedNative(::TwoWire& wire, const IBusConfig& config)
 {
-    if (!token.valid()) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
+    // The borrowed object was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -300,9 +291,20 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
         _wire = nullptr;
         return initialized;
     }
-    _native_interner = &interner;
-    _native_token    = token;
     return {};
+}
+
+bus::NativeIdentity Bus_arduino::portableNativeIdentity(const IBusConfig& config)
+{
+    (void)config;
+#if ((defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)) && defined(NO_GLOBAL_INSTANCES)) || \
+    (defined(ESP_PLATFORM) && defined(NO_GLOBAL_WIRE)) ||                                         \
+    (defined(ARDUINO_ARCH_ESP8266) && defined(NO_GLOBAL_TWOWIRE))
+    return {};
+#else
+    // init(config) below always begins the default Wire.
+    return impl_arduino::wireIdentity(Wire);
+#endif
 }
 
 result_t<void> Bus_arduino::init(const IBusConfig& config)
@@ -318,9 +320,10 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
         // Either use the board defaults or specify both pins of the pair.
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    auto* wire = &Wire;
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto* wire        = &Wire;
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     auto reset = teardown();
     if (!reset.has_value()) {
@@ -375,6 +378,8 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::TwoWire> policy)
 {
+    // The borrowed object was set up by its owner: no pin of the local device
+    // is resolved here, so this entry does not wait for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -390,9 +395,10 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::Tw
 #if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
     _borrowed_capacity = impl_arduino::WireState::capacity(policy.resource());
 #endif
-    _owns_wire             = false;
-    _stall_source_hz       = 0;
-    _last_freq             = 0;
+    _owns_wire       = false;
+    _stall_source_hz = 0;
+    _last_freq       = 0;
+    recordEffectiveFrequency(0);
     _last_timeout_ms       = 0;
     _timeout_applied       = false;
     _last_stretch_limit_us = 0;
@@ -402,26 +408,105 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::Tw
 
 result_t<void> Bus_arduino::teardown(void)
 {
-    if (_native_interner != nullptr && _native_token.valid()) {
-        auto released = _native_interner->release(_native_token);
-        if (!released.has_value()) {
-            return released;
-        }
-    }
-    _native_interner = nullptr;
-    _native_token    = {};
     if (_wire && _owns_wire) {
         impl_arduino::wireEnd(*_wire);
     }
-    _wire                  = nullptr;
-    _borrowed_capacity     = 0;
-    _owns_wire             = false;
-    _stall_source_hz       = 0;
-    _last_freq             = 0;
+    _wire              = nullptr;
+    _borrowed_capacity = 0;
+    _owns_wire         = false;
+    _rebuild_pending   = false;
+    _stall_source_hz   = 0;
+    _last_freq         = 0;
+    recordEffectiveFrequency(0);
     _last_timeout_ms       = 0;
     _timeout_applied       = false;
     _last_stretch_limit_us = 0;
     return {};
+}
+
+bool Bus_arduino::linesIdle() const
+{
+#if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
+    if (_config.pin_scl >= 0 && _config.pin_sda >= 0) {
+        return ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) != 0 &&
+               ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) != 0;
+    }
+#endif
+    return true;
+}
+
+result_t<void> Bus_arduino::confirmBusIdle()
+{
+    if (linesIdle()) return {};
+    constexpr uint32_t kIdleWaitBudgetUs = 15000;
+    constexpr uint32_t kIdlePollStepUs   = 50;
+    const uint64_t idle_started          = service::sharedNowUs();
+    while (!linesIdle()) {
+        if (service::sharedNowUs() - idle_started >= kIdleWaitBudgetUs) {
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
+        runtime::yield();
+        runtime::delayUs(kIdlePollStepUs);
+    }
+    return {};
+}
+
+result_t<void> Bus_arduino::recoverWireAfterFault(error::error_t fault)
+{
+    if (_wire == nullptr) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+#if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
+    const bool observable = _config.pin_scl >= 0 && _config.pin_sda >= 0;
+#else
+    const bool observable = false;
+#endif
+    if (!_rebuild_pending) {
+        if (observable) {
+            if (confirmBusIdle().has_value()) {
+                return {};
+            }
+        } else if (!_owns_wire) {
+            // Unobservable borrowed Wire cannot be inspected or reinitialized
+            // safely; do not quarantine it into an unrecoverable Stuck state.
+            return {};
+        } else if (fault == error::error_t::I2C_NO_ACK) {
+            return {};
+        }
+    }
+    if (!_owns_wire) {
+        // Observable borrowed Wire stayed low past the idle wait budget.
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+
+    impl_arduino::wireEnd(*_wire);
+    bool began = false;
+#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
+    if (_config.pin_sda >= 0 && _config.pin_scl >= 0) {
+        began = wire_begin_detail::invokeWireBegin(
+            [&] { return _wire->begin(static_cast<int>(_config.pin_sda), static_cast<int>(_config.pin_scl)); });
+    } else {
+        began = wire_begin_detail::invokeWireBegin([&] { return _wire->begin(); });
+    }
+#else
+    began = wire_begin_detail::invokeWireBegin([&] { return _wire->begin(); });
+#endif
+    _last_freq             = 0;
+    _last_timeout_ms       = 0;
+    _timeout_applied       = false;
+    _last_stretch_limit_us = 0;
+    recordEffectiveFrequency(0);
+    if (!began) {
+        _rebuild_pending = true;
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    }
+    _rebuild_pending = false;
+    return confirmBusIdle();
+}
+
+result_t<void> Bus_arduino::recoverAccessBackend(const bus::OperationRuntime&)
+{
+    return recoverWireAfterFault(error::error_t::I2C_BUS_ERROR);
 }
 
 bus::CloseOutcome Bus_arduino::closeBackend(void)
@@ -433,8 +518,9 @@ bus::CloseOutcome Bus_arduino::closeBackend(void)
     return bus::CloseOutcome::success();
 }
 
-result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::TwoWire>>::acquire(
-    bus::IHalBackend& backend, const IBusConfig& cfg, native::Borrowed<::TwoWire> policy)
+result_t<bus::BusHandleToken> NativeProvider<native::Borrowed<::TwoWire>>::acquire(bus::IHalBackend& backend,
+                                                                                   const IBusConfig& cfg,
+                                                                                   native::Borrowed<::TwoWire> policy)
 {
     const auto* domain = backend.localResourceDomain();
     if (domain == nullptr) {
@@ -442,63 +528,45 @@ result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::TwoWir
         // caller's native object or issuing any transport request.
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-
-    if (!impl_arduino::borrowedWireReady(policy.resource())) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    // One pin of a required pair (or a similar partial wiring) is a caller
+    // error; reject it before looking at the native object.
+    if (BusTraits::nativeWiring(cfg) == bus::NativeWiring::Invalid) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&policy.resource()));
-    auto identity          = bus::NativeIdentity::make(bus::NativeIdentityKind::ObjectAddress, {address});
-    if (!identity.has_value()) {
-        return m5::stl::make_unexpected(identity.error());
+    auto claimed = domain->claimNative(impl_arduino::wireIdentity(policy.resource()));
+    if (!claimed.has_value()) {
+        return m5::stl::make_unexpected(claimed.error());
     }
-    auto& interner = domain->nativeInterner();
-    auto token     = interner.intern(identity.value());
-    if (!token.has_value()) {
-        return m5::stl::make_unexpected(token.error());
-    }
-    impl_arduino::PendingNativeToken pending{&interner, token.value()};
-    auto key = bus::ResourceKey::makeToken(types::bus_kind_t::I2C, bus::ResourceTag::Native, token.value(),
-                                           static_cast<uint32_t>(bus::NativeIdentityKind::ObjectAddress));
+    // Returned at scope exit unless the registry takes it for a new bus.
+    bus::NativeClaim claim = std::move(claimed.value());
+    auto key = bus::detail::nativePrimaryKey<BusTraits>(cfg, claim.token(), bus::NativeIdentityKind::ObjectAddress);
     if (!key.has_value()) {
         return m5::stl::make_unexpected(key.error());
     }
-    const auto binding = impl_arduino::makeNativeBinding(cfg, token.value());
-    auto acquired      = backend.busRegistry().acquireOrFind(
-        key.value(), binding,
-        [&cfg](const std::shared_ptr<bus::IBus>& existing) -> result_t<void> {
-            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing->getConfig()), cfg)) {
+    const auto binding = impl_arduino::makeNativeBinding(cfg, claim.token());
+    auto acquired      = bus::detail::acquireInBackendDomain(
+        backend, key.value(), binding, claim,
+        [&cfg](bus::IBus& existing) -> result_t<void> {
+            if (!BusTraits::configCompatible(static_cast<const IBusConfig&>(existing.getConfig()), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::shared_ptr<bus::IBus>> {
-            std::unique_ptr<Bus_arduino> concrete{new (std::nothrow) Bus_arduino()};
-            if (!concrete) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        [&]() -> result_t<std::unique_ptr<bus::IBus>> {
+            // Check readiness only after the registry has reserved the slot,
+            // so a concurrent portable Wire.begin()/end() reports BUSY or
+            // INVALID_STATE from the registry instead of racing on Wire buffers.
+            if (!impl_arduino::borrowedWireReady(policy.resource())) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
-            concrete->bindLocalResources(backend.localResources());
-            auto adopted = concrete->adoptBorrowedNative(policy.resource(), cfg, interner, token.value());
-            if (!adopted.has_value()) {
-                return m5::stl::make_unexpected(adopted.error());
-            }
-            pending.dismiss();
-
-            std::shared_ptr<Bus> facade{new (std::nothrow) Bus()};
-            if (!facade) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-            }
-            facade->bindLocalResources(backend.localResources());
-            std::unique_ptr<IBus> selected{concrete.release()};
-            auto installed = facade->adoptPortableBackend(std::move(selected), cfg);
-            if (!installed.has_value()) {
-                return m5::stl::make_unexpected(installed.error());
-            }
-            return std::shared_ptr<bus::IBus>{std::move(facade)};
+            return bus::makeNativeFacade<Bus, Bus_arduino, IBus, IBusConfig>(
+                backend.localResources(), cfg,
+                [&](Bus_arduino& concrete) { return concrete.adoptBorrowedNative(policy.resource(), cfg); });
         });
     if (!acquired.has_value()) {
         return m5::stl::make_unexpected(acquired.error());
     }
-    return std::static_pointer_cast<IBus>(acquired.value());
+    return acquired.value();
 }
 
 result_t<bus::WaitFor> Bus_arduino::maxStallLimit() const
@@ -574,6 +642,7 @@ result_t<void> Bus_arduino::prepareWire(const i2c::MasterAccessConfig& cfg, uint
         _wire->setClock(freq);
         _last_freq             = freq;
         _last_stretch_limit_us = 0;
+        recordEffectiveFrequency(freq);
     }
 #if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && __has_include(<driver/i2c.h>)
     // The core can reset the timer in setClock(), and other Bus instances
@@ -659,7 +728,17 @@ result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c:
         context.runtime.ending = bus::EndState::Unknown;
         const bool stop        = rx.size == 0 || !cfg.use_restart;
         const auto mapped      = impl_arduino::mapWireEndTransmission(_wire->endTransmission(stop));
-        if (error::isError(mapped)) return m5::stl::make_unexpected(mapped);
+        if (error::isError(mapped)) {
+            auto recovered = recoverWireAfterFault(mapped);
+            if (!recovered.has_value()) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = recovered.error();
+                context.runtime.stage        = bus::TransferStage::Recover;
+            } else {
+                context.runtime.ending = bus::EndState::Released;
+            }
+            return m5::stl::make_unexpected(mapped);
+        }
         if (stop) context.runtime.ending = bus::EndState::Released;
         if (rx.size == 0) return {};
     }
@@ -674,7 +753,16 @@ result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c:
     // argument avoids a bool-to-int promotion making that overload set ambiguous.
     const size_t got = _wire->requestFrom(static_cast<uint8_t>(cfg.address), rx.size, static_cast<size_t>(true));
     if (got != rx.size) {
-        return m5::stl::make_unexpected(got == 0 ? error::error_t::I2C_NO_ACK : error::error_t::I2C_BUS_ERROR);
+        const auto mapped = got == 0 ? error::error_t::I2C_NO_ACK : error::error_t::I2C_BUS_ERROR;
+        auto recovered    = recoverWireAfterFault(mapped);
+        if (!recovered.has_value()) {
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = recovered.error();
+            context.runtime.stage        = bus::TransferStage::Recover;
+        } else {
+            context.runtime.ending = bus::EndState::Released;
+        }
+        return m5::stl::make_unexpected(mapped);
     }
     context.runtime.ending = bus::EndState::Released;
     for (size_t i = 0; i < rx.size; ++i) {

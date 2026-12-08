@@ -16,9 +16,6 @@
 
 namespace m5::hal::v2::spi {
 
-template <class Policy>
-struct NativeProvider_arduino;
-
 // SPI bus that delegates byte transfers to an Arduino SPIClass instance.
 // CS and D/C are still driven by M5HAL so the shared
 // MasterAccessor command/data transaction semantics stay identical across
@@ -36,11 +33,18 @@ public:
     }
 
     result_t<void> init(const IBusConfig& config);
+    /*! @brief The object `init(config)` begins: the framework's default instance, or none when the
+               core was built without it (see `bus::portableNativeIdentity`). */
+    static bus::NativeIdentity portableNativeIdentity(const IBusConfig& config);
     result_t<void> init(const IBusConfig& config, native::Borrowed<::SPIClass> policy);
 
     types::backend_kind_t backendKind(void) const override
     {
         return types::backend_kind_t::Hardware;
+    }
+    const char* backendName(void) const override
+    {
+        return "arduino";
     }
     bus::BusCapabilities capabilities(void) const override
     {
@@ -72,11 +76,9 @@ private:
     }
 
     template <class Policy>
-    friend struct NativeProvider_arduino;
+    friend struct NativeProvider;
 
-    result_t<void> adoptBorrowedNative(
-        ::SPIClass& spi, const IBusConfig& config,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token);
+    result_t<void> adoptBorrowedNative(::SPIClass& spi, const IBusConfig& config);
     result_t<void> teardown(void);
 
 protected:
@@ -97,9 +99,7 @@ private:
     bool _owns_spi   = false;
     // Last accessor-level D/C pin switched to output (-1 = none yet);
     // avoids a pinMode call per transfer on the override path.
-    types::gpio_number_t _last_acc_dc                                                            = -1;
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
-    bus::NativeToken _native_token{};
+    types::gpio_number_t _last_acc_dc = -1;
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::LocalResourceContext& resources,
@@ -108,17 +108,9 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_arduino(const bus::Lo
     return bus::makePortableBackend<IBus, Bus_arduino, IBusConfig>(resources, config);
 }
 
-template <class Policy>
-struct NativeProvider_arduino {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
-
 template <>
-struct NativeProvider_arduino<native::Borrowed<::SPIClass>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::SPIClass>);
+struct NativeProvider<native::Borrowed<::SPIClass>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, native::Borrowed<::SPIClass>);
 };
 
 }  // namespace m5::hal::v2::spi

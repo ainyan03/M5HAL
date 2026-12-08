@@ -34,7 +34,6 @@
 #include <M5HAL_v2.hpp>
 
 #include <cmath>
-#include <memory>
 
 #if !defined(ARDUINO) && defined(ESP_PLATFORM)
 #include <freertos/FreeRTOS.h>
@@ -77,10 +76,10 @@ static constexpr uint8_t AXP2101_ADDR = 0x34;
 // Globals
 // ---------------------------------------------------------------------------
 
-// I2S bus: acquired as a shared owner (espidf variant via IDF gen5 driver). The
-// handle pins the bus for the lifetime of playback. (I2C is needed only to
-// bring up the speaker amplifier; it stays local to initAmplifier below.)
-static std::shared_ptr<m5hal::i2s::IBus> i2s_bus;
+// I2S bus: a handle to the acquired bus (espidf variant via IDF gen5 driver).
+// The bus stays open for the lifetime of playback. (I2C is needed only to
+// bring up the speaker amplifier; it is closed after initAmplifier below.)
+static m5hal::i2s::BusHandle i2s_bus;
 static m5hal::i2s::BusConfig i2s_bus_cfg;
 static m5hal::i2s::AccessConfig i2s_acc_cfg{};
 
@@ -109,7 +108,7 @@ static void printError(const char* label, m5hal::error::error_t error)
 // speaker bring-up.
 // sample_rate=44100 → rate index 7 in rate_tbl {4,5,6,8,10,11,15,20,22,44}
 // → reg 0x06 = 7 | 0x14C0 (BCK mode 16*2) = 0x14C7.
-static bool initAmplifier(const std::shared_ptr<m5hal::i2c::IBus>& i2c)
+static bool initAmplifier(const m5hal::i2c::BusHandle& i2c)
 {
     // AW9523: enable speaker power (port-1 output reg 0x02, bit 2).
     m5hal::i2c::MasterAccessor aw9523{i2c, m5hal::i2c::MasterAccessConfig{}.setFreq(400000).setAddress(AW9523_ADDR)};
@@ -153,7 +152,7 @@ static bool initAmplifier(const std::shared_ptr<m5hal::i2c::IBus>& i2c)
 // Core2 V1.1 amplifier init: AXP2101 ALDO3 → 3300 mV to power the speaker.
 // The voltage encoding follows M5Unified's AXP2101_Class::_set_LDO(2, 3300): reg 0x94 =
 // (3300 - 500) / 100 = 0x1C, reg 0x90 bit 2 = ALDO3 enable.
-static bool initAmplifier(const std::shared_ptr<m5hal::i2c::IBus>& i2c)
+static bool initAmplifier(const m5hal::i2c::BusHandle& i2c)
 {
     auto cfg = m5hal::i2c::MasterAccessConfig{}.setAddress(AXP2101_ADDR).setFreq(400000);
     m5hal::i2c::MasterAccessor axp{i2c, cfg};
@@ -212,6 +211,12 @@ static void fillSineChunk(int16_t* samples)
 void setup()
 {
     (void)m5hal::console::begin();
+    // Bind M5_Hal to this device; buses and pins are refused before this.
+    auto hal_begun = m5hal::M5_Hal.begin();
+    if (!hal_begun.has_value()) {
+        printError("M5_Hal.begin", hal_begun.error());
+        return;
+    }
     m5hal::runtime::delayMs(300);
     m5hal::console::print("\n");
     m5hal::console::print("M5HAL HowToUseI2SAudio — board: " BOARD_NAME "\n");
@@ -223,9 +228,14 @@ void setup()
         printError("I2C acquire", acquired.error());
         return;
     }
-    if (!initAmplifier(acquired.value())) return;
+    const bool amplifier_ok = initAmplifier(acquired.value());
+    // Playback uses I2S only: close the I2C bus once the amplifier is set up.
+    auto i2c_closed = m5hal::M5_Hal.I2C.close(acquired.value());
+    if (!i2c_closed.has_value()) {
+        printError("I2C close", i2c_closed.error());
+    }
+    if (!amplifier_ok) return;
     m5hal::console::print("Amplifier init OK\n");
-    // `acquired` (and its bus) is destroyed at the end of init: playback uses I2S only.
 
     // ---- I2S bus init ----
     i2s_bus_cfg.setPinBclk(PIN_I2S_BCK).setPinWs(PIN_I2S_WS).setPinDout(PIN_I2S_DOUT).setTxBufferSize(8192);

@@ -34,13 +34,13 @@ result_t<void> Port_remote::syncRead()
     if (!req.has_value()) {
         return m5::stl::make_unexpected(req.error());
     }
-    bytecode::BytecodeRunner runner{memory::defaultAllocator()};
+    remote::ResponseDecoder response;
     auto resp    = session.lastResponse();
-    auto decoded = remote::detail::decodeResponseStatus(resp, &runner);
+    auto decoded = remote::detail::decodeResponseStatus(resp, &response);
     if (!decoded.has_value()) {
         return m5::stl::make_unexpected(decoded.error());
     }
-    auto stored = runner.storedData(0);
+    auto stored = response.storedData(0);
     if (stored.size < 4) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
@@ -257,10 +257,7 @@ void GPIO_remote::onSessionEvent(void* ctx, uint8_t seq, data::ConstDataSpan bod
 {
     (void)seq;
     auto* self = static_cast<GPIO_remote*>(ctx);
-    bytecode::BytecodeRunner runner{memory::defaultAllocator()};
-    runner.setReceiveOnly(true);
-    runner.setGpioEventHandler(&GPIO_remote::onGpioEvent, self);
-    (void)runner.runEvent(body);
+    (void)remote::EventDecoder::decode(body, &GPIO_remote::onGpioEvent, self);
 }
 
 }  // namespace m5::hal::v2::gpio

@@ -58,8 +58,9 @@ void SpiSlaveBus_espidf::BounceDeleter::operator()(uint8_t* storage) const
 
 result_t<void> SpiSlaveBus_espidf::init(const spi::SlaveBusConfig& cfg)
 {
-    if (!initializationAllowed(false)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    auto init_allowed = checkInitialization(false);
+    if (!init_allowed.has_value()) {
+        return m5::stl::make_unexpected(init_allowed.error());
     }
     if (cfg.pin_clk < 0 || cfg.pin_mosi < 0 || cfg.pin_miso < 0 || cfg.pin_cs < 0 ||
         !detail::validModeAndBitOrder(cfg.spi_mode, cfg.bit_order)) {
@@ -99,10 +100,10 @@ result_t<void> SpiSlaveBus_espidf::init(const spi::SlaveBusConfig& cfg)
     _tx_bounce = std::move(tx);
     _rx_bounce = std::move(rx);
 
-    _config          = cfg;
-    _host            = host;
-    _configured      = true;
-    _broken          = false;
+    _config     = cfg;
+    _host       = host;
+    _configured = true;
+    _driver_broken.store(false, std::memory_order_release);
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         (void)resetForInitialization();
@@ -119,7 +120,7 @@ bus::CloseOutcome SpiSlaveBus_espidf::teardownBackend(void)
         // buffers. Preserve that driver-owned storage until a later teardown
         // succeeds; the stopped task itself is safe to reclaim because the
         // callback and caller gates are already closed.
-        _broken = true;
+        _driver_broken.store(true, std::memory_order_release);
         deleteStoppedWorker();
         return bus::CloseOutcome::partialOrUnknown(driver_error);
     }
@@ -127,7 +128,7 @@ bus::CloseOutcome SpiSlaveBus_espidf::teardownBackend(void)
     _tx_bounce.reset();
     _rx_bounce.reset();
     _configured = false;
-    _broken     = false;
+    _driver_broken.store(false, std::memory_order_release);
     return bus::CloseOutcome::success();
 }
 
@@ -145,24 +146,27 @@ result_t<void> SpiSlaveBus_espidf::resetForInitialization(void)
 
 result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context)
 {
-    if (!_configured || _broken || _driver_active || _worker_task != nullptr) {
-        return m5::stl::make_unexpected(_broken ? error::error_t::IO_ERROR : error::error_t::INVALID_STATE);
+    if (!_configured || isBroken() || _driver_active || _worker_task != nullptr) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     if (context.config.transaction_bytes == 0 || context.config.transaction_bytes > kBounceCapacity) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    _callback_state = new (std::nothrow) CallbackState;
+    _callback_state = new (std::nothrow) OperationState;
     if (_callback_state == nullptr) {
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
 
     // ISlaveBus invokes this exact overload only for SpiSlaveAccessor.
-    _access_config = context.config;
-    _generation    = context.runtime.generation;
-    auto& accessor = static_cast<SpiSlaveAccessor&>(operationOwner(context));
-    _accessor.store(&accessor, std::memory_order_relaxed);
-    _accessor_borrows.store(0, std::memory_order_relaxed);
-    _accessor_gate_open.store(true, std::memory_order_release);
+    _callback_state->_access_config = context.config;
+    _callback_state->_generation    = context.runtime.generation;
+    auto& accessor                  = static_cast<SpiSlaveAccessor&>(operationOwner(context));
+    _callback_state->_accessor.store(&accessor, std::memory_order_relaxed);
+    _callback_state->_host     = _host;
+    _callback_state->tx_bounce = _tx_bounce.get();
+    _callback_state->rx_bounce = _rx_bounce.get();
+    _callback_state->fill_byte = _config.tx_fill_byte;
+    _callback_state->_frame_id = _frame_id;
     _callback_state->gate.store(0, std::memory_order_release);
 
     ::spi_bus_config_t buscfg = {};
@@ -171,7 +175,7 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     buscfg.sclk_io_num        = _config.pin_clk;
     buscfg.quadwp_io_num      = -1;
     buscfg.quadhd_io_num      = -1;
-    buscfg.max_transfer_sz    = static_cast<int>(context.config.transaction_bytes);
+    buscfg.max_transfer_sz    = static_cast<int>(descriptorBytes(context.config.transaction_bytes));
 
     ::spi_slave_interface_config_t slvcfg = {};
     slvcfg.spics_io_num                   = _config.pin_cs;
@@ -186,8 +190,7 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
         M5HAL_LOGE("spi", "spi_slave_initialize host=%d failed: %s (0x%x)", static_cast<int>(_host),
                    ::esp_err_to_name(initialize_error), static_cast<unsigned>(initialize_error));
         closeCallbackGate();
-        closeAccessorGate();
-        detachAccessorAfterWorkerStopped();
+        detachAccessor();
         delete _callback_state;
         _callback_state = nullptr;
         return m5::stl::make_unexpected(mapped);
@@ -195,20 +198,19 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     _driver_active  = true;
     _driver_enabled = true;
 
-    _worker_error.store(error::error_t::ASYNC_RUNNING, std::memory_order_relaxed);
-    _worker_state.store(WorkerState::Starting, std::memory_order_relaxed);
+    _callback_state->_worker_error.store(error::error_t::ASYNC_RUNNING, std::memory_order_relaxed);
+    _callback_state->_worker_state.store(WorkerState::Starting, std::memory_order_relaxed);
     _callback_state->transaction_completed.store(false, std::memory_order_relaxed);
-    _accepting.store(true, std::memory_order_release);
-    if (::xTaskCreate(&SpiSlaveBus_espidf::workerEntry, "m5hal_spi_slave", 3072, this, configMAX_PRIORITIES - 1,
-                      &_worker_task) != pdPASS) {
-        _accepting.store(false, std::memory_order_release);
-        _worker_state.store(WorkerState::Stopped, std::memory_order_release);
+    _callback_state->_accepting.store(true, std::memory_order_release);
+    if (::xTaskCreate(&SpiSlaveBus_espidf::workerEntry, "m5hal_spi_slave", 3072, _callback_state,
+                      configMAX_PRIORITIES - 1, &_worker_task) != pdPASS) {
+        _callback_state->_accepting.store(false, std::memory_order_release);
+        _callback_state->_worker_state.store(WorkerState::Stopped, std::memory_order_release);
         closeCallbackGate();
-        closeAccessorGate();
-        detachAccessorAfterWorkerStopped();
+        detachAccessor();
         mapped = stopDriver();
         if (error::isError(mapped)) {
-            _broken = true;
+            markAccessBroken();
             return m5::stl::make_unexpected(mapped);
         }
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
@@ -216,17 +218,17 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     _callback_state->worker.store(_worker_task, std::memory_order_release);
 
     for (;;) {
-        const WorkerState state = _worker_state.load(std::memory_order_acquire);
+        const WorkerState state = _callback_state->_worker_state.load(std::memory_order_acquire);
         if (state == WorkerState::Running) {
             return {};
         }
-        const error::error_t observed_error = _worker_error.load(std::memory_order_acquire);
+        const error::error_t observed_error = _callback_state->_worker_error.load(std::memory_order_acquire);
         if (state == WorkerState::Failed ||
             (state == WorkerState::Stopped && observed_error != error::error_t::ASYNC_RUNNING)) {
             const error::error_t worker_error = observed_error;
             mapped                            = abortOperation();
             if (error::isError(mapped)) {
-                _broken = true;
+                _driver_broken.store(true, std::memory_order_release);
                 return m5::stl::make_unexpected(mapped);
             }
             return m5::stl::make_unexpected(worker_error);
@@ -234,7 +236,7 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
         if (bus::remainingTimeout(context.runtime, service::sharedNowUs()) == 0) {
             mapped = abortOperation();
             if (error::isError(mapped)) {
-                _broken = true;
+                _driver_broken.store(true, std::memory_order_release);
                 return m5::stl::make_unexpected(mapped);
             }
             return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
@@ -243,71 +245,106 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     }
 }
 
-result_t<void> SpiSlaveBus_espidf::endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context,
+bus::EndResult SpiSlaveBus_espidf::endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context,
                                                        const bus::OperationRuntime& close_budget)
 {
     auto& accessor = static_cast<SpiSlaveAccessor&>(operationOwner(context));
-    if (&accessor != _accessor.load(std::memory_order_acquire) || context.runtime.generation != _generation ||
-        !_driver_active || _worker_task == nullptr) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    if (!_callback_state || &accessor != _callback_state->_accessor.load(std::memory_order_acquire) ||
+        context.runtime.generation != _callback_state->_generation || !_driver_active || _worker_task == nullptr) {
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
     }
 
-    _accepting.store(false, std::memory_order_release);
-    const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
-    bool stopped             = false;
-    if (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) == 0) {
-        // A low CS denotes the natural SPI frame in progress. Leave the worker
-        // armed for its post-transaction notification until the close budget
-        // expires; it observes accepting=false and does not queue another frame.
-        stopped = waitForWorkerStop(remaining);
+    _callback_state->_accepting.store(false, std::memory_order_release);
+    const bool cs_active_at_start = ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) == 0;
+    bool stopped                  = false;
+    if (cs_active_at_start) {
+        // Wait for either the worker to exit or CS to rise within frame_grace.
+        // Once CS rises, first allow the ISR post-transaction callback to wake
+        // the worker and drain the completed frame before forcing a wake.
+        while (_callback_state->_worker_state.load(std::memory_order_acquire) != WorkerState::Stopped) {
+            if (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) != 0) {
+                break;
+            }
+            if (bus::remainingTimeout(close_budget, service::sharedNowUs()) == 0) {
+                break;
+            }
+            ::vTaskDelay(1);
+        }
+        stopped = (_callback_state->_worker_state.load(std::memory_order_acquire) == WorkerState::Stopped);
+        if (!stopped && ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) != 0) {
+            constexpr uint32_t kCsPostCompleteGraceMs = 20;
+            stopped                                   = waitForWorkerStop(kCsPostCompleteGraceMs);
+            if (!stopped) {
+                ::xTaskNotifyGive(_worker_task);
+                stopped = waitForWorkerStop(kAbortWorkerGraceMs);
+            }
+        }
     } else {
         ::xTaskNotifyGive(_worker_task);
-        stopped = waitForWorkerStop(remaining);
+        stopped = waitForWorkerStop(kAbortWorkerGraceMs);
     }
     if (!stopped) {
+        const bool cs_still_low      = ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) == 0;
         const error::error_t aborted = abortOperation();
-        if (error::isError(aborted)) {
-            _broken = true;
-            return m5::stl::make_unexpected(aborted);
+        if (cs_still_low) {
+            if (error::isError(aborted)) {
+                _driver_broken.store(true, std::memory_order_release);
+                return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Stuck, aborted);
+            }
+            return bus::EndResult::failure(error::error_t::TIMEOUT_ERROR, bus::EndState::Released);
         }
-        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        // Frame was not active (or finished), but worker exit timed out.
+        _driver_broken.store(true, std::memory_order_release);
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck,
+                                       error::isError(aborted) ? aborted : error::error_t::TIMEOUT_ERROR);
     }
 
-    error::error_t outcome = _worker_error.load(std::memory_order_acquire);
+    error::error_t outcome = _callback_state->_worker_error.load(std::memory_order_acquire);
     if (outcome == error::error_t::ASYNC_RUNNING) {
         outcome = error::error_t::OK;
     }
     closeCallbackGate();
-    closeAccessorGate();
-    detachAccessorAfterWorkerStopped();
+    detachAccessor();
     auto stopped_driver = stopDriver();
+    while (stopped_driver == error::error_t::UNSUPPORTED &&
+           bus::remainingTimeout(close_budget, service::sharedNowUs()) != 0) {
+        if (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) != 0) {
+            stopped_driver = stopDriver();
+            if (stopped_driver != error::error_t::UNSUPPORTED) {
+                break;
+            }
+        }
+        ::vTaskDelay(1);
+    }
+    if (stopped_driver == error::error_t::UNSUPPORTED &&
+        ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) != 0) {
+        stopped_driver = stopDriver();
+    }
     if (error::isError(stopped_driver)) {
-        // Keep the suspended callback target and all descriptor storage alive.
-        // A later close() or init() is the only recovery attempt after this
-        // persistent break.
-        _broken = true;
+        _driver_broken.store(true, std::memory_order_release);
         deleteStoppedWorker();
-        return m5::stl::make_unexpected(stopped_driver);
+        if (stopped_driver == error::error_t::UNSUPPORTED && outcome == error::error_t::OK) {
+            outcome = error::error_t::TIMEOUT_ERROR;
+        }
+        return bus::EndResult::failure(outcome, bus::EndState::Stuck, stopped_driver);
     }
     deleteStoppedWorker();
     if (error::isError(outcome)) {
-        return m5::stl::make_unexpected(outcome);
+        return bus::EndResult::failure(outcome, bus::EndState::Released);
     }
-    return {};
+    return bus::EndResult::released();
 }
 
 void SpiSlaveBus_espidf::workerEntry(void* arg)
 {
-    auto* self = static_cast<SpiSlaveBus_espidf*>(arg);
-    if (self->_callback_state != nullptr) {
-        self->_callback_state->worker.store(::xTaskGetCurrentTaskHandle(), std::memory_order_release);
-    }
+    auto* self = static_cast<OperationState*>(arg);
+    self->worker.store(::xTaskGetCurrentTaskHandle(), std::memory_order_release);
     self->workerLoop();
 }
 
 void SpiSlaveBus_espidf::postTransaction(::spi_slave_transaction_t* transaction)
 {
-    auto* state   = static_cast<CallbackState*>(transaction->user);
+    auto* state   = static_cast<OperationState*>(transaction->user);
     uint32_t gate = state->gate.load(std::memory_order_acquire);
     for (;;) {
         if ((gate & kCallbackGateClosed) != 0 || (gate & kCallbackGateCount) == kCallbackGateCount) {
@@ -329,7 +366,7 @@ void SpiSlaveBus_espidf::postTransaction(::spi_slave_transaction_t* transaction)
     }
 }
 
-void SpiSlaveBus_espidf::workerLoop()
+void SpiSlaveBus_espidf::OperationState::workerLoop()
 {
     error::error_t worker_error = prepareAndQueue();
     if (error::isError(worker_error)) {
@@ -341,7 +378,7 @@ void SpiSlaveBus_espidf::workerLoop()
 
     while (!error::isError(worker_error)) {
         (void)::ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (_callback_state->transaction_completed.exchange(false, std::memory_order_acq_rel)) {
+        if (transaction_completed.exchange(false, std::memory_order_acq_rel)) {
             worker_error = completeTransaction();
             if (error::isError(worker_error)) {
                 break;
@@ -363,12 +400,11 @@ void SpiSlaveBus_espidf::workerLoop()
     }
 }
 
-error::error_t SpiSlaveBus_espidf::prepareAndQueue()
+error::error_t SpiSlaveBus_espidf::OperationState::prepareAndQueue()
 {
     const size_t capacity = _access_config.transaction_bytes;
-    auto* tx_bounce       = _tx_bounce.get();
-    auto* rx_bounce       = _rx_bounce.get();
-    ::memset(tx_bounce, _config.tx_fill_byte, capacity);
+
+    ::memset(tx_bounce, fill_byte, descriptorBytes(capacity));
     ::memset(rx_bounce, 0, capacity);
     _tx_payload_bytes = 0;
     _tx_frame_queued  = false;
@@ -400,24 +436,26 @@ error::error_t SpiSlaveBus_espidf::prepareAndQueue()
             return outcome;
         }
     }
-    auto& transaction     = _callback_state->transaction;
+
+    returnAccessor();
     transaction           = {};
-    transaction.length    = capacity * 8;
+    transaction.length    = descriptorBytes(capacity) * 8;
     transaction.tx_buffer = tx_bounce;
     transaction.rx_buffer = rx_bounce;
-    transaction.user      = _callback_state;
-    _callback_state->transaction_completed.store(false, std::memory_order_release);
+    transaction.user      = this;
+    // Keep every DMA buffer HAL-owned even when an installed descriptor is
+    // cancelled: queue_reset cannot reclaim SDK-created alignment buffers.
+    transaction_completed.store(false, std::memory_order_release);
     const esp_err_t queue_error = ::spi_slave_queue_trans(_host, &transaction, 0);
     const error::error_t queued = impl_espidf_slave::mapEspErr(queue_error);
     if (error::isError(queued)) {
         M5HAL_LOGE("spi", "spi_slave_queue_trans host=%d failed: %s (0x%x)", static_cast<int>(_host),
                    ::esp_err_to_name(queue_error), static_cast<unsigned>(queue_error));
     }
-    returnAccessor();
     return queued;
 }
 
-error::error_t SpiSlaveBus_espidf::completeTransaction()
+error::error_t SpiSlaveBus_espidf::OperationState::completeTransaction()
 {
     ::spi_slave_transaction_t* completed = nullptr;
     const error::error_t collected =
@@ -425,7 +463,7 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
     if (error::isError(collected)) {
         return collected;
     }
-    auto& transaction = _callback_state->transaction;
+
     if (completed != &transaction) {
         return error::error_t::IO_ERROR;
     }
@@ -470,7 +508,6 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
         events |= slave::SlaveEvent::Overflow;
     }
 
-    const auto* rx_bounce = _rx_bounce.get();
     if (_access_config.rx_mode == slave::QueueMode::Frame) {
         slave::FrameMetadata metadata;
         metadata.frame_id = ++_frame_id;
@@ -515,7 +552,7 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
     return error::error_t::OK;
 }
 
-void SpiSlaveBus_espidf::publish(slave::SlaveEvent events)
+void SpiSlaveBus_espidf::OperationState::publish(slave::SlaveEvent events)
 {
     SpiSlaveAccessor* accessor = borrowAccessor();
     if (accessor == nullptr) {
@@ -526,39 +563,27 @@ void SpiSlaveBus_espidf::publish(slave::SlaveEvent events)
     returnAccessor();
 }
 
-SpiSlaveAccessor* SpiSlaveBus_espidf::borrowAccessor()
+SpiSlaveAccessor* SpiSlaveBus_espidf::OperationState::borrowAccessor()
 {
-    if (!_accessor_gate_open.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    _accessor_borrows.fetch_add(1, std::memory_order_acq_rel);
-    if (!_accessor_gate_open.load(std::memory_order_acquire)) {
-        _accessor_borrows.fetch_sub(1, std::memory_order_release);
-        return nullptr;
-    }
-    SpiSlaveAccessor* accessor = _accessor.load(std::memory_order_acquire);
-    if (accessor == nullptr) {
-        _accessor_borrows.fetch_sub(1, std::memory_order_release);
-    }
-    return accessor;
+    uint32_t open = 0;
+    if (!accessor_gate.compare_exchange_strong(open, 1, std::memory_order_acq_rel)) return nullptr;
+    return _accessor.load(std::memory_order_acquire);
 }
 
-void SpiSlaveBus_espidf::returnAccessor()
+void SpiSlaveBus_espidf::OperationState::returnAccessor()
 {
-    _accessor_borrows.fetch_sub(1, std::memory_order_release);
+    accessor_gate.fetch_sub(1, std::memory_order_release);
 }
 
-void SpiSlaveBus_espidf::closeAccessorGate()
+void SpiSlaveBus_espidf::detachAccessor()
 {
-    _accessor_gate_open.store(false, std::memory_order_release);
-}
-
-void SpiSlaveBus_espidf::detachAccessorAfterWorkerStopped()
-{
-    // The worker is the sole accessor borrower. Once it has stopped (or has
-    // been externally deleted), no stale lease can execute a later release.
-    _accessor_borrows.store(0, std::memory_order_release);
-    _accessor.store(nullptr, std::memory_order_release);
+    if (!_callback_state) return;
+    // Exactly one worker may borrow. The closed bit and borrow count share
+    // one atomic so closing also fences a worker about to enter.
+    auto& gate = _callback_state->accessor_gate;
+    gate.fetch_or(kCallbackGateClosed, std::memory_order_acq_rel);
+    while ((gate.load(std::memory_order_acquire) & kCallbackGateCount) != 0) ::vTaskDelay(1);
+    _callback_state->_accessor.store(nullptr, std::memory_order_release);
 }
 
 void SpiSlaveBus_espidf::closeCallbackGate()
@@ -578,63 +603,54 @@ bool SpiSlaveBus_espidf::waitForCallbackDrain(uint32_t timeout_ms)
         if (runtime::millis() - started >= timeout_ms) {
             return false;
         }
-        ::taskYIELD();
+        ::vTaskDelay(1);
     }
     return true;
 }
 
 error::error_t SpiSlaveBus_espidf::abortOperation()
 {
-    // First stop all callback-to-worker and worker-to-caller paths. The task
-    // is then given a short grace period before it is deleted. This is the
-    // bounded escape hatch for a master that never clocks an already queued
-    // descriptor. spi_slave_free() subsequently removes the callback source.
+    if (!_callback_state) return error::error_t::OK;
     closeCallbackGate();
-    _accepting.store(false, std::memory_order_release);
-    closeAccessorGate();
+    _callback_state->_accepting.store(false, std::memory_order_release);
+    detachAccessor();
     if (_worker_task != nullptr) {
         ::xTaskNotifyGive(_worker_task);
-        if (!waitForWorkerStop(kAbortWorkerGraceMs)) {
-            forceDeleteWorker();
-        }
+        if (!waitForWorkerStop(kAbortWorkerGraceMs)) return error::error_t::TIMEOUT_ERROR;
     }
-    detachAccessorAfterWorkerStopped();
     const error::error_t stopped = stopDriver();
-    deleteStoppedWorker();
+    (void)deleteStoppedWorker();
     return stopped;
 }
 
-void SpiSlaveBus_espidf::deleteStoppedWorker()
+bool SpiSlaveBus_espidf::deleteStoppedWorker()
 {
-    if (_worker_task != nullptr && _worker_state.load(std::memory_order_acquire) == WorkerState::Stopped) {
-        if (_callback_state != nullptr) {
-            _callback_state->worker.store(nullptr, std::memory_order_release);
-        }
-        ::vTaskDelete(_worker_task);
-        _worker_task = nullptr;
+    if (_worker_task == nullptr) {
+        return true;
     }
-}
-
-void SpiSlaveBus_espidf::forceDeleteWorker()
-{
-    if (_worker_task != nullptr) {
-        if (_callback_state != nullptr) {
-            _callback_state->worker.store(nullptr, std::memory_order_release);
-        }
-        ::vTaskDelete(_worker_task);
-        _worker_task = nullptr;
-        _worker_state.store(WorkerState::Stopped, std::memory_order_release);
+    if (_callback_state->_worker_state.load(std::memory_order_acquire) != WorkerState::Stopped) {
+        return false;
     }
+    closeCallbackGate();
+    if (!waitForCallbackDrain(kAbortWorkerGraceMs)) {
+        return false;
+    }
+    if (_callback_state != nullptr) {
+        _callback_state->worker.store(nullptr, std::memory_order_release);
+    }
+    ::vTaskDelete(_worker_task);
+    _worker_task = nullptr;
+    return true;
 }
 
 bool SpiSlaveBus_espidf::waitForWorkerStop(uint32_t timeout_ms)
 {
     const uint32_t started = runtime::millis();
-    while (_worker_state.load(std::memory_order_acquire) != WorkerState::Stopped) {
+    while (_callback_state->_worker_state.load(std::memory_order_acquire) != WorkerState::Stopped) {
         if (timeout_ms != types::TIMEOUT_FOREVER && runtime::millis() - started >= timeout_ms) {
             return false;
         }
-        ::taskYIELD();
+        ::vTaskDelay(1);
     }
     return true;
 }
@@ -668,7 +684,8 @@ error::error_t SpiSlaveBus_espidf::stopDriver()
     // queue_reset is private API, so capability/version gating is intentional
     // and documented by this backend rather than inferred from
     // spi_slave_free(). A successful free synchronously removes the interrupt
-    // source; only then may CallbackState be deleted.
+    // source; only then may OperationState be deleted.
+    if (!deleteStoppedWorker()) return error::error_t::TIMEOUT_ERROR;
     const error::error_t reset = impl_espidf_slave::mapEspErr(::spi_slave_queue_reset(_host));
     if (error::isError(reset)) {
         return reset;
@@ -676,6 +693,7 @@ error::error_t SpiSlaveBus_espidf::stopDriver()
     const error::error_t mapped = impl_espidf_slave::mapEspErr(::spi_slave_free(_host));
     if (!error::isError(mapped)) {
         _driver_active = false;
+        _frame_id      = _callback_state->_frame_id;
         delete _callback_state;
         _callback_state = nullptr;
     }
@@ -686,8 +704,8 @@ void SpiSlaveBus_espidf::abandonDriverOwnedStorage()
 {
     // Terminal destructor fallback. The ESP-IDF driver may still own the
     // descriptor and DMA buffers, so intentionally leak only that backend
-    // storage. CallbackState is independent of `this`, closed, and has no live
-    // worker/caller pointer; a late ISR can therefore return safely.
+    // storage. OperationState outlives the bus and all caller borrows have
+    // drained. A delayed worker or interrupt can still finish using it.
     closeCallbackGate();
     if (_callback_state != nullptr) {
         _callback_state->worker.store(nullptr, std::memory_order_release);

@@ -8,7 +8,10 @@
 #include <unistd.h>
 #include <string>
 #include <gtest/gtest.h>
+#include "support/bus_handle_peek.hpp"
+#include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
+#include "support/no_local_domain_backend.hpp"
 
 // Product sources use the native runtime. Only these concrete backends see
 // the fake SDK, so their real Bus_streaming inheritance is exercised.
@@ -261,9 +264,302 @@ TEST(FreeRtosTimeoutWait, RemainingIntervalCoversRoundingAndCurrentTickPhase)
     EXPECT_EQ(*detail::timeoutMsToTicks(UINT32_MAX), portMAX_DELAY);
 }
 
+// ---- UART controller policy -------------------------------------------------
+// The same translation unit carries the real ESP-IDF UART backend, so the
+// port policy is exercised here against the fake driver.
+namespace {
+namespace uart   = m5::hal::v2::uart;
+namespace native = m5::hal::v2::native;
+using m5hal_hostharness::uartInstallCalls;
+using m5hal_hostharness::uartInstalled;
+
+struct PortFixture {
+    m5::hal::v2::ResourceDomain domain;
+    m5hal_test_support::LocallyBoundDomain bound{domain};
+    bus::LocalBackend local{domain};
+    uart::BusView view{&local};
+
+    PortFixture()
+    {
+        uartInstallCalls                     = 0;
+        m5hal_hostharness::uartInstallStatus = ESP_OK;
+    }
+    ~PortFixture()
+    {
+        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
+        m5hal_hostharness::uartInstallStatus = ESP_OK;
+    }
+    size_t occupied() const
+    {
+        return bus::GlobalBusRegistry::instance().occupiedCount(local.ownerDomainId());
+    }
+    // How many holders the controller identity has besides this probe: the
+    // interner hands out a new generation only once nobody holds the entry.
+    bool portIdentityHeld(uart_port_t port)
+    {
+        auto identity =
+            bus::NativeIdentity::make(bus::NativeIdentityKind::PlatformResource, {static_cast<uint64_t>(port)});
+        auto& interner = domain.nativeInterner();
+        auto first     = interner.intern(identity.value());
+        (void)interner.release(first.value());
+        auto second = interner.intern(identity.value());
+        (void)interner.release(second.value());
+        return first.value().generation == second.value().generation;
+    }
+};
+
+uart::BusConfig uartWiring(int tx, int rx)
+{
+    uart::BusConfig cfg;
+    cfg.pin_tx = static_cast<m5::hal::v2::types::gpio_number_t>(tx);
+    cfg.pin_rx = static_cast<m5::hal::v2::types::gpio_number_t>(rx);
+    return cfg;
+}
+
+template <class T>
+error::error_t errorOf(const m5::hal::v2::result_t<T>& result)
+{
+    return result.has_value() ? error::error_t::OK : result.error();
+}
+
+// The host's portable UART provider is not the ESP-IDF one; the port policy
+// reaches the ESP-IDF backend by its native type.
+TEST(EspidfUartPort, ManagedPortInstallsTheDriverOnTheNamedController)
+{
+    PortFixture f;
+    auto acquired = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+    EXPECT_TRUE(uartInstalled[UART_NUM_1]);
+    EXPECT_FALSE(uartInstalled[UART_NUM_0]);
+    uart::IBus* facade = m5hal_test_support::peekBus(acquired.value());
+    ASSERT_NE(facade, nullptr);
+    EXPECT_EQ(facade->controllerId(), static_cast<int8_t>(UART_NUM_1));
+    EXPECT_TRUE(f.portIdentityHeld(UART_NUM_1));
+
+    // The same port and wiring is the same bus; the driver is installed once.
+    auto again = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), acquired.value());
+    EXPECT_EQ(uartInstallCalls, 1u);
+    // A different buffer size is not the same bus configuration.
+    auto resized           = uartWiring(17, 16);
+    resized.rx_buffer_size = 1024;
+    EXPECT_EQ(errorOf(f.view.acquire(resized, native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_STATE);
+
+    uart::TxAccessor tx{acquired.value(), uart::AccessConfig{}.setBaudRate(115200)};
+    const uint8_t byte = 0x55;
+    auto written       = tx.write(&byte, 1);
+    ASSERT_TRUE(written.has_value()) << error::toString(written.error());
+    EXPECT_EQ(written.value(), 1u);
+}
+
+TEST(EspidfUartPort, OnePortAndOneWiringEachBelongToOneBus)
+{
+    PortFixture f;
+    auto acquired = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+
+    // The same port with other pins or with none; the same pins on another port.
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(4, 5), native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(uart::BusConfig{}, native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_0}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(uartInstallCalls, 1u);
+    EXPECT_EQ(f.occupied(), 1u);
+    // The refused requests left no identity behind.
+    EXPECT_FALSE(f.portIdentityHeld(UART_NUM_0));
+
+    // Another port on other pins is another bus.
+    auto console = f.view.acquire(uartWiring(1, 3), native::managed(uart::NativePort{UART_NUM_0}));
+    ASSERT_TRUE(console.has_value()) << error::toString(console.error());
+    EXPECT_TRUE(uartInstalled[UART_NUM_0]);
+    EXPECT_EQ(f.occupied(), 2u);
+}
+
+TEST(EspidfUartPort, InvalidPortOrPartialWiringIsRejectedBeforeTheDriver)
+{
+    PortFixture f;
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_MAX}))),
+              error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(
+        errorOf(f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{static_cast<uart_port_t>(-1)}))),
+        error::error_t::INVALID_ARGUMENT);
+    uart::BusConfig flow_only;
+    flow_only.pin_rts = 4;
+    EXPECT_EQ(errorOf(f.view.acquire(flow_only, native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(uartInstallCalls, 0u);
+    EXPECT_EQ(f.occupied(), 0u);
+}
+
+// Closing deletes the driver and returns the controller identity, so the
+// port can be taken again with another wiring.
+TEST(EspidfUartPort, CloseDeletesTheDriverAndFreesThePort)
+{
+    PortFixture f;
+    auto acquired = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+    ASSERT_TRUE(f.view.close(acquired.value()).has_value());
+    EXPECT_FALSE(uartInstalled[UART_NUM_1]);
+    EXPECT_FALSE(f.portIdentityHeld(UART_NUM_1));
+    EXPECT_EQ(f.occupied(), 0u);
+
+    auto moved = f.view.acquire(uartWiring(4, 5), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(moved.has_value()) << error::toString(moved.error());
+    EXPECT_TRUE(uartInstalled[UART_NUM_1]);
+    EXPECT_EQ(uartInstallCalls, 2u);
+}
+
+// Without pins the bus is keyed by the controller; the pins stay as the
+// driver has them.
+TEST(EspidfUartPort, ManagedPortWithoutPinsIsKeyedByTheController)
+{
+    PortFixture f;
+    auto acquired = f.view.acquire(uart::BusConfig{}, native::managed(uart::NativePort{UART_NUM_0}));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+    auto again = f.view.acquire(uart::BusConfig{}, native::managed(uart::NativePort{UART_NUM_0}));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), acquired.value());
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(1, 3), native::managed(uart::NativePort{UART_NUM_0}))),
+              error::error_t::INVALID_STATE);
+    auto other = f.view.acquire(uart::BusConfig{}, native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(other.has_value()) << error::toString(other.error());
+    EXPECT_NE(other.value(), acquired.value());
+}
+
+TEST(EspidfUartPort, FailedInstallLeavesNoBusAndNoIdentity)
+{
+    PortFixture f;
+    m5hal_hostharness::uartInstallStatus = ESP_ERR_NO_MEM;
+    auto failed = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(f.occupied(), 0u);
+    EXPECT_FALSE(uartInstalled[UART_NUM_1]);
+    EXPECT_FALSE(f.portIdentityHeld(UART_NUM_1));
+
+    m5hal_hostharness::uartInstallStatus = ESP_OK;
+    auto acquired = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+}
+
+// ---- UART0 through the portable path ----------------------------------------
+// The portable ESP-IDF UART bus always installs its driver on UART0. The
+// host's own portable provider is another framework, so the ESP-IDF one is
+// registered here the way the library registers the winner: its factory
+// together with the native resource its buses use.
+static_assert(bus::detail::HasPortableNativeIdentity<uart::Bus_espidf, uart::IBusConfig>::value,
+              "the ESP-IDF UART backend must name UART0, or its portable bus is invisible to the port policy");
+
+bus::NativeIdentity portZeroIdentity(const uart::IBusConfig& cfg)
+{
+    return bus::portableNativeIdentity<uart::Bus_espidf, uart::IBusConfig>(cfg);
+}
+
+struct PortablePortFixture {
+    bus::LocalPortableProvider<uart::BusTraits> espidf{&uart::makePortableBackend_espidf, &portZeroIdentity};
+    m5::hal::v2::ResourceDomain domain;
+    m5hal_test_support::LocallyBoundDomain bound{domain};
+    bus::LocalBackend local{domain};
+    uart::BusView view{&local};
+
+    PortablePortFixture()
+    {
+        local.registerPortableProvider(espidf);
+        uartInstallCalls                     = 0;
+        m5hal_hostharness::uartInstallStatus = ESP_OK;
+    }
+    ~PortablePortFixture()
+    {
+        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
+    }
+    size_t occupied() const
+    {
+        return bus::GlobalBusRegistry::instance().occupiedCount(local.ownerDomainId());
+    }
+};
+
+// acquire(cfg) and acquire(cfg, native::managed(NativePort{UART_NUM_0}))
+// reach the same controller. Whichever comes second is refused by the
+// registry, before a second driver install is attempted.
+TEST(EspidfUartPort, PortZeroBelongsToOneBusWhicheverPathComesFirst)
+{
+    PortablePortFixture f;
+    auto portable = f.view.acquire(uartWiring(1, 3));
+    ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
+    EXPECT_TRUE(uartInstalled[UART_NUM_0]);
+    EXPECT_EQ(m5hal_test_support::peekBus(portable.value())->controllerId(), static_cast<int8_t>(UART_NUM_0));
+    EXPECT_EQ(uartInstallCalls, 1u);
+
+    // The port policy on UART0: other pins, no pins, the same pins.
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_0}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(uart::BusConfig{}, native::managed(uart::NativePort{UART_NUM_0}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(1, 3), native::managed(uart::NativePort{UART_NUM_0}))),
+              error::error_t::INVALID_STATE);
+    EXPECT_EQ(uartInstallCalls, 1u);
+    // The same request is the same bus; another port on other pins is another bus.
+    auto again = f.view.acquire(uartWiring(1, 3));
+    ASSERT_TRUE(again.has_value()) << error::toString(again.error());
+    EXPECT_EQ(again.value(), portable.value());
+    auto second = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    ASSERT_TRUE(second.has_value()) << error::toString(second.error());
+    EXPECT_EQ(f.occupied(), 2u);
+    EXPECT_EQ(uartInstallCalls, 2u);
+
+    ASSERT_TRUE(f.view.close(portable.value()).has_value());
+    EXPECT_FALSE(uartInstalled[UART_NUM_0]);
+
+    // The other order: the port policy holds UART0, the portable path is
+    // refused before it reaches the driver.
+    auto managed = f.view.acquire(uartWiring(4, 5), native::managed(uart::NativePort{UART_NUM_0}));
+    ASSERT_TRUE(managed.has_value()) << error::toString(managed.error());
+    EXPECT_EQ(uartInstallCalls, 3u);
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(1, 3))), error::error_t::INVALID_STATE);
+    EXPECT_EQ(uartInstallCalls, 3u);
+    EXPECT_EQ(f.occupied(), 2u);
+
+    ASSERT_TRUE(f.view.close(managed.value()).has_value());
+    auto reopened = f.view.acquire(uartWiring(1, 3));
+    ASSERT_TRUE(reopened.has_value()) << error::toString(reopened.error());
+    EXPECT_EQ(uartInstallCalls, 4u);
+}
+
+// A pin below -1 never reaches uart_set_pin.
+TEST(EspidfUartPort, PinBelowMinusOneIsRejectedBeforeTheDriver)
+{
+    PortFixture f;
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(17, -2), native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(errorOf(f.view.acquire(uartWiring(-2, -1), native::managed(uart::NativePort{UART_NUM_1}))),
+              error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(uartInstallCalls, 0u);
+    EXPECT_EQ(f.occupied(), 0u);
+    EXPECT_FALSE(f.portIdentityHeld(UART_NUM_1));
+}
+
+// A backend without a local domain (a remote one) has no controller to
+// install a driver on: refused before the backend or the driver is used.
+TEST(EspidfUartPort, BackendWithoutALocalDomainIsUnsupported)
+{
+    uartInstallCalls = 0;
+    m5hal_test_support::NoLocalDomainBackend remote_like;
+    auto acquired = uart::NativeProvider<native::Managed<uart::NativePort>>::acquire(
+        remote_like, uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
+    EXPECT_EQ(errorOf(acquired), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(remote_like.calls, 0u);
+    EXPECT_EQ(uartInstallCalls, 0u);
+}
+}  // namespace
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
+    m5hal_test_support::installBusRegistryCleanup();
+    m5hal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

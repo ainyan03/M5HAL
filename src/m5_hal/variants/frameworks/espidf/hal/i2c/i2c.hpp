@@ -83,6 +83,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
     int8_t controllerId(void) const override
     {
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
@@ -131,16 +135,11 @@ public:
     }
 
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
-    result_t<void> adoptBorrowedNative(
-        ::i2c_master_bus_handle_t bus_handle, const IBusConfig& config,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token);
+    result_t<void> adoptBorrowedNative(::i2c_master_bus_handle_t bus_handle, const IBusConfig& config);
     ::i2c_master_bus_handle_t nativeHandle() const
     {
         return _bus_handle;
     }
-    void retainNativeIdentity(bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner,
-                              bus::NativeToken token);
-    result_t<void> releaseNativeIdentity(void);
 #endif
 #if !M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
     ::i2c_port_t nativePort() const
@@ -150,7 +149,7 @@ public:
 #endif
 
 protected:
-#if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+#if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 || M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
     result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
 #endif
     // Tier-C (contiguous) implementation of the staged backend seam: the
@@ -175,14 +174,18 @@ private:
     result_t<void> ensureDevice(const i2c::MasterAccessConfig& cfg, uint32_t scl_wait_us);
     result_t<void> removeDevice(void);
     result_t<void> recoverBusAfterWireFault(error::error_t mapped);
+    bool linesIdle() const;
+    result_t<void> waitLinesIdle();
     result_t<void> confirmBusIdle();
 
     ::i2c_master_bus_handle_t _bus_handle = nullptr;
     ::i2c_master_dev_handle_t _dev_handle = nullptr;
     bool _owns_bus                        = false;
+    // This instance holds _controller_port in the shared master/slave port ledger.
+    bool _port_claimed = false;
     // Wire-fault recovery released the bus but could not rebuild it (e.g.
     // transient NO_MEM). The next Access retries the rebuild before I/O.
-    bool _rebuild_pending      = false;
+    int8_t _rebuild_port       = -1;
     uint16_t _dev_addr         = 0;
     uint32_t _dev_freq         = 0;
     uint32_t _dev_scl_wait_us  = 0;
@@ -192,17 +195,21 @@ private:
     // no member); cached so controllerId() reports the pool's assignment.
     int _controller_port = -1;
 #elif M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
-    result_t<void> initBackend(const IBusConfig& config, int8_t controller);
+    result_t<void> initBackend(const IBusConfig& config, int8_t controller, bool recovering = false);
+    bool linesIdle() const;
+    result_t<void> confirmBusIdle();
+    result_t<void> recoverBusAfterWireFault();
     ::i2c_port_t _port = I2C_NUM_0;
     bool _installed    = false;
+    // This instance holds _port in the shared master/slave port ledger.
+    bool _port_claimed    = false;
+    bool _rebuild_pending = false;
     // Last frequency pushed through i2c_param_config; skips the
     // re-config on every transfer when unchanged (0 = none applied).
     uint32_t _applied_freq        = 0;
     uint32_t _applied_scl_timeout = 0;
 #endif
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
-    bus::NativeToken _native_token{};
 #endif
 };
 
@@ -385,19 +392,11 @@ inline bus::LocalKindAdapter<i2c::BusTraits>::Topology controllerTopologyForI2C(
 // I2C BusView is wired with the hardware factory + controller pool.
 #define M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_ 1
 
-template <class Policy>
-struct NativeProvider_espidf {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
-
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
 template <>
-struct NativeProvider_espidf<native::Borrowed<NativeMasterBus>> {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&,
-                                                   native::Borrowed<NativeMasterBus>);
+struct NativeProvider<native::Borrowed<NativeMasterBus>> {
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&,
+                                                 native::Borrowed<NativeMasterBus>);
 };
 #endif
 

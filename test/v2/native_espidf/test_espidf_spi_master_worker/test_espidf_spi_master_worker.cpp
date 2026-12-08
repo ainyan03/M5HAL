@@ -10,7 +10,7 @@
 #include "m5_hal/hal/v2/memory/allocator.hpp"
 #undef ESP_PLATFORM
 
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 
 #include "m5_hal/hal/v2/bus/bus.inl"
 #include "m5_hal/hal/v2/data/mux.inl"
@@ -18,6 +18,7 @@
 #include "m5_hal/hal/v2/data/stream.inl"
 #include "m5_hal/hal/v2/frame/frame.inl"
 #include "m5_hal/hal/v2/remote/credit_notifier.hpp"
+#include "m5_hal/hal/v2/remote/stream_receive_source.hpp"
 #include "m5_hal/hal/v2/spi/spi.inl"
 
 // Keep ESP_PLATFORM local to the backend include. Defining it for the whole
@@ -38,10 +39,27 @@
 #undef ESP_IDF_VERSION_VAL
 
 #include <driver/spi_master.h>
+#include <esp_memory_utils.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define M5HAL_TEST_LEAK_CHECKER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define M5HAL_TEST_LEAK_CHECKER 1
+#endif
+#endif
+#if defined(M5HAL_TEST_LEAK_CHECKER) && __has_include(<sanitizer/lsan_interface.h>)
+#include <sanitizer/lsan_interface.h>
+#else
+#undef M5HAL_TEST_LEAK_CHECKER
+#endif
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,15 +98,19 @@ Pin GPIOGroup::getPin(types::gpio_number_t) const
 {
     return {};
 }
+result_t<Pin> GPIOGroup::tryGetPin(types::gpio_number_t) const
+{
+    return Pin{};
+}
 }  // namespace m5::hal::v2::gpio
 
 namespace {
 
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
+namespace bus    = m5::hal::v2::bus;
+namespace data   = m5::hal::v2::data;
+namespace error  = m5::hal::v2::error;
 namespace memory = m5::hal::v2::memory;
-namespace spi   = m5::hal::v2::spi;
+namespace spi    = m5::hal::v2::spi;
 using m5::hal::v2::result_t;
 
 constexpr size_t dma_chunk = 1280;
@@ -422,8 +444,10 @@ TEST(EspidfSpiMaster, MissingClockPinIsInvalid)
     EXPECT_EQ(result.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
-TEST(EspidfSpiMaster, DmaHeapIsReservedOnFirstAccessAndReusedUntilClose)
+TEST(EspidfSpiMaster, BounceIsBorrowedForTheTransferAndReturned)
 {
+    // begin does not reserve a DMA slab. A copy borrows Temp storage for the
+    // queued descriptor and returns it when the driver finishes with it.
     m5hal_hostharness::resetSpiMaster();
     auto& allocator = *bus::defaultLocalResources().memory;
     ProbeBus bus;
@@ -437,41 +461,67 @@ TEST(EspidfSpiMaster, DmaHeapIsReservedOnFirstAccessAndReusedUntilClose)
     memory::TempBuffer reserved{allocator, memory::Allocator::tempPoolSize() - memory::Allocator::tempBlockSize()};
     ASSERT_TRUE(allocator.isTempPoolAllocation(reserved.data()));
     ASSERT_EQ(allocator.freeTempBlocks(), 1u);
-    const auto& driver                  = m5hal_hostharness::fakeSpiMaster();
-    const auto driver_calls             = driver.call_order.size();
-    m5hal_hostharness::denyDmaHeapAlloc = true;
-    const auto rejected                 = accessor.beginAccess(bus::WaitFor::ms(0));
-    m5hal_hostharness::denyDmaHeapAlloc = false;
-    EXPECT_EQ(m5hal_test_support::resultError(rejected), error::error_t::OUT_OF_RESOURCE);
-    EXPECT_FALSE(accessor.inAccess());
-    EXPECT_EQ(driver.call_order.size(), driver_calls);
-    EXPECT_TRUE(driver.queued.empty());
-    EXPECT_TRUE(driver.transmitted.empty());
-
-    const auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+    const auto& driver     = m5hal_hostharness::fakeSpiMaster();
+    const auto descriptors = m5hal_hostharness::heapAllocations;
+    const auto begun       = accessor.beginAccess(bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
-    EXPECT_EQ(m5hal_hostharness::alignedHeapAllocations, allocations + 1);
-    EXPECT_EQ(m5hal_hostharness::lastAlignedHeapCaps, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    EXPECT_TRUE(accessor.inAccess());
+    // Only the descriptors, from internal DMA-capable heap; no data buffer.
+    EXPECT_EQ(m5hal_hostharness::heapAllocations, descriptors + 1u);
+    EXPECT_EQ(m5hal_hostharness::lastHeapCaps, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     EXPECT_EQ(allocator.freeTempBlocks(), 1u);
+    EXPECT_EQ(m5hal_hostharness::alignedHeapAllocations, allocations);
+
     const std::array<uint8_t, 8> tx{};
     const auto sent = accessor.transfer(spi::TransferDesc{}, {tx.data(), tx.size()}, {});
     ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
     ASSERT_EQ(driver.queued.size(), 1u);
+    EXPECT_EQ(allocator.freeTempBlocks(), 0u);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(driver.queued.front()->tx_buffer) % 64, 0u);
+    EXPECT_EQ(m5hal_hostharness::alignedHeapAllocations, allocations);
     auto ended = accessor.endAccess();
     ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    EXPECT_EQ(allocator.freeTempBlocks(), 1u);
     EXPECT_EQ(m5hal_hostharness::heapFrees, freed);
 
-    m5hal_hostharness::denyDmaHeapAlloc = true;
-    const auto again                    = accessor.beginAccess(bus::WaitFor::ms(0));
-    m5hal_hostharness::denyDmaHeapAlloc = false;
+    memory::TempBuffer held{allocator, memory::Allocator::tempBlockSize()};
+    ASSERT_EQ(allocator.freeTempBlocks(), 0u);
+    const auto again = accessor.beginAccess(bus::WaitFor::ms(0));
     ASSERT_TRUE(again.has_value()) << error::toString(again.error());
-    EXPECT_EQ(allocator.freeTempBlocks(), 1u);
+    m5hal_hostharness::denyDmaHeapAlloc = true;
+    const auto rejected                 = accessor.transfer(spi::TransferDesc{}, {tx.data(), tx.size()}, {});
+    m5hal_hostharness::denyDmaHeapAlloc = false;
+    EXPECT_FALSE(rejected.has_value());
+    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_TRUE(driver.queued.empty());
+    EXPECT_EQ(allocator.freeTempBlocks(), 0u);
     ended = accessor.endAccess();
     ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
     const auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
-    EXPECT_EQ(m5hal_hostharness::heapFrees, freed + 1);
+    EXPECT_EQ(m5hal_hostharness::heapFrees, freed);
+}
+
+TEST(EspidfSpiMaster, DescriptorsWithoutInternalDmaHeapFailTheFirstAccess)
+{
+    // The driver reads the descriptors from its ISR. Without internal
+    // DMA-capable heap the Access fails instead of using other memory.
+    m5hal_hostharness::resetSpiMaster();
+    ProbeBus bus;
+    ProbeAccessor accessor{bus, accessConfig()};
+    const auto initialized = bus.init(busConfig());
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+
+    m5hal_hostharness::denyDmaHeapAlloc = true;
+    const auto denied                   = accessor.beginAccess(bus::WaitFor::ms(0));
+    m5hal_hostharness::denyDmaHeapAlloc = false;
+    EXPECT_EQ(m5hal_test_support::resultError(denied), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_FALSE(accessor.inAccess());
+
+    const auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
 }
 
 TEST(EspidfSpiMaster, TempHeapReallocationPreservesAlignmentAndData)
@@ -739,7 +789,7 @@ TEST(EspidfSpiMaster, ShortReceiveAndFullDuplexCompleteWithPolling)
 
 TEST(EspidfSpiMaster, HalfDuplexReadUsesOnlyRxLengthAndItsWireTime)
 {
-    Harness harness{accessConfig().setSpiDataMode(spi::spi_data_mode_t::HalfDuplex), busConfig().setPinMiso(-1)};
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi), busConfig().setPinMiso(-1)};
     auto& driver = m5hal_hostharness::fakeSpiMaster();
     std::array<uint8_t, 8> rx{};
 
@@ -760,7 +810,7 @@ TEST(EspidfSpiMaster, HalfDuplexReadUsesOnlyRxLengthAndItsWireTime)
 
 TEST(EspidfSpiMaster, HalfDuplexQueuesReceiveAfterTransmitCompletes)
 {
-    Harness harness{accessConfig().setSpiDataMode(spi::spi_data_mode_t::HalfDuplex), busConfig().setPinMiso(-1)};
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi), busConfig().setPinMiso(-1)};
     auto& driver = m5hal_hostharness::fakeSpiMaster();
     const std::array<uint8_t, 8> tx{0, 1, 2, 3, 4, 5, 6, 7};
     std::array<uint8_t, 4> rx{};
@@ -1261,8 +1311,9 @@ TEST(EspidfSpiMaster, FirstQueueRejectionIsAbortedAfterAnyMetaPhase)
 
 TEST(EspidfSpiMaster, DataPinFailureAfterCommandIsAborted)
 {
-    auto access   = accessConfig();
-    access.pin_dc = 5;
+    auto access    = accessConfig();
+    access.pin_dc  = 5;
+    access.dc_mode = spi::DcMode::Pin;
     Harness harness{access};
     const auto& driver     = m5hal_hostharness::fakeSpiMaster();
     const auto poll_before = std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit");
@@ -1372,24 +1423,30 @@ TEST(EspidfSpiMaster, FailedCsReleaseIsEndingFailureAndCloseRetriesThePin)
 TEST(EspidfSpiMaster, CloseRetryReleasesHeapOnlyAfterDriverReturnsDescriptor)
 {
     Harness harness;
-    const auto freed = m5hal_hostharness::heapFrees;
+    auto& allocator        = *bus::defaultLocalResources().memory;
+    const auto free_before = allocator.freeTempBlocks();
+    const auto freed       = m5hal_hostharness::heapFrees;
 
     auto& driver = m5hal_hostharness::fakeSpiMaster();
     const std::array<uint8_t, 8> tx{0, 1, 2, 3, 4, 5, 6, 7};
     ASSERT_TRUE(harness.accessor.transfer(spi::TransferDesc{}, {tx.data(), tx.size()}, {}).has_value());
     ASSERT_EQ(driver.queued.size(), 1u);
+    const auto free_held = allocator.freeTempBlocks();
+    EXPECT_LT(free_held, free_before);
     driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
     const auto ended                       = harness.accessor.endAccess();
     const auto failed_close                = harness.bus.close();
     driver.result_error_without_descriptor = ESP_OK;
     EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::INVALID_ARGUMENT);
     EXPECT_FALSE(failed_close.has_value());
+    EXPECT_EQ(allocator.freeTempBlocks(), free_held);
     EXPECT_EQ(m5hal_hostharness::heapFrees, freed);
     EXPECT_EQ(driver.queued.size(), 1u);
     ASSERT_TRUE(harness.bus.close().has_value());
     EXPECT_TRUE(driver.queued.empty());
     EXPECT_EQ(driver.transmitted, (std::vector<uint8_t>{tx.begin(), tx.end()}));
-    EXPECT_EQ(m5hal_hostharness::heapFrees, freed + 1);
+    EXPECT_EQ(allocator.freeTempBlocks(), free_before);
+    EXPECT_EQ(m5hal_hostharness::heapFrees, freed);
 }
 
 TEST(EspidfSpiMaster, EndingWhileDeferredSourceWaitsForRefillReportsUnderflow)
@@ -1424,6 +1481,8 @@ TEST(EspidfSpiMaster, FailedDeferredReapKeepsDescriptorUntilExplicitRecovery)
     auto& driver = m5hal_hostharness::fakeSpiMaster();
     ASSERT_EQ(driver.queued.size(), 1u);
     const auto* descriptor                 = driver.queued.front();
+    auto& allocator                        = *bus::defaultLocalResources().memory;
+    const auto free_held                   = allocator.freeTempBlocks();
     const auto frees_before                = m5hal_hostharness::heapFrees;
     driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
     const auto failed                      = spi::detail::DeferredTx::poll(harness.accessor);
@@ -1436,18 +1495,525 @@ TEST(EspidfSpiMaster, FailedDeferredReapKeepsDescriptorUntilExplicitRecovery)
     EXPECT_EQ(failed_recovery.ending(), bus::EndState::Stuck);
     EXPECT_EQ(failed_recovery.endingError(), error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(callIndex(driver.call_order, "wait_result"), driver.call_order.size());
+    EXPECT_EQ(allocator.freeTempBlocks(), free_held);
     EXPECT_EQ(m5hal_hostharness::heapFrees, frees_before);
     EXPECT_EQ(driver.queued.size(), 1u);
     if (!driver.queued.empty()) EXPECT_EQ(driver.queued.front(), descriptor);
 
     driver.result_error_without_descriptor = ESP_OK;
-    driver.ready = 1;
+    driver.ready                           = 1;
     const auto recovered                   = spi::detail::DeferredTx::recover(harness.accessor);
     EXPECT_EQ(recovered.ending(), bus::EndState::Released);
     EXPECT_TRUE(driver.queued.empty());
     const auto closed = harness.bus.close();
     ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
-    EXPECT_EQ(m5hal_hostharness::heapFrees, frees_before + 1);
+    EXPECT_GT(allocator.freeTempBlocks(), free_held);
+    EXPECT_EQ(m5hal_hostharness::heapFrees, frees_before);
+}
+
+namespace {
+
+namespace frame = m5::hal::v2::frame;
+
+// Lets DMA read host memory in place for the scope, so TX-only transfers
+// from a receive queue take the zero-copy path.
+struct DmaCapableScope {
+    DmaCapableScope()
+    {
+        m5hal_hostharness::dmaCapableMemory = true;
+    }
+    ~DmaCapableScope()
+    {
+        m5hal_hostharness::dmaCapableMemory = false;
+    }
+};
+
+// A receive queue filled the way the remote mux fills it.
+struct ReceiveRuns {
+    static constexpr uint8_t kStream = 1;
+
+    explicit ReceiveRuns(memory::Allocator& alloc) : decoder{alloc}
+    {
+        blocks = static_cast<data::BlockSource*>(decoder.createBlockStream(kStream));
+    }
+
+    bool push(const std::vector<uint8_t>& bytes)
+    {
+        for (size_t offset = 0; offset < bytes.size(); offset += frame::kMaxDataPayload) {
+            const size_t len = std::min(bytes.size() - offset, frame::kMaxDataPayload);
+            uint8_t wire[frame::kMaxFrameSize];
+            auto encoded = frame::encodeData({wire, sizeof(wire)}, kStream, {bytes.data() + offset, len});
+            if (!encoded.has_value()) return false;
+            data::MemorySource input{wire, encoded.value()};
+            auto pumped = decoder.pump(input);
+            if (!pumped.has_value() || pumped.value() != 1u) return false;
+        }
+        return true;
+    }
+
+    data::MuxFrameDecoder decoder;
+    data::BlockSource* blocks = nullptr;
+};
+
+std::vector<uint8_t> patternBytes(size_t size, uint8_t salt)
+{
+    std::vector<uint8_t> bytes(size);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>(7 * i + salt + i / 251);
+    }
+    return bytes;
+}
+
+}  // namespace
+
+TEST(EspidfSpiMaster, ZeroCopyTxQueuesReceiveRunsInWireOrder)
+{
+    DmaCapableScope dma;
+    // An SDK limit below the run size splits the first run across both slots.
+    Harness harness{accessConfig(), busConfig(), 0, 640u * 8u};
+    auto& context          = harness.accessor.context;
+    auto& driver           = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc            = *bus::defaultLocalResources().memory;
+    const auto free_before = alloc.freeTempBlocks();
+
+    // Odd total: a 1260-byte run, then a 253-byte run.
+    const auto bytes = patternBytes(6 * frame::kMaxDataPayload + 1, 3);
+    ReceiveRuns rx{alloc};
+    ASSERT_NE(rx.blocks, nullptr);
+    ASSERT_TRUE(rx.push(bytes));
+    ASSERT_EQ(rx.blocks->blockCount(), 2u);
+    auto front = rx.blocks->peek(1);
+    ASSERT_TRUE(front.has_value());
+    const auto* run        = front->data;
+    const auto free_queued = alloc.freeTempBlocks();
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 2u);
+    EXPECT_EQ(driver.queued[0]->tx_buffer, run);
+    EXPECT_EQ(driver.queued[1]->tx_buffer, run + 640);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(driver.queued[1]->tx_buffer) % 64, 0u);
+    // The run is sent in place: no bounce is borrowed.
+    EXPECT_EQ(alloc.freeTempBlocks(), free_queued);
+
+    auto result = harness.bus.waitTransferBackend(context);
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(result->tx, bytes.size());
+    EXPECT_EQ(driver.transmitted, bytes);
+    EXPECT_EQ(driver.tx_lengths, (std::vector<size_t>{640, 620, 253}));
+    EXPECT_EQ(rx.blocks->blockCount(), 0u);
+    EXPECT_EQ(alloc.freeTempBlocks(), free_before);
+}
+
+TEST(EspidfSpiMaster, ZeroCopyQueueFailureLeavesTheRunUnconsumed)
+{
+    DmaCapableScope dma;
+    Harness harness;
+    auto& context    = harness.accessor.context;
+    auto& driver     = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc      = *bus::defaultLocalResources().memory;
+    const auto bytes = patternBytes(300, 9);
+    ReceiveRuns rx{alloc};
+    ASSERT_TRUE(rx.push(bytes));
+
+    driver.fail_queue_attempt = 1;
+    auto failed = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, bytes.size(), nullptr, 0);
+    EXPECT_FALSE(failed.has_value());
+    EXPECT_TRUE(driver.queued.empty());
+    EXPECT_EQ(rx.blocks->totalBuffered(), bytes.size());
+    auto peeked = rx.blocks->peek(bytes.size());
+    ASSERT_TRUE(peeked.has_value());
+    ASSERT_EQ(peeked->size, bytes.size());
+    EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), peeked->data));
+
+    auto retried = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, bytes.size(), nullptr, 0);
+    ASSERT_TRUE(retried.has_value()) << "retry err=" << error::toString(retried.error());
+    auto result = harness.bus.waitTransferBackend(context);
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(driver.transmitted, bytes);
+}
+
+TEST(EspidfSpiMaster, DiscardedReceiveQueueKeepsLentRunsUntilReaped)
+{
+    DmaCapableScope dma;
+    Harness harness;
+    auto& context          = harness.accessor.context;
+    auto& driver           = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc            = *bus::defaultLocalResources().memory;
+    const auto free_before = alloc.freeTempBlocks();
+    const auto bytes       = patternBytes(6 * frame::kMaxDataPayload, 5);
+    ReceiveRuns rx{alloc};
+    ASSERT_TRUE(rx.push(bytes));
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 2u);
+
+    // A timeout cancels the stream while both runs are with the driver.
+    rx.decoder.discardBlockStream(ReceiveRuns::kStream);
+    // Anyone may take the free pool blocks now. Lent runs must not be among them.
+    std::vector<void*> scribbled;
+    m5hal_hostharness::denyDmaHeapAlloc = true;
+    while (true) {
+        void* p = alloc.allocate(memory::Allocator::tempBlockSize(), memory::usage_t::Temp);
+        if (p == nullptr) break;
+        std::memset(p, 0xee, memory::Allocator::tempBlockSize());
+        scribbled.push_back(p);
+    }
+    m5hal_hostharness::denyDmaHeapAlloc = false;
+
+    auto result = harness.bus.waitTransferBackend(context);
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(driver.transmitted, bytes);
+    EXPECT_EQ(rx.blocks->blockCount(), 0u);
+    for (void* p : scribbled) alloc.deallocate(p);
+    rx.decoder.destroyStream(ReceiveRuns::kStream);
+    EXPECT_EQ(alloc.freeTempBlocks(), free_before);
+}
+
+TEST(EspidfSpiMaster, FailedReapDetachesLeasesBeforeTheSourceIsDestroyed)
+{
+    DmaCapableScope dma;
+    // Both queued leases come from the first run; the second run is unlent.
+    Harness harness{accessConfig(), busConfig(), 0, 640u * 8u};
+    auto& context    = harness.accessor.context;
+    auto& driver     = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc      = *bus::defaultLocalResources().memory;
+    const auto bytes = patternBytes(6 * frame::kMaxDataPayload, 11);
+    ReceiveRuns rx{alloc};
+    ASSERT_TRUE(rx.push(bytes));
+    const auto used_before = alloc.usedBlocks();
+    auto source = std::make_unique<m5::hal::v2::remote::detail::StreamReceiveSource>(*rx.blocks, bytes.size());
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, source.get(), bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 2u);
+
+    driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
+    auto failed                            = harness.bus.waitTransferBackend(context);
+    EXPECT_FALSE(failed.has_value());
+    EXPECT_FALSE(harness.accessor.endAccess().has_value());
+    // The owner gives up on the stream: ASan reports any later call into it.
+    source.reset();
+    rx.decoder.destroyStream(ReceiveRuns::kStream);
+    // The unlent run is freed with the queue; the lent one stays with the bus.
+    EXPECT_EQ(alloc.usedBlocks(), used_before - 1u);
+    EXPECT_EQ(driver.queued.size(), 2u);
+
+    driver.result_error_without_descriptor = ESP_OK;
+    ASSERT_TRUE(harness.bus.close().has_value());
+    EXPECT_TRUE(driver.queued.empty());
+    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + 1260));
+    EXPECT_EQ(alloc.usedBlocks(), used_before - data::BlockSource::kMaxRunBlocks - 1u);
+}
+
+TEST(EspidfSpiMaster, PlainBlockSourceEndsNaturallyAfterItsLeases)
+{
+    DmaCapableScope dma;
+    Harness harness;
+    auto& context    = harness.accessor.context;
+    auto& driver     = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc      = *bus::defaultLocalResources().memory;
+    const auto bytes = patternBytes(300, 13);
+    ReceiveRuns rx{alloc};
+    ASSERT_TRUE(rx.push(bytes));
+
+    // The declared length exceeds the queue. While the only run is on loan
+    // the queue is not at its end, and that must not read as a stall.
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, rx.blocks, 2 * bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 1u);
+    auto result = harness.bus.waitTransferBackend(context);
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(result->tx, bytes.size());
+    EXPECT_EQ(driver.transmitted, bytes);
+}
+
+TEST(EspidfSpiMaster, HalfDuplexReceiveAfterEarlyTxEndGetsItsBuffer)
+{
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi), busConfig().setPinMiso(-1)};
+    auto& driver = m5hal_hostharness::fakeSpiMaster();
+    const std::array<uint8_t, 4> tx{1, 2, 3, 4};
+    data::MemorySource source{tx.data(), tx.size()};
+    std::array<uint8_t, 64> rx{};
+    data::MemorySink sink{rx.data(), rx.size()};
+
+    // The Source ends before the declared TX length, so the RX phase starts
+    // while TX is still owed.
+    auto result = harness.accessor.transfer(spi::TransferDesc{}, &source, 2 * tx.size(), &sink, rx.size());
+    ASSERT_TRUE(result.has_value()) << "transfer err=" << error::toString(result.error());
+    EXPECT_EQ(result->tx, tx.size());
+    EXPECT_EQ(result->rx, rx.size());
+    EXPECT_EQ(driver.data_lengths, (std::vector<std::pair<size_t, size_t>>{{32, 0}, {0, 512}}));
+    EXPECT_EQ(driver.transmitted, (std::vector<uint8_t>{tx.begin(), tx.end()}));
+    EXPECT_TRUE(std::all_of(rx.begin(), rx.end(), [](uint8_t v) { return v == 0x40; }));
+}
+
+TEST(EspidfSpiMaster, SharedMosiUsesThreeWireOnABusThatWiresMiso)
+{
+    // MISO is wired (busConfig), yet the device answers on MOSI: the 3-wire
+    // flag follows the accessor's data path, not the bus wiring.
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi)};
+    auto& driver = m5hal_hostharness::fakeSpiMaster();
+    std::array<uint8_t, 4> rx{};
+
+    auto read = harness.accessor.transfer(spi::TransferDesc{}, {}, {rx.data(), rx.size()});
+    ASSERT_TRUE(read.has_value()) << "transfer err=" << error::toString(read.error());
+    EXPECT_EQ(read->rx, rx.size());
+    EXPECT_NE(driver.device_flags & SPI_DEVICE_3WIRE, 0u);
+    EXPECT_NE(driver.device_flags & SPI_DEVICE_HALFDUPLEX, 0u);
+
+    // A full-duplex device on the same bus gets its own device without the
+    // flag: the device cache keys on the data path.
+    auto ended = harness.accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(harness.accessor.setConfig(accessConfig()).has_value());
+    ASSERT_TRUE(harness.accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
+    auto full = harness.accessor.transfer(spi::TransferDesc{}, {}, {rx.data(), rx.size()});
+    ASSERT_TRUE(full.has_value()) << "transfer err=" << error::toString(full.error());
+    EXPECT_EQ(driver.device_flags & SPI_DEVICE_3WIRE, 0u);
+    EXPECT_EQ(driver.device_flags & SPI_DEVICE_HALFDUPLEX, 0u);
+}
+
+TEST(EspidfSpiMaster, MosiSharedRxIsAdvertisedWheneverMosiIsWired)
+{
+    // HalfDuplexSharedMosi is a per-device choice, so wiring MISO does not
+    // withdraw the feature; only a missing MOSI does.
+    {
+        Harness harness{};
+        auto caps = harness.bus.capabilities();
+        EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::FullDuplex));
+        EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::MosiSharedRx));
+    }
+    {
+        Harness harness{accessConfig(), busConfig().setPinMiso(-1)};
+        auto caps = harness.bus.capabilities();
+        EXPECT_FALSE(caps.supports(::m5::hal::v2::bus::BusFeature::FullDuplex));
+        EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::MosiSharedRx));
+    }
+    {
+        Harness harness{accessConfig(), busConfig().setPinMosi(-1)};
+        auto caps = harness.bus.capabilities();
+        EXPECT_FALSE(caps.supports(::m5::hal::v2::bus::BusFeature::MosiSharedRx));
+    }
+}
+
+TEST(EspidfSpiMaster, PlainHalfDuplexDoesNotFallBackToMosiWithoutMiso)
+{
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplex), busConfig().setPinMiso(-1)};
+    auto& driver           = m5hal_hostharness::fakeSpiMaster();
+    const auto poll_before = std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit");
+    std::array<uint8_t, 4> rx{};
+    spi::TransferDesc desc{};
+    desc.command_bytes = 1;
+    desc.command       = 0x0a;
+
+    auto read = harness.accessor.transfer(desc, {}, {rx.data(), rx.size()});
+    ASSERT_FALSE(read.has_value());
+    EXPECT_EQ(read.error(), error::error_t::UNSUPPORTED);
+    // Rejected before the command phase reached the wire.
+    EXPECT_EQ(std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit"), poll_before);
+    EXPECT_EQ(driver.queue_attempts, 0u);
+    EXPECT_EQ(driver.device_flags & SPI_DEVICE_3WIRE, 0u);
+}
+
+TEST(EspidfSpiMaster, SharedMosiWithoutMosiIsUnsupportedBeforeTheWire)
+{
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi), busConfig().setPinMosi(-1)};
+    auto& driver           = m5hal_hostharness::fakeSpiMaster();
+    const auto poll_before = std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit");
+    std::array<uint8_t, 4> rx{};
+
+    auto read = harness.accessor.transfer(spi::TransferDesc{}, {}, {rx.data(), rx.size()});
+    ASSERT_FALSE(read.has_value());
+    EXPECT_EQ(read.error(), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit"), poll_before);
+    EXPECT_EQ(driver.queue_attempts, 0u);
+}
+
+TEST(EspidfSpiMaster, DcModeNoneLeavesTheBusDcPinAlone)
+{
+    // The fake fails a low write on pin 6, so any D/C drive shows as an error.
+    constexpr int kBusDc = 6;
+    auto bus_config      = busConfig();
+    bus_config.pin_dc    = kBusDc;
+    const std::array<uint8_t, 2> tx{0x12, 0x34};
+    spi::TransferDesc desc{};
+    desc.command_bytes    = 1;
+    desc.command          = 0x2c;
+    desc.command_dc_level = 0;
+    desc.data_dc_level    = 1;
+
+    {
+        Harness harness{accessConfig(), bus_config};
+        m5hal_hostharness::gpioFailLevelPin = kBusDc;
+        m5hal_hostharness::gpioFailLevel    = 0;
+        auto sent                           = harness.accessor.transfer(desc, {tx.data(), tx.size()}, {});
+        m5hal_hostharness::gpioFailLevelPin = -1;
+        m5hal_hostharness::gpioFailLevel    = -1;
+        ASSERT_TRUE(sent.has_value()) << "transfer err=" << error::toString(sent.error());
+        EXPECT_EQ(sent->tx, tx.size());
+    }
+    {
+        // Control: the same transfer under DcMode::Pin does drive the bus pin.
+        Harness harness{accessConfig().setDcMode(spi::DcMode::Pin), bus_config};
+        m5hal_hostharness::gpioFailLevelPin = kBusDc;
+        m5hal_hostharness::gpioFailLevel    = 0;
+        auto sent                           = harness.accessor.transfer(desc, {tx.data(), tx.size()}, {});
+        m5hal_hostharness::gpioFailLevelPin = -1;
+        m5hal_hostharness::gpioFailLevel    = -1;
+        EXPECT_FALSE(sent.has_value());
+    }
+}
+
+TEST(EspidfSpiMaster, DcModePinWithoutAnyDcPinIsUnsupportedBeforeTheWire)
+{
+    Harness harness{accessConfig().setDcMode(spi::DcMode::Pin)};
+    auto& driver           = m5hal_hostharness::fakeSpiMaster();
+    const auto poll_before = std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit");
+    const std::array<uint8_t, 2> tx{0x12, 0x34};
+    spi::TransferDesc desc{};
+    desc.command_bytes = 1;
+    desc.command       = 0x2c;
+
+    auto sent = harness.accessor.transfer(desc, {tx.data(), tx.size()}, {});
+    ASSERT_FALSE(sent.has_value());
+    EXPECT_EQ(sent.error(), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit"), poll_before);
+    EXPECT_EQ(driver.queue_attempts, 0u);
+}
+
+TEST(EspidfSpiMaster, UnimplementedShapesAreUnsupportedBeforeTheWire)
+{
+    const std::array<uint8_t, 2> tx{0x12, 0x34};
+    spi::TransferDesc quad_data{};
+    quad_data.command_bytes = 1;
+    quad_data.command       = 0x32;
+    quad_data.setLineWidths(spi::LaneWidth::Single, spi::LaneWidth::Single, spi::LaneWidth::Quad);
+    spi::TransferDesc single{};
+    single.command_bytes = 1;
+    single.command       = 0x2c;
+
+    struct Case {
+        spi::MasterAccessConfig access;
+        spi::TransferDesc desc;
+    };
+    const Case cases[] = {
+        {accessConfig().setDataPath(spi::DataPath::HalfDuplex), quad_data},
+        {accessConfig()
+             .setDataPath(spi::DataPath::HalfDuplex)
+             .setLineWidths(spi::LaneWidth::Quad, spi::LaneWidth::Quad, spi::LaneWidth::Quad),
+         single},
+        {accessConfig().setupWithDcBit(), single},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        SCOPED_TRACE(i);
+        Harness harness{cases[i].access};
+        auto& driver           = m5hal_hostharness::fakeSpiMaster();
+        const auto poll_before = std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit");
+        auto sent              = harness.accessor.transfer(cases[i].desc, {tx.data(), tx.size()}, {});
+        ASSERT_FALSE(sent.has_value());
+        EXPECT_EQ(sent.error(), error::error_t::UNSUPPORTED);
+        EXPECT_EQ(std::count(driver.call_order.begin(), driver.call_order.end(), "polling_transmit"), poll_before);
+        EXPECT_EQ(driver.queue_attempts, 0u);
+    }
+}
+
+TEST(EspidfSpiMaster, DummyCyclesUseTheDriverDummyPhase)
+{
+    Harness harness{accessConfig().setDataPath(spi::DataPath::HalfDuplexSharedMosi)};
+    auto& driver = m5hal_hostharness::fakeSpiMaster();
+    std::array<uint8_t, 3> rx{};
+    spi::TransferDesc desc{};
+    desc.command_bytes = 1;
+    desc.command       = 0x2e;
+    desc.dummy_cycles  = 8;
+
+    auto read = harness.accessor.transfer(desc, {}, {rx.data(), rx.size()});
+    ASSERT_TRUE(read.has_value()) << "transfer err=" << error::toString(read.error());
+    EXPECT_EQ(read->rx, rx.size());
+    EXPECT_EQ(driver.variable_dummy_bits, (std::vector<uint8_t>{8}));
+    // The dummy phase is not a data phase: only the RX data shows up there.
+    EXPECT_EQ(driver.data_lengths, (std::vector<std::pair<size_t, size_t>>{{0, 24}}));
+}
+
+TEST(EspidfSpiMaster, BeginOperationConfiguresCsAndAccessorDcViaGpioConfig)
+{
+    m5hal_hostharness::gpioConfiguredMask = 0;
+    {
+        auto cfg = accessConfig().setPinCs(5).setupWithPinDc(15);
+        Harness harness{cfg, busConfig().setPinDc(-1)};
+        EXPECT_NE(m5hal_hostharness::gpioConfiguredMask & (1ULL << 5), 0u);
+        EXPECT_NE(m5hal_hostharness::gpioConfiguredMask & (1ULL << 15), 0u);
+    }
+    m5hal_hostharness::gpioConfiguredMask = 0;
+    {
+        auto cfg = accessConfig().setPinCs(5).setPinDc(15).setDcMode(spi::DcMode::None);
+        Harness harness{cfg, busConfig().setPinDc(-1)};
+        EXPECT_NE(m5hal_hostharness::gpioConfiguredMask & (1ULL << 5), 0u);
+        EXPECT_EQ(m5hal_hostharness::gpioConfiguredMask & (1ULL << 15), 0u);
+    }
+}
+
+TEST(EspidfSpiMaster, SecondBounceWaitsForTheQueuedChunkWithoutBlocking)
+{
+    Harness harness;
+    auto& context = harness.accessor.context;
+    auto& driver  = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc   = *bus::defaultLocalResources().memory;
+    const auto tx = patternBytes(2 * dma_chunk, 17);
+    data::MemorySource source{tx.data(), tx.size()};
+
+    // Leave room for exactly one chunk's bounce.
+    const size_t chunk_blocks = dma_chunk / memory::Allocator::tempBlockSize();
+    memory::TempBuffer reserved{alloc, (alloc.freeTempBlocks() - chunk_blocks) * memory::Allocator::tempBlockSize()};
+    ASSERT_TRUE(alloc.isTempPoolAllocation(reserved.data()));
+    ASSERT_EQ(alloc.freeTempBlocks(), chunk_blocks);
+    m5hal_hostharness::denyDmaHeapAlloc = true;
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, &source, tx.size(), nullptr, 0);
+    EXPECT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    EXPECT_EQ(driver.queued.size(), 1u);
+    EXPECT_TRUE(harness.bus.transferBusyBackend(context));
+    EXPECT_EQ(driver.queued.size(), 1u);
+
+    driver.ready = 1;
+    EXPECT_TRUE(harness.bus.transferBusyBackend(context));
+    EXPECT_EQ(driver.queued.size(), 1u);
+    EXPECT_EQ(driver.transmitted.size(), dma_chunk);
+    // Progress polls never blocked on the driver.
+    EXPECT_EQ(callIndex(driver.call_order, "wait_result"), driver.call_order.size());
+
+    auto result                         = harness.bus.waitTransferBackend(context);
+    m5hal_hostharness::denyDmaHeapAlloc = false;
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(result->tx, tx.size());
+    EXPECT_EQ(driver.transmitted, tx);
+}
+
+TEST(EspidfSpiMaster, WaitingForInputBorrowsNoBounce)
+{
+    const auto tx = patternBytes(3 * dma_chunk, 19);
+    RefillableSource source{{tx.data(), tx.size()}};
+    Harness harness;
+    auto& context          = harness.accessor.context;
+    auto& alloc            = *bus::defaultLocalResources().memory;
+    const auto free_before = alloc.freeTempBlocks();
+    const auto heap_before = m5hal_hostharness::alignedHeapAllocations;
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, &source, tx.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(harness.bus.transferBusyBackend(context));
+        EXPECT_EQ(alloc.freeTempBlocks(), free_before);
+    }
+    EXPECT_EQ(m5hal_hostharness::alignedHeapAllocations, heap_before);
+    EXPECT_TRUE(m5hal_hostharness::fakeSpiMaster().queued.empty());
+
+    source.available = tx.size();
+    auto result      = harness.bus.waitTransferBackend(context);
+    ASSERT_TRUE(result.has_value()) << "wait err=" << error::toString(result.error());
+    EXPECT_EQ(m5hal_hostharness::fakeSpiMaster().transmitted, tx);
 }
 
 TEST(RuntimeTaskIdentity, NullSkipsSelfLockAndCloseChecks)
@@ -1476,6 +2042,225 @@ TEST(RuntimeTaskIdentity, NullSkipsSelfLockAndCloseChecks)
     }
     auto closed = harness.bus.close();
     EXPECT_TRUE(closed.has_value()) << error::toString(closed.error());
+}
+
+namespace {
+
+// A bus destroyed while the driver keeps its descriptors leaves their
+// memory to the driver for good. Allocations made in this scope are not
+// leak reports.
+struct IntendedLeakScope {
+    IntendedLeakScope()
+    {
+#if defined(M5HAL_TEST_LEAK_CHECKER)
+        __lsan_disable();
+#endif
+    }
+    ~IntendedLeakScope()
+    {
+#if defined(M5HAL_TEST_LEAK_CHECKER)
+        __lsan_enable();
+#endif
+    }
+};
+
+// Reads records of kRecord bytes; eof() ends the first record even though
+// the queue holds more.
+class FirstRecordSource : public data::BlockSource {
+public:
+    using BlockSource::BlockSource;
+
+    result_t<data::ConstDataSpan> peek(size_t max_len) override
+    {
+        const size_t left = kRecord - _read;
+        return BlockSource::peek(max_len < left ? max_len : left);
+    }
+
+    result_t<void> advance(size_t n) override
+    {
+        auto advanced = BlockSource::advance(n);
+        if (advanced.has_value()) _read += n;
+        return advanced;
+    }
+
+    bool eof() const override
+    {
+        return _read >= kRecord || BlockSource::eof();
+    }
+
+    bool closed() const override
+    {
+        return true;
+    }
+
+    static constexpr size_t kRecord = 4;
+
+private:
+    size_t _read = 0;
+};
+
+}  // namespace
+
+TEST(EspidfSpiMaster, BusLeftWithQueuedDescriptorsKeepsItsBouncePool)
+{
+    IntendedLeakScope leak;
+    m5hal_hostharness::resetSpiMaster();
+    auto& driver = m5hal_hostharness::fakeSpiMaster();
+    // A resource domain that the caller destroys right after the bus. The
+    // SPI master reads only its allocator: with no CS pin there is no GPIO
+    // to set up, and no service runs, so those handles are never used and
+    // only mark the context as complete.
+    alignas(std::max_align_t) static unsigned char unused_handle[64];
+    auto domain        = std::make_shared<memory::Allocator>();
+    auto resources     = bus::LocalResourceContext{};
+    resources.gpio     = reinterpret_cast<m5::hal::v2::gpio::GPIOGroup*>(unused_handle);
+    resources.services = reinterpret_cast<m5::hal::v2::service::ServiceRunner*>(unused_handle);
+    resources.memory   = domain.get();
+    resources.lifetime = domain;
+    ASSERT_TRUE(resources.valid());
+    auto access   = accessConfig();
+    access.pin_cs = -1;
+    std::array<uint8_t, 16> tx{};
+    for (size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<uint8_t>(0xa0 + i);
+    data::MemorySource source{tx.data(), tx.size()};
+    std::array<uint8_t, 16> rx{};
+    data::MemorySink sink{rx.data(), rx.size()};
+    {
+        ProbeBus bus;
+        bus.bindLocalResources(resources);
+        const auto initialized = bus.init(busConfig());
+        ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+        ProbeAccessor accessor{bus, access};
+        const auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+        auto started = bus.transferBackend(accessor.context, spi::TransferDesc{}, &source, tx.size(), &sink, rx.size());
+        ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+        ASSERT_EQ(driver.queued.size(), 1u);
+        EXPECT_TRUE(domain->isTempPoolAllocation(driver.queued.front()->tx_buffer));
+        driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
+        EXPECT_FALSE(bus.waitTransferBackend(accessor.context).has_value());
+        (void)accessor.endAccess();
+    }
+    resources = {};
+    domain.reset();
+
+    // The driver still owns the descriptor and keeps using its buffers.
+    // ASan reports any access to memory freed with the domain's pool.
+    ASSERT_EQ(driver.queued.size(), 1u);
+    auto* descriptor = driver.queued.front();
+    ASSERT_NE(descriptor->tx_buffer, nullptr);
+    ASSERT_NE(descriptor->rx_buffer, nullptr);
+    EXPECT_TRUE(std::equal(tx.begin(), tx.end(), static_cast<const uint8_t*>(descriptor->tx_buffer)));
+    std::memset(descriptor->rx_buffer, 0x5c, rx.size());
+    driver.queued.clear();
+}
+
+TEST(EspidfSpiMaster, DetachedRunOutlivesTheReceiveQueueAllocator)
+{
+    DmaCapableScope dma;
+    Harness harness;
+    auto& context = harness.accessor.context;
+    auto& driver  = m5hal_hostharness::fakeSpiMaster();
+    // The receive queue has its own allocator, destroyed before the bus
+    // gets the descriptor back.
+    auto alloc       = std::make_unique<memory::Allocator>();
+    auto rx          = std::make_unique<ReceiveRuns>(*alloc);
+    const auto bytes = patternBytes(300, 17);
+    ASSERT_TRUE(rx->push(bytes));
+    auto source = std::make_unique<m5::hal::v2::remote::detail::StreamReceiveSource>(*rx->blocks, bytes.size());
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, source.get(), bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 1u);
+    const auto* sent = static_cast<const uint8_t*>(driver.queued.front()->tx_buffer);
+    EXPECT_TRUE(alloc->isTempPoolAllocation(sent));
+
+    driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
+    EXPECT_FALSE(harness.bus.waitTransferBackend(context).has_value());
+    EXPECT_FALSE(harness.accessor.endAccess().has_value());
+    source.reset();
+    rx.reset();
+    alloc.reset();
+    EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), sent));
+
+    // The late reap returns the run through the detached owner.
+    driver.result_error_without_descriptor = ESP_OK;
+    const auto closed                      = harness.bus.close();
+    ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
+    EXPECT_TRUE(driver.queued.empty());
+    EXPECT_EQ(driver.transmitted, bytes);
+}
+
+TEST(EspidfSpiMaster, SharedRunIsReturnedOnceTheReapAndTheTailReadAreDone)
+{
+    // A failed transfer detaches a lease in the middle of a run while the
+    // pool is full and there is no fallback heap. The queue and the bus
+    // share the run; ASan reports a return before both are done, or twice.
+    DmaCapableScope dma;
+    Harness harness{accessConfig(), busConfig(), 0, 300u * 8u};
+    auto& context = harness.accessor.context;
+    auto& driver  = m5hal_hostharness::fakeSpiMaster();
+    const memory::FallbackOps no_heap{+[](size_t, memory::usage_t) -> void* { return nullptr; }, +[](void*) {}};
+    memory::Allocator alloc{no_heap};
+    const auto bytes = patternBytes(1000, 23);
+    ReceiveRuns rx{alloc};
+    ASSERT_TRUE(rx.push(bytes));
+    ASSERT_EQ(rx.blocks->blockCount(), 1u);
+    std::vector<void*> held;
+    while (void* block = alloc.allocate(1, memory::usage_t::Temp)) held.push_back(block);
+    auto source = std::make_unique<m5::hal::v2::remote::detail::StreamReceiveSource>(*rx.blocks, bytes.size());
+
+    auto started = harness.bus.transferBackend(context, spi::TransferDesc{}, source.get(), bytes.size(), nullptr, 0);
+    ASSERT_TRUE(started.has_value()) << "start err=" << error::toString(started.error());
+    ASSERT_EQ(driver.queued.size(), 2u);
+    const size_t lent = (driver.queued[0]->length + driver.queued[1]->length) / 8u;
+    ASSERT_LT(lent, bytes.size());
+    const size_t rest                      = bytes.size() - lent;
+    driver.result_error_without_descriptor = ESP_ERR_INVALID_ARG;
+    EXPECT_FALSE(harness.bus.waitTransferBackend(context).has_value());
+    EXPECT_FALSE(harness.accessor.endAccess().has_value());
+    source.reset();
+    // The bytes no descriptor asked for stay queued in the shared run.
+    EXPECT_EQ(rx.blocks->totalBuffered(), rest);
+    const size_t used = alloc.usedBlocks();
+
+    driver.result_error_without_descriptor = ESP_OK;
+    const auto closed                      = harness.bus.close();
+    ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
+    EXPECT_EQ(driver.transmitted, std::vector<uint8_t>(bytes.begin(), bytes.begin() + lent));
+    EXPECT_EQ(alloc.usedBlocks(), used);
+
+    auto tail = rx.blocks->peek(1000);
+    ASSERT_TRUE(tail.has_value()) << "err=" << error::toString(tail.error());
+    ASSERT_EQ(tail->size, rest);
+    EXPECT_TRUE(std::equal(bytes.begin() + lent, bytes.end(), tail->data));
+    ASSERT_TRUE(rx.blocks->advance(rest).has_value());
+    EXPECT_EQ(alloc.usedBlocks(), held.size());
+    for (void* block : held) alloc.deallocate(block);
+}
+
+TEST(EspidfSpiMaster, DerivedBlockSourceIsSentThroughItsOwnEof)
+{
+    DmaCapableScope dma;
+    Harness harness;
+    auto& driver = m5hal_hostharness::fakeSpiMaster();
+    auto& alloc  = *bus::defaultLocalResources().memory;
+    FirstRecordSource records{alloc};
+    auto* run = static_cast<uint8_t*>(alloc.allocate(8, memory::usage_t::Temp));
+    ASSERT_NE(run, nullptr);
+    for (uint8_t i = 0; i < 8; ++i) run[i] = static_cast<uint8_t>(0x10 + i);
+    ASSERT_TRUE(records.addBlock(run, 8));
+
+    // The caller asks for more than the record. The copy path stops where
+    // eof() says; sending the queue in place would put the next record on
+    // the wire.
+    auto result = harness.accessor.transfer(spi::TransferDesc{}, &records, 8, nullptr, 0);
+    ASSERT_TRUE(result.has_value()) << "transfer err=" << error::toString(result.error());
+    auto ended = harness.accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    EXPECT_EQ(driver.transmitted, (std::vector<uint8_t>{0x10, 0x11, 0x12, 0x13}));
+    for (const auto* descriptor : driver.queued) EXPECT_NE(descriptor->tx_buffer, run);
+    EXPECT_EQ(records.totalBuffered(), 4u);
 }
 
 int main(int argc, char** argv)

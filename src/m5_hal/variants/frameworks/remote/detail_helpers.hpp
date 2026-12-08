@@ -14,6 +14,14 @@
 namespace m5::hal::v2::remote {
 namespace detail {
 
+inline bool admissionExpired(const bus::OperationRuntime& runtime, bus::Wait remaining, uint64_t now_us)
+{
+    const auto& budget        = runtime.budget;
+    const bool budget_expired = budget.representable() && !budget.forever() && budget.microseconds() != 0 &&
+                                remaining.representable() && remaining.microseconds() == 0;
+    return bus::queueWaitExpired(runtime, now_us) || budget_expired;
+}
+
 inline result_t<bus::TransferTotals> decodeStreamTotals(data::ConstDataSpan stored,
                                                         const bus::TransferTotals& requested, bool succeeded)
 {
@@ -96,7 +104,8 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
     }
     const size_t envelope_end = tail_off + envelope_size;
     bool seen[Capabilities::kMaxEntries]{};
-    bool seen_wait = false;
+    bool seen_wait     = false;
+    bool seen_liveness = false;
     while (tail_off < envelope_end) {
         if (envelope_end - tail_off < 2) {
             return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
@@ -114,6 +123,21 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
                 return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
             seen_wait = true;
             tail_off  = tlv_end;
+            continue;
+        }
+        if (tag == kHelloExtensionLiveness) {
+            if (seen_liveness || len < 3) return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+            const uint8_t liveness_flags = resp.data[tail_off];
+            const uint8_t workers        = resp.data[tail_off + 1];
+            const uint8_t inflight       = resp.data[tail_off + 2];
+            if ((liveness_flags & kLivenessFlagSeqList) != 0 && workers >= 1 && inflight >= 1) {
+                caps.supports_liveness   = true;
+                caps.supports_concurrent = (liveness_flags & kLivenessFlagConcurrent) != 0;
+                caps.max_workers         = workers;
+                caps.max_inflight        = inflight;
+            }
+            seen_liveness = true;
+            tail_off      = tlv_end;
             continue;
         }
         if (tag != kHelloExtensionBusCapabilities) {
@@ -203,9 +227,8 @@ inline result_t<void> decodeResponseOutcome(data::ConstDataSpan response, bus::O
                                             bool* authoritative = nullptr)
 {
     if (authoritative != nullptr) *authoritative = false;
-    bytecode::BytecodeRunner decoder{memory::defaultAllocator()};
-    decoder.setReceiveOnly(true);
-    auto decoded = decoder.run(response);
+    ResponseDecoder decoder;
+    auto decoded = decoder.decode(response);
     if (!decoded.has_value()) return m5::stl::make_unexpected(decoded.error());
     if (!decoder.statusReported() || !decoder.outcomeReported())
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
@@ -218,20 +241,20 @@ inline result_t<void> decodeResponseOutcome(data::ConstDataSpan response, bus::O
     return {};
 }
 
-inline result_t<void> decodeResponseStatus(data::ConstDataSpan resp, bytecode::BytecodeRunner* runner = nullptr)
+inline result_t<void> decodeResponseStatus(data::ConstDataSpan resp, ResponseDecoder* decoder = nullptr)
 {
-    bytecode::BytecodeRunner local_runner{memory::defaultAllocator()};
-    bytecode::BytecodeRunner& r = runner != nullptr ? *runner : local_runner;
-    r.setReceiveOnly(true);
-    auto run = r.run(resp);
+    ResponseDecoder local_decoder;
+    ResponseDecoder& r = decoder != nullptr ? *decoder : local_decoder;
+    auto run           = r.decode(resp);
     if (!run.has_value()) {
         return m5::stl::make_unexpected(run.error());
     }
     if (!r.statusReported()) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
-    if (error::isError(r.reportedStatus())) {
-        return m5::stl::make_unexpected(r.reportedStatus());
+    const auto status = r.reportedStatus();
+    if (error::isError(status)) {
+        return m5::stl::make_unexpected(status);
     }
     return {};
 }

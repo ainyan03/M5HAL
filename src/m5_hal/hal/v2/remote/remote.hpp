@@ -2,6 +2,7 @@
 #ifndef M5_HAL_REMOTE_REMOTE_HPP_
 #define M5_HAL_REMOTE_REMOTE_HPP_
 
+#include "message_codec.hpp"
 #include "../assert.hpp"
 #include "../bytecode/bytecode.hpp"
 #include "../data.hpp"
@@ -21,7 +22,7 @@
 // =============================================================================
 // Remote script execution support shared by the mux remote transport.
 // Server executes bytecode request scripts on a BytecodeRunner and writes
-// response scripts. What is registered on the server's runner is exactly
+// response records. What is registered on the server's runner is exactly
 // what a remote peer can reach (registration = allowlist).
 // =============================================================================
 
@@ -31,25 +32,23 @@
  */
 namespace m5::hal::v2::remote {
 
-constexpr uint8_t kProtocolVersion = 2;  ///< Hello/HelloResp proto_ver.
+constexpr uint8_t kProtocolVersion = 3;  ///< Hello/HelloResp proto_ver.
 
-constexpr size_t kMaxScriptSize = frame::kMaxPayload;  ///< 252. Max bytecode payload per frame.
-// Response: StoreData header (3), worst ReportError (4), ReportOutcome
-// (6), terminator (1). A complete maximum record fits without splitting.
-constexpr size_t kMaxTransferRx = kMaxScriptSize - (3 + 4 + 6 + 1);
-static_assert(kMaxTransferRx == 238, "Update the response overhead derivation with the protocol");
-// BusWait adds 13 bytes before the atomic transfer. Configuration is a
-// separate RPC and therefore consumes none of the atomic payload capacity.
-constexpr size_t kMaxAtomicI2CTxBase = kMaxScriptSize - (9 + 13);
-constexpr size_t kMaxAtomicSPITx     = kMaxScriptSize - (23 + 13);
+constexpr size_t kMaxScriptSize   = frame::kMaxPayload;  ///< Frame scratch capacity, including the request envelope.
+constexpr uint8_t kReqFlagHasWait = 0x01;
+// Status, flags, script-relative offset (one byte within a frame), outcome,
+// store count, store ID and length.
+constexpr size_t kMaxTransferRx = kMaxScriptSize - (2 + 1 + 4 + 1 + 2);
+// The optional wait occupies five bytes including the envelope flags.
+constexpr size_t kMaxAtomicI2CTxBase = kMaxScriptSize - (9 + 5);
+constexpr size_t kMaxAtomicSPITx     = kMaxScriptSize - (24 + 5);
 /*!
   @brief Default store slot for response data.
 
   Used as the `store_id` argument wherever a proxy bus encodes a single
-  receive buffer into the response script. Distinguished from
+  receive buffer into the response. Distinguished from
   `bytecode::kDiscardStoreId` (0xFF), which signals "do not store".
-  Every `request()` call resets the runner's store slots before decoding
-  the response, so slot 0 is always fresh after each round trip.
+  Store IDs are scoped to a single response.
  */
 constexpr uint8_t kDefaultStoreId = 0;
 /*! @brief Round-trip margin added on top of every derived remote response timeout (spec §UART proxy). */
@@ -196,20 +195,6 @@ constexpr uint32_t remotePcmResponseTimeoutMs(uint32_t sample_rate_hz, uint32_t 
 
 }  // namespace detail
 
-/*!
-  @brief Map a remote-reported i8 error code into the local error_t.
-
-  Codes this build does not know fold into `REMOTE_FAULT`, so a newer
-  server never breaks an older host (spec §error mapping).
- */
-constexpr m5::hal::v2::error::error_t mapRemoteError(int8_t code)
-{
-    return (code >= static_cast<int8_t>(m5::hal::v2::error::error_t::WOULD_BLOCK) &&
-            code <= static_cast<int8_t>(m5::hal::v2::error::error_t::ASYNC_RUNNING))
-               ? static_cast<m5::hal::v2::error::error_t>(code)
-               : m5::hal::v2::error::error_t::REMOTE_FAULT;
-}
-
 struct DeviceConfig {
     uint32_t baud_rate                      = 3000000;
     uint32_t response_timeout_ms            = 2000;
@@ -223,6 +208,9 @@ constexpr uint8_t kHelloFlagBusCapabilities      = 0x04u;
 constexpr uint8_t kHelloExtensionBusCapabilities = 0x01u;
 constexpr uint8_t kHelloFlagWaitAndOutcome       = 0x08u;
 constexpr uint8_t kHelloExtensionWaitAndOutcome  = 0x02u;
+constexpr uint8_t kHelloExtensionLiveness        = 0x03u;
+constexpr uint8_t kLivenessFlagSeqList           = 0x01u;
+constexpr uint8_t kLivenessFlagConcurrent        = 0x02u;
 
 /*! @brief Capability summary carried by `HelloResp`. */
 struct Capabilities {
@@ -239,6 +227,10 @@ struct Capabilities {
     bool supports_bus_create        = false;
     bool has_bus_capabilities       = false;
     bool supports_wait_outcome      = false;
+    bool supports_liveness          = false;
+    bool supports_concurrent        = false;
+    uint8_t max_workers             = 1;
+    uint8_t max_inflight            = 1;
     uint32_t server_max_interval_ms = 0;
     size_t bus_count                = 0;
     BusEntry buses[kMaxEntries];

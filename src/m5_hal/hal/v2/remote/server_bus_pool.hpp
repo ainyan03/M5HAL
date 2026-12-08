@@ -4,6 +4,16 @@
 
 #include "remote.hpp"
 
+#ifndef M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX
+#define M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX 16
+#endif
+static_assert(M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX >= 1 && M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX <= 254,
+              "M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX must be within 1..254");
+
+namespace m5::hal::v2 {
+class Hal;
+}
+
 // arduino-esp32 only (see server_bus_pool.inl's HAS_ARDUINO_PROVIDER_):
 // other Arduino cores (RP2040 / SAMD51) declare SPIClass inside their own
 // `arduino::` namespace, not the global namespace — a bare forward-declare
@@ -25,65 +35,29 @@ using pins_claimed_fn_t = void (*)(void* ctx, const types::gpio_number_t* pins, 
 
 // ---- physical pool ----------------------------------------------------------
 
-struct PhysI2CSlot {
+struct PhysBusSlot {
+    types::bus_kind_t kind = types::bus_kind_t::Unknown;
+    bus::BusHandleToken handle{};
+    uint8_t refcount = 0;
     bool used        = false;
-    bool quarantined = false;
+    bool quarantined = false;  ///< Diagnostic snapshot from the last release/retry; registry is authoritative.
     bool adopted     = false;
-    uint8_t refcount = 0;
-    i2c::Bus bus;
-    uint8_t cfg[kServerPinConfigMax];
-    uint8_t cfg_len = 0;
-#if defined(M5HAL_FRAMEWORK_HAS_ARDUINO) && M5HAL_FRAMEWORK_HAS_ARDUINO && defined(ESP_PLATFORM)
-    ::TwoWire* arduino_wire = nullptr;
-#endif
-};
-
-struct PhysSPISlot {
-    bool used        = false;
-    bool quarantined = false;
-    bool adopted     = false;
-    uint8_t refcount = 0;
-    spi::Bus bus;
-    uint8_t cfg[kServerPinConfigMax];
-    uint8_t cfg_len = 0;
-#if defined(M5HAL_FRAMEWORK_HAS_ARDUINO) && M5HAL_FRAMEWORK_HAS_ARDUINO && defined(ESP_PLATFORM)
-    ::SPIClass* arduino_spi = nullptr;
-#endif
-};
-
-struct PhysUARTSlot {
-    bool used        = false;
-    bool quarantined = false;
-    uint8_t refcount = 0;
-    uart::Bus bus;
-    uint8_t cfg[kServerPinConfigMax];
-    uint8_t cfg_len = 0;
-};
-
-struct PhysI2SSlot {
-    bool used        = false;
-    bool quarantined = false;
-    uint8_t refcount = 0;
-    i2s::Bus bus;
-    uint8_t cfg[kServerPinConfigMax];
-    uint8_t cfg_len = 0;
-};
-
-struct PhysPDMSlot {
-    bool used        = false;
-    bool quarantined = false;
-    uint8_t refcount = 0;
-    pdm::Bus bus;
-    uint8_t cfg[kServerPinConfigMax];
+    uint8_t cfg[kServerPinConfigMax]{};
     uint8_t cfg_len = 0;
 };
 
 struct ServerPhysicalBusPool {
-    PhysI2CSlot i2c[kServerBusPoolSlots];
-    PhysSPISlot spi[kServerBusPoolSlots];
-    PhysUARTSlot uart[kServerBusPoolSlots];
-    PhysI2SSlot i2s[kServerBusPoolSlots];
-    PhysPDMSlot pdm[kServerBusPoolSlots];
+    //! The target Hal must be bound locally before servicing requests and outlive the pool.
+    //! A null target selects the default Hal. Last wire release closes only a pool-created bus.
+    //! End the Hal or close the handle explicitly to retire an adopted or quarantined bus.
+    //! With the Arduino portable provider, dynamic creation uses the default Wire and SPI once each.
+    //! Register additional initialized controllers with adoptI2C or adoptSPI.
+    explicit ServerPhysicalBusPool(Hal* target = nullptr);
+    ServerPhysicalBusPool(const ServerPhysicalBusPool&)            = delete;
+    ServerPhysicalBusPool& operator=(const ServerPhysicalBusPool&) = delete;
+
+    Hal& hal;
+    PhysBusSlot slots[M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX]{};
 
 #if defined(M5HAL_FRAMEWORK_HAS_ARDUINO) && M5HAL_FRAMEWORK_HAS_ARDUINO && defined(ESP_PLATFORM)
     //! Register an externally initialized TwoWire with its physical pin claim.
@@ -96,12 +70,11 @@ struct ServerPhysicalBusPool {
 
 // ---- I2C pool ---------------------------------------------------------------
 
-struct I2CSlot {
-    bool used      = false;
-    uint8_t bus_id = 0;
-    int8_t phys    = -1;
-    i2c::MasterAccessConfig acc_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2c::MasterAccessConfig>();
+struct I2CSlot : private bus::detail::AccessConfigSeed {
+    bool used                       = false;
+    uint8_t bus_id                  = 0;
+    uint8_t phys                    = bus::BusHandleToken::kInvalidSlot;
+    i2c::MasterAccessConfig acc_cfg = makeUnconfiguredAccessConfig<i2c::MasterAccessConfig>();
     alignas(i2c::MasterAccessor) uint8_t acc_buf[sizeof(i2c::MasterAccessor)];
     i2c::MasterAccessor* acc = nullptr;
 };
@@ -114,12 +87,11 @@ result_t<void> releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 
 // ---- SPI pool ---------------------------------------------------------------
 
-struct SPISlot {
-    bool used      = false;
-    uint8_t bus_id = 0;
-    int8_t phys    = -1;
-    spi::MasterAccessConfig acc_cfg =
-        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<spi::MasterAccessConfig>();
+struct SPISlot : private bus::detail::AccessConfigSeed {
+    bool used                       = false;
+    uint8_t bus_id                  = 0;
+    uint8_t phys                    = bus::BusHandleToken::kInvalidSlot;
+    spi::MasterAccessConfig acc_cfg = makeUnconfiguredAccessConfig<spi::MasterAccessConfig>();
     alignas(spi::MasterAccessor) uint8_t acc_buf[sizeof(spi::MasterAccessor)];
     spi::MasterAccessor* acc = nullptr;
 };
@@ -132,11 +104,11 @@ result_t<void> releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 
 // ---- UART pool --------------------------------------------------------------
 
-struct UARTSlot {
+struct UARTSlot : private bus::detail::AccessConfigSeed {
     bool used                  = false;
     uint8_t bus_id             = 0;
-    int8_t phys                = -1;
-    uart::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
+    uint8_t phys               = bus::BusHandleToken::kInvalidSlot;
+    uart::AccessConfig acc_cfg = makeUnconfiguredAccessConfig<uart::AccessConfig>();
     alignas(uart::Accessor) uint8_t acc_buf[sizeof(uart::Accessor)];
     uart::Accessor* acc = nullptr;
 };
@@ -149,11 +121,11 @@ result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t
 
 // ---- I2S pool ---------------------------------------------------------------
 
-struct I2SSlot {
+struct I2SSlot : private bus::detail::AccessConfigSeed {
     bool used                 = false;
     uint8_t bus_id            = 0;
-    int8_t phys               = -1;
-    i2s::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
+    uint8_t phys              = bus::BusHandleToken::kInvalidSlot;
+    i2s::AccessConfig acc_cfg = makeUnconfiguredAccessConfig<i2s::AccessConfig>();
     alignas(i2s::Accessor) uint8_t acc_buf[sizeof(i2s::Accessor)];
     alignas(i2s::TxAccessor) uint8_t tx_buf[sizeof(i2s::TxAccessor)];
     alignas(i2s::RxAccessor) uint8_t rx_buf[sizeof(i2s::RxAccessor)];
@@ -170,11 +142,11 @@ result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 
 // ---- PDM pool ---------------------------------------------------------------
 
-struct PDMSlot {
+struct PDMSlot : private bus::detail::AccessConfigSeed {
     bool used                 = false;
     uint8_t bus_id            = 0;
-    int8_t phys               = -1;
-    pdm::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<pdm::AccessConfig>();
+    uint8_t phys              = bus::BusHandleToken::kInvalidSlot;
+    pdm::AccessConfig acc_cfg = makeUnconfiguredAccessConfig<pdm::AccessConfig>();
     alignas(pdm::RxAccessor) uint8_t rx_buf[sizeof(pdm::RxAccessor)];
     pdm::RxAccessor* rx = nullptr;
 };

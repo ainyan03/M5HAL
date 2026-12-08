@@ -11,15 +11,20 @@ namespace m5::hal::v2::remote {
 
 result_t<void> RemoteBackend::ensureNegotiated()
 {
-    if (_caps.proto_ver == kProtocolVersion && _caps.supports_wait_outcome) return {};
+    if (_negotiated.load(std::memory_order_acquire)) return {};
     if (!_session) return m5::stl::make_unexpected(error::error_t::CLOSED);
     RemoteSessionHandle::Lease lease{*_session};
     if (!lease) return m5::stl::make_unexpected(lease.error());
+    // Re-check under the lease: a thread that waited here while another
+    // negotiated must not hello() again -- the second Hello resets the
+    // server and destroys dynamic buses the first thread just created.
+    if (_negotiated.load(std::memory_order_acquire)) return {};
     auto hello = lease.session().hello();
     if (!hello.has_value()) return hello;
     auto decoded = detail::decodeHelloCaps(lease.session().lastResponse());
     if (!decoded.has_value()) return m5::stl::make_unexpected(decoded.error());
     _caps = *decoded;
+    _negotiated.store(true, std::memory_order_release);
     return {};
 }
 
@@ -34,9 +39,8 @@ result_t<bus::ResourceKey> RemoteBackend::sessionResourceKey(types::bus_kind_t k
                                         static_cast<uint16_t>(bus::ResourceTag::Pins));
 }
 
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusPortable(types::bus_kind_t kind,
-                                                                       const bus::ResourceKey& id,
-                                                                       const bus::IBusConfig& cfg)
+result_t<bus::BusHandleToken> RemoteBackend::acquireBusPortable(types::bus_kind_t kind, const bus::ResourceKey& id,
+                                                                const bus::IBusConfig& cfg)
 {
     if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -52,21 +56,23 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusPortable(types::bu
     if (!session_key.has_value()) {
         return m5::stl::make_unexpected(session_key.error());
     }
+    if (_domain_id == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
     data::ConstDataSpan pin_config{pin_buf, pin_r.value()};
-    return busRegistry().acquireOrFind(
-        session_key.value(),
-        [&](const std::shared_ptr<bus::IBus>& existing) -> result_t<void> {
-            if (!sameBaseConfig(kind, existing->getConfig(), cfg)) {
+    return bus::GlobalBusRegistry::instance().acquireOrFind(
+        _domain_id, kind, bus::BusRole::Master, session_key.value(), bus::BindingDescriptor{},
+        [&](bus::IBus& existing) -> result_t<void> {
+            if (!sameBaseConfig(kind, existing.getConfig(), cfg)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
             }
             return {};
         },
-        [&]() -> result_t<std::shared_ptr<bus::IBus>> { return createRemoteBus(kind, pin_config, cfg); });
+        [&]() -> result_t<std::unique_ptr<bus::IBus>> { return createRemoteBus(kind, pin_config, cfg); });
 }
 
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusLogical(types::bus_kind_t kind,
-                                                                      const bus::ResourceKey& id,
-                                                                      const bus::AllocationRequest& req)
+result_t<bus::BusHandleToken> RemoteBackend::acquireBusLogical(types::bus_kind_t kind, const bus::ResourceKey& id,
+                                                               const bus::AllocationRequest& req)
 {
     if (!id.isValid() || id.kind != kind || req.kind != kind || !(req.identity == id) || req.config == nullptr ||
         !req.intent.valid()) {
@@ -94,10 +100,13 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusLogical(types::bus
     if (!session_key.has_value()) {
         return m5::stl::make_unexpected(session_key.error());
     }
+    if (_domain_id == 0) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
     data::ConstDataSpan pin_config{pin_buf, pin_r.value()};
-    return busRegistry().acquireOrFind(session_key.value(), [&]() -> result_t<std::shared_ptr<bus::IBus>> {
-        return createRemoteBusFromLogical(kind, pin_config);
-    });
+    return bus::GlobalBusRegistry::instance().acquireOrFind(
+        _domain_id, kind, bus::BusRole::Master, session_key.value(),
+        [&]() -> result_t<std::unique_ptr<bus::IBus>> { return createRemoteBusFromLogical(kind, pin_config); });
 }
 
 result_t<void> RemoteBackend::commitBuses(types::bus_kind_t kind, bus::Wait wait)
@@ -106,103 +115,6 @@ result_t<void> RemoteBackend::commitBuses(types::bus_kind_t kind, bus::Wait wait
     auto converted = bus::detail::checkedWaitMilliseconds(wait);
     if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
     return {};
-}
-
-result_t<void> RemoteBackend::closeBus(types::bus_kind_t kind, const bus::ResourceKey& id,
-                                       const std::shared_ptr<bus::IBus>& expected)
-{
-    if (!id.isValid() || id.kind != kind || !expected || expected->getBusKind() != kind) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
-    auto negotiated = ensureNegotiated();
-    if (!negotiated.has_value()) return m5::stl::make_unexpected(negotiated.error());
-    auto session_key = sessionResourceKey(kind, id);
-    if (!session_key.has_value()) {
-        return m5::stl::make_unexpected(session_key.error());
-    }
-    auto ticket = busRegistry().beginRelease(session_key.value(), expected);
-    if (!ticket.has_value()) {
-        return m5::stl::make_unexpected(ticket.error());
-    }
-    const uint8_t remote_bus_id                  = extractBusId(kind, expected);
-    auto lease                                   = extractBusLease(kind, expected);
-    std::shared_ptr<bus::BusLifecycle> lifecycle = lease ? lease->lifecycle() : expected->lifecycleHandle();
-    if (!lifecycle) {
-        (void)busRegistry().cancelRelease(ticket.value());
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    bus::BusLifecycle::Close closing{*lifecycle};
-    if (!closing) {
-        (void)busRegistry().cancelRelease(ticket.value());
-        return m5::stl::make_unexpected(closing.error());
-    }
-    if (remote_bus_id != 0xFF) {
-        auto sent = sendReleaseBus(kind, remote_bus_id);
-        if (!sent.has_value()) {
-            auto rolled_back = closing.rollback();
-            if (!rolled_back.has_value()) {
-                lifecycle->quarantineWithoutLock();
-                // Retain the registry releasing tombstone: the lifecycle
-                // could not safely return to Open.
-                return m5::stl::make_unexpected(rolled_back.error());
-            }
-            (void)busRegistry().cancelRelease(ticket.value());
-            return m5::stl::make_unexpected(sent.error());
-        }
-    }
-    auto lifecycle_committed = closing.commit();
-    if (!lifecycle_committed.has_value()) {
-        // finish() quarantined the lifecycle. Keep the registry's releasing
-        // tombstone instead of exposing a resource whose lock did not release.
-        return m5::stl::make_unexpected(lifecycle_committed.error());
-    }
-    if (lease) {
-        lease->disarm();
-    } else if (remote_bus_id != 0xFF) {
-        freeBusId(kind, remote_bus_id);
-    }
-    auto registry_committed = busRegistry().commitRelease(ticket.value());
-    if (!registry_committed.has_value()) {
-        return m5::stl::make_unexpected(registry_committed.error());
-    }
-    return {};
-}
-
-std::shared_ptr<RemoteBusLease> RemoteBackend::extractBusLease(types::bus_kind_t kind,
-                                                               const std::shared_ptr<bus::IBus>& bus)
-{
-    switch (kind) {
-        case types::bus_kind_t::I2C:
-            return static_cast<i2c::Bus_remote*>(bus.get())->remoteBusLease();
-        case types::bus_kind_t::SPI:
-            return static_cast<spi::Bus_remote*>(bus.get())->remoteBusLease();
-        case types::bus_kind_t::UART:
-            return static_cast<uart::Bus_remote*>(bus.get())->remoteBusLease();
-        case types::bus_kind_t::I2S:
-            return static_cast<i2s::Bus_remote*>(bus.get())->remoteBusLease();
-        case types::bus_kind_t::PDM:
-            return static_cast<pdm::Bus_remote*>(bus.get())->remoteBusLease();
-        default:
-            return {};
-    }
-}
-
-uint8_t RemoteBackend::extractBusId(types::bus_kind_t kind, const std::shared_ptr<bus::IBus>& bus)
-{
-    switch (kind) {
-        case types::bus_kind_t::I2C:
-            return static_cast<i2c::Bus_remote*>(bus.get())->busId();
-        case types::bus_kind_t::SPI:
-            return static_cast<spi::Bus_remote*>(bus.get())->busId();
-        case types::bus_kind_t::UART:
-            return static_cast<uart::Bus_remote*>(bus.get())->busId();
-        case types::bus_kind_t::I2S:
-            return static_cast<i2s::Bus_remote*>(bus.get())->busId();
-        case types::bus_kind_t::PDM:
-            return static_cast<pdm::Bus_remote*>(bus.get())->busId();
-        default:
-            return 0xFF;
-    }
 }
 
 bool RemoteBackend::sameBaseConfig(types::bus_kind_t kind, const bus::IBusConfig& current,
@@ -253,35 +165,7 @@ bool RemoteBackend::sameBaseConfig(types::bus_kind_t kind, const bus::IBusConfig
     }
 }
 
-result_t<void> RemoteBackend::sendReleaseBus(types::bus_kind_t kind, uint8_t bus_id)
-{
-    uint8_t script_buf[kMaxScriptSize];
-    data::MemorySink script{script_buf, sizeof(script_buf)};
-    bytecode::BytecodeEncoder enc{script};
-    auto r = enc.busRelease(kind, bus_id);
-    if (r.has_value()) {
-        r = enc.end();
-    }
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    if (!_session) {
-        return m5::stl::make_unexpected(error::error_t::CLOSED);
-    }
-    RemoteSessionHandle::Lease lease{*_session};
-    if (!lease) {
-        return m5::stl::make_unexpected(lease.error());
-    }
-    auto& session = lease.session();
-    auto req      = session.request({script_buf, script.written()});
-    if (!req.has_value()) {
-        return m5::stl::make_unexpected(req.error());
-    }
-    auto resp = session.lastResponse();
-    return detail::decodeResponseStatus(resp);
-}
-
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::createRemoteBus(types::bus_kind_t kind,
+result_t<std::unique_ptr<bus::IBus>> RemoteBackend::createRemoteBus(types::bus_kind_t kind,
                                                                     data::ConstDataSpan pin_config,
                                                                     const bus::IBusConfig& cfg)
 {
@@ -303,11 +187,11 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::createRemoteBus(types::bus_k
     if (!capabilities.has_value()) {
         return m5::stl::make_unexpected(capabilities.error());
     }
-    setProxyCapabilities(kind, proxy.value(), capabilities.value());
+    setProxyCapabilities(kind, *proxy.value(), capabilities.value());
     return proxy;
 }
 
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::createRemoteBusFromLogical(types::bus_kind_t kind,
+result_t<std::unique_ptr<bus::IBus>> RemoteBackend::createRemoteBusFromLogical(types::bus_kind_t kind,
                                                                                data::ConstDataSpan pin_config)
 {
     const uint8_t bus_id = allocateBusId(kind);
@@ -328,7 +212,7 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::createRemoteBusFromLogical(t
     if (!capabilities.has_value()) {
         return m5::stl::make_unexpected(capabilities.error());
     }
-    setProxyCapabilities(kind, proxy.value(), capabilities.value());
+    setProxyCapabilities(kind, *proxy.value(), capabilities.value());
     return proxy;
 }
 
@@ -357,15 +241,15 @@ result_t<Capabilities::BusEntry> RemoteBackend::sendCreateBus(types::bus_kind_t 
     if (!req.has_value()) {
         return m5::stl::make_unexpected(req.error());
     }
-    bytecode::BytecodeRunner response_runner{memory::defaultAllocator()};
-    auto decoded = detail::decodeResponseStatus(session.lastResponse(), &response_runner);
+    ResponseDecoder response;
+    auto decoded = detail::decodeResponseStatus(session.lastResponse(), &response);
     if (!decoded.has_value()) {
         return m5::stl::make_unexpected(decoded.error());
     }
 
     bus::BusCapabilities capabilities;
     std::optional<bus::WaitFor> stall;
-    const auto stored = response_runner.storedData(kDefaultStoreId);
+    const auto stored = response.storedData(kDefaultStoreId);
     if (stored.size != 0) {
         auto wire = detail::decodeBusCapabilitiesWire(stored, &stall);
         if (wire.has_value()) {
@@ -411,82 +295,82 @@ result_t<Capabilities::BusEntry> RemoteBackend::sendCreateBus(types::bus_kind_t 
     return entry;
 }
 
-void RemoteBackend::setProxyCapabilities(types::bus_kind_t kind, const std::shared_ptr<bus::IBus>& proxy,
+void RemoteBackend::setProxyCapabilities(types::bus_kind_t kind, bus::IBus& proxy,
                                          const Capabilities::BusEntry& metadata) const
 {
     const auto& capabilities = metadata.capabilities;
     switch (kind) {
         case types::bus_kind_t::I2C:
-            static_cast<i2c::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities, metadata.i2c_stall_limit);
+            static_cast<i2c::Bus_remote&>(proxy).setRemoteCapabilities(capabilities, metadata.i2c_stall_limit);
             break;
         case types::bus_kind_t::SPI:
-            static_cast<spi::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
+            static_cast<spi::Bus_remote&>(proxy).setRemoteCapabilities(capabilities);
             break;
         case types::bus_kind_t::UART:
-            static_cast<uart::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
+            static_cast<uart::Bus_remote&>(proxy).setRemoteCapabilities(capabilities);
             break;
         case types::bus_kind_t::I2S:
-            static_cast<i2s::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
+            static_cast<i2s::Bus_remote&>(proxy).setRemoteCapabilities(capabilities);
             break;
         case types::bus_kind_t::PDM:
-            static_cast<pdm::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
+            static_cast<pdm::Bus_remote&>(proxy).setRemoteCapabilities(capabilities);
             break;
         default:
             break;
     }
 }
 
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::makeProxyBus(types::bus_kind_t kind, uint8_t bus_id,
+result_t<std::unique_ptr<bus::IBus>> RemoteBackend::makeProxyBus(types::bus_kind_t kind, uint8_t bus_id,
                                                                  const bus::IBusConfig& cfg,
                                                                  const std::shared_ptr<RemoteBusLease>& bus_lease)
 {
     switch (kind) {
         case types::bus_kind_t::I2C: {
-            auto p = std::make_shared<i2c::Bus_remote>(_session, bus_id, static_cast<const i2c::IBusConfig&>(cfg),
-                                                       bus_lease);
+            std::unique_ptr<i2c::Bus_remote> p{new (std::nothrow) i2c::Bus_remote(
+                _session, bus_id, static_cast<const i2c::IBusConfig&>(cfg), bus_lease)};
             if (!p) {
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return std::unique_ptr<bus::IBus>{std::move(p)};
         }
         case types::bus_kind_t::SPI: {
-            auto p = std::make_shared<spi::Bus_remote>(_session, bus_id, static_cast<const spi::IBusConfig&>(cfg),
-                                                       bus_lease);
+            std::unique_ptr<spi::Bus_remote> p{new (std::nothrow) spi::Bus_remote(
+                _session, bus_id, static_cast<const spi::IBusConfig&>(cfg), bus_lease)};
             if (!p) {
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return std::unique_ptr<bus::IBus>{std::move(p)};
         }
         case types::bus_kind_t::UART: {
-            auto p = std::make_shared<uart::Bus_remote>(_session, bus_id, static_cast<const uart::IBusConfig&>(cfg),
-                                                        bus_lease);
+            std::unique_ptr<uart::Bus_remote> p{new (std::nothrow) uart::Bus_remote(
+                _session, bus_id, static_cast<const uart::IBusConfig&>(cfg), bus_lease)};
             if (!p) {
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return std::unique_ptr<bus::IBus>{std::move(p)};
         }
         case types::bus_kind_t::I2S: {
-            auto p = std::make_shared<i2s::Bus_remote>(_session, bus_id, static_cast<const i2s::IBusConfig&>(cfg),
-                                                       bus_lease);
+            std::unique_ptr<i2s::Bus_remote> p{new (std::nothrow) i2s::Bus_remote(
+                _session, bus_id, static_cast<const i2s::IBusConfig&>(cfg), bus_lease)};
             if (!p) {
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return std::unique_ptr<bus::IBus>{std::move(p)};
         }
         case types::bus_kind_t::PDM: {
-            auto p = std::make_shared<pdm::Bus_remote>(_session, bus_id, static_cast<const pdm::IBusConfig&>(cfg),
-                                                       bus_lease);
+            std::unique_ptr<pdm::Bus_remote> p{new (std::nothrow) pdm::Bus_remote(
+                _session, bus_id, static_cast<const pdm::IBusConfig&>(cfg), bus_lease)};
             if (!p) {
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return std::unique_ptr<bus::IBus>{std::move(p)};
         }
         default:
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 }
 
-result_t<std::shared_ptr<bus::IBus>> RemoteBackend::makeProxyBusFromPinConfig(
+result_t<std::unique_ptr<bus::IBus>> RemoteBackend::makeProxyBusFromPinConfig(
     types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan pin_config,
     const std::shared_ptr<RemoteBusLease>& bus_lease)
 {

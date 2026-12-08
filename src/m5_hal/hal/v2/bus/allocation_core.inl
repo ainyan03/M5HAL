@@ -6,19 +6,25 @@
 
 namespace m5::hal::v2::bus {
 
-AllocationCore::AllocationCore(BusRegistry& registry, const IAllocationKind& kind)
-    : AllocationCore{registry, kind, kind.controllerCapacity()}
+AllocationCore::AllocationCore(GlobalBusRegistry& registry, uint8_t owner_domain_id, const IAllocationKind& kind)
+    : AllocationCore{registry, owner_domain_id, kind, kind.controllerCapacity()}
 {
 }
 
-AllocationCore::AllocationCore(BusRegistry& registry, const IAllocationKind& kind, uint8_t controller_capacity)
-    : _registry{registry}, _kind{kind}, _pool{controller_capacity}
+AllocationCore::AllocationCore(GlobalBusRegistry& registry, uint8_t owner_domain_id, const IAllocationKind& kind,
+                               uint8_t controller_capacity)
+    : _registry{registry}, _owner_domain_id{owner_domain_id}, _kind{kind}, _pool{controller_capacity}
 {
 }
 
-BusRegistry& AllocationCore::registry(void)
+GlobalBusRegistry& AllocationCore::registry(void)
 {
     return _registry;
+}
+
+uint8_t AllocationCore::ownerDomainId(void) const
+{
+    return _owner_domain_id;
 }
 
 uint8_t AllocationCore::hardwareInUse(void) const
@@ -44,40 +50,48 @@ result_t<void> AllocationCore::commitBuses(bus::Wait wait)
     SerialGuard serial{_serial_mutex};
     const types::bus_kind_t kind = _kind.kind();
 
-    // 1. Snapshot all live buses of this kind. The allocation plan is
-    // derived from this stable view; later swap steps may change live
-    // backend state, but not the already computed plan.
+    // 1. Snapshot all live buses of this kind in this domain. The allocation
+    // plan is derived from this stable view; later swap steps may change
+    // live backend state, but not the already computed plan. The snapshot
+    // counts as an in-flight access on every bus until the pass returns, so
+    // a concurrent close() or closeDomain() reports BUSY instead of
+    // destroying a bus this pass is about to swap.
     struct Entry {
-        IManagedBus* managed_bus = nullptr;
-        IBus* bus                = nullptr;
-        std::shared_ptr<IBus> holder{};
-        types::AllocationIntent intent{};
+        IManagedBus* managed_bus           = nullptr;
+        IBus* bus                          = nullptr;
+        types::AllocationIntent intent     = {};
         types::backend_kind_t backend_kind = types::backend_kind_t::Software;
         int8_t controller_id               = HwControllerPool::kNone;
         bool managed                       = false;
     };
 
-    Entry entries[BusRegistry::kCapacity];
-    IBus* qbus[BusRegistry::kCapacity];
+    GlobalBusRegistry::LiveSnapshot live{_registry, _owner_domain_id, kind, BusRole::Master};
+    // A bus of this kind that is being constructed or closed, or that stays
+    // quarantined after a failed close, may still hold a hardware controller
+    // the snapshot cannot see. The pool rebuild below would hand that
+    // controller to another bus, so the pass does not start until every
+    // such bus has settled (constructed, closed, or its close retried).
+    if (live.incomplete()) {
+        return m5::stl::make_unexpected(m5::hal::v2::error::error_t::BUSY);
+    }
+    Entry entries[GlobalBusRegistry::kCapacity];
+    IBus* qbus[GlobalBusRegistry::kCapacity];
     size_t n = 0;
     {
         SerialGuard intent_guard{_intent_mutex};
-        _registry.forEachLive(kind, [&](const std::shared_ptr<IBus>& sp) {
-            if (n >= BusRegistry::kCapacity) {
-                return;
-            }
-            entries[n].holder        = sp;
-            entries[n].bus           = sp.get();
-            entries[n].managed_bus   = &_kind.toManaged(*sp);
+        for (size_t i = 0; i < live.size(); ++i) {
+            IBus& b                  = *live[i].bus;
+            entries[n].bus           = &b;
+            entries[n].managed_bus   = &_kind.toManaged(b);
             entries[n].managed       = entries[n].managed_bus->managed();
-            entries[n].backend_kind  = entries[n].bus->backendKind();
-            entries[n].controller_id = entries[n].bus->controllerId();
+            entries[n].backend_kind  = b.backendKind();
+            entries[n].controller_id = b.controllerId();
             if (entries[n].managed) {
                 entries[n].intent = entries[n].managed_bus->intent();
             }
-            qbus[n] = entries[n].bus;
+            qbus[n] = &b;
             ++n;
-        });
+        }
     }
 
     // Reject conflicting intents (a cap both required and forbidden) up
@@ -92,13 +106,13 @@ result_t<void> AllocationCore::commitBuses(bus::Wait wait)
     //    incumbency), purely in a local mask -- no side effects, so an
     //    over-subscribed require-hardware / require-controller aborts before any swap.
     const uint8_t capacity = _pool.capacity();
-    int8_t target[BusRegistry::kCapacity];
+    int8_t target[GlobalBusRegistry::kCapacity];
     bool used[HwControllerPool::kMaxControllers] = {false};
     // A bus whose demote (close) failed must not be re-touched by the
     // promote loop -- otherwise a hardware retarget would retry close on a
     // backend whose swap already aborted, defeating the keep-old-on-failure
     // policy and risking a leaked / mis-accounted controller.
-    bool demote_failed[BusRegistry::kCapacity] = {false};
+    bool demote_failed[GlobalBusRegistry::kCapacity] = {false};
     for (size_t i = 0; i < n; ++i) {
         target[i] = HwControllerPool::kNone;
     }

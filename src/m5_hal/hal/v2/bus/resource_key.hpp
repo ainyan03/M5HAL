@@ -35,9 +35,8 @@ struct SlotGeneration {
     }
 };
 
-using RegistryEntryToken = SlotGeneration;
-using PathToken          = SlotGeneration;
-using NativeToken        = SlotGeneration;
+using PathToken   = SlotGeneration;
+using NativeToken = SlotGeneration;
 
 /*! @brief Fixed-size, exact physical-resource identity within one domain. */
 struct ResourceKey {

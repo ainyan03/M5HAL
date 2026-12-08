@@ -8,7 +8,7 @@
 #include <SPI.h>
 #include <Wire.h>
 
-#include <M5HAL_v2.hpp>
+#include <M5HAL_v2_remote.hpp>
 #include <m5_hal/hal/v2/remote/server_connection_wiring.hpp>
 #include <m5_hal/hal/v2/remote/server_handler.hpp>
 
@@ -46,6 +46,10 @@ void halt()
 
 void setup()
 {
+    // Bind M5_Hal to this device before any bus or pin is used.
+    if (!m5hal::M5_Hal.begin().has_value()) {
+        halt();
+    }
     // Initialise both vendor objects before handing them to M5HAL. There must
     // be no textual Serial output: UART0 becomes the framed protocol transport.
     if (!Wire.begin(kI2cSda, kI2cScl, 400000)) {

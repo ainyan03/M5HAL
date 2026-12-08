@@ -14,6 +14,8 @@ result_t<void> Bus_espidf_usb_jtag::init()
 result_t<void> Bus_espidf_usb_jtag::initWithBufferSizes(uint32_t rx_buffer_size, uint32_t tx_buffer_size,
                                                         bool attach_existing)
 {
+    // No pin of the local device is resolved here, so this bus does not wait
+    // for a Hal to be bound.
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }

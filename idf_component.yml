@@ -50,6 +50,7 @@ files:
     - "examples/**"
     - "test/**"
     - "pio_envs/**"
+    - "scripts/**"
     - ".github/**"
     - "boards/**"
     - "platformio.ini"

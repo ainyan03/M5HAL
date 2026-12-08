@@ -19,6 +19,38 @@ enum class Ownership : uint8_t { None, Borrowed, Managed };
 /*! @brief Shape of the provider resource identity carried by a binding. */
 enum class NativeBindingKind : uint8_t { None, Native, Path, NativeAndPath };
 
+/*! @brief How a portable bus config names the wiring of a native resource.
+
+  A bus acquired through a native policy is keyed by its wiring when the
+  config gives one, so it shares a registry identity with every other
+  acquisition of the same pins. A config that names no wiring is keyed by the
+  native resource itself; its pins are whatever the native resource was set
+  up with, and keeping them clear of other buses is up to the caller.
+ */
+enum class NativeWiring : uint8_t {
+    Pins,     //!< The wiring is given and satisfies the kind's rule.
+    Omitted,  //!< No wiring is given: every pin holds the default `-1`.
+    Invalid,  //!< Partly given (one pin of a required pair), or a pin below `-1`.
+};
+
+namespace detail {
+/*! @brief Whether any pin is below `-1`.
+
+  `-1` is the one spelling of "not given". Accepting other negative numbers
+  as the same thing would give one wiring several registry keys (`RX = -1`
+  and `RX = -2` name the same link) and would hand them to the framework.
+ */
+inline bool anyPinBelowUnset(std::initializer_list<types::gpio_number_t> pins)
+{
+    for (const auto pin : pins) {
+        if (pin < -1) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace detail
+
 /*! @brief Strong discriminator for the values in a NativeIdentity. */
 enum class NativeIdentityKind : uint32_t {
     None = 0,
@@ -71,6 +103,18 @@ struct NativeIdentity {
     static result_t<NativeIdentity> make(NativeIdentityKind kind, std::initializer_list<uint64_t> values)
     {
         return make(kind, values.begin(), values.size());
+    }
+
+    /*! @brief Identity made of one value (an object address, a controller number); invalid for kind `None`. */
+    static NativeIdentity single(NativeIdentityKind kind, uint64_t value)
+    {
+        NativeIdentity out;
+        if (kind != NativeIdentityKind::None) {
+            out.kind        = kind;
+            out.value_count = 1;
+            out.values[0]   = value;
+        }
+        return out;
     }
 
     friend bool operator==(const NativeIdentity& lhs, const NativeIdentity& rhs)

@@ -8,7 +8,7 @@
 #include "./bus.hpp"
 #include "./hw_pool.hpp"
 #include "./managed_bus.hpp"
-#include "./registry.hpp"
+#include "./global_registry.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -34,14 +34,17 @@ namespace m5::hal::v2::bus {
  */
 class AllocationCore {
 public:
-    AllocationCore(BusRegistry& registry, const IAllocationKind& kind);
+    AllocationCore(GlobalBusRegistry& registry, uint8_t owner_domain_id, const IAllocationKind& kind);
 
-    AllocationCore(BusRegistry& registry, const IAllocationKind& kind, uint8_t controller_capacity);
+    AllocationCore(GlobalBusRegistry& registry, uint8_t owner_domain_id, const IAllocationKind& kind,
+                   uint8_t controller_capacity);
 
     AllocationCore(const AllocationCore&)            = delete;
     AllocationCore& operator=(const AllocationCore&) = delete;
 
-    BusRegistry& registry(void);
+    GlobalBusRegistry& registry(void);
+    /*! @brief Owner domain whose buses this core resolves. */
+    uint8_t ownerDomainId(void) const;
 
     /*! @brief Hardware controllers currently leased (observation: tests). */
     uint8_t hardwareInUse(void) const;
@@ -65,6 +68,11 @@ public:
       over-subscription failures BEFORE any swap, pool-mediated demote-then-
       promote hot-swap. A software-less kind's placeholder is null, so a
       demoted bus becomes pending instead of software.
+
+      Returns `BUSY`, before the pool or any bus is touched, while a bus of
+      this kind in this domain is being constructed or closed, or stays
+      quarantined after a failed close: such a bus may still hold a
+      controller that the pass could not account for.
      */
     result_t<void> commitBuses(bus::Wait wait);
 
@@ -127,7 +135,8 @@ private:
     // concurrent commit can form bus -> serial / serial -> bus lock order.
     using SerialGuard = runtime::MutexGuard;
 
-    BusRegistry& _registry;
+    GlobalBusRegistry& _registry;
+    uint8_t _owner_domain_id;
     const IAllocationKind& _kind;
     HwControllerPool _pool;
     // Protects only intent retags and the commit-time intent snapshot. It is

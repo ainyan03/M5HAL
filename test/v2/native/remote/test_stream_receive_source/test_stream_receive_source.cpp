@@ -8,6 +8,8 @@
 #include <m5_hal/hal/v2/data/memory.hpp>
 #include <m5_hal/hal/v2/data/mux.hpp>
 
+#include <cstring>
+
 namespace {
 
 using namespace m5::hal::v2;
@@ -149,6 +151,36 @@ TEST_F(RemoteStreamReceiveSource, ZeroLengthStartsClosed)
     EXPECT_TRUE(source.closed());
     EXPECT_TRUE(source.eof());
     EXPECT_EQ(source.consumed(), 0u);
+}
+
+TEST_F(RemoteStreamReceiveSource, LeaseCommitCountsBytesAndFailedSubmitReturnsThem)
+{
+    StreamReceiveSource source{*blocks, 4};
+    const uint8_t payload[] = {0x11, 0x22, 0x33, 0x44};
+    ASSERT_NO_FATAL_FAILURE(receive({payload, sizeof(payload)}));
+    const size_t released = blocks->releasedTotal();
+
+    auto failed = data::detail::SourceZeroCopy::acquireDmaLease(source, 3);
+    ASSERT_EQ(failed.len, 3u);
+    EXPECT_EQ(source.consumed(), 0u);
+    EXPECT_FALSE(source.eof());
+    data::detail::SourceZeroCopy::releaseDmaLease(source, failed, false);
+    EXPECT_EQ(source.consumed(), 0u);
+    EXPECT_EQ(blocks->releasedTotal(), released);
+    auto peeked = source.peek(8);
+    ASSERT_TRUE(peeked.has_value()) << "err=" << error::toString(peeked.error());
+    ASSERT_EQ(peeked->size, 4u);
+    EXPECT_EQ(::memcmp(peeked->data, payload, sizeof(payload)), 0);
+
+    auto committed = data::detail::SourceZeroCopy::acquireDmaLease(source, 8);
+    ASSERT_EQ(committed.len, 4u);
+    EXPECT_TRUE(source.eof());
+    data::detail::SourceZeroCopy::releaseDmaLease(source, committed, true);
+    EXPECT_EQ(source.consumed(), 4u);
+    EXPECT_TRUE(source.closed());
+    EXPECT_EQ(blocks->blockCount(), 0u);
+    EXPECT_EQ(blocks->releasedTotal(), released + 1u);
+    EXPECT_EQ(blocks->totalBuffered(), 0u);
 }
 
 }  // namespace

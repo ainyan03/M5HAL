@@ -29,6 +29,10 @@ public:
     {
         return types::backend_kind_t::Hardware;
     }
+    const char* backendName(void) const override
+    {
+        return "espidf";
+    }
     int8_t controllerId(void) const override
     {
         return _controller;
@@ -56,7 +60,7 @@ private:
     i2s_chan_handle_t _rx_handle = nullptr;
     int8_t _controller           = -1;
     bool _configured             = false;
-    AccessConfig _applied_cfg    = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<AccessConfig>();
+    AccessConfig _applied_cfg    = makeUnconfiguredAccessConfig<AccessConfig>();
     size_t _dma_capacity         = 0;
     std::atomic<size_t> _dma_available{0};
     bus::StreamingRxState _rx_drain_state;
@@ -67,14 +71,6 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::Loc
 {
     return bus::makePortableBackend<IBus, Bus_espidf, IBusConfig>(resources, config);
 }
-
-template <class Policy>
-struct NativeProvider_espidf {
-    static result_t<std::shared_ptr<IBus>> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-};
 
 }  // namespace m5::hal::v2::pdm
 

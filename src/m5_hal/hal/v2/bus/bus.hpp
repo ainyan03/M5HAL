@@ -7,6 +7,7 @@
 #include "../error.hpp"
 #include "../runtime/runtime.hpp"
 #include "../types.hpp"
+#include "bus_handle.hpp"
 #include "capabilities.hpp"
 #include "native_policy.hpp"
 #include "operation.hpp"
@@ -29,7 +30,6 @@ uint64_t sharedNowUs();
 namespace m5::hal::v2::memory {
 class Allocator;
 }
-
 namespace m5::hal::v2::i2c {
 struct MasterAccessor;
 }
@@ -39,28 +39,15 @@ struct MasterAccessor;
 namespace m5::hal::v2::uart {
 struct TxAccessor;
 struct RxAccessor;
-class Bus_posix;
-class Bus_arduino;
-class Bus_remote;
-class Bus_espidf;
 }  // namespace m5::hal::v2::uart
 namespace m5::hal::v2::i2s {
 struct TxAccessor;
 struct RxAccessor;
-class Bus_remote;
-class Bus_espidf;
 }  // namespace m5::hal::v2::i2s
 namespace m5::hal::v2::pdm {
 struct RxAccessor;
-class Bus_espidf;
 }  // namespace m5::hal::v2::pdm
-namespace m5::hal::v2::remote {
-struct I2CSlot;
-struct SPISlot;
-struct UARTSlot;
-struct I2SSlot;
-struct PDMSlot;
-}  // namespace m5::hal::v2::remote
+
 /*!
   @namespace m5::hal::v2::bus
   @brief IBus / IAccessor abstractions shared by every kind (I2C, SPI, ...).
@@ -81,9 +68,8 @@ struct AccessEnd {
 
 template <class Traits>
 struct ManagedBusFacade;
-class BusRegistry;
+class GlobalBusRegistry;
 struct IHalBackend;
-struct ResourceKey;
 
 /*! @brief Dependencies captured once when a local Bus is created. */
 struct LocalResourceContext {
@@ -91,14 +77,41 @@ struct LocalResourceContext {
     service::ServiceRunner* services = nullptr;
     memory::Allocator* memory        = nullptr;
     std::shared_ptr<void> lifetime;
+    // Set by the `ResourceDomain` these resources belong to: asks that
+    // domain whether a local bus may be opened on it now. Both are null for
+    // resources that belong to no domain; nothing is asked then. `lifetime`
+    // keeps `binding_owner` alive (it may be replaced by an object that
+    // co-owns the domain, so it is not the argument itself).
+    result_t<void> (*binding_check)(void* owner) = nullptr;
+    void* binding_owner                          = nullptr;
 
     bool valid(void) const
     {
         return gpio != nullptr && services != nullptr && memory != nullptr && lifetime != nullptr;
     }
+
+    /*!
+      @brief Whether a local bus may be opened on these resources now.
+
+      The GPIO group resolves the pins of whatever the domain is bound to, so
+      a bus that takes its pins from it needs the domain bound to the local
+      device: `NOT_CONNECTED` before its `Hal::begin()` and from the moment an
+      `end()` starts to close its buses, `INVALID_STATE` while it is bound to
+      a remote device (whose pin numbers are not this MCU's).
+     */
+    result_t<void> usable(void) const
+    {
+        if (binding_check == nullptr) {
+            return {};
+        }
+        return binding_check(binding_owner);
+    }
 };
 
-/*! @brief Compatibility/bootstrap resources used only by directly built local buses. */
+/*!
+  @brief Resources of the default `Hal` (`M5_Hal`), used by a directly built
+         local bus that was given none with `bindLocalResources()`.
+ */
 const LocalResourceContext& defaultLocalResources(void);
 
 struct IBus;
@@ -115,6 +128,11 @@ enum class CloseDisposition : uint8_t { Success, NoMutation, PartialOrUnknown };
 struct CloseOutcome {
     CloseDisposition disposition = CloseDisposition::Success;
     error::error_t error_code    = error::error_t::OK;
+    // The failure is a peer that was asked to release its side of the bus
+    // and did not confirm it (the request could not be delivered, no answer,
+    // or an error answer). Every other failure is local. Only this one can
+    // be got out of by dropping the link.
+    bool peer_unconfirmed = false;
 
     static CloseOutcome success(void)
     {
@@ -128,165 +146,13 @@ struct CloseOutcome {
     {
         return {CloseDisposition::PartialOrUnknown, e};
     }
+    static CloseOutcome peerUnconfirmed(CloseOutcome outcome)
+    {
+        outcome.peer_unconfirmed = true;
+        return outcome;
+    }
 };
 
-/*!
-  @brief Shared operation/close gate for a bus whose external identity may
-         outlive its concrete proxy.
-
-  Operations hold an `Operation` for their complete use of the external
-  resource.  A close first changes Open -> Releasing while holding the same
-  mutex, so it waits for earlier operations and excludes later ones.  A failed
-  close rolls back to Open; a successful close leaves a permanent Closed
-  tombstone.  The registry retains this object after the bus weak_ptr expires,
-  preventing an identity (and, for remote buses, its numeric id) from being
-  reused while natural destruction is still releasing it.
- */
-class BusLifecycle {
-public:
-    enum class State : uint8_t { Open, Releasing, Quarantined, Closed };
-
-    class Operation {
-    public:
-        explicit Operation(BusLifecycle& lifecycle, uint32_t timeout_ms = types::TIMEOUT_FOREVER)
-            : _lifecycle{&lifecycle}
-        {
-            const auto locked = lifecycle._mutex.lock(timeout_ms);
-            _locked           = locked.has_value();
-            if (!_locked) {
-                _error = locked.error();
-            } else if (lifecycle._state.load(std::memory_order_acquire) != State::Open) {
-                _error        = error::error_t::CLOSED;
-                auto unlocked = lifecycle._mutex.unlock();
-                _locked       = false;
-                if (!unlocked.has_value()) {
-                    lifecycle.quarantineWithoutLock();
-                    _error = unlocked.error();
-                }
-            }
-        }
-        ~Operation()
-        {
-            if (_locked) {
-                auto unlocked = _lifecycle->_mutex.unlock();
-                if (!unlocked.has_value()) {
-                    _lifecycle->quarantineWithoutLock();
-                }
-            }
-        }
-        Operation(const Operation&)            = delete;
-        Operation& operator=(const Operation&) = delete;
-
-        explicit operator bool() const
-        {
-            return _locked;
-        }
-        error::error_t error() const
-        {
-            return _error;
-        }
-
-    private:
-        BusLifecycle* _lifecycle = nullptr;
-        bool _locked             = false;
-        error::error_t _error    = error::error_t::OK;
-    };
-
-    class Close {
-    public:
-        explicit Close(BusLifecycle& lifecycle, uint32_t timeout_ms = types::TIMEOUT_FOREVER) : _lifecycle{&lifecycle}
-        {
-            const auto locked = lifecycle._mutex.lock(timeout_ms);
-            _locked           = locked.has_value();
-            _error            = locked.has_value() ? error::error_t::OK : locked.error();
-            if (_locked) {
-                if (lifecycle._state.load(std::memory_order_acquire) == State::Open) {
-                    lifecycle._state.store(State::Releasing, std::memory_order_release);
-                } else {
-                    auto unlocked = lifecycle._mutex.unlock();
-                    _locked       = false;
-                    if (!unlocked.has_value()) {
-                        lifecycle.quarantineWithoutLock();
-                        _error = unlocked.error();
-                    } else {
-                        _error = error::error_t::BUSY;
-                    }
-                }
-            }
-        }
-        ~Close()
-        {
-            if (_locked) {
-                // An unfinished close is a failed close.
-                _lifecycle->_state.store(State::Open, std::memory_order_release);
-                auto unlocked = _lifecycle->_mutex.unlock();
-                if (!unlocked.has_value()) {
-                    _lifecycle->quarantineWithoutLock();
-                }
-            }
-        }
-        Close(const Close&)            = delete;
-        Close& operator=(const Close&) = delete;
-
-        explicit operator bool() const
-        {
-            return _locked;
-        }
-        error::error_t error() const
-        {
-            return _locked ? error::error_t::OK
-                           : (_error == error::error_t::TIMEOUT_ERROR ? error::error_t::BUSY : _error);
-        }
-        result_t<void> rollback()
-        {
-            return finish(State::Open);
-        }
-        result_t<void> commit()
-        {
-            return finish(State::Closed);
-        }
-        result_t<void> quarantine()
-        {
-            return finish(State::Quarantined);
-        }
-
-    private:
-        result_t<void> finish(State state)
-        {
-            if (_locked) {
-                _lifecycle->_state.store(state, std::memory_order_release);
-                _locked       = false;
-                auto unlocked = _lifecycle->_mutex.unlock();
-                if (!unlocked.has_value()) {
-                    _lifecycle->quarantineWithoutLock();
-                }
-                return unlocked;
-            }
-            return {};
-        }
-        BusLifecycle* _lifecycle = nullptr;
-        bool _locked             = false;
-        error::error_t _error    = error::error_t::OK;
-    };
-
-    State state() const
-    {
-        return _state.load(std::memory_order_acquire);
-    }
-
-    // Destruction-time escape when the current callback already owns the
-    // non-recursive operation gate. No id may be reused after this path.
-    void quarantineWithoutLock()
-    {
-        _state.store(State::Quarantined, std::memory_order_release);
-    }
-
-private:
-    mutable runtime::Mutex _mutex;
-    std::atomic<State> _state{State::Open};
-};
-
-//-------------------------------------------------------------------------
 /*!
   @brief Abstract base for per-bus initialization configuration.
 
@@ -324,27 +190,18 @@ struct ITransferDesc {};
 
 //-------------------------------------------------------------------------
 namespace detail {
+struct AccessConfigSeed;
 struct AccessConfigFactory {
 private:
+    friend struct ::m5::hal::v2::bus::IBus;
+    friend struct ::m5::hal::v2::bus::detail::AccessConfigSeed;
     friend struct ::m5::hal::v2::i2c::MasterAccessor;
     friend struct ::m5::hal::v2::spi::MasterAccessor;
     friend struct ::m5::hal::v2::uart::TxAccessor;
     friend struct ::m5::hal::v2::uart::RxAccessor;
-    friend class ::m5::hal::v2::uart::Bus_posix;
-    friend class ::m5::hal::v2::uart::Bus_arduino;
-    friend class ::m5::hal::v2::uart::Bus_remote;
-    friend class ::m5::hal::v2::uart::Bus_espidf;
     friend struct ::m5::hal::v2::i2s::TxAccessor;
     friend struct ::m5::hal::v2::i2s::RxAccessor;
-    friend class ::m5::hal::v2::i2s::Bus_remote;
-    friend class ::m5::hal::v2::i2s::Bus_espidf;
     friend struct ::m5::hal::v2::pdm::RxAccessor;
-    friend class ::m5::hal::v2::pdm::Bus_espidf;
-    friend struct ::m5::hal::v2::remote::I2CSlot;
-    friend struct ::m5::hal::v2::remote::SPISlot;
-    friend struct ::m5::hal::v2::remote::UARTSlot;
-    friend struct ::m5::hal::v2::remote::I2SSlot;
-    friend struct ::m5::hal::v2::remote::PDMSlot;
     template <class Traits>
     friend struct ::m5::hal::v2::bus::ManagedBusFacade;
     template <class Config>
@@ -353,6 +210,14 @@ private:
         Config config;
         config._configured = false;
         return config;
+    }
+};
+struct AccessConfigSeed {
+protected:
+    template <class Config>
+    static constexpr Config makeUnconfiguredAccessConfig()
+    {
+        return AccessConfigFactory::unconfigured<Config>();
     }
 };
 }  // namespace detail
@@ -434,25 +299,32 @@ struct IAccessor {
     /*!
       @brief Co-owning construction: the accessor shares ownership of the bus.
 
-      The canonical registry-acquire path: `M5_Hal.<kind>.acquire(cfg)` hands
-      back an owning `shared_ptr<IBus>`, and constructing an accessor from it
-      keeps the bus alive for as long as the accessor lives. This remains safe
-      even when the caller does not separately retain the
-      `shared_ptr` (e.g. `Accessor dev{acquire(cfg).value(), cfg}` — the
-      temporary would otherwise drop and dangle the bus).
+      For a directly constructed bus held in a `shared_ptr`: constructing an
+      accessor from it keeps the bus alive for as long as the accessor lives,
+      even when the caller does not separately retain the `shared_ptr`.
+      `M5_Hal.<kind>.acquire(cfg)` returns a handle instead; the registry
+      owns that bus and an accessor binds to it through the handle.
 
       The hot path still goes through the raw `_bus`; `_owner` only pins the
       lifetime. The `IBus&` overload above is the escape for callers that own
       the bus themselves (direct construction), leaving `_owner` empty.
      */
     explicit IAccessor(std::shared_ptr<IBus> owner);
-    /*! @brief Whether a bus is currently bound. */
+    /*!
+      @brief Whether a bus is currently bound, by reference or by handle.
+
+      A handle binding counts as bound even after its bus has been closed;
+      the next Access reports `CLOSED`.
+     */
     bool isBound(void) const;
     /*!
       @brief Return the bound bus.
 
       Calling this on an unbound accessor is a contract violation
-      (ungated null dereference); check `isBound()` when in doubt.
+      (ungated null dereference). For a reference-bound accessor, check
+      `isBound()` when in doubt. For a handle-bound accessor, a bus pointer is
+      resolved only while an Access is open, so `getBus()` and `getBusConfig()`
+      are valid only while `inAccess()` is true even though `isBound()` is true.
      */
     IBus& getBus(void) const;
     const IBusConfig& getBusConfig(void) const;
@@ -497,6 +369,125 @@ protected:
      */
     void _bindBus(IBus& bus);
 
+    /*!
+      @name Registry handle binding.
+
+      A handle-bound accessor stores only the handle. Each Access enters the
+      registry's lifetime gate (`_enterHandleGate`) before taking its bus
+      lock, which sets `_bus` for the Access, and leaves it once the lock is
+      known to be released (`_leaveHandleGateAfterAccess`). The reference
+      binding paths are unchanged.
+
+      The gate helpers are templates on the registry type only so that this
+      header does not need the registry's definition: they are instantiated
+      in kind sources that include `global_registry.hpp`.
+      @{
+     */
+    bool _canRebind(void) const
+    {
+        return !_operation_active && !(_handle.valid() && _bus != nullptr);
+    }
+    // INVALID_ARGUMENT for an invalid token, INVALID_STATE while an Access or gate entry is open.
+    // A gate kept entered by a failed unlock counts as open: dropping the
+    // binding there would lose the only record of the entry and leave the
+    // registry's in-flight count raised for good.
+    result_t<void> _bindHandle(const BusHandleToken& token)
+    {
+        if (!token.valid()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        if (!_canRebind()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        _bus    = nullptr;
+        _owner  = {};
+        _handle = token;
+        return {};
+    }
+    // Drops a handle or reference binding; INVALID_STATE while an Access or gate entry is open.
+    result_t<void> _unbindAny(void)
+    {
+        if (!_canRebind()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        _bus    = nullptr;
+        _owner  = {};
+        _handle = {};
+        return {};
+    }
+    bool _handleBound(void) const
+    {
+        return _handle.valid();
+    }
+    // No-op success without a handle. CLOSED / INVALID_ARGUMENT from the registry.
+    template <class Registry = GlobalBusRegistry>
+    result_t<void> _enterHandleGate(types::bus_kind_t kind, BusRole role)
+    {
+        if (!_handle.valid()) {
+            return {};
+        }
+        // Entering again would replace the bus of the open Access. `_bus` is
+        // already set while an Access is still being opened (a backend begin
+        // hook re-entering this accessor) and while a failed unlock keeps the
+        // gate entered; `_operation_active` alone misses both.
+        if (_operation_active || _bus != nullptr) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        auto entered = Registry::instance().enterAccess(_handle, kind, role);
+        if (!entered.has_value()) {
+            return m5::stl::make_unexpected(entered.error());
+        }
+        _bus = entered.value();
+        return {};
+    }
+    // Destructor fence for an Access that could not be ended (e.g. BUSY
+    // when the accessor is destroyed from its own Source/Sink callback):
+    // the lock cannot be released from the destructor, so fence the bus
+    // as broken instead of leaving it silently locked. The ending is
+    // Stuck by construction; recovery goes through the usual broken-bus
+    // paths once the destroying task unwinds.
+    void _markBusBrokenOnDestroy(void);
+    // Leaves after an Access attempt unless the Access is still open or its
+    // lock release failed (the gate then stays entered so the bus is not
+    // closed under a lock that may still be held).
+    template <class Registry = GlobalBusRegistry>
+    void _leaveHandleGateAfterAccess(void)
+    {
+        if (!_operation_active && !_access_unlock_failed) {
+            _leaveHandleGateNow<Registry>();
+        }
+    }
+    // Leaves a gate entered outside any Access (a brief bus-wide step).
+    template <class Registry = GlobalBusRegistry>
+    void _leaveHandleGateNow(void)
+    {
+        if (!_handle.valid() || _bus == nullptr) {
+            return;
+        }
+        _bus      = nullptr;
+        auto left = Registry::instance().leaveAccess(_handle);
+        M5HAL_ASSERT(left.has_value(), "registry access gate was not entered by this accessor");
+        (void)left;
+    }
+    // Scope guard for a brief bus-wide step: leaves the gate on every exit,
+    // so a step that throws does not keep the bus counted as in flight.
+    template <class Registry = GlobalBusRegistry>
+    struct HandleGateExit {
+        explicit HandleGateExit(IAccessor& accessor) : _accessor{accessor}
+        {
+        }
+        ~HandleGateExit()
+        {
+            _accessor._leaveHandleGateNow<Registry>();
+        }
+        HandleGateExit(const HandleGateExit&)            = delete;
+        HandleGateExit& operator=(const HandleGateExit&) = delete;
+
+    private:
+        IAccessor& _accessor;
+    };
+    /*! @} */
+
     template <class Config>
     OperationContext<Config> makeOperationContext(const Config& config)
     {
@@ -513,7 +504,14 @@ protected:
     }
 
     template <class Context, class BeginHook>
-    result_t<void> _beginSlaveOperationAccess(Context& context, std::optional<Wait> wait, BeginHook&& begin_hook);
+    result_t<void> _beginSlaveOperationAccess(Context& context, BeginHook&& begin_hook);
+
+    template <class Context, class EndHook>
+    EndResult _endSlaveOperationAccess(Context& context, Wait frame_grace, EndHook&& end_hook);
+
+    template <class Context, class EndHook, class UnlockHook>
+    EndResult _endSlaveOperationAccess(Context& context, Wait frame_grace, EndHook&& end_hook,
+                                       UnlockHook&& unlock_hook);
 
     template <class Context, class BeginHook>
     result_t<void> _beginOperationAccess(Context& context, Wait wait, OperationMode mode, BeginHook&& begin_hook);
@@ -552,6 +550,14 @@ protected:
 
     IBus* _bus             = nullptr;
     bool _operation_active = false;
+    // True when the last release of the bus access lock failed, so the lock
+    // may still be held. A handle-bound accessor must then keep its registry
+    // gate entered: the bus cannot be safely closed under a held lock.
+    bool _access_unlock_failed = false;
+    // Valid only when bound through a registry handle. `_bus` is then set
+    // only between a successful registry enterAccess and the matching
+    // leaveAccess.
+    BusHandleToken _handle{};
     // Empty unless the accessor co-owns its bus (constructed from a
     // shared_ptr). Pins the bus lifetime; `_bus` aliases `_owner.get()`.
     std::shared_ptr<IBus> _owner{};
@@ -611,26 +617,32 @@ struct IBus {
 public:
     virtual ~IBus()                                 = default;
     virtual const IBusConfig& getConfig(void) const = 0;
-    /*! @brief Optional lifetime tombstone used by externally-backed buses. */
-    virtual std::shared_ptr<BusLifecycle> lifecycleHandle(void) const
+    /*!
+      @brief Master or slave instance. Slave bus bases override this.
+
+      The registry checks it so a factory cannot publish a slave bus under a
+      master handle (or the reverse) of the same kind.
+     */
+    virtual BusRole busRole(void) const
     {
-        return {};
+        return BusRole::Master;
     }
     void bindLocalResources(const LocalResourceContext& resources)
     {
         _local_resources = resources;
     }
+
+protected:
+    template <class Config>
+    static constexpr Config makeUnconfiguredAccessConfig()
+    {
+        return detail::AccessConfigFactory::unconfigured<Config>();
+    }
+
+public:
     const LocalResourceContext& localResourceContext(void) const
     {
         return localResources();
-    }
-    virtual bool bindRegistryRegistration(BusRegistry&, const ResourceKey&, uint16_t, uint32_t)
-    {
-        return false;
-    }
-    virtual const ResourceKey* registryResourceKey(void) const
-    {
-        return nullptr;
     }
     types::bus_kind_t getBusKind(void) const;
 
@@ -660,6 +672,15 @@ public:
     virtual types::backend_kind_t backendKind(void) const;
 
     /*!
+      @brief Stable static-storage name of the concrete backend implementation currently driving this bus.
+
+      Overrides MUST return a NUL-terminated string with static storage duration
+      (typically a string literal) so callers and facade mirrors may hold the
+      pointer safely across backend swaps and handle close.
+     */
+    virtual const char* backendName(void) const;
+
+    /*!
       @brief Identifier of the hardware controller backing this bus, or -1.
 
       -1 = no dedicated controller (software backend, or a kind that does
@@ -675,6 +696,13 @@ public:
       (declare the ceiling rather than silently slow down).
      */
     virtual uint32_t maxFrequency(void) const;
+
+    /*!
+      @brief Most recently applied effective bus clock or rate in Hz; 0 = not yet applied, reset, or unknown.
+
+      Reset to 0 when the backend tears down or removes its active device configuration.
+     */
+    virtual uint32_t effectiveFrequency(void) const;
 
     /*!
       @brief Monotonic counter bumped on every backend swap (poll baseline).
@@ -693,6 +721,12 @@ public:
       change.
      */
     virtual BusCapabilities capabilities(void) const;
+
+    /*! @brief Return whether this bus has been quarantined as broken. */
+    virtual bool isBroken(void) const
+    {
+        return _access_broken.load(std::memory_order_acquire);
+    }
 
 protected:
     /*! @brief Close a directly owned bus and release its backend resources. */
@@ -714,6 +748,15 @@ protected:
       teardown is in progress or quarantined cannot be reinitialized.
      */
     bool initializationAllowed(bool registry_bound) const;
+    bool registryBound(void) const
+    {
+        return _registry_bound.load(std::memory_order_acquire);
+    }
+    // For a bus that resolves pins: initializationAllowed (INVALID_STATE),
+    // plus whether the domain behind its resources (the bound ones, else the
+    // default Hal's) accepts a local bus now (LocalResourceContext::usable).
+    // A bus that resolves no pin checks initializationAllowed alone.
+    result_t<void> checkInitialization(bool registry_bound) const;
     result_t<void> markInitializationSucceeded(bool registry_bound);
     static CloseOutcome closeOwnedBackend(IBus& backend)
     {
@@ -727,6 +770,10 @@ protected:
     {
         return _close_state.load(std::memory_order_acquire) == CloseState::Open;
     }
+    bool accessLifecycleClosed(void) const
+    {
+        return _close_state.load(std::memory_order_acquire) == CloseState::Closed;
+    }
     virtual result_t<void> tryAcquireCloseBarrier(void);
     virtual result_t<void> releaseCloseBarrier(void);
 
@@ -736,7 +783,7 @@ protected:
     }
 
 private:
-    friend class BusRegistry;
+    friend class GlobalBusRegistry;
     friend struct IHalBackend;
     void markRegistryBound(void)
     {
@@ -797,6 +844,23 @@ protected:
         return backend.recoverAccessBackend(runtime);
     }
 
+    // Must be called under the bus access lock or before the backend is published
+    // to a facade, so shareEffectiveFrequencyOn() cannot race a concurrent write.
+    void recordEffectiveFrequency(uint32_t hz)
+    {
+        _effective_frequency.store(hz, std::memory_order_release);
+        if (auto* sink = _effective_frequency_sink.load(std::memory_order_acquire)) {
+            sink->store(hz, std::memory_order_release);
+        }
+    }
+    static void shareEffectiveFrequencyOn(IBus& backend, std::atomic<uint32_t>* sink)
+    {
+        backend._effective_frequency_sink.store(sink, std::memory_order_release);
+        if (sink != nullptr) {
+            sink->store(backend.effectiveFrequency(), std::memory_order_release);
+        }
+    }
+
     runtime::Mutex _mutex;             // always embedded; backs the Access lock
     IAccessor* _lock_owner = nullptr;  // nullptr = not currently locked
     std::atomic<void*> _lock_task{nullptr};
@@ -804,6 +868,8 @@ protected:
 private:
     friend struct IAccessor;
     std::atomic<bool> _access_broken{false};
+    std::atomic<uint32_t> _effective_frequency{0};
+    std::atomic<std::atomic<uint32_t>*> _effective_frequency_sink{nullptr};
     // Bit 0 is the unusable state. The generation protects a new failure
     // from being cleared by a recovery on another channel already in flight.
     std::atomic<uint32_t> _wire_state{0};
@@ -823,8 +889,9 @@ EndResult IAccessor::_endTransferAccess(Context& context, EndHook&& end_hook, Un
     // Publish before releasing ownership so the next Access sees the failure
     // before it can perform I/O. The completed data transfer is safe to keep.
     if (ended.ending() == EndState::Stuck) _bus->markWireStuck();
-    _operation_active = false;
-    auto unlocked     = unlock_hook();
+    _operation_active     = false;
+    auto unlocked         = unlock_hook();
+    _access_unlock_failed = !unlocked.has_value();
     if (!unlocked.has_value()) {
         const auto unlock_end = EndResult::failure(error::error_t::OK, EndState::Stuck, unlocked.error());
         context.runtime.state |= OperationStateFlags::Broken;
@@ -840,11 +907,8 @@ EndResult IAccessor::_endTransferAccess(Context& context, EndHook&& end_hook)
 }
 
 template <class Context, class BeginHook>
-result_t<void> IAccessor::_beginSlaveOperationAccess(Context& context, std::optional<Wait> wait, BeginHook&& begin_hook)
+result_t<void> IAccessor::_beginSlaveOperationAccess(Context& context, BeginHook&& begin_hook)
 {
-    if (wait.has_value()) {
-        return _beginOperationAccess(context, *wait, OperationMode::Slave, std::forward<BeginHook>(begin_hook));
-    }
     // Another listening period holds the lock until its owner stops reception, so try once.
     return _beginOperationAccess(
         context, WaitFor::us(0), OperationMode::Slave,
@@ -856,6 +920,49 @@ result_t<void> IAccessor::_beginSlaveOperationAccess(Context& context, std::opti
             return locked;
         },
         [&] { return _bus->releaseAccessLock(*this); }, std::forward<BeginHook>(begin_hook), nullptr, true);
+}
+
+template <class Context, class EndHook>
+EndResult IAccessor::_endSlaveOperationAccess(Context& context, Wait frame_grace, EndHook&& end_hook)
+{
+    return _endSlaveOperationAccess(context, frame_grace, std::forward<EndHook>(end_hook),
+                                    [&] { return _bus->releaseAccessLock(*this); });
+}
+
+template <class Context, class EndHook, class UnlockHook>
+EndResult IAccessor::_endSlaveOperationAccess(Context& context, Wait frame_grace, EndHook&& end_hook,
+                                              UnlockHook&& unlock_hook)
+{
+    if (!_operation_active) {
+        return EndResult::failure(error::error_t::INVALID_STATE, EndState::NotRun);
+    }
+    if (!detail::waitFitsMilliseconds(frame_grace)) {
+        return EndResult::failure(error::error_t::UNSUPPORTED, EndState::NotRun);
+    }
+    context.runtime.beginClose();
+    context.runtime.ending       = EndState::Unknown;
+    context.runtime.ending_error = error::error_t::OK;
+    context.runtime.stage        = TransferStage::Unknown;
+
+    OperationRuntime close_budget;
+    close_budget.begin(service::sharedNowUs(), frame_grace, OperationMode::Slave);
+    close_budget.beginClose();
+
+    EndResult ended = end_hook(context, close_budget);
+    if (ended.ending() == EndState::Stuck) {
+        context.runtime.state |= OperationStateFlags::Broken;
+        _bus->markAccessBroken();
+    }
+    _operation_active     = false;
+    auto unlocked         = unlock_hook();
+    _access_unlock_failed = !unlocked.has_value();
+    if (!unlocked.has_value()) {
+        const auto unlock_end = EndResult::failure(error::error_t::OK, EndState::Stuck, unlocked.error());
+        context.runtime.state |= OperationStateFlags::Broken;
+        _bus->markAccessBroken();
+        return detail::combineEndResults(ended, unlock_end);
+    }
+    return ended;
 }
 
 template <class Context, class BeginHook>
@@ -874,6 +981,7 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
     if (_operation_active) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    _access_unlock_failed = false;
     if constexpr (std::is_base_of_v<IWaitAccessConfig, std::decay_t<decltype(context.config)>>) {
         M5HAL_ASSERT(context.config.configured(), "accessor has no valid configuration (setConfig() first)");
         if (!context.config.configured()) {
@@ -891,7 +999,7 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
         (_receipt_interval != nullptr && !detail::waitFitsMilliseconds(_receipt_interval->budget))) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (_bus->accessBroken()) {
+    if (_bus->isBroken()) {
         context.runtime.state |= OperationStateFlags::Broken;
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -911,6 +1019,7 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
     auto roll_back = [&](error::error_t status) -> result_t<void> {
         auto unlocked = unlock_hook();
         if (!unlocked.has_value()) {
+            _access_unlock_failed = true;
             context.runtime.state |= OperationStateFlags::Broken;
             context.runtime.ending       = EndState::Stuck;
             context.runtime.ending_error = unlocked.error();
@@ -918,7 +1027,7 @@ result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, Ope
         }
         return m5::stl::make_unexpected(status);
     };
-    if (_bus->accessBroken()) {
+    if (_bus->isBroken()) {
         context.runtime.state |= OperationStateFlags::Broken;
         return roll_back(error::error_t::INVALID_STATE);
     }
@@ -980,8 +1089,9 @@ result_t<void> IAccessor::_endOperationAccess(Context& context, uint32_t timeout
             return end_hook(context);
         }
     }();
-    _operation_active = false;
-    auto unlocked     = unlock_hook();
+    _operation_active     = false;
+    auto unlocked         = unlock_hook();
+    _access_unlock_failed = !unlocked.has_value();
     if (!unlocked.has_value()) {
         context.runtime.ending       = EndState::Stuck;
         context.runtime.ending_error = unlocked.error();
@@ -1002,8 +1112,9 @@ result_t<void> IAccessor::_endOperationAccess(Context& context, uint32_t timeout
   lifecycle is called by static dispatch. `IAccessor` intentionally has no
   type-erased lifecycle because it cannot carry a bus-kind `OperationContext`.
   Use CTAD:
-  `ScopedAccess guard{tx_accessor};` deduces the accessor type. This also
-  works with slave accessors that expose the same lifecycle. Call `finish()`
+  `ScopedAccess guard{tx_accessor};` deduces the accessor type. Slave
+  accessors use `startListening()` / `stopListening(frame_grace)` and are
+  intentionally excluded from `ScopedAccess`. Call `finish()`
   to observe the result. The destructor closes an active Access and discards
   the result. For asynchronous SPI TX, declare buffers and Sources before
   the guard or call `finish()` while they are still alive.

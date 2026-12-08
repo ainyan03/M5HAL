@@ -5,25 +5,14 @@
 #include "server_bus_pool.hpp"
 
 #include "../diag.hpp"
+#include "../m5_hal.hpp"
 
 #include <cstring>
 #include <new>
 
-#if defined(M5HAL_FRAMEWORK_HAS_ARDUINO) && M5HAL_FRAMEWORK_HAS_ARDUINO
-#if __has_include(<Arduino.h>)
-#include <Arduino.h>
-#include <SPI.h>
-#include <Wire.h>
-#endif
-#if __has_include(<soc/soc_caps.h>)
-#include <soc/soc_caps.h>
-#endif
-#endif
-
 // Arduino only counts as an active bus provider when it is
 // arduino-esp32: this remote server implementation assumes ESP-IDF-family
-// SPI/Wire/task APIs underneath the Arduino surface (SPIClass layout,
-// pdMS_TO_TICKS/vTaskDelay/esp_restart). Other Arduino cores (RP2040 /
+// SPI/Wire APIs underneath the Arduino surface. Other Arduino cores (RP2040 /
 // SAMD51, see _checker.hpp's variant allowlist) fall through to the
 // "!HAS_ACTIVE_PROVIDER_" paths below instead.
 #if ((defined(M5HAL_FRAMEWORK_HAS_ARDUINO) && M5HAL_FRAMEWORK_HAS_ARDUINO) && defined(ESP_PLATFORM)) || \
@@ -59,6 +48,20 @@ result_t<void> decodePinConfig(data::ConstDataSpan pin_config, Config& cfg, Wire
     return bus::WireCodec<Config>::decode(pin_config, cfg, fields...);
 }
 
+// Registration rejects accessor waits above the server's access cap,
+// so the fixed defaults stamped on dynamically created accessors must
+// be clamped to it: with a cap below the default, every first creation
+// would otherwise be refused by our own default values.
+inline bus::WaitFor cappedAccessorWait(Server& server, uint32_t default_ms)
+{
+    const bus::WaitFor want  = bus::WaitFor::ms(default_ms);
+    const bus::WaitFor limit = server.accessWaitLimit();
+    if (!limit.representable()) {
+        return want;
+    }
+    return limit.microseconds() < want.microseconds() ? limit : want;
+}
+
 template <typename Slot>
 Slot* findFreeBinding(Slot* slots)
 {
@@ -81,15 +84,6 @@ bool sameConfigBytes(const uint8_t* cfg, uint8_t cfg_len, data::ConstDataSpan pi
     return ::memcmp(cfg, pin_config.data, cfg_len) == 0;
 }
 
-template <typename PhysSlot>
-void storeConfig(PhysSlot& slot, data::ConstDataSpan pin_config)
-{
-    if (pin_config.size > 0) {
-        ::memcpy(slot.cfg, pin_config.data, pin_config.size);
-    }
-    slot.cfg_len = static_cast<uint8_t>(pin_config.size);
-}
-
 void appendClaimedPin(types::gpio_number_t* pins, size_t& count, types::gpio_number_t pin)
 {
     if (pin < 0) {
@@ -105,616 +99,178 @@ void notifyPinsClaimed(pins_claimed_fn_t fn, void* ctx, const types::gpio_number
     }
 }
 
-bool sameI2CPins(data::ConstDataSpan cfg, types::gpio_number_t scl, types::gpio_number_t sda)
+// A wire ID belongs to one connection; the shared pool tracks how many such
+// bindings use each wiring. The registry owns the backend and guards its lifetime.
+result_t<void> closeSlotHandle(Hal& hal, types::bus_kind_t kind, bus::BusHandleToken handle)
 {
-    i2c::IBusConfig decoded;
-    return bus::WireCodec<i2c::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_scl == scl &&
-           decoded.pin_sda == sda;
+    switch (kind) {
+        case types::bus_kind_t::I2C:
+            return hal.I2C.close(i2c::BusHandle{handle});
+        case types::bus_kind_t::SPI:
+            return hal.SPI.close(spi::BusHandle{handle});
+        case types::bus_kind_t::UART:
+            return hal.UART.close(uart::BusHandle{handle});
+        case types::bus_kind_t::I2S:
+            return hal.I2S.close(i2s::BusHandle{handle});
+        case types::bus_kind_t::PDM:
+            return hal.PDM.close(pdm::BusHandle{handle});
+        default:
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    }
 }
 
-bool sameSPIPins(data::ConstDataSpan cfg, types::gpio_number_t clk, types::gpio_number_t mosi,
-                 types::gpio_number_t miso)
+template <class Traits, class Acquire>
+result_t<uint8_t> acquirePhysical(ServerPhysicalBusPool& pool, const typename Traits::IBusConfig& cfg,
+                                  data::ConstDataSpan bytes, Acquire acquire, bool adopt = false)
 {
-    spi::IBusConfig decoded;
-    return bus::WireCodec<spi::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_clk == clk &&
-           decoded.pin_mosi == mosi && decoded.pin_miso == miso;
-}
-
-bool sameUARTPins(data::ConstDataSpan cfg, types::gpio_number_t tx, types::gpio_number_t rx)
-{
-    uart::IBusConfig decoded;
-    return bus::WireCodec<uart::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_tx == tx &&
-           decoded.pin_rx == rx;
-}
-
-bool sameI2SPins(data::ConstDataSpan cfg, types::gpio_number_t bclk, types::gpio_number_t ws, types::gpio_number_t dout,
-                 types::gpio_number_t din)
-{
-    i2s::IBusConfig decoded;
-    return bus::WireCodec<i2s::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_bclk == bclk &&
-           decoded.pin_ws == ws && decoded.pin_dout == dout && decoded.pin_din == din;
-}
-
-bool samePDMPins(data::ConstDataSpan cfg, types::gpio_number_t clk, types::gpio_number_t din)
-{
-    pdm::IBusConfig decoded;
-    return bus::WireCodec<pdm::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_clk == clk &&
-           decoded.pin_din == din;
-}
-
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_WIRE)
-bool isArduinoWireInUse(const ServerPhysicalBusPool& phys, ::TwoWire* wire)
-{
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        if (phys.i2c[i].used && phys.i2c[i].arduino_wire == wire) {
-            return true;
+    if (bytes.data == nullptr || bytes.size > kServerPinConfigMax) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
+    const auto key         = Traits::identityFromConfig(cfg);
+    PhysBusSlot* free_slot = nullptr;
+    auto& registry         = bus::GlobalBusRegistry::instance();
+    for (auto& slot : pool.slots) {
+        // end() or an explicit local close may retire an idle adopted or
+        // quarantined bus. A new generation must never inherit its metadata.
+        if (slot.used && !slot.refcount && !registry.contains(slot.handle)) {
+            slot = {};
         }
-    }
-    return false;
-}
-
-#endif
-
-bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
-{
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        if (phys.spi[i].used && phys.spi[i].arduino_spi == spi) {
-            return true;
-        }
-    }
-    return false;
-}
-
-::TwoWire* acquireArduinoWireProvider(const ServerPhysicalBusPool& phys)
-{
-#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_WIRE)
-    if (!isArduinoWireInUse(phys, &Wire)) {
-        return &Wire;
-    }
-#if defined(SOC_I2C_NUM) && SOC_I2C_NUM > 1
-    if (!isArduinoWireInUse(phys, &Wire1)) {
-        return &Wire1;
-    }
-#endif
-#else
-    (void)phys;
-#endif
-    return nullptr;
-}
-
-::SPIClass* secondaryArduinoSPIProvider()
-{
-#if defined(SOC_SPI_PERIPH_NUM) && SOC_SPI_PERIPH_NUM > 2 && defined(HSPI)
-    alignas(::SPIClass) static uint8_t storage[sizeof(::SPIClass)];
-    static ::SPIClass* spi = nullptr;
-    if (spi == nullptr) {
-        spi = new (storage)::SPIClass(HSPI);
-    }
-    return spi;
-#else
-    return nullptr;
-#endif
-}
-
-::SPIClass* acquireArduinoSPIProvider(const ServerPhysicalBusPool& phys)
-{
-#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_SPI)
-    if (!isArduinoSPIInUse(phys, &SPI)) {
-        return &SPI;
-    }
-#endif
-    auto* secondary = secondaryArduinoSPIProvider();
-    if (secondary != nullptr && !isArduinoSPIInUse(phys, secondary)) {
-        return secondary;
-    }
-    return nullptr;
-}
-#endif
-
-//! Drop one reference to a physical slot and close it once the last one goes.
-//!
-//! A failed close is NOT a freed slot. `IBus::close()` reports BUSY without
-//! touching the backend when an Access still holds the close barrier, and a
-//! backend teardown can fail outright, so in both cases the native resource
-//! outlives the release. The slot therefore keeps its identity (pins, config,
-//! borrowed native object) and becomes quarantined: the reuse scan refuses it
-//! and the free-slot scan skips it because `used` stays set. The error is
-//! returned so the peer learns its release did not complete.
-result_t<void> releasePhysI2C(ServerPhysicalBusPool& phys, int8_t index)
-{
-    if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return {};
-    }
-    auto& slot = phys.i2c[static_cast<size_t>(index)];
-    if (!slot.used || slot.refcount == 0) {
-        return {};
-    }
-    --slot.refcount;
-    M5HAL_DIAG("phys i2c release idx=%d refcount=%u", static_cast<int>(index), static_cast<unsigned>(slot.refcount));
-    if (slot.refcount != 0 || slot.adopted) {
-        return {};
-    }
-    auto closed = slot.bus.close();
-    if (!closed.has_value()) {
-        slot.quarantined = true;
-        M5HAL_DIAG("phys i2c quarantine idx=%d", static_cast<int>(index));
-        return closed;
-    }
-    slot.used    = false;
-    slot.adopted = false;
-    slot.cfg_len = 0;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-    slot.arduino_wire = nullptr;
-#endif
-    return {};
-}
-
-result_t<void> releasePhysSPI(ServerPhysicalBusPool& phys, int8_t index)
-{
-    if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return {};
-    }
-    auto& slot = phys.spi[static_cast<size_t>(index)];
-    if (!slot.used || slot.refcount == 0) {
-        return {};
-    }
-    --slot.refcount;
-    if (slot.refcount != 0 || slot.adopted) {
-        return {};
-    }
-    auto closed = slot.bus.close();
-    if (!closed.has_value()) {
-        slot.quarantined = true;
-        M5HAL_DIAG("phys spi quarantine idx=%d", static_cast<int>(index));
-        return closed;
-    }
-    slot.used    = false;
-    slot.adopted = false;
-    slot.cfg_len = 0;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-    slot.arduino_spi = nullptr;
-#endif
-    return {};
-}
-
-result_t<void> releasePhysUART(ServerPhysicalBusPool& phys, int8_t index)
-{
-    if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return {};
-    }
-    auto& slot = phys.uart[static_cast<size_t>(index)];
-    if (!slot.used || slot.refcount == 0) {
-        return {};
-    }
-    --slot.refcount;
-    if (slot.refcount != 0) {
-        return {};
-    }
-    auto closed = slot.bus.close();
-    if (!closed.has_value()) {
-        slot.quarantined = true;
-        M5HAL_DIAG("phys uart quarantine idx=%d", static_cast<int>(index));
-        return closed;
-    }
-    slot.used    = false;
-    slot.cfg_len = 0;
-    return {};
-}
-
-result_t<void> releasePhysI2S(ServerPhysicalBusPool& phys, int8_t index)
-{
-    if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return {};
-    }
-    auto& slot = phys.i2s[static_cast<size_t>(index)];
-    if (!slot.used || slot.refcount == 0) {
-        return {};
-    }
-    --slot.refcount;
-    if (slot.refcount != 0) {
-        return {};
-    }
-    auto closed = slot.bus.close();
-    if (!closed.has_value()) {
-        slot.quarantined = true;
-        M5HAL_DIAG("phys i2s quarantine idx=%d", static_cast<int>(index));
-        return closed;
-    }
-    slot.used    = false;
-    slot.cfg_len = 0;
-    return {};
-}
-
-result_t<void> releasePhysPDM(ServerPhysicalBusPool& phys, int8_t index)
-{
-    if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return {};
-    }
-    auto& slot = phys.pdm[static_cast<size_t>(index)];
-    if (!slot.used || slot.refcount == 0) {
-        return {};
-    }
-    if (--slot.refcount != 0) {
-        return {};
-    }
-    auto closed = slot.bus.close();
-    if (!closed.has_value()) {
-        slot.quarantined = true;
-        M5HAL_DIAG("phys pdm quarantine idx=%d", static_cast<int>(index));
-        return closed;
-    }
-    slot.used    = false;
-    slot.cfg_len = 0;
-    return {};
-}
-
-result_t<int8_t> acquirePhysI2C(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t scl,
-                                types::gpio_number_t sda)
-{
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.i2c[i];
-        if (!slot.used || !sameI2CPins({slot.cfg, slot.cfg_len}, scl, sda)) {
+        if (!slot.used) {
+            if (!free_slot) free_slot = &slot;
             continue;
         }
-        // A slot whose close failed still owns its native resource; handing it
-        // back out would share a bus nobody can vouch for. Refuse instead.
-        if (slot.quarantined) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        if (slot.kind == Traits::KIND) {
+            typename Traits::IBusConfig previous;
+            if (bus::WireCodec<typename Traits::IBusConfig>::decode({slot.cfg, slot.cfg_len}, previous).has_value() &&
+                (Traits::identityFromConfig(previous) == key)) {
+                if (!adopt && !slot.adopted && !slot.refcount && registry.isLive(slot.handle) &&
+                    !sameConfigBytes(slot.cfg, slot.cfg_len, bytes)) {
+                    // Different config bytes on the same pins: try retiring
+                    // the idle BUSY-leftover bus before declaring a conflict.
+                    auto closed = closeSlotHandle(pool.hal, slot.kind, slot.handle);
+                    if (closed.has_value() || !registry.contains(slot.handle)) {
+                        slot = {};
+                        if (!free_slot) free_slot = &slot;
+                        continue;
+                    }
+                    slot.quarantined = !registry.isLive(slot.handle);
+                    return m5::stl::make_unexpected(error_t::INVALID_STATE);
+                }
+                if (adopt || !registry.isLive(slot.handle) || !sameConfigBytes(slot.cfg, slot.cfg_len, bytes)) {
+                    return m5::stl::make_unexpected(error_t::INVALID_STATE);
+                }
+                if (slot.refcount == UINT8_MAX) return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+                slot.quarantined = false;
+                ++slot.refcount;
+                return static_cast<uint8_t>(&slot - pool.slots);
+            }
         }
-        if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        // Not a reuse hit: if this is an idle pool-owned bus whose earlier
+        // release hit BUSY, retry closing it now so it does not keep holding a
+        // slot or fixed native claim (e.g. Arduino Wire/SPI) against new pins.
+        if (!slot.refcount && !slot.adopted && registry.isLive(slot.handle)) {
+            auto closed = closeSlotHandle(pool.hal, slot.kind, slot.handle);
+            if (closed.has_value() || !registry.contains(slot.handle)) {
+                slot = {};
+                if (!free_slot) free_slot = &slot;
+            } else {
+                slot.quarantined = !registry.isLive(slot.handle);
+            }
         }
-        if (slot.refcount == 0xFFu) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        M5HAL_DIAG("phys i2c reuse idx=%d refcount=%u", static_cast<int>(i), static_cast<unsigned>(slot.refcount + 1));
-        ++slot.refcount;
-        return static_cast<int8_t>(i);
     }
-
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.i2c[i];
-        if (slot.used) {
-            continue;
-        }
-        const auto cfg = i2c::BusConfig{}.setPinScl(scl).setPinSda(sda);
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        auto* wire = acquireArduinoWireProvider(phys);
-        if (wire == nullptr) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        std::unique_ptr<i2c::IBus> backend{new (std::nothrow) i2c::Bus_arduino()};
-        if (!backend) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        auto r = static_cast<i2c::Bus_arduino*>(backend.get())->init(cfg, native::borrowed(*wire));
-        if (r.has_value()) {
-            r = slot.bus.adoptPortableBackend(std::move(backend), cfg);
-        }
-#else
-        auto r = slot.bus.init(cfg);
-#endif
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        storeConfig(slot, pin_config);
-        slot.adopted  = false;
-        slot.refcount = 1;
-        slot.used     = true;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        slot.arduino_wire = wire;
-#endif
-        M5HAL_DIAG("phys i2c create idx=%d scl=%d sda=%d", static_cast<int>(i), static_cast<int>(scl),
-                   static_cast<int>(sda));
-        return static_cast<int8_t>(i);
-    }
-    return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+    if (!free_slot) return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+    bool created = false;
+    auto handle  = acquire(created);
+    if (!handle.has_value()) return m5::stl::make_unexpected(handle.error());
+    free_slot->handle   = handle.value().token();
+    free_slot->kind     = Traits::KIND;
+    free_slot->adopted  = adopt || !created;
+    free_slot->refcount = adopt ? 0 : 1;
+    free_slot->used     = true;
+    ::memcpy(free_slot->cfg, bytes.data, bytes.size);
+    free_slot->cfg_len = static_cast<uint8_t>(bytes.size);
+    return static_cast<uint8_t>(free_slot - pool.slots);
 }
 
-result_t<int8_t> acquirePhysSPI(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t clk,
-                                types::gpio_number_t mosi, types::gpio_number_t miso)
+template <class View>
+result_t<void> releasePhysical(ServerPhysicalBusPool& pool, uint8_t index, View& view)
 {
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.spi[i];
-        if (!slot.used || !sameSPIPins({slot.cfg, slot.cfg_len}, clk, mosi, miso)) {
-            continue;
+    // Statically registered accessors have no physical pool lease to release.
+    if (index == bus::BusHandleToken::kInvalidSlot) return {};
+    if (index >= M5HAL_CONFIG_REMOTE_SERVER_BUS_MAX) return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    auto& slot = pool.slots[index];
+    if (!slot.used || !slot.refcount) return {};
+    if (slot.kind != View::KIND) return m5::stl::make_unexpected(error_t::INVALID_STATE);
+    if (--slot.refcount || slot.adopted) return {};
+    auto closed = view.close(typename View::BusHandle{slot.handle});
+    if (!closed.has_value()) {
+        // A refusal before teardown leaves a live bus available for retry.
+        // A backend can also report BUSY or CLOSED after a partial teardown.
+        auto& registry = bus::GlobalBusRegistry::instance();
+        if (registry.contains(slot.handle)) {
+            slot.quarantined = !registry.isLive(slot.handle);
+            return closed;
         }
-        // A slot whose close failed still owns its native resource; handing it
-        // back out would share a bus nobody can vouch for. Refuse instead.
-        if (slot.quarantined) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (slot.refcount == 0xFFu) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        ++slot.refcount;
-        return static_cast<int8_t>(i);
+        if (closed.error() == error_t::CLOSED) closed = {};
     }
-
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.spi[i];
-        if (slot.used) {
-            continue;
-        }
-        const auto cfg = spi::BusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso);
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        auto* spi = acquireArduinoSPIProvider(phys);
-        if (spi == nullptr) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        std::unique_ptr<spi::IBus> backend{new (std::nothrow) spi::Bus_arduino()};
-        if (!backend) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        auto r = static_cast<spi::Bus_arduino*>(backend.get())->init(cfg, native::borrowed(*spi));
-        if (r.has_value()) {
-            r = slot.bus.adoptPortableBackend(std::move(backend), cfg);
-        }
-#else
-        auto r = slot.bus.init(cfg);
-#endif
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        storeConfig(slot, pin_config);
-        slot.adopted  = false;
-        slot.refcount = 1;
-        slot.used     = true;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        slot.arduino_spi = spi;
-#endif
-        return static_cast<int8_t>(i);
-    }
-    return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+    slot = {};
+    return closed;
 }
 
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_
-result_t<int8_t> acquirePhysUART(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t tx,
-                                 types::gpio_number_t rx, uint8_t port, size_t rxsz, size_t txsz)
+result_t<uart::BusHandle> acquireUARTBus(Hal& hal, uart::BusConfig cfg, uint8_t port, bool& created)
 {
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.uart[i];
-        if (!slot.used || !sameUARTPins({slot.cfg, slot.cfg_len}, tx, rx)) {
-            continue;
-        }
-        // A slot whose close failed still owns its native resource; handing it
-        // back out would share a bus nobody can vouch for. Refuse instead.
-        if (slot.quarantined) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (slot.refcount == 0xFFu) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        ++slot.refcount;
-        return static_cast<int8_t>(i);
+    if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 2048;
+    if (!cfg.tx_buffer_size) cfg.tx_buffer_size = 512;
+    auto acquire = [&](uint8_t candidate) {
+        return bus::detail::PoolBusAcquisition::acquire(
+            hal.UART, cfg, created, native::managed(uart::NativePort{static_cast<::uart_port_t>(candidate)}));
+    };
+    // A zero port on the wire means automatic selection. Prefer spare
+    // controllers before using the port normally reserved for the console.
+    if (port != 0) return acquire(port);
+    for (uint8_t candidate : {1, 2}) {
+        auto handle = acquire(candidate);
+        if (handle.has_value()) return handle;
     }
-
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.uart[i];
-        if (slot.used) {
-            continue;
-        }
-        uart::BusConfig cfg = uart::BusConfig{}.setPinTx(tx).setPinRx(rx);
-        cfg.rx_buffer_size  = rxsz > 0 ? rxsz : 2048;
-        cfg.tx_buffer_size  = txsz > 0 ? txsz : 512;
-        // The wire cannot express "any port" explicitly; hosts always send 0.
-        // Port 0 usually carries the device console, so treat 0 as auto and
-        // probe the spare controllers first. An explicit nonzero port is
-        // honored as-is.
-        const uint8_t candidates_auto[]  = {1, 2, 0};
-        const uint8_t candidates_fixed[] = {port};
-        const uint8_t* candidates        = (port == 0) ? candidates_auto : candidates_fixed;
-        const size_t candidate_count     = (port == 0) ? sizeof(candidates_auto) : sizeof(candidates_fixed);
-        result_t<void> r                 = m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        for (size_t c = 0; c < candidate_count; ++c) {
-            std::unique_ptr<uart::IBus> backend{new (std::nothrow) uart::Bus_espidf()};
-            if (!backend) {
-                return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-            }
-            r = static_cast<uart::Bus_espidf*>(backend.get())
-                    ->init(cfg, native::managed(uart::NativePort{static_cast<::uart_port_t>(candidates[c])}));
-            if (r.has_value()) {
-                r = slot.bus.adoptPortableBackend(std::move(backend), cfg);
-            }
-            if (r.has_value()) {
-                break;
-            }
-        }
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        storeConfig(slot, pin_config);
-        slot.refcount = 1;
-        slot.used     = true;
-        return static_cast<int8_t>(i);
-    }
-    return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-}
-#endif
-
-// Needs the std I2S driver (IDF5) — mirror createI2S's guard, not just the
-// espidf one, or arduino-core-2.x builds hit ESP-IDF provider unavailable.
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_ && defined(M5HAL_ESPIDF_I2S_HAS_STD) && M5HAL_ESPIDF_I2S_HAS_STD
-result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config,
-                                const i2s::IBusConfig& decoded)
-{
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.i2s[i];
-        if (!slot.used || !sameI2SPins({slot.cfg, slot.cfg_len}, decoded.pin_bclk, decoded.pin_ws, decoded.pin_dout,
-                                       decoded.pin_din)) {
-            continue;
-        }
-        // A slot whose close failed still owns its native resource; handing it
-        // back out would share a bus nobody can vouch for. Refuse instead.
-        if (slot.quarantined) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (slot.refcount == 0xFFu) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        ++slot.refcount;
-        return static_cast<int8_t>(i);
-    }
-
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.i2s[i];
-        if (slot.used) {
-            continue;
-        }
-        auto cfg = decoded;
-        if (cfg.tx_buffer_size == 0) cfg.tx_buffer_size = 8192;
-        if (cfg.rx_buffer_size == 0) cfg.rx_buffer_size = 8192;
-        auto r = slot.bus.init(cfg);
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        storeConfig(slot, pin_config);
-        slot.refcount = 1;
-        slot.used     = true;
-        return static_cast<int8_t>(i);
-    }
-    return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-}
-#endif
-
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_ && defined(M5HAL_ESPIDF_PDM_HAS_RX_PCM) && \
-    M5HAL_ESPIDF_PDM_HAS_RX_PCM
-result_t<int8_t> acquirePhysPDM(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config,
-                                const pdm::IBusConfig& decoded)
-{
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.pdm[i];
-        if (!slot.used || !samePDMPins({slot.cfg, slot.cfg_len}, decoded.pin_clk, decoded.pin_din)) {
-            continue;
-        }
-        // A slot whose close failed still owns its native resource; handing it
-        // back out would share a bus nobody can vouch for. Refuse instead.
-        if (slot.quarantined) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (slot.refcount == 0xFFu) {
-            return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-        }
-        ++slot.refcount;
-        return static_cast<int8_t>(i);
-    }
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        auto& slot = phys.pdm[i];
-        if (slot.used) {
-            continue;
-        }
-        auto cfg = decoded;
-        if (cfg.rx_buffer_size == 0) cfg.rx_buffer_size = 8192;
-        auto initialized = slot.bus.init(cfg);
-        if (!initialized.has_value()) {
-            return m5::stl::make_unexpected(initialized.error());
-        }
-        storeConfig(slot, pin_config);
-        slot.refcount = 1;
-        slot.used     = true;
-        return static_cast<int8_t>(i);
-    }
-    return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+    return acquire(0);
 }
 #endif
 
 }  // namespace detail
 
+ServerPhysicalBusPool::ServerPhysicalBusPool(Hal* target) : hal{target ? *target : getM5_Hal()}
+{
+}
+
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
 result_t<void> ServerPhysicalBusPool::adoptI2C(::TwoWire& wire, types::gpio_number_t scl, types::gpio_number_t sda)
 {
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        if (i2c[i].used && detail::sameI2CPins({i2c[i].cfg, i2c[i].cfg_len}, scl, sda)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (i2c[i].used && i2c[i].arduino_wire == &wire) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-    }
-    auto* slot = detail::findFreeBinding(i2c);
-    if (slot == nullptr) {
-        return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-    }
-    std::unique_ptr<i2c::IBus> backend{new (std::nothrow) i2c::Bus_arduino()};
-    if (!backend) {
-        return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-    }
-    i2c::IBusConfig adopted_config = i2c::IBusConfig{}.setPinScl(scl).setPinSda(sda);
-    auto initialized = static_cast<i2c::Bus_arduino*>(backend.get())->init(adopted_config, native::borrowed(wire));
-    if (!initialized.has_value()) {
-        return m5::stl::make_unexpected(initialized.error());
-    }
-    auto adopted_backend =
-        slot->bus.adoptBackend(std::move(backend), i2c::LogicalBusConfig{}.setPinScl(scl).setPinSda(sda));
-    if (!adopted_backend.has_value()) {
-        return m5::stl::make_unexpected(adopted_backend.error());
-    }
-
-    using Codec = bus::WireCodec<i2c::IBusConfig>;
-    uint8_t cfg[Codec::kSize];
-    (void)Codec::encode({cfg, sizeof(cfg)}, adopted_config);
-    detail::storeConfig(*slot, {cfg, sizeof(cfg)});
-    slot->adopted      = true;
-    slot->refcount     = 0;
-    slot->used         = true;
-    slot->arduino_wire = &wire;
-    M5HAL_DIAG("adopt i2c scl=%d sda=%d", static_cast<int>(scl), static_cast<int>(sda));
+    const auto cfg = i2c::BusConfig{}.setPinScl(scl).setPinSda(sda);
+    using Codec    = bus::WireCodec<i2c::IBusConfig>;
+    uint8_t bytes[Codec::kSize];
+    auto encoded = Codec::encode({bytes, sizeof(bytes)}, cfg);
+    if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+    auto slot = detail::acquirePhysical<i2c::BusTraits>(
+        *this, cfg, {bytes, sizeof(bytes)}, [&](bool&) { return hal.I2C.acquire(cfg, native::borrowed(wire)); }, true);
+    if (!slot.has_value()) return m5::stl::make_unexpected(slot.error());
     return {};
 }
 
 result_t<void> ServerPhysicalBusPool::adoptSPI(::SPIClass& spi, types::gpio_number_t clk, types::gpio_number_t mosi,
                                                types::gpio_number_t miso)
 {
-    for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
-        if (this->spi[i].used && detail::sameSPIPins({this->spi[i].cfg, this->spi[i].cfg_len}, clk, mosi, miso)) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-        if (this->spi[i].used && this->spi[i].arduino_spi == &spi) {
-            return m5::stl::make_unexpected(error_t::INVALID_STATE);
-        }
-    }
-    auto* slot = detail::findFreeBinding(this->spi);
-    if (slot == nullptr) {
-        return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-    }
-    std::unique_ptr<spi::IBus> backend{new (std::nothrow) spi::Bus_arduino()};
-    if (!backend) {
-        return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
-    }
-    const spi::IBusConfig adopted_config = spi::IBusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso);
-    auto initialized = static_cast<spi::Bus_arduino*>(backend.get())->init(adopted_config, native::borrowed(spi));
-    if (!initialized.has_value()) {
-        return m5::stl::make_unexpected(initialized.error());
-    }
-    auto adopted_backend = slot->bus.adoptBackend(
-        std::move(backend), spi::LogicalBusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso));
-    if (!adopted_backend.has_value()) {
-        return m5::stl::make_unexpected(adopted_backend.error());
-    }
-
-    using Codec = bus::WireCodec<spi::IBusConfig>;
-    uint8_t cfg[Codec::kSize];
-    (void)Codec::encode({cfg, sizeof(cfg)}, adopted_config);
-    detail::storeConfig(*slot, {cfg, sizeof(cfg)});
-    slot->adopted     = true;
-    slot->refcount    = 0;
-    slot->used        = true;
-    slot->arduino_spi = &spi;
+    const auto cfg = spi::BusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso);
+    using Codec    = bus::WireCodec<spi::IBusConfig>;
+    uint8_t bytes[Codec::kSize];
+    auto encoded = Codec::encode({bytes, sizeof(bytes)}, cfg);
+    if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+    auto slot = detail::acquirePhysical<spi::BusTraits>(
+        *this, cfg, {bytes, sizeof(bytes)}, [&](bool&) { return hal.SPI.acquire(cfg, native::borrowed(spi)); }, true);
+    if (!slot.has_value()) return m5::stl::make_unexpected(slot.error());
     return {};
 }
+
 #endif
 
 result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
@@ -746,14 +302,16 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     const auto scl = cfg.pin_scl;
     const auto sda = cfg.pin_sda;
 
-    auto phys_index = detail::acquirePhysI2C(phys, pin_config, scl, sda);
+    auto phys_index = detail::acquirePhysical<i2c::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+        return bus::detail::PoolBusAcquisition::acquire(phys.hal.I2C, cfg, created);
+    });
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
     slot->acc_cfg = i2c::MasterAccessConfig{};
     slot->acc =
-        new (slot->acc_buf) i2c::MasterAccessor{phys.i2c[static_cast<size_t>(phys_index.value())].bus, slot->acc_cfg};
+        new (slot->acc_buf) i2c::MasterAccessor{i2c::BusHandle{phys.slots[phys_index.value()].handle}, slot->acc_cfg};
     slot->bus_id = bus_id;
     slot->phys   = phys_index.value();
     slot->used   = true;
@@ -763,8 +321,8 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         slot->acc->~MasterAccessor();
         slot->acc  = nullptr;
         slot->used = false;
-        slot->phys = -1;
-        (void)detail::releasePhysI2C(phys, phys_index.value());
+        slot->phys = bus::BusHandleToken::kInvalidSlot;
+        (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.I2C);
         return reg;
     }
     types::gpio_number_t claimed[2];
@@ -788,15 +346,15 @@ result_t<void> releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
-            const int8_t phys_index = slots[i].phys;
+            const uint8_t phys_index = slots[i].phys;
             runner.unregisterI2C(bus_id);
             if (slots[i].acc != nullptr) {
                 slots[i].acc->~MasterAccessor();
                 slots[i].acc = nullptr;
             }
-            slots[i].phys = -1;
+            slots[i].phys = bus::BusHandleToken::kInvalidSlot;
             slots[i].used = false;
-            return detail::releasePhysI2C(phys, phys_index);
+            return detail::releasePhysical(phys, phys_index, phys.hal.I2C);
         }
     }
     return {};
@@ -834,18 +392,20 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     const auto mosi = cfg.pin_mosi;
     const auto miso = cfg.pin_miso;
 
-    auto phys_index = detail::acquirePhysSPI(phys, pin_config, clk, mosi, miso);
+    auto phys_index = detail::acquirePhysical<spi::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+        return bus::detail::PoolBusAcquisition::acquire(phys.hal.SPI, cfg, created);
+    });
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
-    // The legacy wire configuration has no access budget. The server operator
-    // supplies it explicitly until the protocol carries an interval budget.
+    // Default server-side accessor config; per-request admission waits are
+    // supplied by the Request envelope (kReqFlagHasWait) at execution time.
     slot->acc_cfg        = spi::MasterAccessConfig{};
     slot->acc_cfg.pin_cs = -1;
     slot->acc_cfg.freq   = 1000000;
     slot->acc =
-        new (slot->acc_buf) spi::MasterAccessor{phys.spi[static_cast<size_t>(phys_index.value())].bus, slot->acc_cfg};
+        new (slot->acc_buf) spi::MasterAccessor{spi::BusHandle{phys.slots[phys_index.value()].handle}, slot->acc_cfg};
     slot->bus_id = bus_id;
     slot->phys   = phys_index.value();
     slot->used   = true;
@@ -855,8 +415,8 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         slot->acc->~MasterAccessor();
         slot->acc  = nullptr;
         slot->used = false;
-        slot->phys = -1;
-        (void)detail::releasePhysSPI(phys, phys_index.value());
+        slot->phys = bus::BusHandleToken::kInvalidSlot;
+        (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.SPI);
         return reg;
     }
     types::gpio_number_t claimed[3];
@@ -881,15 +441,15 @@ result_t<void> releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
-            const int8_t phys_index = slots[i].phys;
+            const uint8_t phys_index = slots[i].phys;
             runner.unregisterSPI(bus_id);
             if (slots[i].acc != nullptr) {
                 slots[i].acc->~MasterAccessor();
                 slots[i].acc = nullptr;
             }
-            slots[i].phys = -1;
+            slots[i].phys = bus::BusHandleToken::kInvalidSlot;
             slots[i].used = false;
-            return detail::releasePhysSPI(phys, phys_index);
+            return detail::releasePhysical(phys, phys_index, phys.hal.SPI);
         }
     }
     return {};
@@ -923,20 +483,21 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
     const auto tx = cfg.pin_tx;
     const auto rx = cfg.pin_rx;
 
-    auto phys_index = detail::acquirePhysUART(phys, pin_config, tx, rx, port, cfg.rx_buffer_size, cfg.tx_buffer_size);
+    auto phys_index = detail::acquirePhysical<uart::BusTraits>(
+        phys, cfg, pin_config, [&](bool& created) { return detail::acquireUARTBus(phys.hal, cfg, port, created); });
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
-    // The legacy wire configuration has no access budget. The server operator
-    // supplies it explicitly until the protocol carries an interval budget.
+    // Default server-side accessor config; per-request admission waits are
+    // supplied by the Request envelope (kReqFlagHasWait) at execution time.
     slot->acc_cfg                    = uart::AccessConfig{};
     slot->acc_cfg.baud_rate          = 115200;
-    slot->acc_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
-    slot->acc_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(5);
-    slot->acc_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(200);
+    slot->acc_cfg.first_byte_timeout = detail::cappedAccessorWait(server, 100);
+    slot->acc_cfg.inter_byte_timeout = detail::cappedAccessorWait(server, 5);
+    slot->acc_cfg.write_timeout      = detail::cappedAccessorWait(server, 200);
     slot->acc =
-        new (slot->acc_buf) uart::Accessor{phys.uart[static_cast<size_t>(phys_index.value())].bus, slot->acc_cfg};
+        new (slot->acc_buf) uart::Accessor{uart::BusHandle{phys.slots[phys_index.value()].handle}, slot->acc_cfg};
     slot->bus_id = bus_id;
     slot->phys   = phys_index.value();
     slot->used   = true;
@@ -946,8 +507,8 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
         slot->acc->~Accessor();
         slot->acc  = nullptr;
         slot->used = false;
-        slot->phys = -1;
-        (void)detail::releasePhysUART(phys, phys_index.value());
+        slot->phys = bus::BusHandleToken::kInvalidSlot;
+        (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.UART);
         return reg;
     }
     types::gpio_number_t claimed[2];
@@ -972,15 +533,15 @@ result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
-            const int8_t phys_index = slots[i].phys;
+            const uint8_t phys_index = slots[i].phys;
             runner.unregisterUART(bus_id);
             if (slots[i].acc != nullptr) {
                 slots[i].acc->~Accessor();
                 slots[i].acc = nullptr;
             }
-            slots[i].phys = -1;
+            slots[i].phys = bus::BusHandleToken::kInvalidSlot;
             slots[i].used = false;
-            return detail::releasePhysUART(phys, phys_index);
+            return detail::releasePhysical(phys, phys_index, phys.hal.UART);
         }
     }
     return {};
@@ -1019,7 +580,11 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
 
-    auto phys_index = detail::acquirePhysI2S(phys, pin_config, cfg);
+    auto phys_index = detail::acquirePhysical<i2s::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+        if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 8192;
+        if (!cfg.tx_buffer_size) cfg.tx_buffer_size = 8192;
+        return bus::detail::PoolBusAcquisition::acquire(phys.hal.I2S, cfg, created);
+    });
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
@@ -1027,23 +592,23 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     // Fallback stream parameters. The remote I2S proxy sends BusConfigure in the
     // same script immediately before each BusStreamTransfer, so caller
     // AccessConfig values override these defaults for real transfers.
-    // The legacy wire configuration has no access budget. The server operator
-    // supplies it explicitly until the protocol carries an interval budget.
+    // Default server-side accessor config; per-request admission waits are
+    // supplied by the Request envelope (kReqFlagHasWait) at execution time.
     slot->acc_cfg                 = i2s::AccessConfig{};
     slot->acc_cfg.sample_rate_hz  = 16000;
     slot->acc_cfg.bits_per_sample = 16;
     slot->acc_cfg.channels        = 2;
-    slot->acc_cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(200);
-    slot->acc_cfg.read_timeout    = m5::hal::v2::bus::WaitFor::ms(200);
+    slot->acc_cfg.write_timeout   = detail::cappedAccessorWait(server, 200);
+    slot->acc_cfg.read_timeout    = detail::cappedAccessorWait(server, 200);
 
-    auto& bus = phys.i2s[static_cast<size_t>(phys_index.value())].bus;
+    const auto bus = i2s::BusHandle{phys.slots[phys_index.value()].handle};
     if (dout >= 0 && din >= 0) {
         slot->acc = new (slot->acc_buf) i2s::Accessor{bus, slot->acc_cfg};
         auto reg  = server.registerI2S(bus_id, *slot->acc);
         if (!reg.has_value()) {
             slot->acc->~Accessor();
             slot->acc = nullptr;
-            (void)detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.I2S);
             return reg;
         }
     } else if (dout >= 0) {
@@ -1052,7 +617,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         if (!reg.has_value()) {
             slot->tx->~TxAccessor();
             slot->tx = nullptr;
-            (void)detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.I2S);
             return reg;
         }
     } else if (din >= 0) {
@@ -1061,7 +626,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         if (!reg.has_value()) {
             slot->rx->~RxAccessor();
             slot->rx = nullptr;
-            (void)detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.I2S);
             return reg;
         }
     }
@@ -1092,7 +657,7 @@ result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
-            const int8_t phys_index = slots[i].phys;
+            const uint8_t phys_index = slots[i].phys;
             runner.unregisterI2S(bus_id);
             if (slots[i].acc) {
                 slots[i].acc->~Accessor();
@@ -1105,9 +670,9 @@ result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
                 slots[i].rx->~RxAccessor();
                 slots[i].rx = nullptr;
             }
-            slots[i].phys = -1;
+            slots[i].phys = bus::BusHandleToken::kInvalidSlot;
             slots[i].used = false;
-            return detail::releasePhysI2S(phys, phys_index);
+            return detail::releasePhysical(phys, phys_index, phys.hal.I2S);
         }
     }
     return {};
@@ -1140,24 +705,27 @@ result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     if (slot == nullptr) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    auto phys_index = detail::acquirePhysPDM(phys, pin_config, cfg);
+    auto phys_index = detail::acquirePhysical<pdm::BusTraits>(phys, cfg, pin_config, [&](bool& created) {
+        if (!cfg.rx_buffer_size) cfg.rx_buffer_size = 8192;
+        return bus::detail::PoolBusAcquisition::acquire(phys.hal.PDM, cfg, created);
+    });
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
-    // The legacy wire configuration has no access budget. The server operator
-    // supplies it explicitly until the protocol carries an interval budget.
+    // Default server-side accessor config; per-request admission waits are
+    // supplied by the Request envelope (kReqFlagHasWait) at execution time.
     slot->acc_cfg                 = pdm::AccessConfig{};
     slot->acc_cfg.sample_rate_hz  = 16000;
     slot->acc_cfg.bits_per_sample = 16;
     slot->acc_cfg.channels        = 1;
     slot->acc_cfg.read_timeout    = m5::hal::v2::bus::WaitFor::ms(200);
-    auto& bus                     = phys.pdm[static_cast<size_t>(phys_index.value())].bus;
+    const auto bus                = pdm::BusHandle{phys.slots[phys_index.value()].handle};
     slot->rx                      = new (slot->rx_buf) pdm::RxAccessor{bus, slot->acc_cfg};
     auto registered               = server.registerPDM(bus_id, *slot->rx);
     if (!registered.has_value()) {
         slot->rx->~RxAccessor();
         slot->rx = nullptr;
-        (void)detail::releasePhysPDM(phys, phys_index.value());
+        (void)detail::releasePhysical(phys, phys_index.value(), phys.hal.PDM);
         return registered;
     }
     slot->bus_id                         = bus_id;
@@ -1181,13 +749,13 @@ result_t<void> releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
-            const int8_t phys_index = slots[i].phys;
+            const uint8_t phys_index = slots[i].phys;
             runner.unregisterPDM(bus_id);
             slots[i].rx->~RxAccessor();
             slots[i].rx   = nullptr;
-            slots[i].phys = -1;
+            slots[i].phys = bus::BusHandleToken::kInvalidSlot;
             slots[i].used = false;
-            return detail::releasePhysPDM(phys, phys_index);
+            return detail::releasePhysical(phys, phys_index, phys.hal.PDM);
         }
     }
     return {};
@@ -1197,8 +765,8 @@ result_t<void> releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 //!
 //! Disconnect teardown must visit all of them, so a failing release never
 //! short-circuits the sweep; the diagnosis is carried out instead of dropped.
-//! Physical slots whose close failed stay quarantined in the (connection-
-//! independent) physical pool, so a reconnect cannot re-acquire them.
+//! A partial teardown keeps the physical bus quarantined across connections.
+//! An Access that blocked close leaves the live bus available to a later connection.
 result_t<void> ServerBusPool::releaseAll()
 {
     if (server == nullptr || phys == nullptr) {
@@ -1211,29 +779,43 @@ result_t<void> ServerBusPool::releaseAll()
             first = m5::stl::make_unexpected(r.error());
         }
     };
+    // Every release below tears its logical binding down unconditionally
+    // (only the physical release can fail), so the advertised capability
+    // is withdrawn for each visited slot as well: a later HelloResp must
+    // never offer a dynamic bus this pool no longer holds.
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (i2c[i].used) {
-            keepFirst(releaseI2C(i2c, *phys, i2c[i].bus_id, runner));
+            const uint8_t bus_id = i2c[i].bus_id;
+            keepFirst(releaseI2C(i2c, *phys, bus_id, runner));
+            server->removeCapability(types::bus_kind_t::I2C, bus_id);
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (spi[i].used) {
-            keepFirst(releaseSPI(spi, *phys, spi[i].bus_id, runner));
+            const uint8_t bus_id = spi[i].bus_id;
+            keepFirst(releaseSPI(spi, *phys, bus_id, runner));
+            server->removeCapability(types::bus_kind_t::SPI, bus_id);
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (uart[i].used) {
-            keepFirst(releaseUART(uart, *phys, uart[i].bus_id, runner));
+            const uint8_t bus_id = uart[i].bus_id;
+            keepFirst(releaseUART(uart, *phys, bus_id, runner));
+            server->removeCapability(types::bus_kind_t::UART, bus_id);
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (i2s[i].used) {
-            keepFirst(releaseI2S(i2s, *phys, i2s[i].bus_id, runner));
+            const uint8_t bus_id = i2s[i].bus_id;
+            keepFirst(releaseI2S(i2s, *phys, bus_id, runner));
+            server->removeCapability(types::bus_kind_t::I2S, bus_id);
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (pdm[i].used) {
-            keepFirst(releasePDM(pdm, *phys, pdm[i].bus_id, runner));
+            const uint8_t bus_id = pdm[i].bus_id;
+            keepFirst(releasePDM(pdm, *phys, bus_id, runner));
+            server->removeCapability(types::bus_kind_t::PDM, bus_id);
         }
     }
     return first;
@@ -1261,6 +843,9 @@ result_t<void> ServerBusPool::handler(void* ctx, bool create, types::bus_kind_t 
     }
     M5HAL_DIAG("bus %s kind=%u bus_id=%u", create ? "create" : "release", static_cast<unsigned>(kind),
                static_cast<unsigned>(bus_id));
+    if (create && bus_id >= bytecode::kMaxBusBindings) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
+    }
     if (create) {
         switch (kind) {
             case types::bus_kind_t::I2C:

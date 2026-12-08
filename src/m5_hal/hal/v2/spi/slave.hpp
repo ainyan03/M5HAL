@@ -4,6 +4,8 @@
 
 #include "types.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
+#include "../bus/global_registry.hpp"
 #include "../error.hpp"
 #include "../service/service.hpp"
 #include "../slave/event.hpp"
@@ -18,8 +20,9 @@ namespace m5::hal::v2::spi {
 
 class SpiSlaveAccessor;
 
+using SlaveBusHandle = bus::TypedBusHandle<types::bus_kind_t::SPI, bus::BusRole::Slave>;
+
 struct SlaveBusConfig : public bus::IBusConfig {
-    bus::Wait end_wait            = bus::detail::kDefaultSlaveEndWait;  ///< Finite cleanup grace.
     types::gpio_number_t pin_clk  = -1;
     types::gpio_number_t pin_mosi = -1;
     types::gpio_number_t pin_miso = -1;
@@ -31,19 +34,6 @@ struct SlaveBusConfig : public bus::IBusConfig {
 
     constexpr SlaveBusConfig() : bus::IBusConfig{types::bus_kind_t::SPI}
     {
-    }
-
-    /*! @brief Set the slave cleanup wait. */
-    constexpr SlaveBusConfig& setEndWait(bus::Wait value) &
-    {
-        end_wait = value;
-        return *this;
-    }
-
-    /*! @overload */
-    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&
-    {
-        return std::move(setEndWait(value));
     }
 
     /*! @brief Set the clock pin. */
@@ -201,6 +191,10 @@ struct SlaveAccessConfig : public bus::IAccessConfig {
 };
 
 struct ISlaveBus : public bus::IBus {
+    bus::BusRole busRole(void) const override
+    {
+        return bus::BusRole::Slave;
+    }
     const SlaveBusConfig& getConfig() const override
     {
         return _config;
@@ -222,7 +216,7 @@ struct ISlaveBus : public bus::IBus {
         }
         return begun;
     }
-    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig>& context,
+    bus::EndResult endOperation(bus::OperationContext<SlaveAccessConfig>& context,
                                 const bus::OperationRuntime& close_budget)
     {
         if (!_operation_slot.valid(context, this, _lock_owner)) {
@@ -232,7 +226,7 @@ struct ISlaveBus : public bus::IBus {
                 }
                 _operation_slot.invalidate(context);
             }
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
         }
         auto ended = endOperationBackend(context, close_budget);
         _operation_slot.invalidate(context);
@@ -245,12 +239,12 @@ protected:
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig>& context,
+    virtual bus::EndResult endOperationBackend(bus::OperationContext<SlaveAccessConfig>& context,
                                                const bus::OperationRuntime& close_budget)
     {
         (void)close_budget;
         (void)context;
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        return bus::EndResult::failure(error::error_t::UNSUPPORTED, bus::EndState::NotRun);
     }
     bus::IAccessor& operationOwner(bus::OperationContext<SlaveAccessConfig>& context)
     {
@@ -264,28 +258,34 @@ protected:
 /*!
   @brief Long-lived SPI slave endpoint backed by caller-owned SPSC queues.
 
-  `beginAccess()` starts accepting CS-delimited master transactions and
-  `endAccess()` stops the peripheral before releasing the bus. Local queue I/O
-  is non-blocking and remains available while inactive, allowing TX preload and
-  post-stop RX drain. One application task owns both local queue endpoints;
-  backend ISR/task code owns the opposite endpoints.
+  `startListening()` starts accepting CS-delimited master transactions and
+  `stopListening(frame_grace)` stops the peripheral before releasing the bus.
+  Local queue I/O is non-blocking and remains available while inactive, allowing
+  TX preload and post-stop RX drain. One application task owns both local queue
+  endpoints; backend ISR/task code owns the opposite endpoints.
  */
 class SpiSlaveAccessor : public bus::IAccessor {
 public:
     SpiSlaveAccessor(ISlaveBus& bus, slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
                      const SlaveAccessConfig& config = {});
+    SpiSlaveAccessor(SlaveBusHandle bus, slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
+                     const SlaveAccessConfig& config = {});
+    ~SpiSlaveAccessor();
+    SpiSlaveAccessor(const SpiSlaveAccessor&)            = delete;
+    SpiSlaveAccessor& operator=(const SpiSlaveAccessor&) = delete;
+
+    result_t<void> bind(SlaveBusHandle bus);
+    result_t<void> unbind();
 
     const SlaveAccessConfig& getConfig() const override;
     result_t<void> setConfig(const SlaveAccessConfig& config);
     ISlaveBus& getBus() const;
 
-    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
-    result_t<void> beginAccess();
-    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
-    result_t<void> beginAccess(bus::Wait wait);
-    result_t<void> endAccess();
-    result_t<void> endAccess(bus::Wait wait);
-    bool inAccess() const;
+    /*! @brief Start reception without waiting for a contending lock (returns BUSY if contended). */
+    result_t<void> startListening();
+    /*! @brief Stop reception, waiting up to `frame_grace` for an in-flight master transaction. */
+    bus::EndResult stopListening(bus::Wait frame_grace);
+    bool isListening() const;
 
     result_t<size_t> write(data::ConstDataSpan src);
     [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
@@ -312,7 +312,9 @@ public:
     slave::SlaveEventEndpoint& backendEvents();
 
 private:
-    result_t<void> _beginAccess(std::optional<bus::Wait> wait);
+    void initQueues(slave::QueueStorage<> tx_storage, slave::QueueStorage<> rx_storage,
+                    const SlaveAccessConfig& config);
+    result_t<void> _startListeningLocked();
     static slave::SlaveEventInfo probeEventLevel(void* user, uint32_t generation);
 
     bus::OperationContext<SlaveAccessConfig> context_;

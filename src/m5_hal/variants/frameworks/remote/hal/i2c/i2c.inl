@@ -12,7 +12,7 @@ namespace m5::hal::v2::i2c {
 
 result_t<void> Bus_remote::init(const IBusConfig& config)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -31,7 +31,7 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<i2c::MasterAcce
     auto result            = [&]() -> result_t<void> {
         auto* owner     = &bus::OperationSlot::contextOwner(context);
         const auto& cfg = context.config;
-        bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+        remote::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
         if (!operation) {
             return m5::stl::make_unexpected(operation.error());
         }
@@ -68,8 +68,21 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<i2c::MasterAcce
         const uint32_t nominal_ms               = remote::detail::remoteWireBitDurationMs(pulses, cfg.freq);
         const auto wire_ms                      = static_cast<uint32_t>(
             std::min<uint64_t>(remote::detail::saturatingAddU64(budget_ms, nominal_ms), types::TIMEOUT_FOREVER - 1));
-        auto r = remote::remoteAtomicTransferWire(_session, _bus_id, cfg_bytes, desc, src, tx_len, dst, rx_len, wire_ms,
-                                                             &_config_cache, &context.runtime);
+        result_t<bus::TransferTotals> r;
+        const size_t inline_tx_limit = remote::kMaxAtomicI2CTxBase - desc.prefix_len;
+        if (rx_len == 0 && tx_len > inline_tx_limit) {
+            uint8_t meta[1 + i2c::TransferDesc::PREFIX_CAPACITY];
+            const size_t meta_len = encodeI2cMeta(meta, cfg, desc);
+            r = remote::remoteTransferWire(_session, types::bus_kind_t::I2C, _bus_id, cfg_bytes, {meta, meta_len}, src,
+                                                      tx_len, nullptr, 0, wire_ms, &_config_cache, &context.runtime);
+            if (r.has_value() && r->tx != tx_len) {
+                _config_cache.invalidate();
+                return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+            }
+        } else {
+            r = remote::remoteAtomicTransferWire(_session, _bus_id, cfg_bytes, desc, src, tx_len, dst, rx_len, wire_ms,
+                                                            &_config_cache, &context.runtime);
+        }
         if (!r.has_value()) {
             return m5::stl::make_unexpected(r.error());
         }
@@ -84,7 +97,7 @@ result_t<bus::TransferTotals> Bus_remote::waitTransferBackend(bus::OperationCont
 {
     auto* owner     = &bus::OperationSlot::contextOwner(context);
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    remote::BusLifecycle::Operation operation{*_lifecycle};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -99,7 +112,7 @@ result_t<bus::TransferTotals> Bus_remote::waitTransferBackend(bus::OperationCont
 bool Bus_remote::transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
 {
     auto* owner = &bus::OperationSlot::contextOwner(context);
-    bus::BusLifecycle::Operation operation{*_lifecycle, 0};
+    remote::BusLifecycle::Operation operation{*_lifecycle, 0};
     if (!operation) {
         return false;
     }

@@ -807,6 +807,132 @@ TEST(SlaveEventContract, EmbeddedServiceDispatchesInCallerContext)
     EXPECT_EQ(poll.result, service::ServiceResult::Idle);
 }
 
+// writable() is observed from the consumer side (event snapshots on the
+// SPI slave worker) while the producer reserves and commits frames: the
+// snapshot must never exceed capacity, whatever the interleaving.
+TEST(SlaveQueueContract, WritableObservedByConsumerNeverExceedsCapacity)
+{
+    constexpr size_t kCapacity = 64;
+    FixtureStorage<kCapacity, 4> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Frame, 3));
+
+    std::atomic<bool> producer_done{false};
+    std::atomic<bool> over_capacity{false};
+    std::atomic<size_t> popped{0};
+    constexpr size_t kFrames             = 20000;
+    const std::array<uint8_t, 48> payload{};
+
+    std::thread producer{[&] {
+        for (size_t i = 0; i < kFrames; ++i) {
+            for (;;) {
+                auto reservation = queue.reserveFrame(payload.size());
+                if (!reservation) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                std::copy(payload.begin(), payload.begin() + reservation->first.size, reservation->first.data);
+                std::copy(payload.begin() + reservation->first.size, payload.end(), reservation->second.data);
+                if (i % 7 == 3) {
+                    (void)queue.cancelFrame(*reservation);
+                    break;
+                }
+                if (queue.commitFrame(*reservation, metadata(static_cast<uint32_t>(i), payload.size()))) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        }
+        producer_done.store(true, std::memory_order_release);
+    }};
+    std::thread consumer{[&] {
+        for (;;) {
+            if (queue.writable() > kCapacity) {
+                over_capacity.store(true, std::memory_order_release);
+            }
+            if (queue.peekFrame()) {
+                if (queue.popFrame()) {
+                    popped.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (producer_done.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+    }};
+    producer.join();
+    consumer.join();
+    EXPECT_FALSE(over_capacity.load(std::memory_order_acquire));
+    EXPECT_GT(popped.load(), 0u);
+    EXPECT_LE(queue.writable(), kCapacity);
+}
+
+// Load order inside writable() matters across a commit: the producer
+// stores byte_tail (release) and only then clears the reserved count
+// (release). A snapshot that reads the tail first and the cleared count
+// second drops the reservation from both terms and over-reports the
+// free space (here: 64 while a 60-byte frame is reserved or just
+// committed, so the true bound is 4). Reading the count first with
+// acquire makes the only remaining skew the safe, saturating one.
+TEST(SlaveQueueContract, WritableNeverOverestimatesAcrossCommit)
+{
+    constexpr size_t kCapacity = 64;
+    constexpr size_t kPayload  = 60;
+    FixtureStorage<kCapacity, 2> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Frame, 3));
+
+    enum class Phase : uint8_t { Empty, Reserved, Committed };
+    std::atomic<Phase> phase{Phase::Empty};
+    std::atomic<bool> producer_done{false};
+    std::atomic<bool> overestimated{false};
+    constexpr size_t kFrames              = 50000;
+    const std::array<uint8_t, kPayload> payload{};
+
+    std::thread producer{[&] {
+        for (size_t i = 0; i < kFrames; ++i) {
+            for (;;) {
+                auto reservation = queue.reserveFrame(payload.size());
+                if (!reservation) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                phase.store(Phase::Reserved, std::memory_order_release);
+                std::copy(payload.begin(), payload.begin() + reservation->first.size, reservation->first.data);
+                std::copy(payload.begin() + reservation->first.size, payload.end(), reservation->second.data);
+                if (queue.commitFrame(*reservation, metadata(static_cast<uint32_t>(i), payload.size()))) {
+                    phase.store(Phase::Committed, std::memory_order_release);
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            while (phase.load(std::memory_order_acquire) != Phase::Empty) {
+                std::this_thread::yield();
+            }
+        }
+        producer_done.store(true, std::memory_order_release);
+    }};
+    std::thread consumer{[&] {
+        for (;;) {
+            const Phase before = phase.load(std::memory_order_acquire);
+            const size_t free_ = queue.writable();
+            const Phase after  = phase.load(std::memory_order_acquire);
+            if (before != Phase::Empty && after != Phase::Empty && free_ > kCapacity - kPayload) {
+                overestimated.store(true, std::memory_order_release);
+            }
+            if (after == Phase::Committed) {
+                if (queue.peekFrame() && queue.popFrame()) {
+                    phase.store(Phase::Empty, std::memory_order_release);
+                }
+            } else if (producer_done.load(std::memory_order_acquire) && after == Phase::Empty) {
+                break;
+            }
+        }
+    }};
+    producer.join();
+    consumer.join();
+    EXPECT_FALSE(overestimated.load(std::memory_order_acquire));
+}
+
 }  // namespace
 
 int main(int argc, char** argv)

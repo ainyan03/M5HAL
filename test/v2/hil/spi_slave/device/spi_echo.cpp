@@ -53,7 +53,7 @@ bool runBatch(m5hal::spi::SpiSlaveAccessor& accessor)
         }
     }
 
-    auto begun = accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(kTimeoutMs));
+    auto begun = accessor.startListening();
     if (!begun.has_value()) {
         ESP_LOGE(kTag, "beginAccess failed error=%d", static_cast<int>(begun.error()));
         return false;
@@ -65,9 +65,11 @@ bool runBatch(m5hal::spi::SpiSlaveAccessor& accessor)
            m5hal::runtime::millis() - started < kTimeoutMs * 2) {
         m5hal::runtime::delayMs(1);
     }
-    auto ended = accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kTimeoutMs));
-    if (!ended.has_value()) {
-        ESP_LOGE(kTag, "endAccess failed error=%d", static_cast<int>(ended.error()));
+    auto ended = accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(kTimeoutMs));
+    if (!ended.completed()) {
+        ESP_LOGE(kTag, "endAccess failed error=%d",
+                 static_cast<int>(
+                     m5::hal::v2::bus::detail::resultError(ended.operation(), ended.ending(), ended.endingError())));
         return false;
     }
 
@@ -129,6 +131,11 @@ bool runBatch(m5hal::spi::SpiSlaveAccessor& accessor)
 
 extern "C" void app_main()
 {
+    auto hal_begun = m5hal::M5_Hal.begin();
+    if (!hal_begun.has_value()) {
+        ESP_LOGE(kTag, "M5_Hal.begin failed error=%d", static_cast<int>(hal_begun.error()));
+        return;
+    }
     auto claimed = m5hal::M5_Hal.SPI.claimController();
     if (!claimed.has_value()) {
         ESP_LOGE(kTag, "controller claim failed error=%d", static_cast<int>(claimed.error()));

@@ -4,10 +4,10 @@
 
 #include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/hal_backend.hpp"
 #include "../bus/managed_facade.hpp"
-#include "../bus/registry.hpp"
 #include "../data.hpp"
 #include "../data/stream.hpp"
 #include "../types.hpp"
@@ -27,23 +27,33 @@
 
   Buses are obtained from a `Hal` facade instance — `M5_Hal` (the local
   device) or a user-constructed remote `Hal` — never by naming a concrete
-  backend type yourself. Remote instances are connected via
-  `Hal::connect(endpoint)`; see m5_hal.hpp.
+  backend type yourself. A `Hal` hands out buses once it is bound:
+  `begin()` binds it to the local device, `begin(endpoint)` to a remote
+  one; see m5_hal.hpp.
 
   @code
+  auto begun = m5hal::M5_Hal.begin();  // once, before the first acquire
   m5hal::i2s::BusConfig cfg = m5hal::i2s::BusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2);
-  auto bus = m5hal::M5_Hal.I2S.acquire(cfg);  // result_t<shared_ptr<IBus>>
+  auto bus = m5hal::M5_Hal.I2S.acquire(cfg);  // result_t<BusHandle>
   if (!bus.has_value()) {
       // handle bus.error()
   }
   @endcode
 
-  Acquiring the same wiring twice returns the same instance (identity
-  acquire; see spec/design/bus_accessor.md). The concrete backend is
+  Acquiring the same wiring twice returns a handle to the same bus (identity
+  acquire; see spec/design/bus_accessor.md). The bus stays open until
+  `M5_Hal.I2S.close(handle)`. The concrete backend is
   selected by the build variant through the config type. Direct
   construction (`i2s::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace m5::hal::v2::i2s {
+
+namespace detail {
+class ScopedWriteTimeout;
+}
+
+/*! @brief Opaque 8-byte handle to an I2S bus owned by the global bus registry. */
+using BusHandle = bus::TypedBusHandle<types::bus_kind_t::I2S, bus::BusRole::Master>;
 
 /// I2S is a DMA-driven continuous stream with no transaction boundaries like I2C/SPI.
 /// The API mirrors uart (write / read / writableBytes / readableBytes). TX (playback)
@@ -550,8 +560,25 @@ struct IBus;
  */
 struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     TxAccessor(IBus& bus, const AccessConfig& access_config);
-    /*! @brief Co-owning construction from an acquired shared bus (`M5_Hal.I2S.acquire(cfg)`). */
+    /*!
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.I2S.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+     */
     TxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*!
+      @brief Construct bound to a registry-owned bus through its handle.
+
+      Same contract as `i2c::MasterAccessor`: only the handle is kept, and each
+      Access enters the registry's lifetime gate for its own channel, so after
+      the bus is closed `beginAccess()` returns `CLOSED`, and so does every
+      one-shot sugar that reaches the Access open.
+     */
+    TxAccessor(const BusHandle& bus, const AccessConfig& access_config);
+    /*! @brief Ends an Access still open on a handle-bound accessor. */
+    ~TxAccessor() override;
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on TX channel). @{ */
     TxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
@@ -562,6 +589,18 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     }
     /*! @brief Bind (or rebind) to an I2S bus; rejected while the TX window is open. */
     [[nodiscard]] m5::hal::v2::result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) through a handle; `INVALID_ARGUMENT` for an invalid
+             handle, `INVALID_STATE` while the TX window is open.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while the TX window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     const AccessConfig& getConfig(void) const override
@@ -577,6 +616,7 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
 
 private:
     friend struct bus::detail::AccessEnd;
+    friend class detail::ScopedWriteTimeout;
     bus::EndResult endAccessInternal();
 
 public:
@@ -601,6 +641,9 @@ protected:
     friend struct Accessor;
     result_t<void> beginWithin(const bus::OperationRuntime& interval);
     result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
+    // Whether the current task holds this channel; a handle-bound accessor
+    // outside an Access looks through a brief registry gate entry.
+    bool channelHeldByCurrentTask(void);
     bus::OperationContext<AccessConfig> _context;
 
 private:
@@ -612,6 +655,24 @@ private:
     uint32_t _next_transfer_id  = 0;
 };
 
+namespace detail {
+
+/*! @brief Internal per-call TX timeout override that also works inside an open Access. */
+class ScopedWriteTimeout {
+public:
+    ScopedWriteTimeout(TxAccessor& accessor, bus::Wait timeout);
+    ~ScopedWriteTimeout();
+
+    ScopedWriteTimeout(const ScopedWriteTimeout&)            = delete;
+    ScopedWriteTimeout& operator=(const ScopedWriteTimeout&) = delete;
+
+private:
+    TxAccessor& _accessor;
+    bus::Wait _saved;
+};
+
+}  // namespace detail
+
 /*!
   @brief RX-side accessor; locks only the RX channel.
 
@@ -622,8 +683,25 @@ private:
  */
 struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     RxAccessor(IBus& bus, const AccessConfig& access_config);
-    /*! @brief Co-owning construction from an acquired shared bus (`M5_Hal.I2S.acquire(cfg)`). */
+    /*!
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.I2S.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+     */
     RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*!
+      @brief Construct bound to a registry-owned bus through its handle.
+
+      Same contract as `i2c::MasterAccessor`: only the handle is kept, and each
+      Access enters the registry's lifetime gate for its own channel, so after
+      the bus is closed `beginAccess()` returns `CLOSED`, and so does every
+      one-shot sugar that reaches the Access open.
+     */
+    RxAccessor(const BusHandle& bus, const AccessConfig& access_config);
+    /*! @brief Ends an Access still open on a handle-bound accessor. */
+    ~RxAccessor() override;
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on RX channel). @{ */
     RxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
@@ -634,6 +712,18 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     }
     /*! @brief Bind (or rebind) to an I2S bus; rejected while the RX window is open. */
     [[nodiscard]] m5::hal::v2::result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) through a handle; `INVALID_ARGUMENT` for an invalid
+             handle, `INVALID_STATE` while the RX window is open.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while the RX window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     const AccessConfig& getConfig(void) const override
@@ -669,6 +759,9 @@ protected:
     friend struct Accessor;
     result_t<void> beginWithin(const bus::OperationRuntime& interval);
     result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
+    // Whether the current task holds this channel; a handle-bound accessor
+    // outside an Access looks through a brief registry gate entry.
+    bool channelHeldByCurrentTask(void);
     bus::OperationContext<AccessConfig> _context;
 
 private:
@@ -691,10 +784,15 @@ private:
 struct Accessor {
     Accessor(IBus& bus, const AccessConfig& access_config);
     /*!
-      @brief Co-owning construction from an acquired shared bus. Both channels share
-      ownership of the bus (`M5_Hal.I2S.acquire(cfg)`).
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: both channels
+      share ownership so the bus outlives them. `M5_Hal.I2S.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
      */
     Accessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*! @brief Both channels bound through the same handle; each enters the registry gate on its own. */
+    Accessor(const BusHandle& bus, const AccessConfig& access_config);
 
     /*! @name Unbound construction + typed bind (delegates to both channels). @{ */
     Accessor(void) = default;
@@ -703,6 +801,24 @@ struct Accessor {
     }
     /*! @brief Bind (or rebind) both channel accessors; rejected while either window is open. */
     [[nodiscard]] result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) both channels through a handle.
+
+      `INVALID_ARGUMENT` for an invalid handle and `INVALID_STATE` while either
+      window is open; neither channel changes on failure.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop both channels' bindings; `INVALID_STATE` while either window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The handle both channels share; invalid when they differ or are not handle-bound. */
+    BusHandle handle(void) const
+    {
+        const auto tx = _tx.handle();
+        if (tx != _rx.handle()) {
+            return BusHandle{};
+        }
+        return tx;
+    }
     /*! @} */
 
     const AccessConfig& getConfig(void) const
@@ -888,6 +1004,12 @@ inline m5::hal::v2::result_t<void> TxAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     return {};
 }
@@ -896,21 +1018,51 @@ inline m5::hal::v2::result_t<void> RxAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     return {};
 }
 inline m5::hal::v2::result_t<void> Accessor::bind(IBus& bus)
 {
-    if (inAccess()) {
+    if (!_tx._canRebind() || !_rx._canRebind()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    (void)_tx.bind(bus);
-    (void)_rx.bind(bus);
+    auto tx_res = _tx.bind(bus);
+    if (!tx_res.has_value()) {
+        return tx_res;
+    }
+    auto rx_res = _rx.bind(bus);
+    if (!rx_res.has_value()) {
+        return rx_res;
+    }
     return {};
 }
 
+/*!
+  @brief Provider behind `BusView::acquire(cfg, native::borrowed(...))` and
+         `BusView::acquire(cfg, native::managed(...))`.
+
+  Chosen by the type of the native resource alone, not by the provider that
+  serves the portable `acquire(cfg)`. Every framework header enabled in the
+  build specializes this template for the native types it accepts, so the
+  native resources of several frameworks can be acquired in one build. A
+  policy that no enabled framework accepts uses this definition and returns
+  `UNSUPPORTED`.
+ */
 template <class Policy>
-struct NativeProvider;
+struct NativeProvider {
+    /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
+    using primary_template = void;
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+};
 
 struct Bus;  // the facade, defined just below
 
@@ -928,6 +1080,7 @@ struct Bus;  // the facade, defined just below
  */
 struct BusTraits {
     using IBus             = i2s::IBus;
+    using BusHandle        = i2s::BusHandle;
     using IBusConfig       = i2s::IBusConfig;
     using LogicalBusConfig = i2s::LogicalBusConfig;
     using BusType          = Bus;

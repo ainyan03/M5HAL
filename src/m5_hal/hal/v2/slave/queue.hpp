@@ -280,11 +280,16 @@ private:
     std::atomic<uint32_t> descriptor_tail_{0};
     std::atomic<uint8_t> mode_{static_cast<uint8_t>(QueueMode::Byte)};
 
-    uint32_t generation_          = 0;
-    uint32_t sequence_            = 0;
-    uint32_t reserved_byte_tail_  = 0;
-    uint32_t reserved_byte_count_ = 0;
-    uint32_t reserved_sequence_   = 0;
+    uint32_t generation_         = 0;
+    uint32_t sequence_           = 0;
+    uint32_t reserved_byte_tail_ = 0;
+    // Atomic unlike the other reservation fields: writable() snapshots
+    // are also taken from the consumer side (event publication on a
+    // backend worker task), so this count must be readable there without
+    // a data race. Only the producer ever stores it.
+    std::atomic<uint32_t> reserved_byte_count_{0};
+    std::atomic<uint32_t> reserved_frame_count_{0};
+    uint32_t reserved_sequence_ = 0;
 
     std::atomic<uint32_t> dropped_bytes_{0};
     std::atomic<uint32_t> dropped_frames_{0};

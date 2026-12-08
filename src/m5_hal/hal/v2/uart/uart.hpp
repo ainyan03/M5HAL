@@ -4,10 +4,10 @@
 
 #include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
+#include "../bus/bus_handle.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/hal_backend.hpp"
 #include "../bus/managed_facade.hpp"
-#include "../bus/registry.hpp"
 #include "../data.hpp"
 #include "../data/stream.hpp"
 #include "../types.hpp"
@@ -26,10 +26,11 @@
   ## Getting a bus (entry point)
 
   Acquire buses through `M5_Hal` on the local device or through a connected
-  remote `Hal`. A concrete backend can be constructed when direct access to
-  a particular native controller is needed.
+  remote `Hal`, after `begin()` has bound it. A concrete backend can be
+  constructed when direct access to a particular native controller is needed.
 
   @code
+  auto begun = m5hal::M5_Hal.begin();  // once, before the first acquire
   m5hal::uart::BusConfig cfg = m5hal::uart::BusConfig{}.setPinTx(17).setPinRx(16);
   #if defined(ARDUINO) && defined(ARDUINO_ARCH_ESP32)
   Serial1.begin(115200, SERIAL_8N1, 16, 17);
@@ -54,6 +55,9 @@
   (`uart::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace m5::hal::v2::uart {
+
+/*! @brief Opaque 8-byte handle to a UART bus owned by the global bus registry. */
+using BusHandle = bus::TypedBusHandle<types::bus_kind_t::UART, bus::BusRole::Master>;
 
 enum class Parity : uint8_t {
     None = 0,
@@ -552,8 +556,25 @@ struct IBus;
  */
 struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     TxAccessor(IBus& bus, const AccessConfig& access_config);
-    /*! @brief Co-owning construction from an acquired shared bus (`M5_Hal.UART.acquire(cfg)`). */
+    /*!
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.UART.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+     */
     TxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*!
+      @brief Construct bound to a registry-owned bus through its handle.
+
+      Same contract as `i2c::MasterAccessor`: only the handle is kept, and each
+      Access enters the registry's lifetime gate for its own channel, so after
+      the bus is closed `beginAccess()` returns `CLOSED`, and so does every
+      one-shot sugar that reaches the Access open.
+     */
+    TxAccessor(const BusHandle& bus, const AccessConfig& access_config);
+    /*! @brief Ends an Access still open on a handle-bound accessor. */
+    ~TxAccessor() override;
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on TX channel). @{ */
     TxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
@@ -564,6 +585,18 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     }
     /*! @brief Bind (or rebind) to a UART bus; rejected while the TX window is open. */
     [[nodiscard]] result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) through a handle; `INVALID_ARGUMENT` for an invalid
+             handle, `INVALID_STATE` while the TX window is open.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while the TX window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     // Non-copyable: an accessor carries operation state and (as one half of
@@ -606,6 +639,9 @@ private:
     friend struct Accessor;
     result_t<void> beginWithin(const bus::OperationRuntime& interval);
     result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
+    // Whether the current task holds this channel; a handle-bound accessor
+    // outside an Access looks through a brief registry gate entry.
+    bool channelHeldByCurrentTask(void);
     void beginTransferStatus(void);
     void finishTransferStatus(result_t<size_t>& result, size_t requested);
 
@@ -624,8 +660,25 @@ private:
  */
 struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     RxAccessor(IBus& bus, const AccessConfig& access_config);
-    /*! @brief Co-owning construction from an acquired shared bus (`M5_Hal.UART.acquire(cfg)`). */
+    /*!
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: the accessor
+      shares ownership so the bus outlives it. `M5_Hal.UART.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
+     */
     RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*!
+      @brief Construct bound to a registry-owned bus through its handle.
+
+      Same contract as `i2c::MasterAccessor`: only the handle is kept, and each
+      Access enters the registry's lifetime gate for its own channel, so after
+      the bus is closed `beginAccess()` returns `CLOSED`, and so does every
+      one-shot sugar that reaches the Access open.
+     */
+    RxAccessor(const BusHandle& bus, const AccessConfig& access_config);
+    /*! @brief Ends an Access still open on a handle-bound accessor. */
+    ~RxAccessor() override;
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on RX channel). @{ */
     RxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
@@ -636,6 +689,18 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     }
     /*! @brief Bind (or rebind) to a UART bus; rejected while the RX window is open. */
     [[nodiscard]] result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) through a handle; `INVALID_ARGUMENT` for an invalid
+             handle, `INVALID_STATE` while the RX window is open.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop the binding (handle or reference); `INVALID_STATE` while the RX window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The bound handle, or an invalid handle when bound by reference or unbound. */
+    BusHandle handle(void) const
+    {
+        return BusHandle{_handle};
+    }
     /*! @} */
 
     // Non-copyable: see TxAccessor.
@@ -687,6 +752,9 @@ private:
     friend struct Accessor;
     result_t<void> beginWithin(const bus::OperationRuntime& interval);
     result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
+    // Whether the current task holds this channel; a handle-bound accessor
+    // outside an Access looks through a brief registry gate entry.
+    bool channelHeldByCurrentTask(void);
     void beginTransferStatus(void);
     void finishTransferStatus(result_t<size_t>& result, size_t requested);
 
@@ -707,10 +775,15 @@ private:
 struct Accessor {
     Accessor(IBus& bus, const AccessConfig& access_config);
     /*!
-      @brief Co-owning construction from an acquired shared bus. Both channels share
-      ownership of the bus (`M5_Hal.UART.acquire(cfg)`).
+      @brief Co-owning construction from a shared bus the caller owns.
+
+      For a directly constructed bus held in a `shared_ptr`: both channels
+      share ownership so the bus outlives them. `M5_Hal.UART.acquire(cfg)`
+      returns a `BusHandle` instead; bind to it with the handle overload.
      */
     Accessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
+    /*! @brief Both channels bound through the same handle; each enters the registry gate on its own. */
+    Accessor(const BusHandle& bus, const AccessConfig& access_config);
 
     /*! @name Unbound construction + typed bind (delegates to both channels). @{ */
     Accessor(void)
@@ -723,6 +796,24 @@ struct Accessor {
     }
     /*! @brief Bind (or rebind) both channel accessors; rejected while either window is open. */
     [[nodiscard]] result_t<void> bind(IBus& bus);
+    /*!
+      @brief Bind (or rebind) both channels through a handle.
+
+      `INVALID_ARGUMENT` for an invalid handle and `INVALID_STATE` while either
+      window is open; neither channel changes on failure.
+     */
+    [[nodiscard]] result_t<void> bind(const BusHandle& bus);
+    /*! @brief Drop both channels' bindings; `INVALID_STATE` while either window is open. */
+    [[nodiscard]] result_t<void> unbind(void);
+    /*! @brief The handle both channels share; invalid when they differ or are not handle-bound. */
+    BusHandle handle(void) const
+    {
+        const auto tx = _tx.handle();
+        if (tx != _rx.handle()) {
+            return BusHandle{};
+        }
+        return tx;
+    }
     /*! @} */
 
     // Non-copyable: the TX/RX children point at EACH OTHER through
@@ -1004,6 +1095,12 @@ inline result_t<void> TxAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     return {};
 }
@@ -1012,21 +1109,51 @@ inline result_t<void> RxAccessor::bind(IBus& bus)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // Same refusal as the handle paths: a gate entry that is still open (an
+    // Access being opened, or kept after a failed unlock) must not be dropped.
+    auto unbound = _unbindAny();
+    if (!unbound.has_value()) {
+        return unbound;
+    }
     _bindBus(bus);
     return {};
 }
 inline result_t<void> Accessor::bind(IBus& bus)
 {
-    if (inAccess()) {
+    if (!_tx._canRebind() || !_rx._canRebind()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    (void)_tx.bind(bus);
-    (void)_rx.bind(bus);
+    auto tx_res = _tx.bind(bus);
+    if (!tx_res.has_value()) {
+        return tx_res;
+    }
+    auto rx_res = _rx.bind(bus);
+    if (!rx_res.has_value()) {
+        return rx_res;
+    }
     return {};
 }
 
+/*!
+  @brief Provider behind `BusView::acquire(cfg, native::borrowed(...))` and
+         `BusView::acquire(cfg, native::managed(...))`.
+
+  Chosen by the type of the native resource alone, not by the provider that
+  serves the portable `acquire(cfg)`. Every framework header enabled in the
+  build specializes this template for the native types it accepts, so the
+  native resources of several frameworks can be acquired in one build. A
+  policy that no enabled framework accepts uses this definition and returns
+  `UNSUPPORTED`.
+ */
 template <class Policy>
-struct NativeProvider;
+struct NativeProvider {
+    /*! @brief Present only on this primary template: a policy that has it is one no framework accepts. */
+    using primary_template = void;
+    static result_t<bus::BusHandleToken> acquire(bus::IHalBackend&, const IBusConfig&, Policy)
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+};
 
 struct Bus;  // the facade, defined just below
 
@@ -1044,6 +1171,7 @@ struct Bus;  // the facade, defined just below
  */
 struct BusTraits {
     using IBus             = uart::IBus;
+    using BusHandle        = uart::BusHandle;
     using IBusConfig       = uart::IBusConfig;
     using LogicalBusConfig = uart::LogicalBusConfig;
     using BusType          = Bus;
@@ -1056,16 +1184,17 @@ struct BusTraits {
                policy). */
     static constexpr bool MANAGED_ALLOCATION = false;
 
-    // UART bus identity is the TX/RX pin pair ONLY. Backend-specific
-    // selectors -- ESP-IDF `port_num`, POSIX `device_path` -- are NOT part of the
-    // identity, so two acquires with the same pins share one bus even if they
-    // name a different controller/device (first config wins). This is by design:
-    // UART is a pins-keyed static view that does not (yet) participate in the
-    // managed controller allocator. Selecting a specific UART controller, or a
-    // POSIX device by path, is therefore out of scope for this shared pins-only
-    // acquire path -- use distinct pins, or a future dedicated API. (Validating
-    // backend-specific fields on a registry hit is a possible future safety
-    // net.)
+    // The identity of a UART bus acquired by config alone is its TX/RX pin
+    // pair; the controller is the provider's choice and is not part of it.
+    // UART is a pins-keyed static view that does not participate in the
+    // managed controller allocator.
+    //
+    // A controller or device is named with a native policy instead
+    // (`acquire(cfg, native::managed(...))`). Such a bus has the same pin
+    // key when `cfg` gives the wiring, and its binding records the native
+    // resource: asking for the same pins on another controller, or for the
+    // same controller on other pins, is refused with `INVALID_STATE` rather
+    // than answered with the bus that happens to exist.
     static bus::ResourceKey identityFromConfig(const IBusConfig& cfg)
     {
         return bus::ResourceKey::fromPins(KIND, {cfg.pin_tx, cfg.pin_rx});
@@ -1077,6 +1206,22 @@ struct BusTraits {
     static bus::ResourceKey identityFromLogical(const LogicalBusConfig& req)
     {
         return bus::ResourceKey::fromPins(KIND, {req.pin_tx, req.pin_rx});
+    }
+    /*! @brief Wiring rule for native policies: TX or RX (a one-way link is
+               valid) names the wiring; flow-control pins alone do not. A pin
+               below `-1` is invalid. */
+    static bus::NativeWiring nativeWiring(const IBusConfig& cfg)
+    {
+        if (bus::detail::anyPinBelowUnset({cfg.pin_tx, cfg.pin_rx, cfg.pin_rts, cfg.pin_cts})) {
+            return bus::NativeWiring::Invalid;
+        }
+        if (cfg.pin_tx >= 0 || cfg.pin_rx >= 0) {
+            return bus::NativeWiring::Pins;
+        }
+        if (cfg.pin_rts < 0 && cfg.pin_cts < 0) {
+            return bus::NativeWiring::Omitted;
+        }
+        return bus::NativeWiring::Invalid;
     }
     static bool configCompatible(const IBusConfig& current, const IBusConfig& requested)
     {

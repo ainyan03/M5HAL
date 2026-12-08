@@ -8,6 +8,7 @@
 #include "../../../hal/v2/remote/session_handle.hpp"
 #include "./session.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +36,8 @@ public:
         return cfg;
     }
 
+    // Only the exclusive session lease can send configuration and replace
+    // these bytes. Concurrent leases can compare them or invalidate a match.
     void rememberSent(RemoteSession* session, data::ConstDataSpan cfg)
     {
         if (session == nullptr || cfg.data == nullptr || cfg.size == 0 || cfg.size > sizeof(_bytes)) {
@@ -62,7 +65,7 @@ private:
     uint8_t _bytes[kMaxRemoteConfigCacheSize] = {};
     size_t _size                              = 0;
     uint32_t _generation                      = 0;
-    bool _valid                               = false;
+    std::atomic<bool> _valid{false};
 };
 
 inline std::shared_ptr<RemoteSessionHandle> makeBorrowedSessionHandle(RemoteSession& session)
@@ -74,8 +77,9 @@ result_t<bus::TransferTotals> remoteTransferWire(const std::shared_ptr<RemoteSes
                                                  types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan cfg_bytes,
                                                  data::ConstDataSpan meta, data::Source* src, size_t tx_len,
                                                  data::Sink* dst, size_t rx_len, uint32_t timeout_ms,
-                                                 RemoteConfigCache* config_cache = nullptr,
-                                                 bus::OperationRuntime* interval = nullptr);
+                                                 RemoteConfigCache* config_cache       = nullptr,
+                                                 bus::OperationRuntime* interval       = nullptr,
+                                                 bus::TransferTotals* confirmed_totals = nullptr);
 
 // Transactional buses use the inline BusTransfer opcode so one public
 // transfer maps to exactly one backend/wire transaction. The bounded TX/RX
@@ -100,7 +104,8 @@ result_t<bus::TransferTotals> remoteTransferWire(RemoteSession* session, types::
                                                  data::ConstDataSpan cfg_bytes, data::ConstDataSpan meta,
                                                  data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len,
                                                  uint32_t timeout_ms, RemoteConfigCache* config_cache = nullptr,
-                                                 bus::OperationRuntime* interval = nullptr);
+                                                 bus::OperationRuntime* interval       = nullptr,
+                                                 bus::TransferTotals* confirmed_totals = nullptr);
 
 namespace detail {
 
