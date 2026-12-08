@@ -598,6 +598,15 @@ protected:
     virtual result_t<void> acquireAccessLock(IAccessor& owner, uint32_t timeout_ms = types::TIMEOUT_FOREVER);
     virtual result_t<void> releaseAccessLock(IAccessor& owner);
 
+    /*!
+      @brief Access-poison for an unknown lock state (a mutex unlock failed).
+
+      New Access begins are refused while set. Persistent until a successful
+      `close()` + re-init on a directly constructed facade -- the same
+      until-close/re-init contract backend-specific broken fences follow --
+      because the close barrier re-proves every covered mutex before the
+      Closed -> Open transition clears it.
+     */
     bool accessBroken() const
     {
         return _access_broken.load(std::memory_order_acquire);

@@ -5,12 +5,49 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <thread>
 #include <type_traits>
+
+namespace {
+std::atomic<bool> g_track_allocations{false};
+std::atomic<size_t> g_allocation_count{0};
+}  // namespace
+
+// Global operator new/delete overrides so SteadyStateFrameReserveCommitPopMakesNoHeapAllocations
+// below can observe the queue's steady-state allocation behavior directly, without a test-only
+// allocation gateway standing in for the real global operator new.
+void* operator new(std::size_t size)
+{
+    if (g_track_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (void* ptr = std::malloc(size)) {
+        return ptr;
+    }
+    throw std::bad_alloc{};
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void* operator new[](std::size_t size)
+{
+    return ::operator new(size);
+}
+
+void operator delete[](void* ptr) noexcept
+{
+    ::operator delete(ptr);
+}
 
 namespace {
 
@@ -187,6 +224,41 @@ TEST(SlaveQueueContract, FrameReservationWrapsAndPublishesAllOrNothing)
     EXPECT_EQ(view->first.data[1], 6u);
     EXPECT_EQ(view->second.data[0], 7u);
     EXPECT_EQ(view->second.data[1], 8u);
+}
+
+TEST(SlaveQueueContract, SteadyStateFrameReserveCommitPopMakesNoHeapAllocations)
+{
+    FixtureStorage<16, 3> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Frame));
+    const std::array<uint8_t, 4> payload{{1, 2, 3, 4}};
+
+    // Warm any host-runtime one-time initialization before measurement.
+    auto warmup = queue.reserveFrame(payload.size());
+    ASSERT_TRUE(warmup);
+    std::copy(payload.begin(), payload.begin() + warmup->first.size, warmup->first.data);
+    std::copy(payload.begin() + warmup->first.size, payload.end(), warmup->second.data);
+    ASSERT_OK(queue.commitFrame(*warmup, metadata(0, payload.size())));
+    ASSERT_OK(queue.popFrame());
+
+    g_allocation_count.store(0, std::memory_order_relaxed);
+    g_track_allocations.store(true, std::memory_order_relaxed);
+    bool all_ok = true;
+    for (uint32_t id = 1; id <= 1000; ++id) {
+        auto reservation = queue.reserveFrame(payload.size());
+        all_ok           = all_ok && reservation.has_value();
+        if (!reservation) {
+            break;
+        }
+        std::copy(payload.begin(), payload.begin() + reservation->first.size, reservation->first.data);
+        std::copy(payload.begin() + reservation->first.size, payload.end(), reservation->second.data);
+        all_ok = all_ok && queue.commitFrame(*reservation, metadata(id, payload.size())).has_value();
+        all_ok = all_ok && queue.popFrame().has_value();
+    }
+    g_track_allocations.store(false, std::memory_order_relaxed);
+
+    EXPECT_TRUE(all_ok);
+    EXPECT_EQ(g_allocation_count.load(std::memory_order_relaxed), 0u);
 }
 
 TEST(SlaveQueueContract, ZeroLengthFrameUsesDescriptorAndPopsUnambiguously)
@@ -570,6 +642,79 @@ TEST(SlaveQueueContract, DeterministicSpscModelPublishesPayloadBeforeDescriptor)
     consumer.join();
     EXPECT_EQ(mismatch.load(), 0u);
     EXPECT_EQ(queue.readableFrames(), 0u);
+}
+
+TEST(SlaveQueueContract, ObservedFrameNeverStoresPastTheCallerSpanWhileConsumerPops)
+{
+    // writeObservedFrame() clamps the payload against the free byte capacity.
+    // That capacity is derived from the CONSUMER-owned byte head, so reading it
+    // twice let a popFrame() landing between the two reads return a second
+    // value above payload.size: the frame then stored bytes the caller never
+    // handed over. The producer's payload sits at the front of a poisoned
+    // array so any such over-read is visible as a poison byte in a popped
+    // frame, and the byte capacity is sized so the clamp is taken constantly.
+    constexpr uint8_t kPoison    = 0xEE;
+    constexpr size_t kPayload    = 6;
+    constexpr uint32_t kAttempts = 200000;
+    std::array<uint8_t, 32> caller{};
+    caller.fill(kPoison);
+    for (size_t i = 0; i < kPayload; ++i) {
+        caller[i] = static_cast<uint8_t>(0x11 + i);
+    }
+
+    FixtureStorage<8, 4> storage;
+    SlaveQueue queue;
+    ASSERT_OK(queue.bind(storage.view(), QueueMode::Frame));
+    std::atomic<bool> done{false};
+    std::atomic<uint32_t> poisoned{0};
+    std::atomic<uint32_t> over_stored{0};
+    std::atomic<uint32_t> bad_dropped{0};
+    std::atomic<uint32_t> popped{0};
+
+    std::thread consumer([&] {
+        auto drain = [&] {
+            auto view = queue.peekFrame();
+            if (!view) {
+                return false;
+            }
+            const auto& meta = view->metadata;
+            if (meta.stored_bytes > meta.wire_bytes) {
+                over_stored.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (meta.dropped_bytes != meta.wire_bytes - meta.stored_bytes) {
+                bad_dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+            const data::ConstDataSpan parts[2]{view->first, view->second};
+            for (const auto& part : parts) {
+                for (size_t i = 0; i < part.size; ++i) {
+                    if (part.data[i] == kPoison) {
+                        poisoned.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            popped.fetch_add(1, std::memory_order_relaxed);
+            return queue.popFrame().has_value();
+        };
+        while (!done.load(std::memory_order_relaxed)) {
+            drain();
+        }
+        while (drain()) {
+        }
+    });
+
+    for (uint32_t id = 1; id <= kAttempts; ++id) {
+        // WOULD_BLOCK is the expected steady state on a queue this small; the
+        // contract under test is what a SUCCESSFUL write stored, not how often
+        // it succeeded.
+        (void)queue.writeObservedFrame({caller.data(), kPayload}, metadata(id, kPayload));
+    }
+    done.store(true, std::memory_order_relaxed);
+    consumer.join();
+
+    EXPECT_EQ(poisoned.load(), 0u) << "a frame carried bytes from past the caller's span";
+    EXPECT_EQ(over_stored.load(), 0u) << "stored_bytes exceeded wire_bytes";
+    EXPECT_EQ(bad_dropped.load(), 0u) << "dropped_bytes underflowed";
+    EXPECT_GT(popped.load(), 0u) << "the consumer never observed a frame; the race window was never open";
 }
 
 TEST(SlaveQueueContract, FrameFlagsProvideTypedBitOperations)

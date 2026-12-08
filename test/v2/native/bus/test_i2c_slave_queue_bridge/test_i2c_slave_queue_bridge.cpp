@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -128,6 +129,140 @@ TEST(I2cSlaveQueueBridge, RxCancelPublishesNothing)
     EXPECT_EQ(bridge.workerPeekStep(worker, event), detail::SlaveQueueWorkerStep::Empty);
 }
 
+TEST(I2cSlaveQueueBridge, RxPrepareDefaultArgumentsMatchExplicitZeroReserve)
+{
+    detail::SlaveQueueBridge<8, 4, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(24, 0xFF));
+    size_t default_first  = 0;
+    size_t default_second = 0;
+    {
+        auto session  = bridge.isrBegin(24);
+        auto prepared = bridge.prepareRx(session, 3);
+        ASSERT_EQ(prepared.status, Result::Accepted);
+        default_first  = prepared.first.size;
+        default_second = prepared.second.size;
+        ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    }
+    {
+        auto session  = bridge.isrBegin(24);
+        auto prepared = bridge.prepareRx(session, 3, 0, 0);
+        ASSERT_EQ(prepared.status, Result::Accepted);
+        EXPECT_EQ(prepared.first.size, default_first);
+        EXPECT_EQ(prepared.second.size, default_second);
+        ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    }
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, RxPreparePreservesPayloadReserve)
+{
+    detail::SlaveQueueBridge<8, 4, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(25, 0xFF));
+    auto session  = bridge.isrBegin(25);
+    auto no_space = bridge.prepareRx(session, 3, 2, 0);
+    EXPECT_EQ(no_space.status, Result::NoSpace);
+    EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+    auto exact = bridge.prepareRx(session, 2, 2, 0);
+    ASSERT_EQ(exact.status, Result::Accepted);
+    EXPECT_EQ(exact.first.size + exact.second.size, 2u);
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, RxPreparePreservesNormalEventReserve)
+{
+    detail::SlaveQueueBridge<4, 8, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(26, 0xFF));
+    {
+        auto session = bridge.isrBegin(26);
+        ASSERT_EQ(bridge.observeFifo(session, 0), Result::Accepted);
+    }
+    auto session  = bridge.isrBegin(26);
+    auto no_space = bridge.prepareRx(session, 1, 0, 2);
+    EXPECT_EQ(no_space.status, Result::NoSpace);
+    EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+    auto exact = bridge.prepareRx(session, 1, 0, 1);
+    ASSERT_EQ(exact.status, Result::Accepted);
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, RxReserveAcceptsExactPayloadAndEventBoundary)
+{
+    detail::SlaveQueueBridge<4, 4, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(27, 0xFF));
+    auto session = bridge.isrBegin(27);
+    EXPECT_EQ(bridge.rxCanAccept(session, 4, 3), Result::Accepted);
+    auto exact = bridge.prepareRx(session, 2, 2, 2);
+    ASSERT_EQ(exact.status, Result::Accepted);
+    EXPECT_EQ(exact.first.size + exact.second.size, 2u);
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, RxReserveCapacityOverflowIsNoSpaceWithoutPoisoning)
+{
+    detail::SlaveQueueBridge<4, 4, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(28, 0xFF));
+    auto session                  = bridge.isrBegin(28);
+    constexpr size_t max_bytes    = std::numeric_limits<size_t>::max();
+    constexpr uint32_t max_events = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(bridge.prepareRx(session, 1, max_bytes, 0).status, Result::NoSpace);
+    EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+    EXPECT_EQ(bridge.prepareRx(session, 1, 0, max_events).status, Result::NoSpace);
+    EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+    EXPECT_EQ(bridge.rxCanAccept(session, max_bytes, 0), Result::NoSpace);
+    EXPECT_EQ(bridge.rxCanAccept(session, 0, max_events), Result::NoSpace);
+    EXPECT_FALSE(bridge.broken());
+    ASSERT_EQ(bridge.prepareRx(session, 1).status, Result::Accepted);
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+}
+
+TEST(I2cSlaveQueueBridge, RxCanAcceptIsSideEffectFreeAndValidatesPending)
+{
+    Bridge bridge;
+    ASSERT_TRUE(bridge.workerBegin(29, 0xFF));
+    auto session = bridge.isrBegin(29);
+    EXPECT_EQ(bridge.rxCanAccept(session, 2, 1), Result::Accepted);
+    EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+    {
+        detail::SlaveQueueRawEvent event;
+        auto worker = bridge.workerBeginSession(29);
+        EXPECT_EQ(bridge.workerPeekStep(worker, event), detail::SlaveQueueWorkerStep::Empty);
+    }
+    ASSERT_EQ(bridge.prepareRx(session, 2).status, Result::Accepted);
+    EXPECT_EQ(bridge.rxCanAccept(session, 1, 1), Result::Rejected);
+    EXPECT_FALSE(bridge.broken());
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, RxCanAcceptRetriesAfterWorkerConsumption)
+{
+    detail::SlaveQueueBridge<4, 2, 4> bridge;
+    ASSERT_TRUE(bridge.workerBegin(30, 0xFF));
+    const uint8_t bytes[] = {0x50, 0x51};
+    size_t reads          = 0;
+    {
+        auto session  = bridge.isrBegin(30);
+        auto prepared = bridge.prepareRx(session, sizeof(bytes));
+        ASSERT_EQ(prepared.status, Result::Accepted);
+        fakeRead(bytes, prepared, reads);
+        ASSERT_EQ(bridge.commitRx(session), Result::Accepted);
+    }
+
+    auto session = bridge.isrBegin(30);
+    EXPECT_EQ(bridge.rxCanAccept(session, 1, 3), Result::NoSpace);
+    uint8_t output[sizeof(bytes)]{};
+    const auto event = takeEvent(bridge, 30, output, sizeof(output));
+    EXPECT_EQ(event.kind, detail::SlaveQueueRawEventKind::RxPayload);
+    EXPECT_EQ((std::array<uint8_t, 2>{output[0], output[1]}), (std::array<uint8_t, 2>{0x50, 0x51}));
+    EXPECT_EQ(bridge.rxCanAccept(session, 2, 3), Result::Accepted);
+    ASSERT_EQ(bridge.prepareRx(session, 2, 0, 2).status, Result::Accepted);
+    ASSERT_EQ(bridge.cancel(session), Result::Accepted);
+    EXPECT_FALSE(bridge.broken());
+}
+
 TEST(I2cSlaveQueueBridge, TxCancelLeavesCacheEventAndLedgerUnchanged)
 {
     Bridge bridge;
@@ -154,6 +289,77 @@ TEST(I2cSlaveQueueBridge, TxCancelLeavesCacheEventAndLedgerUnchanged)
         EXPECT_EQ(output[1], 0x11);
         EXPECT_EQ(bridge.cancel(session), Result::Accepted);
     }
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, TxPrepareWithoutFillReturnsOnlyAvailableRealBytes)
+{
+    Bridge bridge;
+    ASSERT_TRUE(bridge.workerBegin(22, 0xEE));
+    const uint8_t bytes[] = {0x40, 0x41};
+    ASSERT_EQ(stageTx(bridge, 22, bytes, sizeof(bytes)), Result::Accepted);
+    uint8_t output[] = {0xAA, 0xAA, 0xAA, 0xAA};
+    {
+        auto session  = bridge.isrBegin(22);
+        auto prepared = bridge.prepareTx(session, output, sizeof(output), false);
+        ASSERT_EQ(prepared.status, Result::Accepted);
+        EXPECT_EQ(prepared.count, 2u);
+        EXPECT_EQ(prepared.real, 2u);
+        EXPECT_EQ(prepared.fill, 0u);
+        EXPECT_EQ(output[0], 0x40);
+        EXPECT_EQ(output[1], 0x41);
+        EXPECT_EQ(output[2], 0xAA);
+        EXPECT_EQ(output[3], 0xAA);
+        ASSERT_EQ(bridge.commitTxLoaded(session), Result::Accepted);
+    }
+    EXPECT_TRUE(bridge.boundaryRequired());
+    const auto event = takeEvent(bridge, 22);
+    EXPECT_EQ(event.kind, detail::SlaveQueueRawEventKind::TxLoadedReal);
+    EXPECT_EQ(event.count, 2u);
+    {
+        detail::SlaveQueueRawEvent extra;
+        auto worker = bridge.workerBeginSession(22);
+        EXPECT_EQ(bridge.workerPeekStep(worker, extra), detail::SlaveQueueWorkerStep::Empty);
+    }
+    EXPECT_EQ(bridge.workerTxRetained(), 2u);
+    EXPECT_FALSE(bridge.broken());
+}
+
+TEST(I2cSlaveQueueBridge, EmptyTxPrepareWithoutFillLeavesLeaseRetryable)
+{
+    Bridge bridge;
+    ASSERT_TRUE(bridge.workerBegin(23, 0xEE));
+    uint8_t output = 0xAA;
+    {
+        auto session  = bridge.isrBegin(23);
+        auto no_space = bridge.prepareTx(session, &output, 1, false);
+        EXPECT_EQ(no_space.status, Result::NoSpace);
+        EXPECT_EQ(no_space.count, 0u);
+        EXPECT_EQ(no_space.real, 0u);
+        EXPECT_EQ(no_space.fill, 0u);
+        EXPECT_EQ(output, 0xAA);
+        EXPECT_EQ(bridge.cancel(session), Result::Rejected);
+        EXPECT_FALSE(bridge.boundaryRequired());
+        {
+            detail::SlaveQueueRawEvent event;
+            auto worker = bridge.workerBeginSession(23);
+            EXPECT_EQ(bridge.workerPeekStep(worker, event), detail::SlaveQueueWorkerStep::Empty);
+        }
+
+        const uint8_t byte = 0x42;
+        ASSERT_EQ(stageTx(bridge, 23, &byte, 1), Result::Accepted);
+        auto retry = bridge.prepareTx(session, &output, 1, false);
+        ASSERT_EQ(retry.status, Result::Accepted);
+        EXPECT_EQ(retry.count, 1u);
+        EXPECT_EQ(retry.real, 1u);
+        EXPECT_EQ(retry.fill, 0u);
+        EXPECT_EQ(output, 0x42);
+        ASSERT_EQ(bridge.commitTxLoaded(session), Result::Accepted);
+    }
+    EXPECT_TRUE(bridge.boundaryRequired());
+    const auto event = takeEvent(bridge, 23);
+    EXPECT_EQ(event.kind, detail::SlaveQueueRawEventKind::TxLoadedReal);
+    EXPECT_EQ(event.count, 1u);
     EXPECT_FALSE(bridge.broken());
 }
 

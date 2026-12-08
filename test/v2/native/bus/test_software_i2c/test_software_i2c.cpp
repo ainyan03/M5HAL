@@ -16,6 +16,7 @@
 
 #include "i2c_virtual_bus.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -1140,6 +1141,130 @@ TEST(SoftwareIBus, ConsecutiveAccessorTransfersReturnIndividualTotals)
     EXPECT_EQ(responder.received(), std::vector<uint8_t>({0x20, 0x21, 0x30}));
 }
 
+// Source that yields `avail` bytes and then stalls (empty peek while
+// eof()/closed() stay false) -- the stalled-producer pole of the
+// transactional underflow policy (spec/design/i2c.md §backend 実装 seam).
+class StallingSource : public m5::hal::v2::data::Source {
+public:
+    StallingSource(const uint8_t* bytes, size_t avail) : _bytes{bytes}, _avail{avail}
+    {
+    }
+    m5::hal::v2::result_t<m5::hal::v2::data::ConstDataSpan> peek(size_t max_len) override
+    {
+        const size_t n = std::min(_avail - _pos, max_len);
+        return m5::hal::v2::data::ConstDataSpan{(n > 0) ? _bytes + _pos : nullptr, n};
+    }
+    m5::hal::v2::result_t<void> advance(size_t n) override
+    {
+        _pos = std::min(_avail, _pos + n);
+        return {};
+    }
+    bool eof() const override
+    {
+        return false;
+    }
+    bool closed() const override
+    {
+        return false;
+    }
+
+private:
+    const uint8_t* _bytes;
+    size_t _avail;
+    size_t _pos = 0;
+};
+
+// Source whose producer detached after `avail` bytes: peek goes empty with
+// closed() == true while eof() stays false -- the natural-short pole of the
+// stalled-producer distinction.
+class ClosedShortSource : public StallingSource {
+public:
+    using StallingSource::StallingSource;
+    bool closed() const override
+    {
+        return true;
+    }
+};
+
+TEST(SoftwareIBus, StalledSourceAbortsWithUnderflowAfterStop)
+{
+    using namespace service_proto;
+
+    ScopedServiceRunnerClear clear_services;
+    VirtualOpenDrainBus lines;
+    ServiceRunner slave_runner;
+    SlaveEndpoint slave{lines, 0x42};
+    SlaveTransactionResponder responder{slave, {}, 0, true};
+    EXPECT_SERVICE_OK(slave_runner.add(slave.service()));
+    EXPECT_SERVICE_OK(slave_runner.add(responder));
+    lines.setRunner(&slave_runner);
+
+    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
+    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
+    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
+
+    m5::hal::v2::i2c::Bus_software bus;
+    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
+
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
+    acc_cfg.i2c_addr        = 0x42;
+    acc_cfg.freq            = 100000;
+    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
+
+    const uint8_t payload[] = {0x51, 0x52};
+    StallingSource source{payload, sizeof(payload)};  // stalls after 2 of 5 bytes
+
+    const size_t stops_before = slave.stopCount();
+    auto written              = accessor.write(source, 5);
+    ASSERT_FALSE(written.has_value());
+    EXPECT_EQ(written.error(), m5::hal::v2::error::error_t::BUFFER_UNDERFLOW);
+    // The stall was detected mid-transaction (ADDR|W and the first chunk
+    // already clocked out), so the abort must still terminate the open
+    // transaction with STOP (§master 側の終端責務) -- the slave observes
+    // the two clocked bytes followed by a STOP, not a wedged bus.
+    EXPECT_GT(slave.stopCount(), stops_before);
+    EXPECT_EQ(responder.received(), std::vector<uint8_t>({0x51, 0x52}));
+}
+
+TEST(SoftwareIBus, ClosedShortSourceIsANaturalShortWrite)
+{
+    using namespace service_proto;
+
+    ScopedServiceRunnerClear clear_services;
+    VirtualOpenDrainBus lines;
+    ServiceRunner slave_runner;
+    SlaveEndpoint slave{lines, 0x42};
+    SlaveTransactionResponder responder{slave, {}, 0, true};
+    EXPECT_SERVICE_OK(slave_runner.add(slave.service()));
+    EXPECT_SERVICE_OK(slave_runner.add(responder));
+    lines.setRunner(&slave_runner);
+
+    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
+    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
+    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
+
+    m5::hal::v2::i2c::Bus_software bus;
+    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
+
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
+    acc_cfg.i2c_addr        = 0x42;
+    acc_cfg.freq            = 100000;
+    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
+
+    const uint8_t payload[] = {0x61, 0x62};
+    ClosedShortSource source{payload, sizeof(payload)};  // detached producer, 2 of 5 bytes
+
+    // The other pole of the stalled-producer distinction: a closed() source
+    // that runs dry is a natural short transfer -- success with the actual
+    // sent count, mirroring test_i2c_seam's ShortSourceTruncatesTotals.
+    auto written = accessor.write(source, 5);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(written.value(), sizeof(payload));
+    EXPECT_EQ(responder.received(), std::vector<uint8_t>({0x61, 0x62}));
+}
+
 TEST(SlaveBusSoftware, IdleBeforeInit)
 {
     m5::hal::v2::i2c::SlaveBus_software slave;
@@ -1161,20 +1286,6 @@ TEST(SlaveBusSoftware, Rejects10BitAddressUntilImplemented)
     auto r = slave.init(lines, cfg);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
-}
-
-TEST(SlaveBusSoftware, MaxAckedWriteBytesSurvivesInit)
-{
-    // Configuration set before init() must survive it: resetProtocol()
-    // resets protocol state, not configuration.
-    service_proto::VirtualOpenDrainBus lines;
-    m5::hal::v2::i2c::SlaveBus_software slave;
-    slave.setMaxAckedWriteBytes(3);
-
-    m5::hal::v2::i2c::SlaveBusConfig cfg;
-    cfg.address = 0x42;
-    ASSERT_TRUE(slave.init(lines, cfg).has_value());
-    EXPECT_EQ(slave.maxAckedWriteBytes(), 3u);
 }
 
 TEST(SlaveBusSoftware, SdaRiseWhileSclFallsIsNotStop)
@@ -1201,11 +1312,6 @@ TEST(SlaveBusSoftware, SdaRiseWhileSclFallsIsNotStop)
     lines.masterWriteScl(true);
     lines.masterWriteScl(false);
 
-    auto opened = slave.accessor().openWireFrame(0);
-    ASSERT_TRUE(opened.has_value()) << "err=" << m5::hal::v2::error::toString(opened.error());
-    auto complete = slave.bus().wireFrameComplete(&slave.accessor());
-    ASSERT_TRUE(complete.has_value()) << "err=" << m5::hal::v2::error::toString(complete.error());
-    EXPECT_FALSE(complete.value());
     EXPECT_EQ(slave.stopCount(), 0u);
 
     // Make the previous observation SCL=high/SDA=low, then change both
@@ -1223,9 +1329,6 @@ TEST(SlaveBusSoftware, SdaRiseWhileSclFallsIsNotStop)
     lines.setRunner(&runner);
     (void)lines.masterReadScl();
 
-    complete = slave.bus().wireFrameComplete(&slave.accessor());
-    ASSERT_TRUE(complete.has_value()) << "err=" << m5::hal::v2::error::toString(complete.error());
-    EXPECT_FALSE(complete.value());
     EXPECT_EQ(slave.stopCount(), 0u);
 
     // A normal SDA rise sampled while SCL remains high is still STOP.
@@ -1233,13 +1336,7 @@ TEST(SlaveBusSoftware, SdaRiseWhileSclFallsIsNotStop)
     lines.masterWriteScl(true);
     lines.masterWriteSda(true);
 
-    complete = slave.bus().wireFrameComplete(&slave.accessor());
-    ASSERT_TRUE(complete.has_value()) << "err=" << m5::hal::v2::error::toString(complete.error());
-    EXPECT_TRUE(complete.value());
     EXPECT_EQ(slave.stopCount(), 1u);
-
-    auto ended = slave.accessor().closeWireFrame();
-    ASSERT_TRUE(ended.has_value()) << "err=" << m5::hal::v2::error::toString(ended.error());
 }
 
 TEST(SlaveBusSoftwareRegistration, RegistersAndRemovesBusService)
@@ -1273,30 +1370,6 @@ TEST(SlaveBusSoftwareRegistration, RegistersAndRemovesBusService)
         m5::hal::v2::service::IService* service() override
         {
             return svc;
-        }
-        m5::hal::v2::result_t<void> tryOpenWireFrame(m5::hal::v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        m5::hal::v2::result_t<void> closeWireFrame(m5::hal::v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        m5::hal::v2::result_t<size_t> read(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::DataSpan) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<size_t> write(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::ConstDataSpan) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<size_t> readableBytes(m5::hal::v2::bus::IAccessor*) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<bool> wireFrameComplete(m5::hal::v2::bus::IAccessor*) override
-        {
-            return true;
         }
         m5::hal::v2::service::IService* svc = nullptr;
     };
@@ -1349,30 +1422,6 @@ TEST(SlaveBusSoftwareRegistration, RejectsNullOrDuplicateService)
         m5::hal::v2::service::IService* service() override
         {
             return svc;
-        }
-        m5::hal::v2::result_t<void> tryOpenWireFrame(m5::hal::v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        m5::hal::v2::result_t<void> closeWireFrame(m5::hal::v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        m5::hal::v2::result_t<size_t> read(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::DataSpan) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<size_t> write(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::ConstDataSpan) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<size_t> readableBytes(m5::hal::v2::bus::IAccessor*) override
-        {
-            return size_t{0};
-        }
-        m5::hal::v2::result_t<bool> wireFrameComplete(m5::hal::v2::bus::IAccessor*) override
-        {
-            return true;
         }
         m5::hal::v2::service::IService* svc = nullptr;
     };
@@ -1617,42 +1666,6 @@ TEST(SoftwareIBus, VirtualSlaveBusesShareBusByAddress)
     EXPECT_GE(slave43.stopCount(), size_t{1});
 }
 
-TEST(SoftwareIBus, VirtualSlaveBusSoftwareNacksWriteData)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    slave.setMaxAckedWriteBytes(1);
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    const uint8_t tx_bytes[] = {0x12, 0x34};
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
-
-    m5::hal::v2::i2c::TransferDesc desc{uint8_t{0xAB}};
-    auto r = transferThroughAccessor(bus, acc_cfg, desc, &tx_src, SIZE_MAX, nullptr, 0);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::I2C_NO_ACK);
-
-    const std::vector<uint8_t> expected_received{0xAB, 0x12};
-    EXPECT_EQ(slave.received(), expected_received);
-    EXPECT_GE(slave.stopCount(), size_t{1});
-}
-
 TEST(SoftwareIBus, VirtualSlaveBusSoftwareObservesFinalReadNack)
 {
     using namespace service_proto;
@@ -1691,200 +1704,6 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareObservesFinalReadNack)
     EXPECT_EQ(rx_bytes[1], 0x22);
 }
 
-TEST(SlaveStreamAccessorWindow, CompletedMasterTransferOpensReadableWindow)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    const uint8_t tx_bytes[] = {0x12, 0x34};
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0xAB}}, &tx_src, SIZE_MAX,
-                                        nullptr, 0)
-                    .has_value());
-
-    ASSERT_TRUE(slave.accessor().openWireFrame(0).has_value());
-    uint8_t rx[3] = {};
-    auto read     = slave.accessor().read(m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value(), sizeof(rx));
-    EXPECT_EQ(rx[0], 0xAB);
-    EXPECT_EQ(rx[1], 0x12);
-    EXPECT_EQ(rx[2], 0x34);
-    EXPECT_TRUE(slave.accessor().closeWireFrame().has_value());
-}
-
-TEST(SlaveStreamAccessorWindow, ConsecutiveMasterTransfersOpenSeparateWindows)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    ASSERT_TRUE(
-        transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x10}}, nullptr, 0, nullptr, 0)
-            .has_value());
-    ASSERT_TRUE(
-        transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x20}}, nullptr, 0, nullptr, 0)
-            .has_value());
-
-    ASSERT_TRUE(slave.accessor().openWireFrame(0).has_value());
-    uint8_t first[2] = {};
-    auto first_read  = slave.accessor().read(m5::hal::v2::data::DataSpan{first, sizeof(first)});
-    ASSERT_TRUE(first_read.has_value());
-    EXPECT_EQ(first_read.value(), size_t{1});
-    EXPECT_EQ(first[0], 0x10);
-    EXPECT_EQ(first[1], 0x00);
-    EXPECT_TRUE(slave.accessor().closeWireFrame().has_value());
-
-    ASSERT_TRUE(slave.accessor().openWireFrame(0).has_value());
-    uint8_t second[1] = {};
-    auto second_read  = slave.accessor().read(m5::hal::v2::data::DataSpan{second, sizeof(second)});
-    ASSERT_TRUE(second_read.has_value());
-    EXPECT_EQ(second_read.value(), size_t{1});
-    EXPECT_EQ(second[0], 0x20);
-    EXPECT_TRUE(slave.accessor().closeWireFrame().has_value());
-}
-
-TEST(SlaveStreamAccessorWindow, TxQueuedInWindowExpiresAtStop)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    SlaveTransactionResponder responder{slave, {0x01, 0x02, 0x03}};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    uint8_t rx_first[2] = {};
-    m5::hal::v2::data::MemorySink first_sink{m5::hal::v2::data::DataSpan{rx_first, sizeof(rx_first)}};
-    ASSERT_TRUE(
-        transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, &first_sink, SIZE_MAX)
-            .has_value());
-    EXPECT_EQ(rx_first[0], 0x01);
-    EXPECT_EQ(rx_first[1], 0x02);
-
-    uint8_t rx_second[2] = {};
-    m5::hal::v2::data::MemorySink second_sink{m5::hal::v2::data::DataSpan{rx_second, sizeof(rx_second)}};
-    ASSERT_TRUE(
-        transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, &second_sink, SIZE_MAX)
-            .has_value());
-    EXPECT_EQ(rx_second[0], 0xFF);
-    EXPECT_EQ(rx_second[1], 0xFF);
-}
-
-TEST(SlaveStreamAccessorWindow, UnderrunReturnsConfiguredFillByte)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    uint8_t rx[2] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, &rx_sink, SIZE_MAX)
-                    .has_value());
-    EXPECT_EQ(rx[0], 0xFF);
-    EXPECT_EQ(rx[1], 0xFF);
-}
-
-TEST(SlaveStreamAccessorWindow, WriteThenReadIsHandledInsideOneWindow)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    SlaveTransactionResponder responder{slave, {0xCA, 0xFE}, 1};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    uint8_t rx[2] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x7A}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    const std::vector<uint8_t> expected_written{0x7A};
-    EXPECT_EQ(responder.received(), expected_written);
-    EXPECT_EQ(rx[0], 0xCA);
-    EXPECT_EQ(rx[1], 0xFE);
-}
-
 // The native software-I2C master drives its bit-bang timing and whole-transfer
 // deadline from wall-clock (fastTick() = micros() off-target). A long transfer
 // (hundreds-to-1024 bytes at 100 kHz) is tens of ms on the wire, so under heavy
@@ -1897,58 +1716,15 @@ TEST(SlaveStreamAccessorWindow, WriteThenReadIsHandledInsideOneWindow)
 // timeout representation used by MasterTiming.
 constexpr uint32_t kStreamWireTimeoutMs = 2000;
 
-TEST(SlaveStreamAccessorWindow, RxOverflowSurfacesTruncatedLongWrite)
+TEST(QueuedSoftwareI2cSlave, LongMasterWriteRoundTripsThroughQueuedRx)
 {
     using namespace service_proto;
 
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
-
-    EXPECT_EQ(slave.bus().rxOverflowCount(), size_t{0});
-
-    // No responder is registered, so read() is never called and the RX ring is
-    // never drained. A single transaction of a register byte + 80 data bytes
-    // therefore fills the ring's unread backlog to its depth (kRxCapacity = 64);
-    // the remaining bytes would overwrite the oldest unread one, so they are
-    // dropped and surfaced via rxOverflowCount(). (With a draining consumer the
-    // same long write lands in full -- see LongWriteBeyondRxWindowFillsRegisterFileViaRing.)
-    uint8_t payload[80];
-    for (size_t i = 0; i < sizeof(payload); ++i) {
-        payload[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    (void)transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x00}}, &tx_src, SIZE_MAX,
-                                  nullptr, 0);
-
-    EXPECT_GT(slave.bus().rxOverflowCount(), size_t{0});
-}
-
-TEST(SlaveStreamAccessorWindow, LongMasterWriteRoundTripsThroughStreamRing)
-{
-    using namespace service_proto;
-
-    // Foundational ring check WITHOUT the RegMap layer: the master streams a
-    // 256-byte sequence in a single transaction and the pure stream responder,
-    // draining read() every tick, must accumulate the EXACT same bytes. This
-    // isolates the RX ring + stream accessor (occupancy guard + wrap-aware copy)
-    // from RegMap pointer / compose logic -- if it passes, the base layer carries
-    // far more than kRxCapacity (64) bytes per transaction losslessly as long as
-    // the consumer drains, which is the entire point of the ring.
+    // Foundational queued-RX check: the master streams a 256-byte sequence in a
+    // single transaction and the responder, draining read() every tick, must
+    // accumulate the EXACT same bytes. The 64-byte RX queue bounds only the
+    // unread backlog -- with a draining consumer a single transaction carries
+    // far more than the storage losslessly.
     VirtualOpenDrainBus lines;
     ServiceRunner runner;
     SlaveEndpoint slave{lines, 0x42};
@@ -1970,8 +1746,7 @@ TEST(SlaveStreamAccessorWindow, LongMasterWriteRoundTripsThroughStreamRing)
     acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
 
     // 256 distinct-ish bytes (value != index so a misordered/wrapped store is
-    // caught positionally). Sent as: first byte via TransferDesc, the rest via the
-    // source -- the slave receives all 256 as one raw write stream.
+    // caught positionally).
     std::vector<uint8_t> payload(256);
     for (size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<uint8_t>(i * 7 + 1);
@@ -1982,20 +1757,16 @@ TEST(SlaveStreamAccessorWindow, LongMasterWriteRoundTripsThroughStreamRing)
             .has_value());
 
     EXPECT_EQ(responder.received(), payload);
-    EXPECT_EQ(slave.bus().rxOverflowCount(), size_t{0});
 }
 
-TEST(SlaveStreamAccessorWindow, VeryLongMasterWriteHasNoPerTransactionLimit)
+TEST(QueuedSoftwareI2cSlave, VeryLongMasterWriteHasNoPerTransactionLimit)
 {
     using namespace service_proto;
 
-    // The RX ring imposes NO per-transaction byte limit: it bounds only the unread
-    // backlog (rx_size - rx_read) while rx_size/rx_read are monotonic size_t, so the
-    // 64-byte backing is reused circularly without bound. This streams 1024 bytes
-    // (16x kRxCapacity, well past the 256-byte 8-bit-pointer coincidence) through the
-    // pure stream accessor and requires every byte back, lossless, with the consumer
-    // draining each tick. Lengthen kStreamLen to stress further -- the only real
-    // limit is the consumer keeping up (a lagging one surfaces via rxOverflowCount).
+    // The queued RX storage imposes NO per-transaction byte limit: it bounds
+    // only the unread backlog. This streams 1024 bytes (16x the 64-byte
+    // storage, well past the 256-byte 8-bit coincidence) and requires every
+    // byte back, lossless, with the consumer draining each tick.
     constexpr size_t kStreamLen = 1024;
 
     VirtualOpenDrainBus lines;
@@ -2029,20 +1800,17 @@ TEST(SlaveStreamAccessorWindow, VeryLongMasterWriteHasNoPerTransactionLimit)
 
     EXPECT_EQ(responder.received().size(), kStreamLen);
     EXPECT_EQ(responder.received(), payload);
-    EXPECT_EQ(slave.bus().rxOverflowCount(), size_t{0});
 }
 
-TEST(SlaveStreamAccessorWindow, LongMasterReadStreamsReplyThroughTxRing)
+TEST(QueuedSoftwareI2cSlave, LongMasterReadStreamsReplyThroughQueuedTx)
 {
     using namespace service_proto;
 
     // TX counterpart of the RX round-trip: the master reads 256 bytes in one
-    // transaction and the responder STREAMS a 256-byte reply, writing more as the
-    // master consumes (the tx ring frees up). With tx_underrun=stretch the master is
-    // held whenever the ring momentarily empties, so a reply far larger than the
-    // 64-byte tx ring is delivered intact. Proves the TX ring + read-serve streaming
-    // contract carry >kTxCapacity per transaction -- the read-direction counterpart
-    // of removing the per-transaction write cap.
+    // transaction and the responder STREAMS a 256-byte reply, writing more as
+    // the master consumes (the TX queue frees up). With tx_underrun=Stretch
+    // the master is held whenever the queue momentarily empties, so a reply
+    // far larger than the 64-byte storage is delivered intact.
     constexpr size_t kReplyLen = 256;
 
     VirtualOpenDrainBus lines;
@@ -2077,84 +1845,6 @@ TEST(SlaveStreamAccessorWindow, LongMasterReadStreamsReplyThroughTxRing)
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(rx_sink.written(), kReplyLen);
     EXPECT_EQ(rx, reply);
-}
-
-// U10: waitForActivity returns result_t<bool> so a custom serve loop can tell an
-// activity wake (true) from a timeout (false). The poll fallback (base default, no
-// ISR) cannot observe a wake reason and always reports false; an ISR backend reports
-// its semaphore-take result. Both paths are modeled here with stub backends.
-TEST(SlaveStreamAccessorWaitForActivity, ReportsActivityVersusTimeout)
-{
-    using m5::hal::v2::result_t;
-    namespace v2 = m5::hal::v2;
-
-    // Minimal ISlaveBus that leaves waitForActivity on the base 1 ms poll (false).
-    class PollStubBus : public v2::i2c::ISlaveBus {
-    public:
-        result_t<void> init(const v2::i2c::SlaveBusConfig&) override
-        {
-            return {};
-        }
-
-    protected:
-        v2::bus::CloseOutcome closeBackend(void) override
-        {
-            return v2::bus::CloseOutcome::success();
-        }
-
-    public:
-        v2::service::IService* service() override
-        {
-            return nullptr;
-        }
-        result_t<void> tryOpenWireFrame(v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        result_t<void> closeWireFrame(v2::bus::IAccessor*) override
-        {
-            return {};
-        }
-        result_t<size_t> read(v2::bus::IAccessor*, v2::data::DataSpan) override
-        {
-            return size_t{0};
-        }
-        result_t<size_t> write(v2::bus::IAccessor*, v2::data::ConstDataSpan) override
-        {
-            return size_t{0};
-        }
-        result_t<size_t> readableBytes(v2::bus::IAccessor*) override
-        {
-            return size_t{0};
-        }
-        result_t<bool> wireFrameComplete(v2::bus::IAccessor*) override
-        {
-            return false;
-        }
-    };
-    // An ISR-style backend that confirms an activity wake and records the timeout.
-    class ActivityStubBus : public PollStubBus {
-    public:
-        result_t<bool> waitForActivity(v2::bus::IAccessor*, uint32_t timeout_ms) override
-        {
-            last_timeout = timeout_ms;
-            return true;
-        }
-        uint32_t last_timeout = 0xFFFFFFFFu;
-    };
-
-    ActivityStubBus active;
-    v2::i2c::SlaveStreamAccessor active_acc{active};
-    auto woke = active_acc.waitForActivity(50);
-    ASSERT_TRUE(woke.has_value());
-    EXPECT_TRUE(woke.value());            // activity confirmed
-    EXPECT_EQ(active.last_timeout, 50u);  // timeout forwarded to the backend
-
-    PollStubBus poll;
-    v2::i2c::SlaveStreamAccessor poll_acc{poll};
-    auto timed = poll_acc.waitForActivity(0);
-    ASSERT_TRUE(timed.has_value());
-    EXPECT_FALSE(timed.value());  // poll fallback never confirms a wake
 }
 
 // ===========================================================================
@@ -2550,12 +2240,12 @@ TEST(SoftwareI2CMasterSourceSink, ReadWithShortReserveSinkReceivesAllBytesAcross
 //     / ingest / composeReply / get/setRegister / hooks) exercised directly,
 //     with no bus. Fully deterministic; this is where pointer / auto-increment
 //     / wrap / hook semantics are pinned.
-//   * SlaveRegMapAccessorWire -- the register map serviced through the real
-//     SlaveBus_software backend by a software master, driven by a tick loop
-//     (serve()'s blocking poll cannot be used single-threaded). Proves the
-//     compose / ingest steps drive a real transaction correctly. SPLIT's pure
-//     read and the full clock matrix are covered on hardware (HIL).
+//   * Wire semantics (WTR / SPLIT / pre-write compose / the clock matrix) are
+//     covered by the espidf host harness and HIL -- the software backend does
+//     not serve the register map on the wire (beginAccess: UNSUPPORTED).
 // ===========================================================================
+
+}  // namespace
 
 namespace {
 
@@ -2580,157 +2270,6 @@ void regMapOnWriteLog(uint8_t reg, uint8_t val, void* ctx)
         ++log->count;
     }
 }
-
-struct ReadCounter {
-    uint8_t next = 0;
-};
-
-struct ComposeCallCounter {
-    size_t calls = 0;
-};
-
-uint8_t regMapOnReadCountCalls(uint8_t reg, void* ctx)
-{
-    auto* c = static_cast<ComposeCallCounter*>(ctx);
-    ++c->calls;
-    return reg;
-}
-
-uint8_t regMapOnReadCounter(uint8_t reg, void* ctx)
-{
-    (void)reg;
-    auto* c = static_cast<ReadCounter*>(ctx);
-    return c->next++;
-}
-
-// Tick-driven driver for SlaveRegMapAccessor over the software backend. Mirrors
-// SlaveTransactionResponder, but composes the reply from the register map. The
-// reply is queued once `min_rx_before_compose` bytes have arrived: write-then-
-// read wants 1 (compose from the just-set pointer), a pure read wants 0 (the
-// pointer persisted from a previous transaction).
-class RegMapTickResponder : public m5::hal::v2::service::IService {
-public:
-    RegMapTickResponder(m5::hal::v2::i2c::SlaveRegMapAccessor& regmap, size_t min_rx_before_compose = 0,
-                        bool repeat = true)
-        : _regmap(regmap), _min_rx_before_compose(min_rx_before_compose), _repeat(repeat)
-    {
-    }
-
-    m5::hal::v2::service::ServicePoll serviceImpl(const m5::hal::v2::service::ServiceContext&) override
-    {
-        auto& acc = _regmap.stream();
-        if (_ended && !_repeat) {
-            return m5::hal::v2::service::ServiceResult::Idle;
-        }
-        if (!_opened) {
-            if (!acc.openWireFrame(0).has_value()) {
-                return m5::hal::v2::service::ServiceResult::Idle;
-            }
-            _regmap.beginExchange();
-            _opened           = true;
-            _composed         = false;
-            _pointer_ingested = false;
-            _ended            = false;
-            _tx_have          = 0;
-            _tx_sent          = 0;
-            _resp_off         = 0;
-        }
-
-        uint8_t buffer[64] = {};
-        size_t n           = 0;
-        auto readable      = acc.readableBytes();
-        if (readable.has_value() && readable.value() > 0) {
-            auto read = acc.read(m5::hal::v2::data::DataSpan{buffer, sizeof(buffer)});
-            if (read.has_value()) {
-                n = read.value();
-            }
-        }
-
-        if (!_composed) {
-            // Mirror serve()'s ordering: ingest ONLY the first byte (the register
-            // pointer) before composing, so the reply window reflects the
-            // pre-write register state; data bytes are applied AFTER the reply is
-            // queued. (The current responder composes within the same tick it
-            // ingests the pointer, so the data is held only momentarily.)
-            size_t off = 0;
-            if (!_pointer_ingested && n >= 1) {
-                _regmap.ingest(m5::hal::v2::data::ConstDataSpan{buffer, 1});
-                _pointer_ingested = true;
-                off               = 1;
-            }
-            const size_t seen = _pointer_ingested ? 1 : 0;  // a pure read sees 0
-            if (seen >= _min_rx_before_compose) {
-                pumpReply(acc);
-                _composed = true;
-            }
-            // Apply data bytes that arrived alongside the pointer, AFTER compose.
-            if (_composed && n > off) {
-                _regmap.ingest(m5::hal::v2::data::ConstDataSpan{buffer + off, n - off});
-            }
-        } else if (n > 0) {
-            // Post-compose: every further byte is write data; apply incrementally.
-            _regmap.ingest(m5::hal::v2::data::ConstDataSpan{buffer, n});
-        }
-        auto complete = acc.wireFrameComplete();
-        if (complete.has_value() && complete.value()) {
-            (void)acc.closeWireFrame();
-            _ended = true;
-            if (_repeat) {
-                _opened = false;
-                return m5::hal::v2::service::ServiceResult::Progress;
-            }
-            return m5::hal::v2::service::ServiceResult::Done;
-        }
-        if (_composed) {
-            // Keep the reply streaming past the first chunk (mirrors serve()'s
-            // pump): the ring frees as the master clocks bytes out; the next
-            // chunk is composed from the advancing offset (8-bit wrap).
-            // Ordered AFTER the completion check, like serve(): pumping a
-            // just-completed transaction would see the queue the STOP freed
-            // and compose extra chunks that no one will read.
-            pumpReply(acc);
-        }
-        return m5::hal::v2::service::ServiceResult::Progress;
-    }
-
-private:
-    // Compose-and-push loop shared by the first reply and its continuation:
-    // compose a chunk only once the previous one was fully accepted, retry the
-    // unaccepted tail verbatim (never re-compose -> onRead fires once per
-    // streamed byte), stand down while the ring is full.
-    void pumpReply(m5::hal::v2::i2c::SlaveStreamAccessor& acc)
-    {
-        for (;;) {
-            if (_tx_sent == _tx_have) {
-                _tx_have = _regmap.composeReply(m5::hal::v2::data::DataSpan{_tx, sizeof(_tx)}, _resp_off);
-                _tx_sent = 0;
-                _resp_off += _tx_have;
-            }
-            auto write = acc.write(m5::hal::v2::data::ConstDataSpan{_tx + _tx_sent, _tx_have - _tx_sent});
-            if (!write.has_value()) {
-                return;
-            }
-            _tx_sent += write.value();
-            if (_tx_sent < _tx_have) {
-                return;  // ring full for now; retry on a later tick
-            }
-        }
-    }
-
-    m5::hal::v2::i2c::SlaveRegMapAccessor& _regmap;
-    size_t _min_rx_before_compose = 0;
-    bool _repeat                  = false;
-    bool _opened                  = false;
-    bool _composed                = false;
-    bool _pointer_ingested        = false;
-    bool _ended                   = false;
-    uint8_t _tx[64]               = {};
-    size_t _tx_have               = 0;
-    size_t _tx_sent               = 0;
-    size_t _resp_off              = 0;
-};
-
-}  // namespace
 
 TEST(SlaveRegMapAccessorLogic, FirstByteOfExchangeSetsPointer)
 {
@@ -2880,7 +2419,7 @@ TEST(SlaveRegMapAccessorLogic, OnReadOverridesWindowWithoutTouchingStore)
     }
     m5::hal::v2::i2c::SlaveBus_software bus;
     m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    rm.setOnRead(&regMapOnReadInvert, nullptr);
+    ASSERT_SERVICE_OK(rm.setOnRead(&regMapOnReadInvert, nullptr));
 
     const uint8_t ptr_frame[] = {0x10};
     rm.beginExchange();
@@ -2900,7 +2439,7 @@ TEST(SlaveRegMapAccessorLogic, OnWriteFiresWithStoredBytes)
     m5::hal::v2::i2c::SlaveBus_software bus;
     m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
     OnWriteLog log;
-    rm.setOnWrite(&regMapOnWriteLog, &log);
+    ASSERT_SERVICE_OK(rm.setOnWrite(&regMapOnWriteLog, &log));
 
     const uint8_t frame[] = {0x30, 0x01, 0x02};
     rm.beginExchange();
@@ -2933,429 +2472,6 @@ TEST(SlaveRegMapAccessorLogic, OutOfRangeRegisterFileIsGuarded)
     EXPECT_EQ(tx[0], 0x00);
     EXPECT_EQ(tx[1], 0x00);
 }
-
-TEST(SlaveRegMapAccessorWire, WriteThenReadReturnsRegisterWindow)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    uint8_t rx[4] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x10}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    EXPECT_EQ(rx[0], 0x10);
-    EXPECT_EQ(rx[1], 0x11);
-    EXPECT_EQ(rx[2], 0x12);
-    EXPECT_EQ(rx[3], 0x13);
-}
-
-TEST(SlaveRegMapAccessorWire, SplitWriteThenSeparateReadUsesPersistedPointer)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    // min_rx=0: composing early in the write-only first transaction is harmless
-    // (the master never reads it) and the second transaction is a pure read.
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/0};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    // Transaction 1: write the register pointer only, STOP.
-    const uint8_t ptr_byte[] = {0x40};
-    m5::hal::v2::data::MemorySource ptr_src{m5::hal::v2::data::ConstDataSpan{ptr_byte, sizeof(ptr_byte)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, &ptr_src, SIZE_MAX, nullptr, 0)
-                    .has_value());
-
-    // Transaction 2: a pure read resolves against the pointer set above.
-    uint8_t rx[3] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    EXPECT_EQ(rx[0], 0x40);
-    EXPECT_EQ(rx[1], 0x41);
-    EXPECT_EQ(rx[2], 0x42);
-}
-
-TEST(SlaveRegMapAccessorWire, MultiByteWriteStoresIntoRegisterFile)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/0};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-
-    // Write [0x50, 0xDE, 0xAD, 0xBE]: pointer 0x50, then three data bytes.
-    const uint8_t payload[] = {0xDE, 0xAD, 0xBE};
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x50}}, &tx_src, SIZE_MAX,
-                                        nullptr, 0)
-                    .has_value());
-
-    EXPECT_EQ(reg_file[0x50], 0xDE);
-    EXPECT_EQ(reg_file[0x51], 0xAD);
-    EXPECT_EQ(reg_file[0x52], 0xBE);
-}
-
-TEST(SlaveRegMapAccessorWire, LongWriteBeyondRxWindowFillsRegisterFileViaRing)
-{
-    using namespace service_proto;
-
-    // A single transaction writing far more than the backend RX ring depth
-    // (kRxCapacity = 64): pointer 0x00 + 200 data bytes. Because the tick
-    // responder drains read() on every pass, the ring's UNREAD backlog never
-    // reaches its depth, so every byte lands in the register file and nothing
-    // overflows -- the per-transaction 64B cap is gone. The drain also crosses
-    // the ring boundary repeatedly (at 64/128/192), exercising the wrap-aware
-    // read copy; any wrap bug would misplace the bytes around those offsets.
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/0};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
-
-    // Value differs from the register index (i + 1) so a "stored at the wrong
-    // offset" wrap bug is caught positionally, not masked by value == index.
-    uint8_t payload[200];
-    for (size_t i = 0; i < sizeof(payload); ++i) {
-        payload[i] = static_cast<uint8_t>(i + 1);
-    }
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x00}}, &tx_src, SIZE_MAX,
-                                        nullptr, 0)
-                    .has_value());
-
-    for (size_t i = 0; i < sizeof(payload); ++i) {
-        EXPECT_EQ(reg_file[i], payload[i]) << "register file mismatch at offset " << i;
-    }
-    EXPECT_EQ(slave.bus().rxOverflowCount(), size_t{0});
-}
-
-TEST(SlaveRegMapAccessorWire, OnReadSuppliesLiveValuesOverTheWire)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    ReadCounter counter;
-    regmap.setOnRead(&regMapOnReadCounter, &counter);
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    // onRead ignores the register and returns an incrementing counter, so the
-    // window is a live sequence rather than the (zeroed) backing store.
-    uint8_t rx[3] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x00}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    EXPECT_EQ(rx[0], 0x00);
-    EXPECT_EQ(rx[1], 0x01);
-    EXPECT_EQ(rx[2], 0x02);
-}
-
-TEST(SlaveRegMapAccessorWire, SameTransactionWriteThenReadSeesPreWriteValue)
-{
-    using namespace service_proto;
-
-    // The "write data + read-back in ONE transaction" pattern: the master writes
-    // [reg, data] then repeated-START reads. serve() composes the reply from the
-    // register pointer BEFORE applying the data byte, so the read returns the
-    // PRE-write value while the store still lands. This pins the ordering and
-    // guards the tick responder against regressing to "ingest all, then compose"
-    // (which would leak the post-write value into the read).
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    // Write [0x10, 0xAA] then repeated-START read 1 byte.
-    const uint8_t payload[] = {0xAA};
-    m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    uint8_t rx[1] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x10}}, &tx_src, SIZE_MAX,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    EXPECT_EQ(rx[0], 0x10);           // pre-write reg_file[0x10], composed before the store
-    EXPECT_EQ(reg_file[0x10], 0xAA);  // the data byte still lands in the backing store
-}
-
-TEST(SlaveRegMapAccessorWire, LongReadStreamsBeyondOneReplyChunk)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    // 96 bytes in ONE transaction: past the 64-byte compose chunk, so the
-    // responder must stream a continuation chunk while the master keeps
-    // clocking (the reply-pump streaming fix; previously a read was capped at one window).
-    uint8_t rx[96] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x00}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    for (int i = 0; i < 96; ++i) {
-        ASSERT_EQ(rx[i], static_cast<uint8_t>(i)) << "at offset " << i;
-    }
-}
-
-TEST(SlaveRegMapAccessorWire, OneByteReadComposeReadAheadIsBounded)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    ComposeCallCounter counter;
-    regmap.setOnRead(&regMapOnReadCountCalls, &counter);
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    // Documented read-ahead bound: onRead fires ahead of the wire, but by no
-    // more than the TX queue depth plus one staged chunk -- two 64-byte chunks
-    // here. A 1-byte read must compose at least the first window and at most
-    // two of them (regression pin for the public contract's caveat).
-    uint8_t rx[1] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0x20}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    EXPECT_EQ(rx[0], 0x20);
-    EXPECT_GE(counter.calls, size_t{64});
-    EXPECT_LE(counter.calls, size_t{128});
-}
-
-TEST(SlaveRegMapAccessorWire, LongReadContinuationWrapsPastRegisterFileEnd)
-{
-    using namespace service_proto;
-
-    VirtualOpenDrainBus lines;
-    ServiceRunner runner;
-    SlaveEndpoint slave{lines, 0x42};
-
-    uint8_t reg_file[256];
-    for (int i = 0; i < 256; ++i) {
-        reg_file[i] = static_cast<uint8_t>(i);
-    }
-    m5::hal::v2::i2c::SlaveRegMapAccessor regmap{slave.bus(), m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    RegMapTickResponder responder{regmap, /*min_rx_before_compose=*/1};
-
-    EXPECT_SERVICE_OK(runner.add(slave.service()));
-    EXPECT_SERVICE_OK(runner.add(responder));
-    lines.setRunner(&runner);
-
-    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
-    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
-    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
-
-    m5::hal::v2::i2c::Bus_software bus;
-    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
-
-    // 200 bytes from 0xC0: crosses several continuation chunks AND the 8-bit
-    // register-address wrap (0xC0..0xFF then 0x00..0x87) -- the classic
-    // auto-increment regmap behavior, unbounded by the chunk size.
-    uint8_t rx[200] = {};
-    m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    ASSERT_TRUE(transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{uint8_t{0xC0}}, nullptr, 0,
-                                        &rx_sink, SIZE_MAX)
-                    .has_value());
-
-    for (int i = 0; i < 200; ++i) {
-        ASSERT_EQ(rx[i], static_cast<uint8_t>(0xC0 + i)) << "at offset " << i;
-    }
-}
-
 TEST(SoftwareIBus, VirtualOpenDrainBusReportsTimeoutWhenSclHeldLow)
 {
     using namespace service_proto;
@@ -4443,425 +3559,34 @@ TEST(IBusConfig, TagConstructedPortableConfigInitsTheBus)
 }  // namespace s20_tag_pin_ctor
 
 // ===========================================================================
-// serve(Source/Sink) consumer loop + RegMap serve() over a SCRIPTED ISlaveBus.
-//
-// The blocking serve() / RegMap serve() drive the bus through ISlaveBus
-// (readableBytes / read / write / wireFrameComplete). A real software bus needs
-// a concurrent master to feed those, which a single-threaded test cannot run
-// alongside a blocking serve(). ScriptedSlaveBus replaces the backend: it hands
-// serve() a fixed "received" payload and captures the reply, and reports the
-// transaction complete once every received byte has been read. That
-// deterministically exercises the consumer logic -- the reserve/commit/peek/advance
-// loop AND the stall-escape -- with no master and no threads. Real-backend
-// window/ring behaviour and the RegMap wire matrix stay covered by the
-// SlaveStreamAccessorWindow / SlaveRegMapAccessorWire tests above (and HIL).
+// SlaveRegMapAccessor Access lifecycle on the software backend
 // ===========================================================================
-namespace serve_scripted {
+namespace regmap_access {
 
-class ScriptedSlaveBus : public m5::hal::v2::i2c::ISlaveBus {
-public:
-    std::vector<uint8_t> rx_script;   // bytes the master wrote (serve() reads these)
-    std::vector<uint8_t> tx_capture;  // bytes serve() replied (the master would read)
-    size_t rx_pos = 0;
-
-    m5::hal::v2::result_t<void> init(const m5::hal::v2::i2c::SlaveBusConfig&) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<void> tryOpenWireFrame(m5::hal::v2::bus::IAccessor*) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<void> closeWireFrame(m5::hal::v2::bus::IAccessor*) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<size_t> readableBytes(m5::hal::v2::bus::IAccessor*) override
-    {
-        return rx_script.size() - rx_pos;
-    }
-    m5::hal::v2::result_t<size_t> read(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::DataSpan dst) override
-    {
-        const size_t n = std::min(dst.size, rx_script.size() - rx_pos);
-        for (size_t i = 0; i < n && dst.data != nullptr; ++i) {
-            static_cast<uint8_t*>(dst.data)[i] = rx_script[rx_pos + i];
-        }
-        rx_pos += n;
-        return n;
-    }
-    m5::hal::v2::result_t<size_t> write(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::ConstDataSpan src) override
-    {
-        const auto* p = static_cast<const uint8_t*>(src.data);
-        tx_capture.insert(tx_capture.end(), p, p + src.size);
-        return src.size;
-    }
-    m5::hal::v2::result_t<bool> wireFrameComplete(m5::hal::v2::bus::IAccessor*) override
-    {
-        return rx_pos >= rx_script.size();
-    }
-    m5::hal::v2::service::IService* service() override
-    {
-        return nullptr;
-    }
-};
-
-// A master that goes inactive mid-transaction: the scripted bytes arrive but the
-// STOP never does (wireFrameComplete stays false), modeling a master that died
-// or aborted with no visible STOP. The tx side is bounded like a real backend's
-// tx ring, so the reply pump cannot register endless fake progress. This is the
-// case a finite serve(timeout) must escape from instead of waiting forever.
-class StalledSlaveBus : public ScriptedSlaveBus {
-public:
-    size_t tx_capacity = 64;
-
-    m5::hal::v2::result_t<size_t> write(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::ConstDataSpan src) override
-    {
-        const size_t room = tx_capacity > tx_capture.size() ? tx_capacity - tx_capture.size() : 0;
-        const size_t n    = std::min(room, src.size);
-        const auto* p     = static_cast<const uint8_t*>(src.data);
-        tx_capture.insert(tx_capture.end(), p, p + n);
-        return n;
-    }
-    m5::hal::v2::result_t<bool> wireFrameComplete(m5::hal::v2::bus::IAccessor*) override
-    {
-        return false;
-    }
-};
-
-// A master that pauses mid-transaction and resumes later: the scripted bytes
-// become visible only after `reveal_after_ms`. Exercises the escape-drain
-// deadline boundary -- a serve() that escaped during the pause must still be
-// draining (fresh second deadline) when the bytes finally arrive.
-class LateTailSlaveBus : public ScriptedSlaveBus {
-public:
-    uint32_t reveal_after_ms = 0;
-    uint32_t t0              = m5::hal::v2::runtime::millis();
-
-    bool revealed() const
-    {
-        return m5::hal::v2::runtime::millis() - t0 >= reveal_after_ms;
-    }
-    m5::hal::v2::result_t<size_t> readableBytes(m5::hal::v2::bus::IAccessor* o) override
-    {
-        return revealed() ? ScriptedSlaveBus::readableBytes(o) : m5::hal::v2::result_t<size_t>{size_t{0}};
-    }
-    m5::hal::v2::result_t<size_t> read(m5::hal::v2::bus::IAccessor* o, m5::hal::v2::data::DataSpan dst) override
-    {
-        return revealed() ? ScriptedSlaveBus::read(o, dst) : m5::hal::v2::result_t<size_t>{size_t{0}};
-    }
-};
-
-TEST(SlaveStreamServe, WriteTransactionFillsSink)
+TEST(SlaveRegMapAccessorAccess, SoftwareCapabilitiesDoNotDeclareRxBackPressure)
 {
-    ScriptedSlaveBus bus;
-    bus.rx_script = {0x11, 0x22, 0x33, 0x44, 0x55};
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[8] = {};
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink);  // default TIMEOUT_FOREVER
-    ASSERT_TRUE(n.has_value());
-    EXPECT_EQ(n.value(), size_t{5});
-    EXPECT_EQ(sink.written(), size_t{5});
-    EXPECT_EQ(rx[0], 0x11);
-    EXPECT_EQ(rx[4], 0x55);
+    m5::hal::v2::i2c::SlaveBus_software bus;
+    auto caps = bus.capabilities();
+    EXPECT_FALSE(caps.supports(m5::hal::v2::bus::BusFeature::SlaveRxBackPressure))
+        << "software drops backlog overflow (64B ring) and must not claim back-pressure";
+    EXPECT_FALSE(caps.supports(m5::hal::v2::bus::BusFeature::IsrRegMap));
 }
 
-TEST(SlaveStreamServe, ReadTransactionDrainsSource)
+// A backend without the ISR fast path must FAIL the regmap Access instead of
+// silently degrading: there is no task-context give-way surface to fall back
+// to, so an armed-but-unanswered slave would otherwise be the failure mode.
+TEST(SlaveRegMapAccessorAccess, BeginAccessWithoutFastPathFailsInsteadOfSilentFallback)
 {
-    ScriptedSlaveBus bus;  // rx_script empty -> pure read transaction
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    const uint8_t reply[] = {0xA1, 0xB2, 0xC3};
-    m5::hal::v2::data::MemorySource src{m5::hal::v2::data::ConstDataSpan{reply, sizeof(reply)}};
-    auto n = acc.serve(&src, nullptr);
-    ASSERT_TRUE(n.has_value());
-    // serve() returns the RECEIVED amount (bytes the master wrote into the Sink).
-    // This is a pure read transaction: the master received the 3-byte reply but
-    // wrote nothing, so the received count is 0 (the reply is verified via tx_capture).
-    EXPECT_EQ(n.value(), size_t{0});
-    ASSERT_EQ(bus.tx_capture.size(), size_t{3});
-    EXPECT_EQ(bus.tx_capture[0], 0xA1);
-    EXPECT_EQ(bus.tx_capture[2], 0xC3);
+    m5::hal::v2::i2c::SlaveBus_software bus;
+    uint8_t regs[16] = {};
+    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{regs, sizeof(regs)}};
+    auto begun = rm.beginAccess(50);
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+    EXPECT_FALSE(rm.inAccess());
 }
 
-TEST(SlaveStreamServe, FiniteTimeoutWithFittingSinkCompletesNormally)
-{
-    ScriptedSlaveBus bus;
-    bus.rx_script = {0x7A, 0x7B, 0x7C};
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[8] = {};
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink, 50);  // finite, but the Sink fits -> no escape
-    ASSERT_TRUE(n.has_value());
-    EXPECT_EQ(n.value(), size_t{3});
-}
-
-TEST(SlaveStreamServe, BoundedSinkStallEscapesWithFiniteTimeout)
-{
-    ScriptedSlaveBus bus;
-    bus.rx_script.assign(100, 0xEE);  // master writes 100 bytes
-    bus.rx_script[0] = 0x01;
-    bus.rx_script[1] = 0x02;
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[2] = {};  // Sink too small for the write -> stalls, then escapes
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink, 20);  // finite stall deadline
-    ASSERT_FALSE(n.has_value());
-    EXPECT_EQ(n.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
-    // The bytes that fit landed in the Sink; the rest were discarded to release the
-    // hold (un-wedge the bus) and the write drained to its STOP.
-    EXPECT_EQ(sink.written(), size_t{2});
-    EXPECT_EQ(rx[0], 0x01);
-    EXPECT_EQ(rx[1], 0x02);
-    EXPECT_EQ(bus.rx_pos, size_t{100});
-}
-
-TEST(SlaveStreamServe, ClosedSinkEscapesUnderForeverTimeout)
-{
-    // A fixed Sink that fills mid-write reports closed(). serve() must escape
-    // immediately on closed() -- even under the default TIMEOUT_FOREVER (no finite
-    // deadline) -- so a bounded Sink can never wedge the bus waiting for room that
-    // will never come. (Pre-P2 a FOREVER serve with a too-small Sink hung forever.)
-    ScriptedSlaveBus bus;
-    bus.rx_script.assign(50, 0xCD);  // master writes 50 bytes
-    bus.rx_script[0] = 0x09;
-    bus.rx_script[1] = 0x08;
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[2] = {};  // 2-byte Sink: closed() once full, while 48 bytes remain
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink);  // TIMEOUT_FOREVER -- escapes via closed(), not a deadline
-    ASSERT_FALSE(n.has_value());
-    EXPECT_EQ(n.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(sink.written(), size_t{2});
-    EXPECT_EQ(rx[0], 0x09);
-    EXPECT_EQ(rx[1], 0x08);
-    EXPECT_EQ(bus.rx_pos, size_t{50});  // the remaining frame bytes were discarded
-}
-
-TEST(SlaveStreamServe, MasterInactiveMidTransactionEscapesWithFiniteTimeout)
-{
-    // The master wrote 3 bytes, then went silent without a STOP. The Sink has
-    // room (no local stall), yet no progress is possible -- a finite timeout
-    // must abandon the transaction instead of waiting for a STOP that will
-    // never come. (Pre-fix the escape drain still waited on
-    // wireFrameComplete() forever even after the deadline expired.)
-    StalledSlaveBus bus;
-    bus.rx_script = {0x31, 0x32, 0x33};
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[8] = {};
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink, 20);  // finite no-progress deadline
-    ASSERT_FALSE(n.has_value());
-    EXPECT_EQ(n.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
-    // The bytes that did arrive were delivered before the abandon.
-    EXPECT_EQ(sink.written(), size_t{3});
-    EXPECT_EQ(rx[0], 0x31);
-    EXPECT_EQ(rx[2], 0x33);
-}
-
-TEST(SlaveStreamServe, EscapeDrainGetsAFreshSecondDeadline)
-{
-    // The master pauses long enough to trip the first no-progress deadline (so
-    // serve() escapes), then finishes its write INSIDE the second deadline
-    // window. The escape drain must survive to the STOP -- entering escape
-    // grants one more full deadline -- instead of abandoning almost immediately
-    // on the stale pre-escape timer (the boundary a stale timer breaks).
-    LateTailSlaveBus bus;
-    bus.rx_script.assign(10, 0x5A);
-    bus.reveal_after_ms = 70;  // past the 1st deadline (50 ms), inside the 2nd (100 ms)
-    m5::hal::v2::i2c::SlaveStreamAccessor acc{bus};
-
-    uint8_t rx[16] = {};
-    m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx, sizeof(rx)}};
-    auto n = acc.serve(nullptr, &sink, 50);
-    ASSERT_FALSE(n.has_value());
-    EXPECT_EQ(n.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);  // it DID escape...
-    EXPECT_EQ(bus.rx_pos, size_t{10});                                 // ...but drained the late tail to the STOP
-    EXPECT_EQ(sink.written(), size_t{0});                              // the tail went to discard, not the Sink
-}
-
-TEST(SlaveRegMapServe, RegisterWriteUpdatesFileAndFiresOnWrite)
-{
-    ScriptedSlaveBus bus;
-    bus.rx_script         = {0x10, 0xAA, 0xBB};  // pointer 0x10, then two data bytes
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    OnWriteLog log;
-    rm.setOnWrite(regMapOnWriteLog, &log);
-
-    ASSERT_TRUE(rm.serve().has_value());
-    EXPECT_EQ(reg_file[0x10], 0xAA);
-    EXPECT_EQ(reg_file[0x11], 0xBB);  // auto-increment
-    ASSERT_EQ(log.count, size_t{2});
-    EXPECT_EQ(log.regs[0], 0x10);
-    EXPECT_EQ(log.vals[0], 0xAA);
-    EXPECT_EQ(log.regs[1], 0x11);
-    EXPECT_EQ(log.vals[1], 0xBB);
-}
-
-TEST(SlaveRegMapServe, SplitReadResolvesPersistedPointerWithAutoIncrement)
-{
-    ScriptedSlaveBus bus;
-    uint8_t reg_file[256] = {};
-    reg_file[0x20]        = 0xDE;
-    reg_file[0x21]        = 0xAD;
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-
-    // Transaction 1: write the pointer only -> sets pointer to 0x20 (persists).
-    bus.rx_script = {0x20};
-    bus.rx_pos    = 0;
-    bus.tx_capture.clear();
-    ASSERT_TRUE(rm.serve().has_value());
-
-    // Transaction 2: pure read -> reply resolves against the persisted pointer.
-    bus.rx_script.clear();
-    bus.rx_pos = 0;
-    bus.tx_capture.clear();
-    ASSERT_TRUE(rm.serve().has_value());
-    ASSERT_GE(bus.tx_capture.size(), size_t{2});
-    EXPECT_EQ(bus.tx_capture[0], 0xDE);  // reg_file[0x20]
-    EXPECT_EQ(bus.tx_capture[1], 0xAD);  // reg_file[0x21] (auto-increment)
-}
-
-TEST(SlaveRegMapServe, OnReadOverridesReplyByte)
-{
-    ScriptedSlaveBus bus;
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-    rm.setOnRead(regMapOnReadInvert, nullptr);  // returns ~reg
-
-    bus.rx_script = {0x05};  // set pointer to 0x05
-    ASSERT_TRUE(rm.serve().has_value());
-    bus.rx_script.clear();
-    bus.rx_pos = 0;
-    bus.tx_capture.clear();
-    ASSERT_TRUE(rm.serve().has_value());
-    ASSERT_GE(bus.tx_capture.size(), size_t{2});
-    EXPECT_EQ(bus.tx_capture[0], static_cast<uint8_t>(~0x05));  // onRead(0x05)
-    EXPECT_EQ(bus.tx_capture[1], static_cast<uint8_t>(~0x06));  // onRead(0x06), auto-increment
-}
-
-TEST(SlaveRegMapServe, LongWriteBeyondReplyWindowFillsRegisterFile)
-{
-    ScriptedSlaveBus bus;
-    bus.rx_script.push_back(0x00);  // pointer 0x00
-    for (int i = 0; i < 80; ++i) {
-        bus.rx_script.push_back(static_cast<uint8_t>(i));  // 80 data bytes (> 64 reply window)
-    }
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-
-    ASSERT_TRUE(rm.serve().has_value());
-    for (int i = 0; i < 80; ++i) {
-        EXPECT_EQ(reg_file[i], static_cast<uint8_t>(i)) << "reg " << i;
-    }
-}
-
-TEST(SlaveRegMapServe, MasterInactiveMidTransactionEscapesWithFiniteTimeout)
-{
-    // Pointer + one data byte arrive, then the master goes silent without a
-    // STOP. serve(finite) must abandon the exchange and return TIMEOUT_ERROR
-    // (pre-fix the timeout only bounded the transaction start, diverging from
-    // the documented contract, and this hung forever). The bytes ingested
-    // before the stall stay applied, like a real register device cut off
-    // mid-write.
-    StalledSlaveBus bus;
-    bus.rx_script         = {0x10, 0xAA};
-    uint8_t reg_file[256] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-
-    auto r = rm.serve(20);  // finite no-progress deadline
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(reg_file[0x10], 0xAA);
-}
-
-// A backend that reports a bound ISR regmap fast path (SlaveRegMapAccessor::
-// serve() then takes its fast-path branch) and confirms activity on every
-// waitForActivity() call, each of which sleeps past a short finite deadline.
-// wireFrameComplete() only flips true once `complete_after_activity` such
-// calls have happened.
-class FastPathActiveSlaveBus : public m5::hal::v2::i2c::ISlaveBus {
-public:
-    int activity_calls          = 0;
-    int complete_after_activity = 4;
-
-    m5::hal::v2::result_t<void> init(const m5::hal::v2::i2c::SlaveBusConfig&) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<void> tryOpenWireFrame(m5::hal::v2::bus::IAccessor*) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<void> closeWireFrame(m5::hal::v2::bus::IAccessor*) override
-    {
-        return {};
-    }
-    m5::hal::v2::result_t<size_t> read(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::DataSpan) override
-    {
-        return size_t{0};
-    }
-    m5::hal::v2::result_t<size_t> write(m5::hal::v2::bus::IAccessor*, m5::hal::v2::data::ConstDataSpan) override
-    {
-        return size_t{0};
-    }
-    m5::hal::v2::result_t<size_t> readableBytes(m5::hal::v2::bus::IAccessor*) override
-    {
-        return size_t{0};
-    }
-    m5::hal::v2::result_t<bool> wireFrameComplete(m5::hal::v2::bus::IAccessor*) override
-    {
-        return activity_calls >= complete_after_activity;
-    }
-    m5::hal::v2::service::IService* service() override
-    {
-        return nullptr;
-    }
-    m5::hal::v2::result_t<bool> waitForActivity(m5::hal::v2::bus::IAccessor*, uint32_t) override
-    {
-        ++activity_calls;
-        // Real elapsed time across all calls exceeds the finite deadline used
-        // below well before complete_after_activity calls accumulate, so a
-        // deadline that does NOT refresh on confirmed activity (the original bug)
-        // would time out first.
-        m5::hal::v2::runtime::delayMs(8);
-        return true;
-    }
-    bool bindIsrRegMap(m5::hal::v2::i2c::IsrRegMapBinding* binding) override
-    {
-        (void)binding;
-        return true;
-    }
-    void unbindIsrRegMap(m5::hal::v2::i2c::IsrRegMapBinding*) override
-    {
-    }
-};
-
-// Regression: SlaveRegMapAccessor::serve()'s ISR fast-path branch must
-// treat timeout_ms as a NO-PROGRESS stall deadline (refreshed by every
-// CONFIRMED waitForActivity() wake), not a wall-clock total -- see the
-// fast-path branch's doc comment. Each waitForActivity() call here sleeps
-// 8ms and confirms activity; with a 20ms deadline that never refreshes, this
-// would return TIMEOUT_ERROR well before the 4th call. With the no-progress
-// fix it must complete OK once wireFrameComplete() flips true.
-TEST(SlaveRegMapServe, FastPathNoProgressDeadlineRefreshesOnConfirmedActivity)
-{
-    FastPathActiveSlaveBus bus;
-    uint8_t reg_file[16] = {};
-    m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{reg_file, sizeof(reg_file)}};
-
-    auto r = rm.serve(20);  // finite deadline, shorter than the total real elapsed time
-    ASSERT_TRUE(r.has_value()) << "err=" << m5::hal::v2::error::toString(r.error());
-    EXPECT_GE(bus.activity_calls, 4);
-}
-
-}  // namespace serve_scripted
+}  // namespace regmap_access
 
 // ===========================================================================
 // i2c::Bus runtime facade
@@ -4912,8 +3637,7 @@ TEST(I2cBusFacade, DelegatesAccessorTransferToBackend)
     ASSERT_TRUE(dev.endAccess().has_value());
 
     // The slave received prefix + payload -> the wire was driven through the
-    // delegated backend.
-    ASSERT_TRUE(slave.accessor().openWireFrame(0).has_value());
+    // delegated backend (the queued RX drain observes the same bytes).
     uint8_t rx[3] = {};
     auto read     = slave.accessor().read(m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
     ASSERT_TRUE(read.has_value());
@@ -4921,7 +3645,6 @@ TEST(I2cBusFacade, DelegatesAccessorTransferToBackend)
     EXPECT_EQ(rx[0], 0xAB);
     EXPECT_EQ(rx[1], 0x12);
     EXPECT_EQ(rx[2], 0x34);
-    EXPECT_TRUE(slave.accessor().closeWireFrame().has_value());
 }
 
 TEST(I2cBusFacade, ProbeRoutesThroughFacade)
@@ -5058,21 +3781,6 @@ TEST(QueuedSoftwareI2cSlave, LifecycleIsSerializedAgainstAutoRunPoll)
     EXPECT_SERVICE_OK(runner.stopAutoRun());
     EXPECT_FALSE(lines.sda_low.load(std::memory_order_relaxed));
     EXPECT_FALSE(lines.scl_low.load(std::memory_order_relaxed));
-}
-
-TEST(QueuedSoftwareI2cSlave, LegacyWindowFailsImmediatelyAfterQueuedLifecycleMigration)
-{
-    namespace v2 = m5::hal::v2;
-
-    AtomicIdleSlaveLines lines;
-    QueuedSoftwareSlaveEndpoint<2, 2, 0, 1, 1> slave{lines, 0x42};
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
-
-    v2::i2c::SlaveStreamAccessor legacy{slave.bus};
-    auto begun = legacy.openWireFrame(0);
-    ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(begun.error(), v2::error::error_t::INVALID_STATE);
 }
 
 TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)

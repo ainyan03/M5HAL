@@ -836,8 +836,8 @@ static void checkData()
     (void)mux_encoder.stream(1);
     (void)mux_encoder.pump();
     m5hal::result_t<void> mux_frame = mux_encoder.writeFrame(m5hal::frame::Kind::Ping, 0);
-    m5hal::result_t<void> mux_prefixed = mux_encoder.writeFrameWithOptionalPrefix(
-        m5hal::frame::Kind::Event, 0, {}, m5hal::frame::Kind::Response, 0, {});
+    m5hal::result_t<void> mux_prefixed =
+        mux_encoder.writeFrameWithOptionalPrefix(m5hal::frame::Kind::Event, 0, {}, m5hal::frame::Kind::Response, 0, {});
     m5hal::result_t<void> mux_delimiter = mux_encoder.writeDelimiter();
     (void)mux_frame;
     (void)mux_prefixed;
@@ -1219,7 +1219,6 @@ static void checkSlaveTypes()
     (void)sizeof(m5hal::i2c::ISlaveBus);
     (void)sizeof(m5hal::i2c::SlaveAccessConfig);
     (void)sizeof(m5hal::i2c::SlaveAccessor);
-    (void)sizeof(m5hal::i2c::SlaveStreamAccessor);
     (void)sizeof(m5hal::i2c::SlaveRegMapAccessor);
     (void)sizeof(m5hal::spi::SlaveBusConfig);
     (void)sizeof(m5hal::spi::SlaveAccessConfig);
@@ -1231,7 +1230,6 @@ static void checkSlaveTypes()
     i2c_cfg.pin_sda            = 21;
     i2c_cfg.address            = 0x42;
     i2c_cfg.address_is_10bit   = false;
-    i2c_cfg.timeout_ms         = 1000;
     i2c_cfg.tx_underrun        = m5hal::i2c::TxUnderrun::Fill;
     i2c_cfg.tx_fill_byte       = 0xFF;
     i2c_cfg.stretch_timeout_ms = 100;
@@ -1252,30 +1250,10 @@ static void checkSlaveTypes()
     m5hal::i2c::ISlaveBus* i2c_bus = nullptr;
     m5hal::spi::ISlaveBus* spi_bus = nullptr;
     uint8_t buf[8]                 = {};
-    m5hal::data::MemorySource src{buf, sizeof(buf)};
-    m5hal::data::MemorySink dst{buf, sizeof(buf)};
     if (false) {
         (void)i2c_bus->init(i2c_cfg);
-        (void)i2c_bus->tryOpenWireFrame(nullptr);
-        (void)i2c_bus->closeWireFrame(nullptr);
-        (void)i2c_bus->read(nullptr, m5hal::data::DataSpan{buf, sizeof(buf)});
-        (void)i2c_bus->write(nullptr, m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)i2c_bus->readableBytes(nullptr);
-        (void)i2c_bus->wireFrameComplete(nullptr);
         (void)i2c_bus->service();
         (void)i2c_bus->waitForActivity(nullptr, 1);
-
-        m5hal::i2c::SlaveStreamAccessor i2c_acc{*i2c_bus};
-        (void)i2c_acc.getConfig();
-        (void)i2c_acc.getBus();
-        (void)i2c_acc.openWireFrame();
-        (void)i2c_acc.closeWireFrame();
-        (void)i2c_acc.read(m5hal::data::DataSpan{buf, sizeof(buf)});
-        (void)i2c_acc.write(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)i2c_acc.readableBytes();
-        (void)i2c_acc.wireFrameComplete();
-        (void)i2c_acc.waitForActivity(1);
-        (void)i2c_acc.serve(&src, &dst, 1);
 
         m5hal::slave::StaticSlaveQueueStorage<8, 8, 2, 2> i2c_storage;
         m5hal::i2c::StaticI2cSegmentStorage<2> i2c_segments;
@@ -1296,9 +1274,14 @@ static void checkSlaveTypes()
         (void)reg_map.getRegister(0);
         reg_map.setRegister(0, 1);
         (void)reg_map.pointer();
-        reg_map.setOnRead(nullptr, nullptr);
-        reg_map.setOnWrite(nullptr, nullptr);
-        (void)reg_map.serve(1);
+        (void)reg_map.setOnRead(nullptr, nullptr);
+        (void)reg_map.setOnWrite(nullptr, nullptr);
+        (void)reg_map.beginAccess(1);
+        (void)reg_map.inAccess();
+        (void)reg_map.endAccess(1);
+        reg_map.beginExchange();
+        reg_map.ingest(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
+        (void)reg_map.composeReply(m5hal::data::DataSpan{buf, sizeof(buf)}, 0);
 
         (void)spi_bus->init(spi_cfg);
 

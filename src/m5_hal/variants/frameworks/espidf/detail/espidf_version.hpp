@@ -9,6 +9,18 @@
 #if defined(ESP_PLATFORM)
 
 #include <esp_idf_version.h>
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+
+// ESP32-H4 needs ESP-IDF v6.0 or later: v5.5 ships esp_driver_i2c/spi for
+// this SoC as header-only stubs, so a v5.5 build compiles and then fails at
+// link. The component manifest cannot express a per-target IDF floor, so it
+// is enforced here instead of surfacing as an opaque linker error.
+#if defined(CONFIG_IDF_TARGET_ESP32H4) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+#error \
+    "M5HAL on ESP32-H4 requires ESP-IDF v6.0+ (v5.5's esp_driver_i2c/spi are header-only for this SoC and fail at link)."
+#endif
 
 // ESP-IDF I2C master driver detection.
 //
@@ -58,18 +70,10 @@
 
 #define M5HAL_ESPIDF_I2C_HAS_MASTER (M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 || M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4)
 
-// ESP-IDF I2C slave v2 detection. On v5.4/v5.5 driver/i2c_slave.h exposes
-// either the legacy v2 or the v2 API from the same header depending on the
-// sdkconfig option CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2 (so header
-// presence alone cannot distinguish them). On v6.0+ the v2 slave API and the
-// Kconfig option were both removed and v2 is the only implementation, so the
-// version number is the correct probe there.
-#if (defined(CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2) && CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2) || \
-    (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && __has_include(<driver/i2c_slave.h>))
-#define M5HAL_ESPIDF_I2C_HAS_SLAVE_V2 1
-#else
-#define M5HAL_ESPIDF_I2C_HAS_SLAVE_V2 0
-#endif
+// No M5HAL_ESPIDF_I2C_HAS_SLAVE_V2 probe: M5HAL's I2C slave never uses ESP-IDF's
+// callback slave driver, because that driver cannot report the ordered facts the
+// queued lifecycles need. The backend flavors are selected from the LL headers
+// alone -- see variants/frameworks/espidf/hal/i2c/slave.hpp.
 
 #if __has_include(<driver/spi_master.h>)
 #define M5HAL_ESPIDF_SPI_HAS_MASTER 1
@@ -133,7 +137,6 @@
 #define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 0
 #define M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4 0
 #define M5HAL_ESPIDF_I2C_HAS_MASTER      0
-#define M5HAL_ESPIDF_I2C_HAS_SLAVE_V2    0
 #define M5HAL_ESPIDF_SPI_HAS_MASTER      0
 #define M5HAL_ESPIDF_I2S_HAS_STD         0
 #define M5HAL_ESPIDF_PDM_HAS_RX_PCM      0

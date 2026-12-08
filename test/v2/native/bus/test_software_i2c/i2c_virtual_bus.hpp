@@ -63,19 +63,15 @@ public:
     using Base = m5::hal::v2::i2c::SlaveEndpoint;
     using Base::Base;
 
+    // Drain whatever the queued accessor's RX byte queue currently holds.
     const std::vector<uint8_t>& received()
     {
         _received.clear();
-        auto begin = accessor().openWireFrame(0);
-        if (!begin.has_value()) {
-            return _received;
-        }
         uint8_t buffer[64] = {};
         auto read          = accessor().read(m5::hal::v2::data::DataSpan{buffer, sizeof(buffer)});
         if (read.has_value()) {
             _received.assign(buffer, buffer + read.value());
         }
-        (void)accessor().closeWireFrame();
         return _received;
     }
     const std::vector<bool>& masterAcks()
@@ -92,6 +88,17 @@ private:
     std::vector<bool> _master_acks;
 };
 
+// Tick-driven test responder over the queued byte lifecycle: drains RX into
+// `received()`, and once `min_rx_bytes_before_write` bytes have arrived queues
+// `tx_bytes` as the reply (under tx_underrun=Stretch the wire engine holds the
+// master while the TX queue is empty, so a reply queued mid-transaction still
+// makes the read -- same timing contract the old window responder relied on).
+// A transaction boundary is observed through the bus's STOP counter, gated on
+// this responder having drained RX or queued a reply first. CONTRACT: a
+// zero-byte transaction (address ACK + immediate STOP, e.g. a probe) carries
+// no such activity and is indistinguishable from the master-init line
+// glitches this gate exists to absorb -- it is NOT observed as a boundary.
+// Drive at least one data byte per transaction through this responder.
 class SlaveTransactionResponder : public m5::hal::v2::service::IService {
 public:
     SlaveTransactionResponder(SlaveEndpoint& endpoint, const std::vector<uint8_t>& tx_bytes,
@@ -107,10 +114,6 @@ public:
     {
         return _received;
     }
-    bool opened() const
-    {
-        return _opened;
-    }
     bool ended() const
     {
         return _ended;
@@ -121,38 +124,41 @@ public:
         if (_ended && !_repeat) {
             return m5::hal::v2::service::ServiceResult::Idle;
         }
-        if (!_opened) {
-            auto begin = _endpoint.accessor().openWireFrame(0);
-            if (!begin.has_value()) {
-                return m5::hal::v2::service::ServiceResult::Idle;
-            }
-            _opened = true;
+        if (!_baselined) {
+            _stop_baseline = _endpoint.stopCount();
+            _baselined     = true;
         }
 
         uint8_t buffer[64] = {};
         auto read          = _endpoint.accessor().read(m5::hal::v2::data::DataSpan{buffer, sizeof(buffer)});
         if (read.has_value() && read.value() != 0) {
             _received.insert(_received.end(), buffer, buffer + read.value());
+            _activity = true;
         }
 
         if (!_wrote && !_tx_bytes.empty() && _received.size() >= _min_rx_bytes_before_write) {
             auto write =
                 _endpoint.accessor().write(m5::hal::v2::data::ConstDataSpan{_tx_bytes.data(), _tx_bytes.size()});
             if (write.has_value() && write.value() == _tx_bytes.size()) {
-                _wrote = true;
+                _wrote    = true;
+                _activity = true;
             }
         }
 
-        auto complete = _endpoint.bus().wireFrameComplete(&_endpoint.accessor());
-        if (complete.has_value() && complete.value()) {
-            (void)_endpoint.accessor().closeWireFrame();
-            _ended = true;
-            if (_repeat) {
-                _opened = false;
-                _wrote  = false;
-                return m5::hal::v2::service::ServiceResult::Progress;
+        if (_endpoint.stopCount() != _stop_baseline) {
+            _stop_baseline = _endpoint.stopCount();
+            // Only a STOP that closes a transaction this responder took part
+            // in ends it -- line glitches during master-side init also count
+            // a STOP on the engine, and must not consume the responder.
+            if (_activity) {
+                _ended    = true;
+                _activity = false;
+                if (_repeat) {
+                    _wrote = false;
+                    return m5::hal::v2::service::ServiceResult::Progress;
+                }
+                return m5::hal::v2::service::ServiceResult::Done;
             }
-            return m5::hal::v2::service::ServiceResult::Done;
         }
         return m5::hal::v2::service::ServiceResult::Progress;
     }
@@ -163,16 +169,21 @@ private:
     std::vector<uint8_t> _received;
     size_t _min_rx_bytes_before_write = 0;
     bool _repeat                      = false;
-    bool _opened                      = false;
+    bool _baselined                   = false;
+    size_t _stop_baseline             = 0;
     bool _wrote                       = false;
+    bool _activity                    = false;
     bool _ended                       = false;
 };
 
-// Streams a fixed reply to the master across one read transaction, writing as much
-// as the tx ring accepts each tick and advancing past what was accepted, until the
-// whole reply is queued. With tx_underrun=stretch the master is held whenever the
-// ring momentarily empties, so a reply far larger than kTxCapacity streams out
-// intact. Exercises the TX ring + the read-serve streaming contract.
+// Streams a fixed reply to the master over the queued TX byte queue: writes
+// as much as the queue accepts each tick and advances past what was accepted,
+// until the whole reply is queued. With tx_underrun=Stretch the wire engine
+// holds the master whenever the queue momentarily empties, so a reply far
+// larger than the queue storage streams out intact. Exercises the queued TX
+// drain/refill contract. No transaction-boundary observation: once the whole
+// reply is queued the responder is done -- the engine transmits the queued
+// tail on its own.
 class SlaveStreamReplyResponder : public m5::hal::v2::service::IService {
 public:
     SlaveStreamReplyResponder(SlaveEndpoint& endpoint, std::vector<uint8_t> reply)
@@ -186,33 +197,18 @@ public:
     }
     bool ended() const
     {
-        return _ended;
+        return _off >= _reply.size();
     }
 
     m5::hal::v2::service::ServicePoll serviceImpl(const m5::hal::v2::service::ServiceContext&) override
     {
-        if (_ended) {
-            return m5::hal::v2::service::ServiceResult::Idle;
-        }
-        if (!_opened) {
-            auto begin = _endpoint.accessor().openWireFrame(0);
-            if (!begin.has_value()) {
-                return m5::hal::v2::service::ServiceResult::Idle;
-            }
-            _opened = true;
-        }
-        if (_off < _reply.size()) {
-            auto wrote = _endpoint.accessor().write(
-                m5::hal::v2::data::ConstDataSpan{_reply.data() + _off, _reply.size() - _off});
-            if (wrote.has_value()) {
-                _off += wrote.value();
-            }
-        }
-        auto complete = _endpoint.bus().wireFrameComplete(&_endpoint.accessor());
-        if (complete.has_value() && complete.value()) {
-            (void)_endpoint.accessor().closeWireFrame();
-            _ended = true;
+        if (_off >= _reply.size()) {
             return m5::hal::v2::service::ServiceResult::Done;
+        }
+        auto wrote =
+            _endpoint.accessor().write(m5::hal::v2::data::ConstDataSpan{_reply.data() + _off, _reply.size() - _off});
+        if (wrote.has_value() && wrote.value() != 0) {
+            _off += wrote.value();
         }
         return m5::hal::v2::service::ServiceResult::Progress;
     }
@@ -220,9 +216,7 @@ public:
 private:
     SlaveEndpoint& _endpoint;
     std::vector<uint8_t> _reply;
-    size_t _off  = 0;
-    bool _opened = false;
-    bool _ended  = false;
+    size_t _off = 0;
 };
 
 }  // namespace service_proto

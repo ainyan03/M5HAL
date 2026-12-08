@@ -13,27 +13,41 @@ namespace m5::hal::v2::bus {
 /*!
   @brief Boolean capabilities of one concrete Bus instance.
 
-  Numeric values are part of the remote capability schema. Add new values at
-  the end; never renumber an existing value.
+  Numeric values are part of the remote capability schema. Add new values
+  immediately before `Count`; never renumber an existing value.
  */
 enum class BusFeature : uint8_t {
     // The facade type participates in managed allocation/hot-swap. This is a
     // structural capability, not the current acquire path or allocation state.
-    ManagedAllocation    = 0,
-    HardwareBackend      = 1,
-    LowPowerBackend      = 2,
-    MasterTransfer       = 3,
-    Transmit             = 4,
-    Receive              = 5,
-    FullDuplex           = 6,
-    MosiSharedRx         = 7,
-    SlaveByteTx          = 8,
-    SlaveByteRx          = 9,
-    SlaveFrameTx         = 10,
-    SlaveFrameRx         = 11,
-    SlaveLegacyWireFrame = 12,
-    ClockStretch         = 13,
-    IsrRegMap            = 14,
+    ManagedAllocation = 0,
+    HardwareBackend   = 1,
+    LowPowerBackend   = 2,
+    MasterTransfer    = 3,
+    Transmit          = 4,
+    Receive           = 5,
+    FullDuplex        = 6,
+    MosiSharedRx      = 7,
+    SlaveByteTx       = 8,
+    SlaveByteRx       = 9,
+    SlaveFrameTx      = 10,
+    SlaveFrameRx      = 11,
+    // ID 12 carried the retired legacy wire-frame window surface. The value
+    // stays reserved (never renumber, never reuse): the v1 wire encoder skips
+    // it and the decoder accepts-and-ignores it from an older peer.
+    RetiredSlaveLegacyWireFrame = 12,
+    ClockStretch                = 13,
+    IsrRegMap                   = 14,
+    // Slave RX overrun is prevented by holding the wire (e.g. SCL stretch)
+    // until the consumer drains; absence means unread backlog beyond the ring
+    // capacity is dropped and only surfaced through overflow counters.
+    SlaveRxBackPressure = 15,
+    // Side-effect-free master address probe (ADDR|W + ACK check). Absent on
+    // controllers that cannot issue a zero-length write (DesignWare-style
+    // peripherals); their probe() returns UNSUPPORTED instead of silently
+    // substituting a dummy transfer (see spec/design/i2c.md §probe path).
+    MasterProbe = 16,
+    // Non-capability sentinel used to keep exhaustive wire tables in sync.
+    Count = 17,
 };
 
 /*!

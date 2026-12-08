@@ -49,21 +49,28 @@ struct OperationRuntime {
     uint32_t started_ms       = 0;
     uint32_t timeout_ms       = 0;
     uint32_t generation       = 0;
+    size_t transfer_progress  = 0;
     OperationStateFlags state = OperationStateFlags::None;
     OperationMode mode        = OperationMode::Control;
     uint8_t backend_slot      = 0xFF;
 
     void begin(uint32_t now_ms, uint32_t timeout, OperationMode operation_mode)
     {
-        started_ms   = now_ms;
-        timeout_ms   = timeout;
-        mode         = operation_mode;
-        state        = OperationStateFlags::None;
-        backend_slot = 0xFF;
+        started_ms        = now_ms;
+        timeout_ms        = timeout;
+        mode              = operation_mode;
+        state             = OperationStateFlags::None;
+        backend_slot      = 0xFF;
+        transfer_progress = 0;
         ++generation;
         if (generation == 0) {
             ++generation;
         }
+    }
+
+    void beginTransfer()
+    {
+        transfer_progress = 0;
     }
 
     void beginClose(uint32_t now_ms, uint32_t timeout)
@@ -74,13 +81,18 @@ struct OperationRuntime {
     }
 };
 
-constexpr uint32_t remainingTimeout(const OperationRuntime& runtime, uint32_t now_ms)
+constexpr uint32_t remainingTimeout(uint32_t started_ms, uint32_t timeout_ms, uint32_t now_ms)
 {
-    if (runtime.timeout_ms == types::TIMEOUT_FOREVER) {
+    if (timeout_ms == types::TIMEOUT_FOREVER) {
         return types::TIMEOUT_FOREVER;
     }
-    const uint32_t elapsed = now_ms - runtime.started_ms;
-    return elapsed < runtime.timeout_ms ? runtime.timeout_ms - elapsed : 0;
+    const uint32_t elapsed = now_ms - started_ms;  // unsigned wrap-safe
+    return elapsed < timeout_ms ? timeout_ms - elapsed : 0;
+}
+
+constexpr uint32_t remainingTimeout(const OperationRuntime& runtime, uint32_t now_ms)
+{
+    return remainingTimeout(runtime.started_ms, runtime.timeout_ms, now_ms);
 }
 
 template <class Config>

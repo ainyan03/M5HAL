@@ -476,8 +476,15 @@ protected:
   @brief Concrete SPI bus base.
 
   Signature is aligned with `IBus` so accessor sugars converge here. Public
-  entries validate the Context and concrete variants override the protected
-  `*Backend` hooks. Default hooks return `UNSUPPORTED`.
+  entries validate the Context and concrete variants implement exactly ONE
+  of the two protected backend tiers (see spec/design/spi.md §backend 実装
+  seam): tier A `transferBackend` (streaming Source/Sink, the natural home
+  for async DMA and remote proxies) or the tier-B chunk hooks
+  (`beginTransferBackend` / `transferChunkBackend` / `endTransferBackend`,
+  for synchronous vendor APIs). The tier-A default drains Source/Sink as
+  paired chunks and drives tier B; tier B is the lowest tier and has no
+  functional default (`beginTransferBackend` rejects with `UNSUPPORTED`
+  before any Source byte is consumed).
  */
 struct IBus : public bus::IBus {
     const IBusConfig& getConfig(void) const override
@@ -497,13 +504,18 @@ struct IBus : public bus::IBus {
 
       Read-family accessor sugars (`read` / `readCommandData` /
       `readCommandAddressData`) surface this received count. Write-family
-      sugars (`write` / `writeCommand*` / `writeCommandAddressData*`) are
-      full-or-fail and surface the caller-provided transmitted data count as
-      `result_t<size_t>`.
+      sugars (`write` / `writeCommand*` / `writeCommandAddressData*`)
+      surface the actually transmitted data count as `result_t<size_t>`:
+      span inputs transmit fully or fail, while a Source that reaches EOF
+      early yields a successful short count (a stalled-but-attached Source
+      fails with `BUFFER_UNDERFLOW` instead — the transactional underflow
+      policy of the backend seam).
 
       `src` / `dst` are nullable (`nullptr` = no data for that direction).
       `tx_len` / `rx_len` bound the caller data phases independently.
-      The default implementation returns `UNSUPPORTED`.
+      A bus that implements neither backend tier reports `UNSUPPORTED`
+      (surfaced by the tier-B `beginTransferBackend` default before any
+      Source byte is consumed).
      */
     m5::hal::v2::result_t<void> transfer(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
                                          data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len);
@@ -513,9 +525,57 @@ struct IBus : public bus::IBus {
 protected:
     virtual m5::hal::v2::result_t<void> beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     virtual m5::hal::v2::result_t<void> endOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
+    /*!
+      @brief Tier A (streaming) backend hook.
+
+      The default implementation drains `src` / `dst` as PAIRED chunks
+      and drives the tier-B protocol below in a deterministic order:
+      `beginTransferBackend` -> `transferChunkBackend` x N ->
+      `endTransferBackend`. Once `beginTransferBackend` succeeds,
+      `endTransferBackend` is called exactly once even when an
+      intermediate step fails (the first error wins over the end error),
+      and the base records the TX/RX totals that the
+      `waitTransferBackend` default returns. Providers that consume
+      Source/Sink directly or complete asynchronously (ESP-IDF DMA,
+      remote proxy) override this hook — and then own
+      `waitTransferBackend` / `transferBusyBackend` for the join.
+     */
     virtual m5::hal::v2::result_t<void> transferBackend(bus::OperationContext<MasterAccessConfig>& context,
                                                         const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                         data::Sink* dst, size_t rx_len);
+    /*!
+      @name Tier B (paired chunk protocol) backend hooks.
+
+      For synchronous vendor APIs (byte/FIFO/whole-buffer alike: CS is
+      held by the Access, so repeated vendor calls stay one wire
+      transfer). `tx_total` / `rx_total` are upper bounds (a Source may
+      EOF early; a Sink lend may truncate the read). The meta phases
+      encoded by `desc` (command / address / dummy cycles, D/C
+      transitions) are driven in `beginTransferBackend`; begin -> end
+      runs even when no data chunk follows (`sendDummyClock` and other
+      data-less transfers still emit their meta phases). Each
+      `transferChunkBackend` call is synchronous-complete: full-duplex
+      overlap arrives as equal-length span pairs, the `tx_len != rx_len`
+      remainder as single-sided chunks (the other span empty). Chunk
+      spans are valid only for the duration of the hook call — a backend
+      that needs the bytes later must copy them.
+
+      `beginTransferBackend` has no functional default: it rejects with
+      `UNSUPPORTED` before the tier-A default consumes any Source byte,
+      so a bus implementing neither tier degrades to the pre-seam
+      `UNSUPPORTED` shape. On `endTransferBackend(aborted == true)` the
+      backend terminates only the wire activity it opened and must not
+      start new emission; CS stays untouched (Access owns it).
+      @{
+     */
+    virtual m5::hal::v2::result_t<void> beginTransferBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                             const TransferDesc& desc, size_t tx_total,
+                                                             size_t rx_total);
+    virtual m5::hal::v2::result_t<void> transferChunkBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                             data::ConstDataSpan tx_chunk, data::DataSpan rx_chunk);
+    virtual m5::hal::v2::result_t<void> endTransferBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                           bool aborted);
+    /*! @} */
     virtual m5::hal::v2::result_t<bus::TransferTotals> waitTransferBackend(
         bus::OperationContext<MasterAccessConfig>& context);
     virtual bool transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context);
@@ -546,6 +606,15 @@ protected:
 
     IBusConfig _config;
     bus::OperationSlot _operation_slot;
+
+private:
+    /*!
+      @brief Totals recorded by the tier-A default for the
+      `waitTransferBackend` default to return. Lives on the bus
+      (transfers are serialized under the access lock, so one instance
+      suffices) and is base-internal: overriding backends never see it.
+     */
+    bus::TransferTotals _seam_totals{};
 };
 
 //-------------------------------------------------------------------------
@@ -624,6 +693,8 @@ struct BusTraits {
                current.pin_d4 == requested.pin_d4 && current.pin_d5 == requested.pin_d5 &&
                current.pin_d6 == requested.pin_d6 && current.pin_d7 == requested.pin_d7;
     }
+    /*! @brief Pull-registration hook (see `i2c::BusTraits::registerLocal`). */
+    static result_t<void> registerLocal(bus::LocalBackend& backend);
 };
 
 /*!

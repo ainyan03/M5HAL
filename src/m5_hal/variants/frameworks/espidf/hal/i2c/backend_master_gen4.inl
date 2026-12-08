@@ -6,8 +6,6 @@
 
 #if defined(ESP_PLATFORM) && !M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5 && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
 
-#include "backend_master_write_buffer.inl"
-
 #include "../../detail/esp_err_map.hpp"
 
 #include <esp_err.h>
@@ -20,11 +18,6 @@ namespace m5::hal::v2::i2c {
 
 namespace {
 namespace impl_espidf_gen4 {
-
-// The shared write-buffer helper stays in the variant namespace
-// (backend_master_write_buffer.inl); this TU-local alias keeps the
-// `detail::` spelling working in the backend implementation below.
-namespace detail = ::m5::variants::frameworks::espidf::hal::v2::i2c::detail;
 
 error::error_t mapEspErr(::esp_err_t err)
 {
@@ -151,15 +144,25 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
 // call `i2c_hw_fsm_reset()` -- which folds in a clear-bus -- synchronously,
 // before returning ESP_ERR_TIMEOUT. So this backend already returns with the
 // bus terminated on a timeout; no additional recovery call is needed here.
-result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                           const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
-                                           data::Sink* dst, size_t rx_len)
+bool Bus_espidf::splitPrefixSupportedBackend(void) const
 {
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
+    // The legacy convenience APIs (i2c_master_write_to_device & co.) take a
+    // single buffer, so let the base merge the prefix into one contiguous tx.
+    return false;
+}
+
+result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                                     const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
+                                                     data::ConstDataSpan tx, data::DataSpan rx)
+{
+    (void)desc;
     const auto& cfg = context.config;
-    (void)owner;
-    _transfer_totals.clear();
     if (!_installed || cfg.freq == 0 || !impl_espidf_gen4::isValidAddress(cfg)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (prefix.size > 0) {
+        // splitPrefixSupportedBackend() == false: the base merges the prefix
+        // into `tx`, so a non-empty prefix span here is a contract violation.
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 
@@ -191,16 +194,10 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAcce
         _applied_freq = freq;
     }
 
-    impl_espidf_gen4::detail::TempWriteBuffer write_bytes;
-    auto built = write_bytes.build(data::ConstDataSpan{desc.prefix, desc.prefix_len}, src, tx_len);
-    if (!built.has_value()) {
-        return m5::stl::make_unexpected(built.error());
-    }
-
-    const bool have_tx = !write_bytes.empty();
-    const bool have_rx = (dst != nullptr && rx_len > 0);
-    const auto ticks   = impl_espidf_gen4::transactionTimeoutTicks(
-        cfg.wire_timeout_ms, static_cast<uint64_t>(write_bytes.size()) + (have_rx ? rx_len : 0), freq);
+    const bool have_tx = tx.size > 0;
+    const bool have_rx = rx.size > 0;
+    const auto ticks =
+        impl_espidf_gen4::transactionTimeoutTicks(cfg.wire_timeout_ms, static_cast<uint64_t>(tx.size) + rx.size, freq);
 
     if (!have_tx && !have_rx) {
         auto cmd = ::i2c_cmd_link_create();
@@ -219,57 +216,18 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAcce
         return {};
     }
 
-    // Data phase only: the staged buffer holds prefix + src, but the
-    // prefix is not counted in the return value (matches SPI).
-    size_t total    = write_bytes.size() - desc.prefix_len;
-    size_t received = 0;
     ::esp_err_t err = ESP_OK;
-
     if (!have_rx) {
-        err = ::i2c_master_write_to_device(_port, static_cast<uint8_t>(cfg.i2c_addr), write_bytes.data(),
-                                           write_bytes.size(), ticks);
+        err = ::i2c_master_write_to_device(_port, static_cast<uint8_t>(cfg.i2c_addr), tx.data, tx.size, ticks);
+    } else if (have_tx && cfg.use_restart) {
+        err = ::i2c_master_write_read_device(_port, static_cast<uint8_t>(cfg.i2c_addr), tx.data, tx.size, rx.data,
+                                             rx.size, ticks);
     } else {
-        auto rsv = dst->reserve(rx_len);
-        if (!rsv.has_value()) {
-            return m5::stl::make_unexpected(rsv.error());
+        if (have_tx) {
+            err = ::i2c_master_write_to_device(_port, static_cast<uint8_t>(cfg.i2c_addr), tx.data, tx.size, ticks);
         }
-        auto rx_span = rsv.value().first(rx_len);
-        if (rx_span.size == 0) {
-            // Write-only degradation: the src phase must still hit the
-            // wire — returning early here reported "sent" without ever
-            // transmitting.
-            if (have_tx) {
-                mapped = impl_espidf_gen4::mapEspErr(::i2c_master_write_to_device(
-                    _port, static_cast<uint8_t>(cfg.i2c_addr), write_bytes.data(), write_bytes.size(), ticks));
-                if (error::isError(mapped)) {
-                    return m5::stl::make_unexpected(mapped);
-                }
-            }
-            (void)received;
-            return {};
-        }
-
-        if (have_tx && cfg.use_restart) {
-            err = ::i2c_master_write_read_device(_port, static_cast<uint8_t>(cfg.i2c_addr), write_bytes.data(),
-                                                 write_bytes.size(), rx_span.data, rx_span.size, ticks);
-        } else {
-            if (have_tx) {
-                err = ::i2c_master_write_to_device(_port, static_cast<uint8_t>(cfg.i2c_addr), write_bytes.data(),
-                                                   write_bytes.size(), ticks);
-            }
-            if (err == ESP_OK) {
-                err = ::i2c_master_read_from_device(_port, static_cast<uint8_t>(cfg.i2c_addr), rx_span.data,
-                                                    rx_span.size, ticks);
-            }
-        }
-
         if (err == ESP_OK) {
-            auto com = dst->commit(rx_span.size);
-            if (!com.has_value()) {
-                return m5::stl::make_unexpected(com.error());
-            }
-            total += rx_span.size;
-            received += rx_span.size;
+            err = ::i2c_master_read_from_device(_port, static_cast<uint8_t>(cfg.i2c_addr), rx.data, rx.size, ticks);
         }
     }
 
@@ -277,27 +235,7 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAcce
     if (error::isError(mapped)) {
         return m5::stl::make_unexpected(mapped);
     }
-    _transfer_totals.tx += total - received;
-    _transfer_totals.rx += received;
     return {};
-}
-
-result_t<bus::TransferTotals> Bus_espidf::waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
-{
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
-    const auto& cfg = context.config;
-    (void)owner;
-    (void)cfg;
-    auto totals = _transfer_totals;
-    _transfer_totals.clear();
-    return totals;
-}
-
-bool Bus_espidf::transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
-{
-    auto* owner = &bus::OperationSlot::contextOwner(context);
-    (void)owner;
-    return false;
 }
 
 }  // namespace m5::hal::v2::i2c

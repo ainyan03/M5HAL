@@ -86,7 +86,6 @@ private / protected メンバ (**変数・関数の両方**) は先頭アンダ�
 | `beginAccess` / `endAccess` | Accessorのnon-nestable lifecycle | `MasterAccessor::beginAccess(timeout)`, `MasterAccessor::endAccess(timeout)` |
 | `beginOperation` / `endOperation` | 最外Accessに対応するBusのnon-virtual checked入口 | `IBus::beginOperation(context)` |
 | `beginOperationBackend` / `endOperationBackend` | checked入口から呼ばれるprotected provider hook | `IBus::beginOperationBackend(context)` |
-| `openWireFrame` / `closeWireFrame` | 外部masterが作ったprotocol frameのclaim/release | `i2c::SlaveStreamAccessor::openWireFrame()` |
 | `transfer` | atomic な I/O 動作 | `IBus::transfer(...)`, `MasterAccessor::transfer(...)` |
 | `read` / `write` | Accessor の利用者 sugar | `MasterAccessor::write(tx)` |
 | `peek` / `advance` | Source: 借用 Span 取得 / cursor 前進 (連続 peek は monotonic non-decreasing 冪等) | `Source::peek(max_len)`, `Source::advance(N)` |

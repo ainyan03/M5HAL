@@ -599,6 +599,14 @@ private:
                 }
                 _tx_span = peeked.value();
                 _tx_span = _tx_span.first(_tx_remaining);
+                if (_tx_span.size == 0 && !_tx->closed()) {
+                    // Transactional underflow policy (spec/design/spi.md
+                    // §backend 実装 seam): an empty peek from a producer that
+                    // is still attached is a stall, not a natural short
+                    // transfer — completing here would put a silently
+                    // truncated write on the wire and report success.
+                    return m5::stl::make_unexpected(error::error_t::BUFFER_UNDERFLOW);
+                }
             }
         }
         if (_half_duplex && !_rx_phase && _tx_span.size == 0) {
@@ -612,9 +620,26 @@ private:
                 }
                 _rx_span = reserved.value();
                 _rx_span = _rx_span.first(_rx_remaining);
+                if (_rx_span.size == 0) {
+                    // A sink that lends nothing ends the RX side (the
+                    // transfer degrades) instead of clocking bytes the sink
+                    // cannot absorb.
+                    _rx_remaining = 0;
+                }
             }
         }
 
+        // Full-duplex overlap advances TX and RX on the same clock: clip the
+        // pair to the shorter contiguous lend so both spans cover the same
+        // wire window — a short RX lend re-reserves on the next chunk instead
+        // of dropping the overlap bytes it could not hold, and no extra
+        // clocks run beyond the paired exchange. Half-duplex phases are
+        // single-sided, so the clip never applies there.
+        if (_tx_span.size > 0 && _rx_span.size > 0) {
+            const size_t step = (_tx_span.size < _rx_span.size) ? _tx_span.size : _rx_span.size;
+            _tx_span          = _tx_span.first(step);
+            _rx_span          = _rx_span.first(step);
+        }
         _chunk_len = (_tx_span.size > _rx_span.size) ? _tx_span.size : _rx_span.size;
         if (_chunk_len == 0) {
             enterDone();  // natural end of the transfer
@@ -642,16 +667,20 @@ private:
 
     result_t<void> finishChunk()
     {
-        if (_rx_span.size > 0) {
-            auto committed = _rx->commit(_rx_span.size);
-            if (!committed.has_value()) {
-                return m5::stl::make_unexpected(committed.error());
-            }
-        }
+        // TX advance runs before the RX commit: the chunk's TX bytes are
+        // already on the wire, so the Source cursor consumes them even when
+        // the sink then fails to commit (same ordering as
+        // bus::drainPairedTransactional).
         if (_tx_span.size > 0) {
             auto advanced = _tx->advance(_tx_span.size);
             if (!advanced.has_value()) {
                 return m5::stl::make_unexpected(advanced.error());
+            }
+        }
+        if (_rx_span.size > 0) {
+            auto committed = _rx->commit(_rx_span.size);
+            if (!committed.has_value()) {
+                return m5::stl::make_unexpected(committed.error());
             }
         }
         _tx_remaining -= (_tx_span.size < _tx_remaining) ? _tx_span.size : _tx_remaining;

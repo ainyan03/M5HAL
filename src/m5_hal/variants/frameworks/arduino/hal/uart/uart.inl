@@ -160,6 +160,7 @@ result_t<void> Bus_arduino::teardown(void)
     _serial   = nullptr;
     _begun    = false;
     _attached = false;
+    resetReadDrainState();
     return {};
 }
 

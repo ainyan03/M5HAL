@@ -83,18 +83,21 @@ protected:
     bus::CloseOutcome closeBackend(void) override;
     result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
-    result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
-                                   const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override;
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    // Tier-B (chunk) hooks: SPIClass is a synchronous vendor API, so the
+    // base tier-A default drives the paired drain and owns the totals; this
+    // backend supplies only the meta phases + pre-flight in begin and the
+    // per-chunk vendor calls (spec/design/spi.md §backend 実装 seam).
+    result_t<void> beginTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
+                                        const spi::TransferDesc& desc, size_t tx_total, size_t rx_total) override;
+    result_t<void> transferChunkBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
+                                        data::ConstDataSpan tx_chunk, data::DataSpan rx_chunk) override;
 
 private:
     ::SPIClass* _spi = nullptr;
     bool _owns_spi   = false;
     // Last accessor-level D/C pin switched to output (-1 = none yet);
     // avoids a pinMode call per transfer on the override path.
-    types::gpio_number_t _last_acc_dc = -1;
-    bus::TransferTotals _transfer_totals{};
+    types::gpio_number_t _last_acc_dc                                                            = -1;
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
     bus::NativeToken _native_token{};
 };

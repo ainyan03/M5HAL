@@ -54,9 +54,11 @@ enumの数値はremote schemaのstable IDである。既存値を改番せず、
 | `SlaveByteRx` | 9 | slave Byte queueの受信方向を提供する |
 | `SlaveFrameTx` | 10 | slave Frame queueの送信方向を提供する |
 | `SlaveFrameRx` | 11 | slave Frame queueの受信方向を提供する |
-| `SlaveLegacyWireFrame` | 12 | legacy wire-frame windowを提供する |
+| `RetiredSlaveLegacyWireFrame` | 12 | 予約 (旧legacy wire-frame window面の退役ID)。encoderは送出せず、decoderは旧peerからの受信を無視する。再利用・renumber禁止 |
 | `ClockStretch` | 13 | slave TX underrun時のclock stretchを提供する |
-| `IsrRegMap` | 14 | slave ISR register-map flavorを提供する |
+| `IsrRegMap` | 14 | slave ISR register-map engineを提供する (regmap Accessの前提) |
+| `SlaveRxBackPressure` | 15 | slave RXのoverrunをaddress / 取引途中のwire保持とtail reserveで防ぐ。不在 = backlog超過分はdropされoverflow counterに現れる。正常終了のSTOP / `endAccess`境界を含む条件は[slave_queue.md](slave_queue.md#queue容量を超えるstreaming)に従う |
+| `MasterProbe` | 16 | 副作用なしのmaster address probe (`ADDR\|W` + ACK確認) を提供する。申告しないbackendのprobeは`UNSUPPORTED` ([i2c.md](i2c.md) §probe path。DesignWare系のようにゼロ長writeを発行できないcontrollerが該当) |
 
 `FullDuplex`は`Transmit` / `Receive`の代用ではない。方向別判定は各方向のfeatureを使う。slave queueも粗い
 `SlaveQueued`へまとめず、flavorと方向を個別に判定する。
@@ -90,14 +92,14 @@ hot-swap時は全fieldを一つのcommitとしてmirrorし、generationを増や
 
 | instance | feature / limit |
 |---|---|
-| software I2C master | `MasterTransfer`, `Transmit`, `Receive` |
+| software I2C master | `MasterTransfer`, `Transmit`, `Receive`, `MasterProbe` (副作用なしprobeを打てるI2C masterは他backendも同様に申告する) |
 | software SPI master | `MasterTransfer` + 配線済み方向。MOSI/MISO両方なら`FullDuplex`、MISOなしMOSIありなら`MosiSharedRx` |
 | Arduino I2C/SPI master | hardware + 実装するmaster/方向/full-duplex feature。I2Cはcoreから安全に得たRX buffer長を`MaxAtomicRxBytes`へ射影 |
 | ESP-IDF I2C/SPI master | hardware + master + 配線済み方向。I2C LPは`LowPowerBackend`、SPIの`FullDuplex`/`MosiSharedRx`は配線で決まる |
 | UART streaming backend | `Transmit`, `Receive`, `FullDuplex`; native peripheral providerはhardware |
 | ESP-IDF I2S | configのDOUT/DINに応じた`Transmit` / `Receive` / `FullDuplex` |
 | ESP-IDF PDM | hardware + `Receive` |
-| I2C slave | 選択したByte/legacy flavor、方向、stretch、ISR regmapを個別申告 |
+| I2C slave | Byte queueの方向、stretch、back-pressure、ISR regmapを個別申告 |
 | ESP-IDF SPI slave | Byte/Frame TX/RX + `MaxSlaveTransactionBytes` |
 
 ## remote snapshotと互換性
@@ -112,7 +114,7 @@ record自体のschemaは次のlength-bounded列である。
 [limit_count:u8]([limit_id:u8][value:u32 LE]) * limit_count
 ```
 
-既知feature/limitだけの最大recordは42 byte。未知feature/limit IDはskipする。未知schema versionは、そのrecordを
+既知feature/limitだけの最大recordは43 byte。未知feature/limit IDはskipする。未知schema versionは、そのrecordを
 保守的な空snapshotとして扱える`UNSUPPORTED`、truncate、count不整合、矛盾する既知limitの重複、余剰byteは
 `PROTOCOL_ERROR`である。encode/decodeはcallerの固定bufferを使いheap allocationしない。
 

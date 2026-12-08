@@ -4,7 +4,7 @@
 // Peripheral-agnostic FreeRTOS binary-semaphore fake. Like freertos/task.h,
 // this never actually parks a caller: xSemaphoreTake returns immediately
 // (pdFALSE, i.e. "not given / timed out"). The wave-1 regression scenarios
-// never call the consumer wait path (waitForActivity / serve()) that would
+// never call the consumer wait path (waitForActivity) that would
 // block on this, so the fake only needs to be link-complete, not
 // behaviorally faithful. See ../../README.md.
 

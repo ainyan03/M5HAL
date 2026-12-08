@@ -13,6 +13,7 @@
 #include "../data.hpp"
 #include "../data/memory.hpp"
 #include "../gpio/gpio.hpp"
+#include "../memory/allocator.hpp"
 #include "./master_clock_limit.hpp"
 
 #include <atomic>
@@ -422,7 +423,7 @@ struct MasterAccessor : public bus::IAccessor {
       fresh `Accessor` per address (e.g. an I2C scan goes from 112
       accessor constructions to 1 + 112 `setConfig` calls).
 
-      Rejected with `INVALID_ARGUMENT` while an access window is open
+      Rejected with `INVALID_STATE` while an access window is open
       (`inAccess() == true`), because changing the config mid-transfer
       would leave callers observing an undefined snapshot. Call it
       outside any `ScopedAccess` / explicit `beginAccess`.
@@ -666,7 +667,13 @@ protected:
 /*!
   @brief Concrete I2C bus base.
 
-  Variants derive from `IBus` and override the protected `transferBackend` hook; the inline
+  Variants derive from `IBus` and implement exactly ONE of the three
+  protected backend tiers (see spec/design/i2c.md §backend 実装 seam):
+  tier A `transferBackend` (streaming Source/Sink), tier B chunk hooks
+  (`beginTransferBackend` / `writeChunkBackend` / `readChunkBackend` /
+  `endTransferBackend`), or tier C `transferContiguousBackend`
+  (whole-buffer vendor APIs). Each un-overridden tier has a default
+  implementation that bridges to the tier below. The inline
   `probe` sugar uses a stack-local accessor so callers can check for
   a device without building one themselves.
  */
@@ -735,9 +742,78 @@ struct IBus : public bus::IBus {
 protected:
     virtual m5::hal::v2::result_t<void> beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     virtual m5::hal::v2::result_t<void> endOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
+    /*!
+      @brief Tier A (streaming) backend hook.
+
+      The default implementation drains `src` / `dst` and drives the
+      tier-B chunk protocol below in a deterministic order:
+      `beginTransferBackend` -> `writeChunkBackend` x N ->
+      `readChunkBackend` x 0..1 -> `endTransferBackend`. Once
+      `beginTransferBackend` succeeds, `endTransferBackend` is called
+      exactly once even when an intermediate step fails (the first
+      error wins over the end error). Providers that can consume
+      Source/Sink directly (bit-bang, remote proxy) override this hook
+      and ignore the tiers below.
+     */
     virtual m5::hal::v2::result_t<void> transferBackend(bus::OperationContext<MasterAccessConfig>& context,
                                                         const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                         data::Sink* dst, size_t rx_len);
+    /*!
+      @name Tier B (chunk protocol) backend hooks.
+
+      For byte/FIFO-grade sequential drivers. `tx_total` / `rx_total`
+      are upper bounds (a Source may EOF early); the presence of a
+      write phase is determined by `desc.prefix_len > 0` or the first
+      `writeChunkBackend` arriving, not by `tx_total` alone. Chunk
+      spans are valid only for the duration of the hook call — a
+      backend that needs the bytes later must copy them. The first
+      `readChunkBackend` call marks the write->read transition (the
+      backend terminates the write phase per `config.use_restart`);
+      a transfer with no read phase terminates in
+      `endTransferBackend`. An all-empty transfer (no prefix, no
+      chunks, `rx_total == 0`) is the probe path and must still put
+      `ADDR|W` on the wire.
+
+      The default implementations accumulate write chunks into a
+      bus-owned staging buffer (zero-copy pass-through when a single
+      chunk covers the whole payload) and call tier C exactly once.
+      @{
+     */
+    virtual m5::hal::v2::result_t<void> beginTransferBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                             const TransferDesc& desc, size_t tx_total,
+                                                             size_t rx_total);
+    virtual m5::hal::v2::result_t<void> writeChunkBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                          data::ConstDataSpan chunk);
+    virtual m5::hal::v2::result_t<void> readChunkBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                         data::DataSpan chunk);
+    /*!
+      @brief End-of-protocol hook. `aborted == true` means an intermediate
+      step failed: terminate whatever wire state this backend opened (per
+      the master-termination duty) but do NOT start new wire activity —
+      in particular, a probe-shaped transfer that aborted before any
+      chunk must not emit its `ADDR|W` here. Without the flag a tier-B
+      backend cannot tell that case apart from a legitimate probe.
+     */
+    virtual m5::hal::v2::result_t<void> endTransferBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                           bool aborted);
+    /*! @} */
+    /*!
+      @brief Tier C (contiguous whole-buffer) backend hook.
+
+      One call = one atomic START..STOP transaction handed over as
+      contiguous spans. Phases are determined by the non-empty spans
+      (all empty = probe path). By default the base merges
+      `desc.prefix` and the payload into a single contiguous `tx`
+      (`prefix` arrives empty); a backend that can chain multiple raw
+      buffers after `ADDR|W` (e.g. multi-buffer transmit) declares
+      `splitPrefixSupportedBackend() == true` and receives them
+      separately, copy-free. The default returns `UNSUPPORTED`.
+     */
+    virtual m5::hal::v2::result_t<void> transferContiguousBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                                  const TransferDesc& desc, data::ConstDataSpan prefix,
+                                                                  data::ConstDataSpan tx, data::DataSpan rx);
+    /*! @brief Whether tier C accepts a split (non-merged) prefix span. Default: false. */
+    virtual bool splitPrefixSupportedBackend(void) const;
     virtual m5::hal::v2::result_t<bus::TransferTotals> waitTransferBackend(
         bus::OperationContext<MasterAccessConfig>& context);
     virtual bool transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context);
@@ -768,6 +844,50 @@ protected:
 
     IBusConfig _config;
     bus::OperationSlot _operation_slot;
+
+private:
+    /*!
+      @brief Per-transfer state shared by the tier-A/B default implementations.
+
+      Lives on the bus (transfers are serialized under the access
+      lock, so one instance suffices) and is base-internal: overriding
+      backends never see it. The staging buffer's capacity persists
+      across transfers so the dominant register-write path does not
+      re-allocate per call; an oversized buffer is released at the end
+      of the transfer that grew it.
+     */
+    struct TransferSeamState {
+        const TransferDesc* desc = nullptr;
+        size_t tx_total          = 0;
+        size_t rx_total          = 0;
+        bool merge_prefix        = false;
+        bool executed            = false;
+        bool final_chunk_stable  = false;
+        size_t write_chunks      = 0;
+        size_t staged_len        = 0;
+        data::ConstDataSpan held_tx{};
+        bus::TransferTotals totals{};
+        memory::TempBuffer stage;  // capacity persists across transfers
+
+        void resetForTransfer(void)
+        {
+            desc               = nullptr;
+            tx_total           = 0;
+            rx_total           = 0;
+            merge_prefix       = false;
+            executed           = false;
+            final_chunk_stable = false;
+            write_chunks       = 0;
+            staged_len         = 0;
+            held_tx            = data::ConstDataSpan{};
+            totals             = bus::TransferTotals{};
+        }
+    };
+
+    m5::hal::v2::result_t<void> seamStageAppend(data::ConstDataSpan span);
+    m5::hal::v2::result_t<void> seamExecute(bus::OperationContext<MasterAccessConfig>& context, data::DataSpan rx);
+
+    TransferSeamState _seam;
 };
 
 template <class Policy>
@@ -824,6 +944,10 @@ struct BusTraits {
     {
         return current.pin_scl == requested.pin_scl && current.pin_sda == requested.pin_sda;
     }
+    /*! @brief Pull-registration hook: installs this kind's local adapter /
+               portable provider into a LocalBackend on first use (defined in
+               the library TU; see `IHalBackend::ensureKindRegistered`). */
+    static result_t<void> registerLocal(bus::LocalBackend& backend);
 };
 
 /*!

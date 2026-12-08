@@ -725,6 +725,45 @@ TEST(MuxFrameDecoder, MultipleStreams)
     dec.releaseAll();
 }
 
+size_t g_owned_stream_allocs = 0;
+size_t g_owned_stream_frees  = 0;
+void* ownedStreamMalloc(size_t size, memory::usage_t)
+{
+    ++g_owned_stream_allocs;
+    return std::malloc(size);
+}
+void ownedStreamFree(void* p)
+{
+    ++g_owned_stream_frees;
+    std::free(p);
+}
+
+TEST(MuxFrameDecoder, RecreatingAnActiveOwnedStreamKeepsTheBufferItAlreadyUses)
+{
+    // The owned overload used to allocate before asking whether the stream
+    // was already active. The raw overload then returned the existing Source
+    // without adopting the new buffer, but owned_buf was overwritten anyway:
+    // the buffer the ring actually uses lost its only owner, and
+    // destroyStream() freed the unused replacement instead.
+    static memory::Allocator alloc{memory::FallbackOps{ownedStreamMalloc, ownedStreamFree}};
+    data::MuxFrameDecoder dec{alloc};
+    const size_t base_allocs = g_owned_stream_allocs;
+    const size_t base_frees  = g_owned_stream_frees;
+
+    auto* first = dec.createStream(0, 256);
+    ASSERT_NE(first, nullptr);
+    const size_t after_first = g_owned_stream_allocs;
+    EXPECT_GT(after_first, base_allocs);
+
+    auto* again = dec.createStream(0, 1024);
+    EXPECT_EQ(again, first) << "re-create handed out a different Source";
+    EXPECT_EQ(g_owned_stream_allocs, after_first) << "re-create allocated a buffer the ring never adopts";
+
+    dec.destroyStream(0);
+    EXPECT_EQ(g_owned_stream_frees - base_frees, g_owned_stream_allocs - base_allocs)
+        << "destroyStream left an owned buffer unfreed";
+}
+
 TEST(MuxFrameDecoder, UnknownStreamIdIsDropped)
 {
     auto& alloc = memory::defaultAllocator();

@@ -107,6 +107,13 @@ m5::hal::v2::result_t<void> StreamSource::advance(size_t N)
         return {};
     }
     const size_t take = std::min(N, buffered());
+    // The skip reservation is capped at SIZE_MAX total: an unchecked
+    // `_pending_skip += N - take` would wrap and silently expose bytes the
+    // caller asked to discard. Reject before mutating any cursor so the
+    // failed call is a no-op (spec/design/data_io.md §Source).
+    if (N - take > SIZE_MAX - _pending_skip) {
+        return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    }
     _head += take;
     if (_head == _filled) {
         _head = _filled = 0;

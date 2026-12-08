@@ -8,6 +8,7 @@
 #include "./managed_bus.hpp"
 #include "../resource_domain.hpp"
 
+#include <atomic>
 #include <new>
 
 /*!
@@ -134,6 +135,16 @@ struct ILocalKindAdapter : public IAllocationKind {
     virtual const AllocationCore* allocationCore(void) const = 0;
 
     /*!
+      @brief Bind the owning connection's lifetime (see
+             `LocalKindAdapter::bindLifetime`). Default: no-op, so adapters
+             without lifetime-dependent resources need not implement it.
+     */
+    virtual void bindLifetime(const std::shared_ptr<void>& lifetime)
+    {
+        (void)lifetime;
+    }
+
+    /*!
       @brief Complete/validate a logical request before interning (pin
              auto-fill for single-element pin domains, early
              `INVALID_ARGUMENT` on mismatch). Default: no-op.
@@ -218,7 +229,7 @@ public:
     {
         _resources = std::move(resources);
     }
-    void bindLifetime(const std::shared_ptr<void>& lifetime)
+    void bindLifetime(const std::shared_ptr<void>& lifetime) override
     {
         _lifetime = lifetime;
     }
@@ -402,6 +413,20 @@ public:
     void registerKind(ILocalKindAdapter& adapter);
     void registerPortableProvider(ILocalPortableProvider& provider);
 
+    /*!
+      @brief Owning registration used by the pull (lazy) path.
+
+      A kind registrar constructs its adapter/provider on first use and hands
+      ownership to this backend. A slot already filled (e.g. by a borrowed
+      `registerKind` from a test harness) is left untouched and the offered
+      object is discarded, so borrowed and lazy registration never conflict.
+      The current lifetime binding is applied to a newly adopted adapter.
+     */
+    void adoptKind(std::unique_ptr<ILocalKindAdapter> adapter);
+    void adoptPortableProvider(std::unique_ptr<ILocalPortableProvider> provider);
+
+    result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar) override;
+
     BusRegistry& busRegistry(void) override
     {
         return _domain.busRegistry();
@@ -430,6 +455,11 @@ public:
     void bindLifetime(const std::shared_ptr<void>& lifetime)
     {
         _lifetime = lifetime;
+        for (auto& slot : _slots) {
+            if (slot.owned_adapter) {
+                slot.owned_adapter->bindLifetime(lifetime);
+            }
+        }
     }
 
     // --- IHalBackend ------------------------------------------------------
@@ -458,8 +488,17 @@ private:
     struct KindSlot {
         ILocalKindAdapter* adapter                = nullptr;
         ILocalPortableProvider* portable_provider = nullptr;
+        /// Owning storage for lazily adopted objects; the raw pointers above
+        /// stay the single lookup path for both borrowed and owned entries.
+        std::unique_ptr<ILocalKindAdapter> owned_adapter;
+        std::unique_ptr<ILocalPortableProvider> owned_provider;
+        /// One-shot latch for the pull registration (a registrar that
+        /// registers nothing — kind without a selected variant — must not
+        /// be retried on every call).
+        std::atomic<bool> registration_attempted{false};
     };
     KindSlot _slots[kMaxKinds];
+    runtime::Mutex _registration_mutex;
 
     static size_t kindIndex(types::bus_kind_t k);
 };

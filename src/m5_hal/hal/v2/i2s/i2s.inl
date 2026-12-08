@@ -62,6 +62,9 @@ void TxAccessor::recordTransferResult(const result_t<size_t>& result, size_t req
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
     if (!result.has_value()) {
+        // Bytes advanced before the failure already reached the DMA; keep
+        // them as the caller's retry boundary (mirror of the RX branch).
+        _last_transfer_status.totals.tx  = _context.runtime.transfer_progress;
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return;
@@ -73,6 +76,7 @@ void TxAccessor::recordTransferResult(const result_t<size_t>& result, size_t req
 
 result_t<size_t> TxAccessor::write(data::ConstDataSpan src_bytes)
 {
+    _last_write_accepted = 0;
     if (src_bytes.size != 0 && src_bytes.data == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -82,7 +86,8 @@ result_t<size_t> TxAccessor::write(data::ConstDataSpan src_bytes)
 
 result_t<size_t> TxAccessor::write(data::Source& src, size_t len)
 {
-    const bool borrowed = inAccess();
+    _last_write_accepted = 0;
+    const bool borrowed  = inAccess();
     if (!borrowed) {
         auto begun = beginAccess();
         if (!begun.has_value()) {
@@ -95,9 +100,13 @@ result_t<size_t> TxAccessor::write(data::Source& src, size_t len)
         ended = endAccess();
     }
     if (!written.has_value()) {
+        // partialWriteAccepted() contract (data_io.md): the prefix advanced
+        // before a failing write must be visible so upstreams never re-send it.
+        _last_write_accepted = _context.runtime.transfer_progress;
         return m5::stl::make_unexpected(written.error());
     }
     if (!ended.has_value()) {
+        _last_write_accepted = written.value();
         return m5::stl::make_unexpected(ended.error());
     }
     return written.value();
@@ -197,6 +206,7 @@ void RxAccessor::recordTransferResult(const result_t<size_t>& result, size_t req
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
     if (!result.has_value()) {
+        _last_transfer_status.totals.rx  = _context.runtime.transfer_progress;
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return;
@@ -495,6 +505,8 @@ void Accessor::recordTransferResult(const result_t<bus::TransferTotals>& result,
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
     if (!result.has_value()) {
+        _last_transfer_status.totals.tx  = _tx._context.runtime.transfer_progress;
+        _last_transfer_status.totals.rx  = _rx._context.runtime.transfer_progress;
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return;
@@ -589,10 +601,15 @@ result_t<void> IBus::endOperation(bus::OperationContext<AccessConfig>& context)
 
 result_t<size_t> IBus::write(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len)
 {
+    context.runtime.beginTransfer();
     if (!_tx_operation_slot.valid(context, this, _tx_lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return writeBackend(context, src, len);
+    auto result = writeBackend(context, src, len);
+    if (result.has_value()) {
+        context.runtime.transfer_progress = result.value();
+    }
+    return result;
 }
 
 result_t<size_t> IBus::writableBytes(bus::OperationContext<AccessConfig>& context)
@@ -605,21 +622,33 @@ result_t<size_t> IBus::writableBytes(bus::OperationContext<AccessConfig>& contex
 
 result_t<size_t> IBus::read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len)
 {
+    context.runtime.beginTransfer();
     if (!_rx_operation_slot.valid(context, this, _rx_lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return readBackend(context, dst, len);
+    auto result = readBackend(context, dst, len);
+    if (result.has_value()) {
+        context.runtime.transfer_progress = result.value();
+    }
+    return result;
 }
 
 result_t<bus::TransferTotals> IBus::transfer(bus::OperationContext<AccessConfig>& tx_context,
                                              bus::OperationContext<AccessConfig>& rx_context, data::Source* src,
                                              size_t tx_len, data::Sink* dst, size_t rx_len)
 {
+    tx_context.runtime.beginTransfer();
+    rx_context.runtime.beginTransfer();
     if (!_tx_operation_slot.valid(tx_context, this, _tx_lock_owner) ||
         !_rx_operation_slot.valid(rx_context, this, _rx_lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return transferBackend(tx_context, rx_context, src, tx_len, dst, rx_len);
+    auto result = transferBackend(tx_context, rx_context, src, tx_len, dst, rx_len);
+    if (result.has_value()) {
+        tx_context.runtime.transfer_progress = result->tx;
+        rx_context.runtime.transfer_progress = result->rx;
+    }
+    return result;
 }
 
 result_t<size_t> IBus::readableBytes(bus::OperationContext<AccessConfig>& context)
@@ -673,8 +702,9 @@ result_t<bus::TransferTotals> IBus::transferBackend(bus::OperationContext<Access
     if (!written.has_value()) {
         return m5::stl::make_unexpected(written.error());
     }
-    totals.tx        = written.value();
-    auto read_result = readBackend(rx_context, dst, rx_len);
+    totals.tx                            = written.value();
+    tx_context.runtime.transfer_progress = written.value();
+    auto read_result                     = readBackend(rx_context, dst, rx_len);
     if (!read_result.has_value()) {
         return m5::stl::make_unexpected(read_result.error());
     }

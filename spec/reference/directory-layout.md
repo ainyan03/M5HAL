@@ -23,7 +23,8 @@ M5HALの物理tree、配置規約、include先の検索台帳を示す。variant
 | `src/m5_hal/hal/` | `hal/v0/`, `hal/v2/` | namespace と対応 |
 | `src/m5_hal/variants/` | 版ディレクトリを持たない | variant 機構は v2 用 |
 | `src/M5HAL_{v0,v2}.{hpp,cpp}` | ファイル名 suffix | entry を版別に分離 |
-| `examples/` | `examples/v2/` | サンプルを版別管理 |
+| `examples/` | `examples/v2/` | サンプルを版別管理。 単独で完結する教材だけを置く |
+| `experiments/` | `experiments/v2/` | 検証ハーネスを版別管理。 build_flags 差し替えや対向プログラムを伴う検証はこちら (単独完結の教材は examples/) |
 | `test/` | `test/v0/`, `test/v2/` | 検証を版別管理。 `native/` は host test、 `embedded/` は実機で PASS/FAIL を判定する test |
 | `docs/` | Doxygen 用に予約 (現行未作成) | Markdown 仕様書の置き場には使わない |
 

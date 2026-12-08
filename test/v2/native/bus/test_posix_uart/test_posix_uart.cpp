@@ -11,6 +11,7 @@
 // than openpty(3) so the test links without -lutil on both macOS and Linux.
 
 #include <M5HAL_v2.hpp>
+#include <m5_hal/variants/frameworks/posix/hal/uart/write_drain.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
@@ -24,6 +25,7 @@
 #include <termios.h>  // for the B<rate> baud constants checked in AcceptsHighBaudRates
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 #include <future>
 #include <thread>
@@ -34,11 +36,12 @@ using ::m5::hal::v2::result_t;
 
 namespace {
 
-namespace uart   = ::m5::hal::v2::uart;
-namespace data   = ::m5::hal::v2::data;
-namespace error  = ::m5::hal::v2::error;
-namespace native = ::m5::hal::v2::native;
-namespace v2     = ::m5::hal::v2;
+namespace uart         = ::m5::hal::v2::uart;
+namespace data         = ::m5::hal::v2::data;
+namespace error        = ::m5::hal::v2::error;
+namespace native       = ::m5::hal::v2::native;
+namespace v2           = ::m5::hal::v2;
+namespace posix_detail = ::m5::hal::v2::uart::posix_detail;
 
 error::error_t initBorrowed(uart::Bus_posix& bus, int fd)
 {
@@ -95,6 +98,29 @@ struct PtyPair {
         if (master >= 0) {
             ::close(master);
         }
+    }
+};
+
+// Deterministic seam for PTY TX backpressure: the first kernel-facing write
+// accepts only a prefix, and the next one accepts the remaining span.
+class ShortWritePosixBus : public uart::Bus_posix {
+public:
+    std::vector<std::vector<uint8_t>> attempts;
+    std::vector<uint8_t> accepted;
+    std::vector<uint32_t> attempt_speeds;
+
+protected:
+    result_t<size_t> rawWrite(const uint8_t* data, size_t len, uint32_t) override
+    {
+        attempts.emplace_back(data, data + len);
+        struct termios tio;
+        attempt_speeds.push_back(::tcgetattr(nativeHandle(), &tio) == 0 ? static_cast<uint32_t>(::cfgetospeed(&tio))
+                                                                        : UINT32_MAX);
+        const size_t count = attempts.size() == 1   ? std::min<size_t>(2, len)
+                             : attempts.size() == 2 ? std::min<size_t>(1, len)
+                                                    : len;
+        accepted.insert(accepted.end(), data, data + count);
+        return count;
     }
 };
 
@@ -1121,7 +1147,7 @@ TEST(PosixUART, ReconfigureSkipsWhenOppositeHeldByAnotherThread)
 // the Access flushes pending bytes from the backend endOperation hook. A
 // fresh Bus_posix is initialized through the managed native policy with
 // coalescing enabled.
-TEST(PosixUART, CoalesceFlushesOnRxReadableBytes)
+TEST(PosixUART, CoalesceFlushesOnTxEndAccess)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open());
@@ -1151,6 +1177,284 @@ TEST(PosixUART, CoalesceFlushesOnRxReadableBytes)
     ssize_t n       = ::read(pty.master, got, sizeof(got));
     ASSERT_EQ(n, static_cast<ssize_t>(sizeof(pat)));
     EXPECT_EQ(::memcmp(got, pat, sizeof(pat)), 0);
+}
+
+TEST(PosixUART, CoalescedShortFlushRetainsSuffixAcrossRxAndReconfigure)
+{
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+
+    ShortWritePosixBus bus;
+    const char* path = ::ptsname(pty.master);
+    ASSERT_NE(path, nullptr);
+    ASSERT_EQ(initManaged(bus, path, uart::NativeOptions{64}), error::error_t::OK);
+
+    auto cfg = makeConfig();
+    uart::TxAccessor tx{bus, cfg};
+    const uint8_t payload[] = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35};
+
+    uint8_t scratch[sizeof(payload)] = {};
+    data::StreamSink sink{tx, data::DataSpan{scratch, sizeof(scratch)}};
+    auto reserved = sink.reserve(sizeof(payload));
+    ASSERT_TRUE(reserved.has_value());
+    ::memcpy(reserved->data, payload, sizeof(payload));
+    auto committed = sink.commit(sizeof(payload));
+    ASSERT_FALSE(committed.has_value());
+    EXPECT_EQ(committed.error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(tx.partialWriteAccepted(), sizeof(payload));
+    EXPECT_EQ(sink.partialCommitAccepted(), sizeof(payload));
+    auto status = tx.getLastTransferStatus();
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->totals.tx, sizeof(payload));
+    EXPECT_EQ(status->error, error::error_t::OK);
+    EXPECT_EQ(status->completion, v2::bus::CompletionLevel::Complete);
+    ASSERT_EQ(bus.attempts.size(), 1u);
+    EXPECT_EQ(bus.attempts[0], (std::vector<uint8_t>{0x30, 0x31, 0x32, 0x33, 0x34, 0x35}));
+    EXPECT_EQ(bus.accepted, (std::vector<uint8_t>{0x30, 0x31}));
+
+    // RX-side queries are also flush points. A second short flush consumes one
+    // more byte and retains the remaining suffix.
+    uart::RxAccessor rx{bus, cfg};
+    auto readable = rx.readableBytes();
+    ASSERT_FALSE(readable.has_value());
+    EXPECT_EQ(readable.error(), error::error_t::IO_ERROR);
+    ASSERT_EQ(bus.attempts.size(), 2u);
+    EXPECT_EQ(bus.attempts[1], (std::vector<uint8_t>{0x32, 0x33, 0x34, 0x35}));
+    EXPECT_EQ(bus.accepted, (std::vector<uint8_t>{0x30, 0x31, 0x32}));
+
+    // A fresh operation with a new line configuration retries the Bus-owned
+    // suffix under the old setting before applying the new one. No second
+    // application write is needed.
+    auto next_cfg      = cfg;
+    next_cfg.baud_rate = 9600;
+    ASSERT_TRUE(tx.setConfig(next_cfg).has_value());
+    ASSERT_TRUE(tx.beginAccess().has_value());
+    ASSERT_EQ(bus.attempts.size(), 3u);
+    EXPECT_EQ(bus.attempts[2], (std::vector<uint8_t>{0x33, 0x34, 0x35}));
+    EXPECT_EQ(bus.accepted, (std::vector<uint8_t>{0x30, 0x31, 0x32, 0x33, 0x34, 0x35}));
+
+    uint32_t old_speed = 0;
+    uint32_t new_speed = 0;
+    ASSERT_TRUE(uart::Bus_posix::baudToSpeed(cfg.baud_rate, old_speed));
+    ASSERT_TRUE(uart::Bus_posix::baudToSpeed(next_cfg.baud_rate, new_speed));
+    ASSERT_EQ(bus.attempt_speeds.size(), 3u);
+    EXPECT_EQ(bus.attempt_speeds[0], old_speed);
+    EXPECT_EQ(bus.attempt_speeds[1], old_speed);
+    EXPECT_EQ(bus.attempt_speeds[2], old_speed);
+    struct termios applied;
+    ASSERT_EQ(::tcgetattr(bus.nativeHandle(), &applied), 0);
+    EXPECT_EQ(static_cast<uint32_t>(::cfgetospeed(&applied)), new_speed);
+    ASSERT_TRUE(tx.endAccess().has_value());
+
+    const uint8_t fresh[] = {0x40};
+    auto next_write       = tx.write(data::ConstDataSpan{fresh, sizeof(fresh)});
+    ASSERT_TRUE(next_write.has_value());
+    EXPECT_EQ(next_write.value(), sizeof(fresh));
+    EXPECT_EQ(tx.partialWriteAccepted(), 0u);
+}
+
+// Records the timeout budget each kernel-facing write receives; `reject_next`
+// makes one flush attempt accept nothing so a suffix stays Bus-owned.
+class BudgetRecordingPosixBus : public uart::Bus_posix {
+public:
+    std::vector<uint32_t> budgets;
+    bool reject_next = false;
+
+protected:
+    result_t<size_t> rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms) override
+    {
+        budgets.push_back(timeout_ms);
+        if (reject_next) {
+            reject_next = false;
+            return static_cast<size_t>(0);
+        }
+        return uart::Bus_posix::rawWrite(data, len, timeout_ms);
+    }
+};
+
+// The shared-deadline policy (spec/design/uart.md §POSIX row) is observable at
+// the kernel-write seam: every flush carries the caller's remaining budget,
+// never a fresh window. Zero and FOREVER budgets short-circuit the clock
+// arithmetic, so their propagated values are exact and deterministic.
+TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
+{
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+
+    BudgetRecordingPosixBus bus;
+    const char* path = ::ptsname(pty.master);
+    ASSERT_NE(path, nullptr);
+    ASSERT_EQ(initManaged(bus, path, uart::NativeOptions{64}), error::error_t::OK);
+
+    auto cfg = makeConfig();
+    uart::TxAccessor tx{bus, cfg};
+
+    // A zero endAccess budget still performs exactly one flush attempt, and
+    // the kernel write sees the zero budget (one non-blocking try).
+    const uint8_t pat[] = {0x51, 0x52, 0x53};
+    ASSERT_TRUE(tx.beginAccess().has_value());
+    auto written = tx.write(data::ConstDataSpan{pat, sizeof(pat)});
+    ASSERT_TRUE(written.has_value());
+    EXPECT_TRUE(bus.budgets.empty());  // still coalesced, nothing kernel-facing yet
+    ASSERT_TRUE(tx.endAccess(0).has_value());
+    ASSERT_EQ(bus.budgets.size(), 1u);
+    EXPECT_EQ(bus.budgets[0], 0u);
+    ASSERT_TRUE(waitReadable(pty.master, 1000));
+    uint8_t got[8] = {};
+    ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(pat)));
+    EXPECT_EQ(::memcmp(got, pat, sizeof(pat)), 0);
+
+    // Leave a Bus-owned suffix behind: the implicit write op's closing flush
+    // is rejected by the kernel seam.
+    bus.reject_next      = true;
+    const uint8_t tail[] = {0x54, 0x55};
+    auto rejected        = tx.write(data::ConstDataSpan{tail, sizeof(tail)});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(tx.partialWriteAccepted(), sizeof(tail));
+    ASSERT_EQ(bus.budgets.size(), 2u);  // clock-relative value; not pinned here
+
+    // Reconfigure under a FOREVER operation: the quiescence-gated flush of the
+    // retained suffix is clamped to the applied write timeout, exactly.
+    auto cfg_b      = cfg;
+    cfg_b.baud_rate = 9600;
+    ASSERT_TRUE(tx.setConfig(cfg_b).has_value());
+    ASSERT_TRUE(tx.beginAccess().has_value());
+    ASSERT_EQ(bus.budgets.size(), 3u);
+    EXPECT_EQ(bus.budgets[2], cfg.write_timeout_ms);
+    ASSERT_TRUE(tx.endAccess(0).has_value());
+    ASSERT_EQ(bus.budgets.size(), 3u);  // nothing pending: no extra kernel write
+    ASSERT_TRUE(waitReadable(pty.master, 1000));
+    ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(tail)));
+    EXPECT_EQ(::memcmp(got, tail, sizeof(tail)), 0);
+
+    // Reconfigure under a zero operation budget: the drained budget wins the
+    // clamp against the write timeout, and the flush still runs once.
+    bus.reject_next       = true;
+    const uint8_t tail2[] = {0x56};
+    auto rejected2        = tx.write(data::ConstDataSpan{tail2, sizeof(tail2)});
+    ASSERT_FALSE(rejected2.has_value());
+    ASSERT_EQ(bus.budgets.size(), 4u);
+    auto cfg_c      = cfg_b;
+    cfg_c.baud_rate = 19200;
+    ASSERT_TRUE(tx.setConfig(cfg_c).has_value());
+    ASSERT_TRUE(tx.beginAccess(0).has_value());
+    ASSERT_EQ(bus.budgets.size(), 5u);
+    EXPECT_EQ(bus.budgets[4], 0u);
+    ASSERT_TRUE(tx.endAccess(0).has_value());
+    ASSERT_TRUE(waitReadable(pty.master, 1000));
+    ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(tail2)));
+    EXPECT_EQ(::memcmp(got, tail2, sizeof(tail2)), 0);
+}
+
+TEST(PosixUART, WriteDrainSharesOneDeadlineAcrossRepeatedWouldBlock)
+{
+    std::vector<uint32_t> waits;
+    const uint32_t times[] = {100u, 102u, 107u};
+    size_t time_index      = 0;
+    size_t attempts        = 0;
+
+    auto drained = posix_detail::drainWrite(
+        4, 10,
+        [&](size_t offset, size_t remaining) {
+            EXPECT_EQ(offset, 0u);
+            EXPECT_EQ(remaining, 4u);
+            ++attempts;
+            return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::WouldBlock, 0};
+        },
+        [&](uint32_t remaining_ms) {
+            waits.push_back(remaining_ms);
+            return waits.size() == 1 ? posix_detail::WaitOutcome::Ready : posix_detail::WaitOutcome::TimedOut;
+        },
+        [&] {
+            EXPECT_LT(time_index, std::size(times));
+            return times[time_index++];
+        });
+
+    EXPECT_EQ(drained.accepted, 0u);
+    EXPECT_FALSE(drained.failed);
+    EXPECT_EQ(attempts, 2u);
+    EXPECT_EQ(waits, (std::vector<uint32_t>{8u, 3u}));
+}
+
+TEST(PosixUART, WriteDrainStopsBeforeWaitWhenDeadlineExpires)
+{
+    std::vector<uint32_t> waits;
+    const uint32_t times[] = {UINT32_MAX - 5u, UINT32_MAX - 3u, 4u};
+    size_t time_index      = 0;
+
+    auto drained = posix_detail::drainWrite(
+        1, 10,
+        [&](size_t, size_t) { return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::WouldBlock, 0}; },
+        [&](uint32_t remaining_ms) {
+            waits.push_back(remaining_ms);
+            return posix_detail::WaitOutcome::Ready;
+        },
+        [&] { return times[time_index++]; });
+
+    EXPECT_EQ(drained.accepted, 0u);
+    EXPECT_FALSE(drained.failed);
+    EXPECT_EQ(waits, (std::vector<uint32_t>{8u}));
+    EXPECT_EQ(time_index, std::size(times));
+}
+
+TEST(PosixUART, WriteDrainHonorsZeroAndForeverTimeouts)
+{
+    size_t zero_waits = 0;
+    auto zero         = posix_detail::drainWrite(
+        1, 0, [](size_t, size_t) { return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::WouldBlock, 0}; },
+        [&](uint32_t) {
+            ++zero_waits;
+            return posix_detail::WaitOutcome::Ready;
+        },
+        [] { return 7u; });
+    EXPECT_EQ(zero.accepted, 0u);
+    EXPECT_FALSE(zero.failed);
+    EXPECT_EQ(zero_waits, 0u);
+
+    size_t attempts = 0;
+    auto forever    = posix_detail::drainWrite(
+        1, v2::types::TIMEOUT_FOREVER,
+        [&](size_t, size_t) {
+            ++attempts;
+            return attempts == 1 ? posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::WouldBlock, 0}
+                                    : posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Accepted, 1};
+        },
+        [](uint32_t remaining_ms) {
+            EXPECT_EQ(remaining_ms, v2::types::TIMEOUT_FOREVER);
+            return posix_detail::WaitOutcome::Ready;
+        },
+        [] { return 9u; });
+    EXPECT_EQ(forever.accepted, 1u);
+    EXPECT_FALSE(forever.failed);
+    EXPECT_EQ(attempts, 2u);
+}
+
+TEST(PosixUART, WriteDrainPreservesProgressAcrossTransportFailure)
+{
+    size_t attempts = 0;
+    auto drained    = posix_detail::drainWrite(
+        5, v2::types::TIMEOUT_FOREVER,
+        [&](size_t offset, size_t remaining) {
+            ++attempts;
+            if (attempts == 1) {
+                EXPECT_EQ(offset, 0u);
+                EXPECT_EQ(remaining, 5u);
+                return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Accepted, 2};
+            }
+            EXPECT_EQ(offset, 2u);
+            EXPECT_EQ(remaining, 3u);
+            return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Failed, 0};
+        },
+        [](uint32_t) {
+            ADD_FAILURE() << "hard write failure must not enter the readiness wait";
+            return posix_detail::WaitOutcome::Failed;
+        },
+        [] { return 42u; });
+
+    EXPECT_EQ(drained.accepted, 2u);
+    EXPECT_FALSE(drained.failed);
+    EXPECT_EQ(attempts, 2u);
 }
 
 }  // namespace

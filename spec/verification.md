@@ -3,20 +3,24 @@
 > **読者**: メンテナ向け（検証範囲と公開実行入口）。
 
 M5HAL の検証を層ごとに分け、ローカルで再現するための安定した入口を示す。個々の
-PlatformIO env の配置と選択方法は [`../pio_envs/README.md`](../pio_envs/README.md)、実機fixtureの
-配線・合否条件は [`../test/v2/hil/`](../test/v2/hil/) 以下を正本とする。
+PlatformIO env の配置と選択方法は [`pio_envs/README.md`](https://github.com/m5stack/M5HAL/blob/main/pio_envs/README.md)、実機fixtureの
+配線・合否条件は [`test/v2/hil/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/hil/) 以下を正本とする。
+
+> 本文書は配布packageにも同梱されるが、`test/` / `pio_envs/` / `.github/` / `platformio.ini` は
+> packageに含まれない。これらはrepository checkoutの資産であり、リンクは相対pathでなく
+> canonical URLで書く (相対リンクはpackage内で解決できず、link gateが拒否する)。
 
 ## 検証層
 
 | 層 | 保証する範囲 | 保証しない範囲 | 主な正本 |
 |---|---|---|---|
-| 文書・静的検査 | Markdown構造とリンク、設定macro、公開API表記、廃止APIの混入 | compile/link、runtime | [`.github/scripts/`](../.github/scripts/) |
-| native unit | host上で決定的に再現できるAPI意味論、状態遷移、protocol処理 | SDK実装、物理配線、電気特性 | [`test/v2/native/`](../test/v2/native/) |
-| native fuzz/property | frame codecとreceive-only bytecodeの境界・任意入力耐性 (ASan/UBSan) | hardware actuation、coverage率保証 | [`test/v2/fuzz/`](../test/v2/fuzz/) |
-| ESP-IDF fake | 実物backendをfake SDK/driver上で動かせる割込み順序、timeout、cleanup | 実peripheral、DMA、bus timing | [`test/v2/native_espidf/`](../test/v2/native_espidf/) |
-| compile fence | 公開header/API surfaceが対象platform・framework・世代でcompile/linkすること | 実機runtime | [`pio_envs/`](../pio_envs/) と [CI workflow](../.github/workflows/) |
-| embedded self-test | 1台のdeviceで自己判定できるwire semantic | host/device連携、測定器による波形品質 | [`test/v2/embedded/`](../test/v2/embedded/) |
-| HIL | 実配線した複数endpoint間の転送とlifecycle | 自動CI、一般的な電気特性保証 | [`test/v2/hil/`](../test/v2/hil/) |
+| 文書・静的検査 | Markdown構造とリンク、設定macro、公開API表記、廃止APIの混入 | compile/link、runtime | [`.github/scripts/`](https://github.com/m5stack/M5HAL/tree/main/.github/scripts/) |
+| native unit | host上で決定的に再現できるAPI意味論、状態遷移、protocol処理 | SDK実装、物理配線、電気特性 | [`test/v2/native/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native/) |
+| native fuzz/property | frame codecとreceive-only bytecodeの境界・任意入力耐性 (ASan/UBSan) | hardware actuation、coverage率保証 | [`test/v2/fuzz/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/fuzz/) |
+| ESP-IDF fake | 実物backendをfake SDK/driver上で動かせる割込み順序、timeout、cleanup | 実peripheral、DMA、bus timing | [`test/v2/native_espidf/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native_espidf/) |
+| compile fence | 公開header/API surfaceが対象platform・framework・世代でcompile/linkすること | 実機runtime | [`pio_envs/`](https://github.com/m5stack/M5HAL/tree/main/pio_envs/) と [CI workflow](https://github.com/m5stack/M5HAL/tree/main/.github/workflows/) |
+| embedded self-test | 1台のdeviceで自己判定できるwire semantic | host/device連携、測定器による波形品質 | [`test/v2/embedded/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/embedded/) |
+| HIL | 実配線した複数endpoint間の転送とlifecycle | 自動CI、一般的な電気特性保証 | [`test/v2/hil/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/hil/) |
 
 公開APIの正準compile fixtureは
 [`examples/v2/BuildTest/BuildTest.cpp`](../examples/v2/BuildTest/BuildTest.cpp) に集約する。全public型・関数・overload・default引数を参照し、Arduino ESP32、official ESP-IDF、POSIX native、SPRESENSEのwrapperから同じfileをcompile/linkする。旧APIの再流入は別のobsolete/negative fenceで拒否する。設計契約そのものは [`design/`](design/) を正本とする。
@@ -46,7 +50,7 @@ pio test -e test_native_espidf_fake_spi_slave
 ```
 
 対象を絞る場合はPlatformIOの `-f` を使う。通常のnative suiteと低頻度のThreadSanitizer envは
-[`platformio.ini`](../platformio.ini) を正本とする。
+[`platformio.ini`](https://github.com/m5stack/M5HAL/blob/main/platformio.ini) を正本とする。
 
 `test_native_ndebug`はdebug assertionと対になるrelease error経路だけを絞って実行する。frame/bytecodeの固定seed property testは通常native suite、libFuzzerは次で実行する。
 
@@ -67,20 +71,20 @@ pio run -e HowToUse_I2C_esp32
 ```
 
 対象世代・framework・boardに対応するenvは
-[`../pio_envs/README.md`](../pio_envs/README.md) から選ぶ。全matrixの正確な対象は
-[`build-check-pio.yml`](../.github/workflows/build-check-pio.yml)、公式ESP-IDF component buildは
-[`build-check-idf.yml`](../.github/workflows/build-check-idf.yml)、SPRESENSEは
-[`build-check-spresense.yml`](../.github/workflows/build-check-spresense.yml) を正本とする。
+[`pio_envs/README.md`](https://github.com/m5stack/M5HAL/blob/main/pio_envs/README.md) から選ぶ。全matrixの正確な対象は
+[`build-check-pio.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-pio.yml)、公式ESP-IDF component buildは
+[`build-check-idf.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-idf.yml)、SPRESENSEは
+[`build-check-spresense.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-spresense.yml) を正本とする。
 
 ### embedded self-testとHIL
 
 embedded self-testは `pio_envs/v2/test.ini.cli`、HILは `pio_envs/v2/hil.ini.cli` をロードする。
-HILの共通modelとrunnerは [`../test/v2/hil/README.md`](../test/v2/hil/README.md)、fixture固有の配線、
+HILの共通modelとrunnerは [`test/v2/hil/README.md`](https://github.com/m5stack/M5HAL/blob/main/test/v2/hil/README.md)、fixture固有の配線、
 flash、実行、合否は各fixtureのREADMEに従う。
 
 ## CIとの関係
 
-CI job、matrix、cache、runnerの選択は [`.github/workflows/`](../.github/workflows/) が正本である。
+CI job、matrix、cache、runnerの選択は [`.github/workflows/`](https://github.com/m5stack/M5HAL/tree/main/.github/workflows/) が正本である。
 この文書にはworkflow名やenvの完全な一覧を複製しない。ローカル実行は変更箇所に対応する層を選び、
 CIは公開matrix全体のbackstopとして扱う。
 
@@ -97,8 +101,7 @@ CIは公開matrix全体のbackstopとして扱う。
 ## software I2C テストの読み方
 
 software I2Cのprotocol-level native testは`test/v2/native/bus/test_software_i2c/`にある。
-正準queue lifecycle (`SlaveAccessor::beginAccess/endAccess`) とlegacy opt-in wire-frame window
-(`SlaveStreamAccessor::openWireFrame/closeWireFrame`) の双方を`VirtualOpenDrainBus`で検証し、
+正準queue lifecycle (`SlaveAccessor::beginAccess/endAccess`) を`VirtualOpenDrainBus`で検証し、
 probe ACK、write、read-only、write-then-read、NACK、clock stretch、STOP、queue overflow、
 受付fenceを固定する。詳細は[design/i2c_slave.md](design/i2c_slave.md)。実機のwire品質
 (pull-up強度・配線長・接続device数) は[design/i2c.md](design/i2c.md) §timing と物理層の注意 を参照。

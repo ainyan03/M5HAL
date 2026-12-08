@@ -212,103 +212,141 @@ bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
 }
 #endif
 
-void releasePhysI2C(ServerPhysicalBusPool& phys, int8_t index)
+//! Drop one reference to a physical slot and close it once the last one goes.
+//!
+//! A failed close is NOT a freed slot. `IBus::close()` reports BUSY without
+//! touching the backend when an Access still holds the close barrier, and a
+//! backend teardown can fail outright, so in both cases the native resource
+//! outlives the release. The slot therefore keeps its identity (pins, config,
+//! borrowed native object) and becomes quarantined: the reuse scan refuses it
+//! and the free-slot scan skips it because `used` stays set. The error is
+//! returned so the peer learns its release did not complete.
+result_t<void> releasePhysI2C(ServerPhysicalBusPool& phys, int8_t index)
 {
     if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return;
+        return {};
     }
     auto& slot = phys.i2c[static_cast<size_t>(index)];
     if (!slot.used || slot.refcount == 0) {
-        return;
+        return {};
     }
     --slot.refcount;
     M5HAL_DIAG("phys i2c release idx=%d refcount=%u", static_cast<int>(index), static_cast<unsigned>(slot.refcount));
-    if (slot.refcount == 0) {
-        if (slot.adopted) {
-            return;
-        }
-        (void)slot.bus.close();
-        slot.used    = false;
-        slot.adopted = false;
-        slot.cfg_len = 0;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        slot.arduino_wire = nullptr;
-#endif
+    if (slot.refcount != 0 || slot.adopted) {
+        return {};
     }
+    auto closed = slot.bus.close();
+    if (!closed.has_value()) {
+        slot.quarantined = true;
+        M5HAL_DIAG("phys i2c quarantine idx=%d", static_cast<int>(index));
+        return closed;
+    }
+    slot.used    = false;
+    slot.adopted = false;
+    slot.cfg_len = 0;
+#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
+    slot.arduino_wire = nullptr;
+#endif
+    return {};
 }
 
-void releasePhysSPI(ServerPhysicalBusPool& phys, int8_t index)
+result_t<void> releasePhysSPI(ServerPhysicalBusPool& phys, int8_t index)
 {
     if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return;
+        return {};
     }
     auto& slot = phys.spi[static_cast<size_t>(index)];
     if (!slot.used || slot.refcount == 0) {
-        return;
+        return {};
     }
     --slot.refcount;
-    if (slot.refcount == 0) {
-        if (slot.adopted) {
-            return;
-        }
-        (void)slot.bus.close();
-        slot.used    = false;
-        slot.adopted = false;
-        slot.cfg_len = 0;
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
-        slot.arduino_spi = nullptr;
-#endif
+    if (slot.refcount != 0 || slot.adopted) {
+        return {};
     }
+    auto closed = slot.bus.close();
+    if (!closed.has_value()) {
+        slot.quarantined = true;
+        M5HAL_DIAG("phys spi quarantine idx=%d", static_cast<int>(index));
+        return closed;
+    }
+    slot.used    = false;
+    slot.adopted = false;
+    slot.cfg_len = 0;
+#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
+    slot.arduino_spi = nullptr;
+#endif
+    return {};
 }
 
-void releasePhysUART(ServerPhysicalBusPool& phys, int8_t index)
+result_t<void> releasePhysUART(ServerPhysicalBusPool& phys, int8_t index)
 {
     if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return;
+        return {};
     }
     auto& slot = phys.uart[static_cast<size_t>(index)];
     if (!slot.used || slot.refcount == 0) {
-        return;
+        return {};
     }
     --slot.refcount;
-    if (slot.refcount == 0) {
-        (void)slot.bus.close();
-        slot.used    = false;
-        slot.cfg_len = 0;
+    if (slot.refcount != 0) {
+        return {};
     }
+    auto closed = slot.bus.close();
+    if (!closed.has_value()) {
+        slot.quarantined = true;
+        M5HAL_DIAG("phys uart quarantine idx=%d", static_cast<int>(index));
+        return closed;
+    }
+    slot.used    = false;
+    slot.cfg_len = 0;
+    return {};
 }
 
-void releasePhysI2S(ServerPhysicalBusPool& phys, int8_t index)
+result_t<void> releasePhysI2S(ServerPhysicalBusPool& phys, int8_t index)
 {
     if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return;
+        return {};
     }
     auto& slot = phys.i2s[static_cast<size_t>(index)];
     if (!slot.used || slot.refcount == 0) {
-        return;
+        return {};
     }
     --slot.refcount;
-    if (slot.refcount == 0) {
-        (void)slot.bus.close();
-        slot.used    = false;
-        slot.cfg_len = 0;
+    if (slot.refcount != 0) {
+        return {};
     }
+    auto closed = slot.bus.close();
+    if (!closed.has_value()) {
+        slot.quarantined = true;
+        M5HAL_DIAG("phys i2s quarantine idx=%d", static_cast<int>(index));
+        return closed;
+    }
+    slot.used    = false;
+    slot.cfg_len = 0;
+    return {};
 }
 
-void releasePhysPDM(ServerPhysicalBusPool& phys, int8_t index)
+result_t<void> releasePhysPDM(ServerPhysicalBusPool& phys, int8_t index)
 {
     if (index < 0 || static_cast<size_t>(index) >= kServerBusPoolSlots) {
-        return;
+        return {};
     }
     auto& slot = phys.pdm[static_cast<size_t>(index)];
     if (!slot.used || slot.refcount == 0) {
-        return;
+        return {};
     }
-    if (--slot.refcount == 0) {
-        (void)slot.bus.close();
-        slot.used    = false;
-        slot.cfg_len = 0;
+    if (--slot.refcount != 0) {
+        return {};
     }
+    auto closed = slot.bus.close();
+    if (!closed.has_value()) {
+        slot.quarantined = true;
+        M5HAL_DIAG("phys pdm quarantine idx=%d", static_cast<int>(index));
+        return closed;
+    }
+    slot.used    = false;
+    slot.cfg_len = 0;
+    return {};
 }
 
 result_t<int8_t> acquirePhysI2C(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t scl,
@@ -318,6 +356,11 @@ result_t<int8_t> acquirePhysI2C(ServerPhysicalBusPool& phys, data::ConstDataSpan
         auto& slot = phys.i2c[i];
         if (!slot.used || !sameI2CPins({slot.cfg, slot.cfg_len}, scl, sda)) {
             continue;
+        }
+        // A slot whose close failed still owns its native resource; handing it
+        // back out would share a bus nobody can vouch for. Refuse instead.
+        if (slot.quarantined) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
         if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
@@ -382,6 +425,11 @@ result_t<int8_t> acquirePhysSPI(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (!slot.used || !sameSPIPins({slot.cfg, slot.cfg_len}, clk, mosi, miso)) {
             continue;
         }
+        // A slot whose close failed still owns its native resource; handing it
+        // back out would share a bus nobody can vouch for. Refuse instead.
+        if (slot.quarantined) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        }
         if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
@@ -441,6 +489,11 @@ result_t<int8_t> acquirePhysUART(ServerPhysicalBusPool& phys, data::ConstDataSpa
         auto& slot = phys.uart[i];
         if (!slot.used || !sameUARTPins({slot.cfg, slot.cfg_len}, tx, rx)) {
             continue;
+        }
+        // A slot whose close failed still owns its native resource; handing it
+        // back out would share a bus nobody can vouch for. Refuse instead.
+        if (slot.quarantined) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
         if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
@@ -507,6 +560,11 @@ result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (!slot.used || !sameI2SPins({slot.cfg, slot.cfg_len}, bclk, ws, dout, din)) {
             continue;
         }
+        // A slot whose close failed still owns its native resource; handing it
+        // back out would share a bus nobody can vouch for. Refuse instead.
+        if (slot.quarantined) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
+        }
         if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
@@ -552,6 +610,11 @@ result_t<int8_t> acquirePhysPDM(ServerPhysicalBusPool& phys, data::ConstDataSpan
         auto& slot = phys.pdm[i];
         if (!slot.used || !samePDMPins({slot.cfg, slot.cfg_len}, clk, din)) {
             continue;
+        }
+        // A slot whose close failed still owns its native resource; handing it
+        // back out would share a bus nobody can vouch for. Refuse instead.
+        if (slot.quarantined) {
+            return m5::stl::make_unexpected(error_t::INVALID_STATE);
         }
         if (!sameConfigBytes(slot.cfg, slot.cfg_len, pin_config)) {
             return m5::stl::make_unexpected(error_t::INVALID_STATE);
@@ -711,7 +774,7 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         slot->acc  = nullptr;
         slot->used = false;
         slot->phys = -1;
-        detail::releasePhysI2C(phys, phys_index.value());
+        (void)detail::releasePhysI2C(phys, phys_index.value());
         return reg;
     }
     types::gpio_number_t claimed[2];
@@ -723,7 +786,15 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
 #endif
 }
 
-void releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
+//! Tear the logical binding down and report what the physical release did.
+//!
+//! The binding-local teardown (runner unregister, accessor destruction) always
+//! completes: those are this pool's own objects and leaking them helps nobody.
+//! Only the physical release can fail, and its error is returned so the peer is
+//! not told a bus went away while its native resource is still held. Releasing
+//! a bus_id that is not bound stays a success -- release is idempotent on the
+//! wire.
+result_t<void> releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
@@ -735,10 +806,10 @@ void releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, byt
             }
             slots[i].phys = -1;
             slots[i].used = false;
-            detail::releasePhysI2C(phys, phys_index);
-            return;
+            return detail::releasePhysI2C(phys, phys_index);
         }
     }
+    return {};
 }
 
 // ---- SPI pool ---------------------------------------------------------------
@@ -788,7 +859,7 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         slot->acc  = nullptr;
         slot->used = false;
         slot->phys = -1;
-        detail::releasePhysSPI(phys, phys_index.value());
+        (void)detail::releasePhysSPI(phys, phys_index.value());
         return reg;
     }
     types::gpio_number_t claimed[3];
@@ -801,7 +872,15 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
 #endif
 }
 
-void releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
+//! Tear the logical binding down and report what the physical release did.
+//!
+//! The binding-local teardown (runner unregister, accessor destruction) always
+//! completes: those are this pool's own objects and leaking them helps nobody.
+//! Only the physical release can fail, and its error is returned so the peer is
+//! not told a bus went away while its native resource is still held. Releasing
+//! a bus_id that is not bound stays a success -- release is idempotent on the
+//! wire.
+result_t<void> releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
@@ -813,10 +892,10 @@ void releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, byt
             }
             slots[i].phys = -1;
             slots[i].used = false;
-            detail::releasePhysSPI(phys, phys_index);
-            return;
+            return detail::releasePhysSPI(phys, phys_index);
         }
     }
+    return {};
 }
 
 // ---- UART pool --------------------------------------------------------------
@@ -869,7 +948,7 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
         slot->acc  = nullptr;
         slot->used = false;
         slot->phys = -1;
-        detail::releasePhysUART(phys, phys_index.value());
+        (void)detail::releasePhysUART(phys, phys_index.value());
         return reg;
     }
     types::gpio_number_t claimed[2];
@@ -881,7 +960,16 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
 #endif
 }
 
-void releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
+//! Tear the logical binding down and report what the physical release did.
+//!
+//! The binding-local teardown (runner unregister, accessor destruction) always
+//! completes: those are this pool's own objects and leaking them helps nobody.
+//! Only the physical release can fail, and its error is returned so the peer is
+//! not told a bus went away while its native resource is still held. Releasing
+//! a bus_id that is not bound stays a success -- release is idempotent on the
+//! wire.
+result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                           bytecode::BytecodeRunner& runner)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
@@ -893,10 +981,10 @@ void releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, b
             }
             slots[i].phys = -1;
             slots[i].used = false;
-            detail::releasePhysUART(phys, phys_index);
-            return;
+            return detail::releasePhysUART(phys, phys_index);
         }
     }
+    return {};
 }
 
 // ---- I2S pool ---------------------------------------------------------------
@@ -956,7 +1044,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         if (!reg.has_value()) {
             slot->acc->~Accessor();
             slot->acc = nullptr;
-            detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysI2S(phys, phys_index.value());
             return reg;
         }
     } else if (dout >= 0) {
@@ -965,7 +1053,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         if (!reg.has_value()) {
             slot->tx->~TxAccessor();
             slot->tx = nullptr;
-            detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysI2S(phys, phys_index.value());
             return reg;
         }
     } else if (din >= 0) {
@@ -974,7 +1062,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         if (!reg.has_value()) {
             slot->rx->~RxAccessor();
             slot->rx = nullptr;
-            detail::releasePhysI2S(phys, phys_index.value());
+            (void)detail::releasePhysI2S(phys, phys_index.value());
             return reg;
         }
     }
@@ -993,7 +1081,15 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
 #endif
 }
 
-void releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
+//! Tear the logical binding down and report what the physical release did.
+//!
+//! The binding-local teardown (runner unregister, accessor destruction) always
+//! completes: those are this pool's own objects and leaking them helps nobody.
+//! Only the physical release can fail, and its error is returned so the peer is
+//! not told a bus went away while its native resource is still held. Releasing
+//! a bus_id that is not bound stays a success -- release is idempotent on the
+//! wire.
+result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
@@ -1012,10 +1108,10 @@ void releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, byt
             }
             slots[i].phys = -1;
             slots[i].used = false;
-            detail::releasePhysI2S(phys, phys_index);
-            return;
+            return detail::releasePhysI2S(phys, phys_index);
         }
     }
+    return {};
 }
 
 result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
@@ -1058,7 +1154,7 @@ result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     if (!registered.has_value()) {
         slot->rx->~RxAccessor();
         slot->rx = nullptr;
-        detail::releasePhysPDM(phys, phys_index.value());
+        (void)detail::releasePhysPDM(phys, phys_index.value());
         return registered;
     }
     slot->bus_id                         = bus_id;
@@ -1070,7 +1166,15 @@ result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
 #endif
 }
 
-void releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
+//! Tear the logical binding down and report what the physical release did.
+//!
+//! The binding-local teardown (runner unregister, accessor destruction) always
+//! completes: those are this pool's own objects and leaking them helps nobody.
+//! Only the physical release can fail, and its error is returned so the peer is
+//! not told a bus went away while its native resource is still held. Releasing
+//! a bus_id that is not bound stays a success -- release is idempotent on the
+//! wire.
+result_t<void> releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (slots[i].used && slots[i].bus_id == bus_id) {
@@ -1080,43 +1184,56 @@ void releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, byt
             slots[i].rx   = nullptr;
             slots[i].phys = -1;
             slots[i].used = false;
-            detail::releasePhysPDM(phys, phys_index);
-            return;
+            return detail::releasePhysPDM(phys, phys_index);
         }
     }
+    return {};
 }
 
-void ServerBusPool::releaseAll()
+//! Release every binding this pool holds, then report the first failure.
+//!
+//! Disconnect teardown must visit all of them, so a failing release never
+//! short-circuits the sweep; the diagnosis is carried out instead of dropped.
+//! Physical slots whose close failed stay quarantined in the (connection-
+//! independent) physical pool, so a reconnect cannot re-acquire them.
+result_t<void> ServerBusPool::releaseAll()
 {
     if (server == nullptr || phys == nullptr) {
-        return;
+        return {};
     }
-    auto& runner = server->runner();
+    auto& runner         = server->runner();
+    result_t<void> first = {};
+    auto keepFirst       = [&first](const result_t<void>& r) {
+        if (!r.has_value() && first.has_value()) {
+            first = m5::stl::make_unexpected(r.error());
+        }
+    };
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (i2c[i].used) {
-            releaseI2C(i2c, *phys, i2c[i].bus_id, runner);
+            keepFirst(releaseI2C(i2c, *phys, i2c[i].bus_id, runner));
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (spi[i].used) {
-            releaseSPI(spi, *phys, spi[i].bus_id, runner);
+            keepFirst(releaseSPI(spi, *phys, spi[i].bus_id, runner));
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (uart[i].used) {
-            releaseUART(uart, *phys, uart[i].bus_id, runner);
+            keepFirst(releaseUART(uart, *phys, uart[i].bus_id, runner));
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (i2s[i].used) {
-            releaseI2S(i2s, *phys, i2s[i].bus_id, runner);
+            keepFirst(releaseI2S(i2s, *phys, i2s[i].bus_id, runner));
         }
     }
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         if (pdm[i].used) {
-            releasePDM(pdm, *phys, pdm[i].bus_id, runner);
+            keepFirst(releasePDM(pdm, *phys, pdm[i].bus_id, runner));
         }
     }
+    return first;
 }
 
 spi::MasterAccessor* ServerBusPool::findSPIAccessor(uint8_t bus_id) const
@@ -1165,22 +1282,19 @@ result_t<void> ServerBusPool::handler(void* ctx, bool create, types::bus_kind_t 
     auto& runner = pool->server->runner();
     switch (kind) {
         case types::bus_kind_t::I2C:
-            releaseI2C(pool->i2c, *pool->phys, bus_id, runner);
-            return {};
+            return releaseI2C(pool->i2c, *pool->phys, bus_id, runner);
         case types::bus_kind_t::SPI:
-            releaseSPI(pool->spi, *pool->phys, bus_id, runner);
-            return {};
+            return releaseSPI(pool->spi, *pool->phys, bus_id, runner);
         case types::bus_kind_t::UART:
-            releaseUART(pool->uart, *pool->phys, bus_id, runner);
-            return {};
+            return releaseUART(pool->uart, *pool->phys, bus_id, runner);
         case types::bus_kind_t::I2S:
-            releaseI2S(pool->i2s, *pool->phys, bus_id, runner);
-            return {};
+            return releaseI2S(pool->i2s, *pool->phys, bus_id, runner);
         case types::bus_kind_t::PDM:
-            releasePDM(pool->pdm, *pool->phys, bus_id, runner);
-            return {};
+            return releasePDM(pool->pdm, *pool->phys, bus_id, runner);
         default:
-            return {};
+            // Match the create path: a kind this build does not know is a
+            // malformed request, not a release that quietly succeeded.
+            return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
 }
 

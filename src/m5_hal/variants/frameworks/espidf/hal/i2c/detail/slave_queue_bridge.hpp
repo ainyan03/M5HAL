@@ -71,9 +71,12 @@ struct SlaveQueueTxPrepareResult {
   lease gate and quiescence waits for all earlier leases to leave.
 
   RX reserves event and payload capacity before exposing up to two writable
-  ring spans. commitRx() publishes the bytes; cancel() leaves all indices
-  unchanged. TX prepare copies real/fill bytes without advancing ownership.
-  commitTxLoaded() is called only after the hardware write succeeds.
+  ring spans. Optional headroom arguments keep capacity available after the
+  prepared payload is published. commitRx() publishes the bytes; cancel()
+  leaves all indices unchanged. TX prepare copies real/fill bytes without
+  advancing ownership; callers can suppress fill and retry later when no real
+  byte is available. commitTxLoaded() is called only after the hardware write
+  succeeds.
 
   workerPeekStep() never consumes. The worker first copies/replays the fact,
   then calls workerCommitStep(); a common RX queue WOULD_BLOCK can therefore
@@ -403,18 +406,19 @@ public:
         return WorkerSession(this, generation);
     }
 
-    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueRxPrepareResult prepareRx(IsrSession& session,
-                                                                                 size_t count) noexcept
+    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueRxPrepareResult prepareRx(IsrSession& session, size_t count,
+                                                                                 size_t reserve_bytes    = 0,
+                                                                                 uint32_t reserve_events = 0) noexcept
     {
         const auto usable = validateSession(session);
         if (usable != SlaveQueueBridgeResult::Accepted) return {usable, {}, {}};
         if (session.pending_ != IsrSession::Pending::None || count == 0 || count > RxCapacity) {
             return misuseRx(session);
         }
-        if (!hasNormalEventSpace(1)) return {SlaveQueueBridgeResult::NoSpace, {}, {}};
-        const uint32_t read  = loadAcquire(rx_read_);
+        if (!hasNormalEventSpace(1, reserve_events) || !hasRxSpace(count, reserve_bytes)) {
+            return {SlaveQueueBridgeResult::NoSpace, {}, {}};
+        }
         const uint32_t write = loadRelaxed(rx_write_);
-        if (count > RxCapacity - distance(write, read)) return {SlaveQueueBridgeResult::NoSpace, {}, {}};
 
         const size_t first =
             count < RxCapacity - (write & (RxCapacity - 1)) ? count : RxCapacity - (write & (RxCapacity - 1));
@@ -424,6 +428,17 @@ public:
         return {SlaveQueueBridgeResult::Accepted,
                 {&rx_bytes_[write & (RxCapacity - 1)], first},
                 {rx_bytes_.data(), count - first}};
+    }
+
+    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueBridgeResult rxCanAccept(IsrSession& session, size_t bytes,
+                                                                                uint32_t events) const noexcept
+    {
+        // This is a headroom query, not a reservation; it never changes session
+        // pending state or producer indices.
+        const auto usable = validatePending(session, IsrSession::Pending::None);
+        if (usable != SlaveQueueBridgeResult::Accepted) return usable;
+        return hasRxSpace(bytes, 0) && hasNormalEventSpace(events, 0) ? SlaveQueueBridgeResult::Accepted
+                                                                      : SlaveQueueBridgeResult::NoSpace;
     }
 
     M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueBridgeResult commitRx(IsrSession& session) noexcept
@@ -438,7 +453,8 @@ public:
     }
 
     M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueTxPrepareResult prepareTx(IsrSession& session, uint8_t* output,
-                                                                                 size_t count) noexcept
+                                                                                 size_t count,
+                                                                                 bool allow_fill = true) noexcept
     {
         const auto usable = validateSession(session);
         if (usable != SlaveQueueBridgeResult::Accepted) return {usable, 0, 0, 0};
@@ -447,21 +463,23 @@ public:
             return misuseTx(session);
         }
         if (loadAcquire(tx_paused_) != 0) return {SlaveQueueBridgeResult::Rejected, 0, 0, 0};
-        const uint32_t load       = loadRelaxed(tx_load_);
-        const uint32_t tail       = loadAcquire(tx_tail_);
-        const size_t real         = count < distance(tail, load) ? count : distance(tail, load);
-        const size_t fill         = count - real;
+        const uint32_t load = loadRelaxed(tx_load_);
+        const uint32_t tail = loadAcquire(tx_tail_);
+        const size_t real   = count < distance(tail, load) ? count : distance(tail, load);
+        if (!allow_fill && real == 0) return {SlaveQueueBridgeResult::NoSpace, 0, 0, 0};
+        const size_t prepared     = allow_fill ? count : real;
+        const size_t fill         = prepared - real;
         const uint32_t event_need = static_cast<uint32_t>((real != 0) + (fill != 0));
         if (!hasNormalEventSpace(event_need)) return {SlaveQueueBridgeResult::NoSpace, 0, 0, 0};
         for (size_t i = 0; i < real; ++i) output[i] = tx_bytes_[(load + i) & (TxCapacity - 1)];
-        for (size_t i = real; i < count; ++i) output[i] = fill_byte_;
+        for (size_t i = real; i < prepared; ++i) output[i] = fill_byte_;
         session.pending_    = IsrSession::Pending::Tx;
         session.start_      = load;
-        session.count_      = static_cast<uint32_t>(count);
+        session.count_      = static_cast<uint32_t>(prepared);
         session.real_       = static_cast<uint32_t>(real);
         session.fill_       = static_cast<uint32_t>(fill);
         session.event_need_ = event_need;
-        return {SlaveQueueBridgeResult::Accepted, count, real, fill};
+        return {SlaveQueueBridgeResult::Accepted, prepared, real, fill};
     }
 
     M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ SlaveQueueBridgeResult commitTxLoaded(IsrSession& session) noexcept
@@ -842,10 +860,25 @@ private:
         storeRelease(broken_, 1);
     }
 
-    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ bool hasNormalEventSpace(uint32_t count) const noexcept
+    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ bool hasRxSpace(size_t count, size_t reserve) const noexcept
     {
-        const uint32_t used = distance(loadRelaxed(event_write_), loadAcquire(event_read_));
-        return used <= EventCapacity - 1 && count <= (EventCapacity - 1) - used;
+        const uint32_t read  = loadAcquire(rx_read_);
+        const uint32_t write = loadRelaxed(rx_write_);
+        const size_t used    = distance(write, read);
+        if (used > RxCapacity) return false;
+        const size_t available = RxCapacity - used;
+        if (count > available) return false;
+        return reserve <= available - count;
+    }
+    M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ bool hasNormalEventSpace(uint32_t count,
+                                                                      uint32_t reserve = 0) const noexcept
+    {
+        const uint32_t used         = distance(loadRelaxed(event_write_), loadAcquire(event_read_));
+        constexpr uint32_t capacity = static_cast<uint32_t>(EventCapacity - 1);
+        if (used > capacity) return false;
+        const uint32_t available = capacity - used;
+        if (count > available) return false;
+        return reserve <= available - count;
     }
     M5HAL_DETAIL_I2C_SLAVE_QUEUE_ISR_INLINE_ bool hasBoundaryEventSpace() const noexcept
     {

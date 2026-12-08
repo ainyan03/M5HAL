@@ -122,6 +122,11 @@ public:
         return _cursor >= _buf.size;
     }
 
+    bool commitNeverFails() const override
+    {
+        return true;
+    }
+
     /*! @brief Total bytes committed so far (the encoded length when used as a build target). */
     size_t written() const
     {

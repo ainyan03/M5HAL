@@ -52,7 +52,16 @@ by its current drivers. It does not establish:
 - scheduler or interrupt re-assertion behavior unless the selected fake models
   it explicitly;
 - interaction between multiple real peripherals merely because their tests use
-  the same header tree.
+  the same header tree;
+- hardware-conditional interrupt/stretch generation. A test scripts which
+  interrupt fires; the fake cannot refuse to fire one the silicon would not
+  raise. Proven case: an I2C slave read whose TX FIFO already holds data does
+  NOT clock-stretch on real silicon -- it streams the stale prefill
+  immediately. The harness stayed green on a design that prefilled between
+  transactions while the S3 register-map sweep failed every repeated-START
+  read; the fix (compose under the read stretch, never prefill on the LL
+  flavor) is pinned by the harness only as an *invariant of the new design*,
+  not as a reproduction of the silicon behavior that forced it.
 
 Use embedded or HIL fixtures for physical-peripheral claims. A fake test should
 state the event or driver outcome it injects, not generalize that result to the

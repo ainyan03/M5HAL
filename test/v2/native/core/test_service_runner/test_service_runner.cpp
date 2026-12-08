@@ -1009,16 +1009,20 @@ TEST_F(ServiceRunnerAutoRunTest, RestartAfterStopKeepsServicesAndWakesOnAdd)
 
 TEST(ServiceRunnerWake, DestructorJoinsAnIdleWaitingRunnerPromptly)
 {
-    const auto t0 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point t0;
     {
         ServiceRunner runner;
         ASSERT_RESULT_OK(runner.startAutoRun());
         // Let the task settle into the idle wait before the dtor stops it.
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Time only the destructor join: under host load the settle sleep
+        // overshoots by tens of ms, and that noise must not eat the margin
+        // that separates a notified wake from the backstop.
+        t0 = std::chrono::steady_clock::now();
     }
     const auto elapsed = std::chrono::steady_clock::now() - t0;
-    // 20 ms settle + a notified wake; only a missed notification would
-    // push this toward the 100 ms backstop.
+    // A notified wake joins within a few ms; only a missed notification
+    // would push this toward the 100 ms liveness backstop.
     EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 80);
 }
 

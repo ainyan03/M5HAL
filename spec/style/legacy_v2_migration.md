@@ -35,9 +35,9 @@ registryから取得したBusは、具象型へdowncastして`close()`を迂回�
 | Bus `beginTransaction(owner, cfg)` / public virtual `beginOperation(owner, context)` | non-virtual `beginOperation(context)` / `endOperation(context)` + protected `*Backend` hook | ContextはAccessor-ownedで外部構築・copy不能。raw ownerを渡さず、Config copyを各I/Oで作らない |
 | public `Bus::lock/unlock`, `ScopedLock` | Accessor内部lock seam | 利用者はAccessor lifecycleだけを使う |
 | `spi::ScopedTransaction` | `bus::ScopedAccess` | SPI Accessが一つのCS frame |
-| I2C slave `beginTransaction/endTransaction` | legacy `openWireFrame/closeWireFrame` | 外部masterが作ったframeのclaim/release。Access lifecycleではない |
-| I2C slave `transactionComplete()` | `wireFrameComplete()` | master STOP観測query |
-| `legacy_transaction_window` | `legacy_wire_frame_window` | 旧blocking stream受付を明示opt-in |
+| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |
+| I2C slave `transactionComplete()` | (削除。queuedイベント/`rxFrames()`のframe観測へ移行) | 旧`wireFrameComplete()`ごと削除済み |
+| `legacy_transaction_window` | (削除。queued lifecycleへ移行) | 旧opt-in flag `legacy_wire_frame_window`ごと削除済み |
 
 Arduino `SPIClass::beginTransaction/endTransaction`はframework native APIなので置換しない。
 bytecodeのwire互換名は[bytecode.md](../design/bytecode.md)、Accessor/Bus間の契約は
@@ -96,9 +96,8 @@ endpoint.beginAccess();           // slave受付開始
 endpoint.endAccess();             // 受付停止、producer退去
 ```
 
-旧`SlaveStreamAccessor::serve()`を一時的に使う場合だけBusConfigの
-`legacy_wire_frame_window = true`を指定する。queue lifecycleとlegacy windowは排他的であり、同じbackend
-instanceで混在させない。
+旧`SlaveStreamAccessor::serve()`とwire-frame窓faceは削除済み。register deviceは
+`SlaveRegMapAccessor` (hook + `beginAccess`)、byte stream送受はqueued `SlaveAccessor`で表現する。
 
 ### porting checklist
 

@@ -22,7 +22,7 @@ PAIR_MARKER_RE = re.compile(r"^<!-- pair: ([a-z0-9-]+) -->$")
 ROOT_README_PAIR = ("README.md", "README.ja.md")
 
 
-def tracked_markdown(root: Path) -> list[Path]:
+def tracked_files(root: Path) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
         cwd=root,
@@ -30,7 +30,77 @@ def tracked_markdown(root: Path) -> list[Path]:
         capture_output=True,
         text=True,
     )
-    return [root / name for name in result.stdout.splitlines() if name.endswith(".md") and (root / name).is_file()]
+    return [name for name in result.stdout.splitlines() if (root / name).is_file()]
+
+
+def tracked_markdown(root: Path) -> list[Path]:
+    return [root / name for name in tracked_files(root) if name.endswith(".md")]
+
+
+def parse_library_json_excludes(path: Path) -> list[str]:
+    import json
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return list(data.get("export", {}).get("exclude", []))
+
+
+def parse_idf_component_excludes(path: Path) -> list[str]:
+    """Extract files.exclude from idf_component.yml without a YAML dependency.
+
+    Only the exact two-level `files:` / `exclude:` list shape this repo uses is
+    supported; anything else must fail loudly, because an exclude list that
+    silently parses to empty would turn the package-link gate into a no-op
+    while every link still "passes".
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    excludes: list[str] = []
+    in_files = False
+    in_exclude = False
+    for line in lines:
+        bare = line.split("#", 1)[0].rstrip()
+        if not bare.strip():
+            continue
+        if not line[0].isspace():
+            in_files = bare.strip() == "files:"
+            in_exclude = False
+            continue
+        if in_files and bare.strip() == "exclude:":
+            in_exclude = True
+            continue
+        if in_files and in_exclude:
+            item = bare.strip()
+            if item.startswith("- "):
+                excludes.append(item[2:].strip().strip("\"'"))
+            else:
+                in_exclude = False
+    if not excludes:
+        raise ValueError(f"{path.name}: could not parse files.exclude (gate must not run with an empty set)")
+    return excludes
+
+
+def excluded_by(relative: str, patterns: list[str]) -> bool:
+    import fnmatch
+
+    for pattern in patterns:
+        base = pattern[:-3] if pattern.endswith("/**") else pattern
+        if relative == base or relative.startswith(base.rstrip("/") + "/"):
+            return True
+        if fnmatch.fnmatch(relative, pattern):
+            return True
+    return False
+
+
+def package_manifests(root: Path) -> dict[str, list[str]]:
+    """Manifest name -> exclude patterns, for the manifests present at root."""
+    manifests: dict[str, list[str]] = {}
+    library_json = root / "library.json"
+    if library_json.is_file():
+        manifests["library.json"] = parse_library_json_excludes(library_json)
+    idf_yml = root / "idf_component.yml"
+    if idf_yml.is_file():
+        # The manifest never ships itself; neither do the sibling manifests.
+        manifests["idf_component.yml"] = parse_idf_component_excludes(idf_yml)
+    return manifests
 
 
 def visible_lines(text: str) -> list[tuple[int, str]]:
@@ -132,6 +202,13 @@ def validate(root: Path, files: list[Path] | None = None) -> list[str]:
     errors: list[str] = []
     text_cache: dict[Path, str] = {}
     anchor_cache: dict[Path, set[str]] = {}
+    # Package-link gate: a Markdown file that ships in a published package must
+    # not carry relative links into paths that package excludes (they resolve
+    # in a repository checkout but are dead in the delivered archive). Checked
+    # against the exclude lists parsed from the manifests themselves so the
+    # gate follows manifest edits instead of a hand-copied list.
+    manifests = package_manifests(root) if full_scan else {}
+    all_tracked = tracked_files(root) if manifests else []
 
     for path in files:
         path = path.resolve()
@@ -171,6 +248,29 @@ def validate(root: Path, files: list[Path] | None = None) -> list[str]:
                 if not target_path.exists():
                     errors.append(f"{relative}:{number}: link target does not exist: {raw_target}")
                     continue
+                target_rel = target_path.relative_to(root).as_posix()
+                for manifest, patterns in manifests.items():
+                    if excluded_by(relative.as_posix(), patterns):
+                        continue  # this document does not ship in that package
+                    if manifest == "idf_component.yml" and (
+                        target_rel == "examples" or target_rel.startswith("examples/")
+                    ):
+                        # examples/ is left out of the IDF component because a
+                        # component build never consumes them; the links stay
+                        # valid in the repository and the PlatformIO package,
+                        # so they are exempt rather than rewritten to URLs.
+                        continue
+                    if target_path.is_dir():
+                        prefix = target_rel.rstrip("/") + "/" if target_rel else ""
+                        shipped = any(
+                            name.startswith(prefix) and not excluded_by(name, patterns) for name in all_tracked
+                        )
+                    else:
+                        shipped = not excluded_by(target_rel, patterns)
+                    if not shipped:
+                        errors.append(
+                            f"{relative}:{number}: link target is excluded from the {manifest} package: {raw_target}"
+                        )
                 if not parsed.fragment:
                     continue
                 if target_path.is_dir():
@@ -269,6 +369,42 @@ def self_test() -> int:
             encoding="utf-8",
         )
         assert not validate(root), validate(root)
+        # Package-link gate: a shipped md linking into a manifest-excluded path
+        # must fail for that manifest; examples/ is exempt for the IDF
+        # component only; an unparsable files.exclude must raise, not no-op.
+        (root / "test").mkdir()
+        (root / "test" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        (root / "examples").mkdir()
+        (root / "examples" / "demo.md").write_text("# Demo\n", encoding="utf-8")
+        (root / "library.json").write_text('{"export": {"exclude": ["test"]}}\n', encoding="utf-8")
+        (root / "idf_component.yml").write_text(
+            'files:\n  exclude:\n    - "test/**"\n    - "examples/**"\n', encoding="utf-8"
+        )
+        packaged = root / "spec" / "packaged.md"
+        packaged.write_text(
+            "# Packaged\n\n> **読者**: 利用者向け。\n\n"
+            "[t](../test/notes.md) [d](../test/) [e](../examples/demo.md)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        errors = validate(root)
+        assert any("excluded from the library.json package: ../test/notes.md" in e for e in errors), errors
+        assert any("excluded from the idf_component.yml package: ../test/notes.md" in e for e in errors), errors
+        assert any("../test/" in e and "library.json" in e for e in errors), errors
+        assert not any("demo.md" in e for e in errors), errors
+        (root / "idf_component.yml").write_text("files:\n  include:\n    - src\n", encoding="utf-8")
+        try:
+            validate(root)
+            raise AssertionError("unparsable files.exclude must raise")
+        except ValueError:
+            pass
+        for cleanup in (packaged, root / "library.json", root / "idf_component.yml",
+                        root / "test" / "notes.md", root / "examples" / "demo.md"):
+            cleanup.unlink()
+        (root / "test").rmdir()
+        (root / "examples").rmdir()
+        assert not validate(root), validate(root)
+
         readme_ja.write_text("# Readme\n\n<!-- pair: start -->\n## 概要\n", encoding="utf-8")
         errors = validate(root)
         assert any("same ordered" in error for error in errors), errors

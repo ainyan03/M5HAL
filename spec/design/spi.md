@@ -14,8 +14,9 @@ SPI slaveのcaller-owned queue契約は[slave_queue.md](slave_queue.md)を参照
 - command / address / dummy / data phase は 1 回の transfer にまとめ、CS を
   phase 間で解除しない。
 - `IBus::transfer(context, ...)` はactive Contextを検査するnon-virtual入口で、基底
-  `transferBackend` defaultは`UNSUPPORTED`を返す (concrete variant — Arduino / ESP-IDF / software —
-  がprotected hookをoverrideして実体を供給する)。
+  `transferBackend` defaultは§backend 実装 seamの段B chunk hookを駆動する (どちらの段も
+  実装しないbusは、段Bの`beginTransferBackend`既定がSourceを消費する前に`UNSUPPORTED`を返す)。
+  concrete variant — Arduino / ESP-IDF / software — はprotected hookをoverrideして実体を供給する。
 - `IBus::beginOperation` / `endOperation` はAccessor-owned
   `OperationContext<MasterAccessConfig>&`だけを受けるchecked入口である。hardware / framework variantは
   protected `beginOperationBackend` / `endOperationBackend`でnative設定とCS制御を行う。
@@ -49,6 +50,10 @@ interrupt-driven transferは提供しない。
   共通 API を持たないため、portable `BusConfig`でCLK / MOSI / MISOが一つでも
   指定されていれば、配線を無視せず `UNSUPPORTED` を返す。三 pin を未指定にした場合だけ、
   選択した `SPIClass` instance の board 既定配線で `begin()` する。
+  transfer の pre-flight は**宣言 totals で判定する**: half-duplex mode で data を双方向に
+  宣言した transfer、および配線が持たない方向への宣言は、Source の実データ量に依らず
+  ワイヤ接触前に `UNSUPPORTED` で拒否する (段 B の begin hook は Source を消費する前に
+  拒否する契約のため、eof で空になる Source を宣言だけ残して渡す形は救済しない)。
 - ESP-IDF master variant: 現行の公開native acquisitionは提供しない。provider固有の
   `spi_host_device_t`操作が必要なら`Bus_espidf`のdirect APIをadvanced escape hatchとして使う。
 - software variant: native ownership policyを提供せず、portable configだけを受ける。
@@ -226,8 +231,12 @@ command/address/data 系 API は `MasterAccessConfig::spi_command_length` /
 `spi_address_length` を byte 数へ丸め上げ、 command/address/dummy/data phase を
 1 回の Bus transfer にまとめる。 CS は phase 間で解除しない。 DC pin がある
 software SPI variant では command phase を low、 address/data phase を high にする。
-Write-family sugar (`write` / `writeCommand*` / `sendDummyClock`) は
-full-or-fail で、成功時は caller data phase の送信量を `result_t<size_t>` で返す。
+Write-family sugar (`write` / `writeCommand*` / `sendDummyClock`) は、成功時に
+caller data phase の実送信量を `result_t<size_t>` で返す。span 入力は全量送信か
+error かの二値だが、Source 入力は EOF での自然な short transfer を成功として実送量で
+返す (停滞 Source との弁別は §backend 実装 seam の transactional underflow 政策)。
+例外は remote proxy: atomic 集約は宣言長の全量を要し、EOF/closed でも `BUFFER_UNDERFLOW`
+で送信前に返す ([remote.md](remote.md) §I2C / SPI atomic transfer が正本)。
 command/address/dummy phase は低レイヤの `TransferDesc` 側に載るため、この byte count
 には含めない。
 
@@ -256,6 +265,63 @@ I/O errorや累計totalsを再返却しない。
 
 - backend (IBus 実装者) の義務: 同期エラーを返す場合は**ワイヤに触れる前に拒否する**。
   これは latch 意味論とは独立に、wire 状態の整合を保証するための契約。
+
+## backend 実装 seam (段階 hook)
+
+provider が実装する protected hook は抽象度の異なる 2 段があり、**どちらか 1 段だけを実装すれば
+動作する**。原則は [bus_accessor.md](bus_accessor.md) §backend hook の段階実装。段 A には基底の
+デフォルト実装があり、未 override なら段 B へ委譲する。段 B は最下段で、機能する既定実装を
+持たない (機能する backend はどちらかの段を必ず実装する。どちらも未実装なら
+`beginTransferBackend` 既定が呼び出し側 Source を消費する前に `UNSUPPORTED` を返す)。
+
+| 段 | hook | 実装が自然な対象 |
+|---|---|---|
+| A (streaming) | `transferBackend(context, desc, Source*, tx_len, Sink*, rx_len)` | 非同期 backend (ESP-IDF DMA)、Source/Sink を直接消費する実装 (remote proxy) |
+| B (chunk) | `beginTransferBackend` / `transferChunkBackend` / `endTransferBackend` | 同期の vendor API (STM32 HAL / RP2040 / nRF SPIM)、SPIClass 系、software bit-bang |
+
+**SPI に「全量一括」段が無い理由**: I2C で段 C (contiguous) を要したのは、主要 vendor API の
+1 呼び出しが START〜STOP の transaction 全体に対応し、分割呼び出しが transaction を割るためだった。
+SPI の transaction 境界は CS であり、CS は Access (`beginOperation` / `endOperation`) が制御して
+低レイヤ transfer は CS に触れない (§Accessor sugar)。したがって CS を保持したまま全量一括型
+vendor API を chunk ごとに何度呼んでもワイヤ上は 1 転送のままで、chunk span は定義上連続なので
+そのまま渡せる — 全量を事前合成する staging を要する backend 形が SPI には存在しない。
+hardware CS が vendor transaction 単位に固定される SDK 経路は「複数 transfer / CS frame」の
+kind contract 自体を満たせないため、この seam でなく backend 設計の段階で除外される。
+
+**段 A のデフォルト実装** は tx (Source の peek) と rx (Sink の reserve) を**対で** drain し、
+段 B を次の決定的順序で駆動する:
+
+```text
+beginTransferBackend(desc, tx_total, rx_total)
+  transferChunkBackend(tx_chunk, rx_chunk) × N
+endTransferBackend(aborted)
+```
+
+- full-duplex では tx と rx が同一クロックで同時に進むため、chunk は**対 span** で渡す。重複区間は
+  両者の連続貸出の短い方の長さで刻み、`tx_len ≠ rx_len` の残余は片側 empty の chunk で続ける。
+  write-only / read-only / MISO-less half-duplex は最初から片側 empty
+- desc のメタ相 (command / address / dummy cycle、DC 遷移) は `beginTransferBackend` で backend が
+  ワイヤへ出す。data 相の実体が無い transfer (`sendDummyClock` 等) でも begin → end は必ず走り、
+  メタ相は送出される
+- 滞留 Source の `closed()` 弁別 (`BUFFER_UNDERFLOW`)、`tx_total` / `rx_total` = 上限 (short
+  transfer 規約)、rx の reserve 貸出への切り詰め、begin 成功後の end 1 回保証 (cleanup 保証)、
+  同期 pre-flight 拒否がワイヤ接触前であることは、I2C 版 ([i2c.md](i2c.md) §backend 実装 seam)
+  と同一契約。probe 相当の概念は SPI に無い
+- `endTransferBackend(aborted)` の中断時、backend は自分が開いたワイヤ活動の終端だけを行い、
+  **新たな送出を開始しない**。CS は Access 側の責務なので中断でも触れない
+
+**非同期は段 A に閉じる**: 段 B は同期完結契約であり、`transferChunkBackend` の復帰は当該 chunk の
+ワイヤ完了とエラー確定を意味する。基底が totals を計上し、`waitTransferBackend` のデフォルトは
+それを返す。DMA 等で `transfer` 復帰後も転送が継続する backend は段 A を override し、
+`waitTransferBackend` / `transferBusyBackend` で join を提供する (現行契約のまま)。
+
+**zero-copy 契約**: chunk span は借用のまま hook 呼び出し中に消費する (有効期間は hook 呼び出し中
+のみ。呼び出し後も参照したい backend は自分でコピーする)。staging を持たないため、この seam の
+基底経路はコピーゼロ・割当ゼロである。
+
+どの段で実装しても外形は同じ: 公開 `transfer` 1 回 = 宣言どおりの相列 (メタ相 → data 相) が
+CS frame 内に 1 回、エラーは `transfer` の戻り値と `TransferStatus` に現れる。段の選択は利用者から
+観測できない。
 
 ## ワイヤタイミング不変条件
 
@@ -313,6 +379,10 @@ ESP32 (初代) の DMA slave は、SCLK が遅いと受信データの**最終 w
 制御できない。**ESP32 (初代) をslaveにする場合、masterは実効SCLK >= 250kHz
 (推奨400kHz以上)のhardware masterを使う**。
 software master を使う必要がある場合は mode 1/3 に限る。
+
+## ESP-IDF SPI variant の実装方針
+
+`variants::frameworks::espidf` の master は device 設定の `flags` に `SPI_DEVICE_NO_DUMMY` を立てる。このフラグが無いと ESP-IDF は clock を 26.66 MHz に制限する。
 
 ## software SPI variant の実装方針
 

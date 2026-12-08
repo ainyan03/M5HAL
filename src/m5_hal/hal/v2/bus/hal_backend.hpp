@@ -74,6 +74,16 @@ struct AllocationRequest {
  */
 struct IHalBackend {
     /*!
+      @brief Kind-typed registrar installed on first use of a kind (see
+             `ensureKindRegistered`). Defined per kind in the library TU;
+             receives the `LocalBackend` to register into. Returns
+             `OUT_OF_RESOURCE` when construction fails (nothing is published
+             then, so a later call may retry); a kind whose variant is
+             intentionally absent returns success without registering.
+     */
+    using KindRegistrarFn = result_t<void> (*)(LocalBackend& backend);
+
+    /*!
       @brief Access the backend's interning registry.
 
       Both LocalBackend and RemoteBackend provide a registry: domain-local for
@@ -81,6 +91,29 @@ struct IHalBackend {
      */
     virtual BusRegistry& busRegistry(void)             = 0;
     virtual const BusRegistry& busRegistry(void) const = 0;
+
+    /*!
+      @brief Ensure the kind's local adapter/provider are registered (pull
+             registration).
+
+      A BusView passes its kind's registrar on every backend-touching entry
+      point. Only `LocalBackend` overrides this: it runs `registrar` once per
+      kind, constructing that kind's adapter/portable provider on first use.
+      Because the registrar reference originates from the kind-typed BusView
+      call site, a consumer that never uses a kind never references that
+      kind's backend graph and `--gc-sections` can drop it entirely.
+      Default: no-op success (remote/server backends have no local
+      registration). `LocalBackend` propagates registrar and mutex failures
+      (`OUT_OF_RESOURCE` / lock errors) and latches only successful runs,
+      so a failed registration is retried on the next use instead of being
+      misreported as `NOT_IMPLEMENTED`.
+     */
+    virtual result_t<void> ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar)
+    {
+        (void)kind;
+        (void)registrar;
+        return {};
+    }
 
     virtual LocalResourceContext localResources(void) const
     {

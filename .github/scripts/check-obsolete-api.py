@@ -11,9 +11,11 @@ from typing import Optional
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCAN_PREFIXES = ("src/", "spec/", "examples/", "test/")
-ROOT_DOCS = {"README.md", "README.ja.md"}
-SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".ino", ".md"}
+SCAN_PREFIXES = ("src/", "spec/", "examples/", "test/", "pio_envs/")
+ROOT_DOCS = {"README.md", "README.ja.md", "platformio.ini"}
+# .ini/.cli cover build configuration (pio_envs, platformio.ini): a stale
+# retired-API mention in an env comment misleads exactly like one in a doc.
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".ino", ".md", ".ini", ".cli"}
 
 RULES = {
     "transaction_lifecycle": re.compile(r"\b(?:beginTransaction|endTransaction)\b"),
@@ -35,6 +37,10 @@ RULES = {
     "mutable_allocator_binding": re.compile(r"\bsetAllocator\b"),
     "mutable_fallback_family": re.compile(r"\bsetFallback\b"),
     "uart_specific_timeout_margin": re.compile(r"\bkRemoteUartTimeoutMarginMs\b"),
+    "retired_slave_wire_surface": re.compile(
+        r"\b(?:SlaveStreamAccessor|ScopedWireFrame|openWireFrame|closeWireFrame|tryOpenWireFrame"
+        r"|wireFrameComplete|legacy_wire_frame_window)\b"
+    ),
 }
 
 # These exact lines explain migration or call a framework-native API. Every
@@ -46,7 +52,7 @@ ALLOWLIST = {
             "| Accessor `beginTransaction()` / `endTransaction()` | `beginAccess(timeout)` / `endAccess(timeout)` | lock、設定、backend開始終了、最後のI/O完了を一つのlifecycleへ統合 |",
             "| `endTransaction() -> TransferTotals` | 各`transfer`の戻り値 + `getLastTransferStatus()` | `endAccess`はlifecycle結果だけを返す |",
             "| Bus `beginTransaction(owner, cfg)` / public virtual `beginOperation(owner, context)` | non-virtual `beginOperation(context)` / `endOperation(context)` + protected `*Backend` hook | ContextはAccessor-ownedで外部構築・copy不能。raw ownerを渡さず、Config copyを各I/Oで作らない |",
-            "| I2C slave `beginTransaction/endTransaction` | legacy `openWireFrame/closeWireFrame` | 外部masterが作ったframeのclaim/release。Access lifecycleではない |",
+            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
             "Arduino `SPIClass::beginTransaction/endTransaction`はframework native APIなので置換しない。",
             "dev.beginTransaction();",
             "auto totals = dev.endTransaction();",
@@ -60,10 +66,10 @@ ALLOWLIST = {
         {"| public `Bus::lock/unlock`, `ScopedLock` | Accessor内部lock seam | 利用者はAccessor lifecycleだけを使う |"}
     ),
     ("spec/style/legacy_v2_migration.md", "legacy_transaction_window"): frozenset(
-        {"| `legacy_transaction_window` | `legacy_wire_frame_window` | 旧blocking stream受付を明示opt-in |"}
+        {"| `legacy_transaction_window` | (削除。queued lifecycleへ移行) | 旧opt-in flag `legacy_wire_frame_window`ごと削除済み |"}
     ),
     ("spec/style/legacy_v2_migration.md", "transaction_completion"): frozenset(
-        {"| I2C slave `transactionComplete()` | `wireFrameComplete()` | master STOP観測query |"}
+        {"| I2C slave `transactionComplete()` | (削除。queuedイベント/`rxFrames()`のframe観測へ移行) | 旧`wireFrameComplete()`ごと削除済み |"}
     ),
     ("spec/style/legacy_v2_migration.md", "raw_bus_lock"): frozenset(
         {"| public `Bus::lock/unlock`, `ScopedLock` | Accessor内部lock seam | 利用者はAccessor lifecycleだけを使う |"}
@@ -83,6 +89,14 @@ ALLOWLIST = {
     ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): frozenset(
         {"    _spi->beginTransaction(", "        _spi->endTransaction();"}
     ),
+    ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): frozenset(
+        {
+            "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
+            "| I2C slave `transactionComplete()` | (削除。queuedイベント/`rxFrames()`のframe観測へ移行) | 旧`wireFrameComplete()`ごと削除済み |",
+            "| `legacy_transaction_window` | (削除。queued lifecycleへ移行) | 旧opt-in flag `legacy_wire_frame_window`ごと削除済み |",
+            "旧`SlaveStreamAccessor::serve()`とwire-frame窓faceは削除済み。register deviceは",
+        }
+    ),
 }
 
 # Pin the number of intentional lines as well as their exact spelling.
@@ -98,6 +112,7 @@ ALLOWLIST_COUNTS = {
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
     ("spec/design/uart.md", "transaction_lifecycle"): 1,
     ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
+    ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 4,
 }
 
 # A future allowlist edit must not append another obsolete token while keeping
@@ -114,6 +129,7 @@ ALLOWLIST_TOKEN_COUNTS = {
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
     ("spec/design/uart.md", "transaction_lifecycle"): 2,
     ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
+    ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 5,
 }
 
 
@@ -168,6 +184,9 @@ def self_test() -> list[str]:
         ("setAllocator", "mutable_allocator_binding"),
         ("setFallback", "mutable_fallback_family"),
         ("kRemoteUartTimeoutMarginMs", "uart_specific_timeout_margin"),
+        ("SlaveStreamAccessor", "retired_slave_wire_surface"),
+        ("acc.openWireFrame(0)", "retired_slave_wire_surface"),
+        ("legacy_wire_frame_window", "retired_slave_wire_surface"),
         ("makeHardwareBackendForI2C", None),
         ("BusBeginTransaction", None),
     )

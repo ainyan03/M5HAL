@@ -415,40 +415,39 @@ result_t<void> Bus_arduino::endOperationBackend(bus::OperationContext<spi::Maste
     return {};
 }
 
-result_t<void> Bus_arduino::transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
-                                            const spi::TransferDesc& desc, data::Source* src, size_t tx_len,
-                                            data::Sink* dst, size_t rx_len)
+result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
+                                                 const spi::TransferDesc& desc, size_t tx_total, size_t rx_total)
 {
     const auto& cfg = context.config;
-    _transfer_totals.clear();
-    // This variant drives a single-lane MOSI/MISO pair through SPIClass.
-    // Multi-lane modes (dual/quad/octal) are physically unimplemented:
-    // always reject. Half-duplex modes share the full-duplex wire shape
-    // as long as a transfer carries data in only ONE direction (the
-    // command/address meta phase is already sent sequentially — the DC
-    // demos rely on that); what cannot be honored is half-duplex with
-    // BOTH src and dst data, which full-duplex clocking would corrupt.
-    bool half_duplex = false;
+    // Pre-flight rejections stay ahead of any wire contact (the sync-error
+    // duty of the seam). This variant drives a single-lane MOSI/MISO pair
+    // through SPIClass. Multi-lane modes (dual/quad/octal) are physically
+    // unimplemented: always reject. Half-duplex modes share the full-duplex
+    // wire shape as long as a transfer carries data in only ONE direction
+    // (the command/address meta phase is already sent sequentially — the DC
+    // demos rely on that); what cannot be honored is half-duplex with data
+    // DECLARED in both directions, which full-duplex clocking would corrupt
+    // (the declared totals gate here, so a both-ways declaration is rejected
+    // even when the Source turns out to be empty).
     {
         using spi::spi_data_mode_t;
         const auto mode       = cfg.spi_data_mode;
         const bool multi_lane = mode == spi_data_mode_t::DualOutput || mode == spi_data_mode_t::DualIo ||
                                 mode == spi_data_mode_t::QuadOutput || mode == spi_data_mode_t::QuadIo ||
                                 mode == spi_data_mode_t::OctalOutput || mode == spi_data_mode_t::OctalIo;
-        half_duplex = mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithDcPin ||
-                      mode == spi_data_mode_t::HalfDuplexWithDcBit;
-        if (multi_lane ||
-            (half_duplex && src != nullptr && tx_len > 0 && !src->eof() && dst != nullptr && rx_len > 0)) {
+        const bool half_duplex = mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithDcPin ||
+                                 mode == spi_data_mode_t::HalfDuplexWithDcBit;
+        if (multi_lane || (half_duplex && tx_total > 0 && rx_total > 0)) {
             return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
         }
     }
     if (_spi == nullptr || desc.command_bytes > 4 || desc.address_bytes > 4) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    if (rx_len > 0 && !supportsReceive()) {
+    if (rx_total > 0 && !supportsReceive()) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (src != nullptr && tx_len > 0 && !src->eof() && !supportsTransmit()) {
+    if (tx_total > 0 && !supportsTransmit()) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
@@ -487,67 +486,14 @@ result_t<void> Bus_arduino::transferBackend(bus::OperationContext<spi::MasterAcc
     if (has_phase_dc && desc.data_dc_level < 0) {
         impl_arduino::setDC(dc_pin, 1);
     }
-
-    size_t transferred  = 0;
-    size_t received     = 0;
-    size_t tx_remaining = tx_len;
-    size_t rx_remaining = rx_len;
-    while ((src != nullptr && tx_remaining > 0 && !src->eof()) ||
-           (dst != nullptr && rx_remaining > 0 && !dst->closed())) {
-        data::ConstDataSpan tx_span{};
-        data::DataSpan rx_span{};
-        if (src != nullptr && tx_remaining > 0 && !src->eof()) {
-            auto peeked = src->peek(tx_remaining);
-            if (!peeked.has_value()) {
-                return m5::stl::make_unexpected(peeked.error());
-            }
-            tx_span = peeked.value().first(tx_remaining);
-        }
-        if (dst != nullptr && rx_remaining > 0 && !dst->closed()) {
-            auto reserved = dst->reserve(rx_remaining);
-            if (!reserved.has_value()) {
-                return m5::stl::make_unexpected(reserved.error());
-            }
-            rx_span = reserved.value().first(rx_remaining);
-        }
-
-        const size_t chunk_len = (tx_span.size > rx_span.size) ? tx_span.size : rx_span.size;
-        if (chunk_len == 0) {
-            break;
-        }
-        auto chunk = impl_arduino::transferChunk(*_spi, tx_span, rx_span);
-        if (!chunk.has_value()) {
-            return m5::stl::make_unexpected(chunk.error());
-        }
-        if (tx_span.size > 0) {
-            auto advanced = src->advance(tx_span.size);
-            if (!advanced.has_value()) {
-                return m5::stl::make_unexpected(advanced.error());
-            }
-            tx_remaining -= tx_span.size;
-        }
-        if (rx_span.size > 0) {
-            auto committed = dst->commit(rx_span.size);
-            if (!committed.has_value()) {
-                return m5::stl::make_unexpected(committed.error());
-            }
-            rx_remaining -= rx_span.size;
-        }
-        transferred += tx_span.size;
-        received += rx_span.size;
-    }
-
-    _transfer_totals.tx += transferred;
-    _transfer_totals.rx += received;
     return {};
 }
 
-result_t<bus::TransferTotals> Bus_arduino::waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
+result_t<void> Bus_arduino::transferChunkBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
+                                                 data::ConstDataSpan tx_chunk, data::DataSpan rx_chunk)
 {
     (void)context;
-    auto totals = _transfer_totals;
-    _transfer_totals.clear();
-    return totals;
+    return impl_arduino::transferChunk(*_spi, tx_chunk, rx_chunk);
 }
 
 }  // namespace m5::hal::v2::spi

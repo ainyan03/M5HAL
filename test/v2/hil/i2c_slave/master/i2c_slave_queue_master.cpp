@@ -11,6 +11,21 @@
 #include <cstdio>
 #include <cstring>
 
+#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION 0
+#endif
+#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING 0
+#endif
+#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE 0
+#endif
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION + M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING + \
+        M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE >                                              \
+    1
+#error "queue fixture opt-in modes are mutually exclusive"
+#endif
+
 namespace {
 
 constexpr int kPinSda            = 32;
@@ -34,6 +49,41 @@ constexpr uint8_t kPhase2Tx[] = {
 constexpr size_t kPhase2Reads[]   = {2, 4, 5};
 constexpr uint8_t kPhase2Write1[] = {0x72, 0xE3, 0x54, 0xC5, 0x36};
 constexpr uint8_t kPhase2Write2[] = {0xA7, 0x18, 0x89, 0xFA};
+
+// phase3 streams past the device's 32-byte hardware FIFO and 64-byte queue
+// storage. The generators and lengths must match device/i2c_slave_queue.cpp.
+//
+// The write goes out as ONE transaction and the device drains it while it is
+// still on the wire. The default mode deliberately has no read here. The opt-in
+// mixed-direction mode adds one capacity-sized read before the write to cover
+// STOP boundary bookkeeping. The separate TX-streaming mode replaces the write
+// with one 256-byte read while the device refills its queue.
+constexpr size_t kStreamLen         = 256;
+constexpr size_t kRxBackpressureLen = 64 + 128 + 3;
+// 256 bytes are ~5.8 ms of wire at 400 kHz, and the device stretches while it
+// drains, so the per-transaction budget is generous: this phase asserts a
+// correctness property (every byte, in order), not timing.
+constexpr int kStreamTimeoutMs = 2000;
+
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+uint8_t streamRxByte(size_t index)
+{
+    return static_cast<uint8_t>(index * 11 + 3);
+}
+#endif
+
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION || M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+uint8_t streamTxByte(size_t index)
+{
+    // Match the device's full-period permutation. A 128-byte repeated pattern
+    // would miss a dropped/duplicated half or half swap.
+    return static_cast<uint8_t>(index * 13 + 7);
+}
+#endif
+
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+uint8_t stream_buffer[kStreamLen];
+#endif
 
 i2c_master_bus_handle_t bus = nullptr;
 i2c_master_dev_handle_t dev = nullptr;
@@ -74,6 +124,7 @@ bool waitForProbe(bool expected, uint32_t timeout_ms)
     }
 }
 
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool receiveExact(const uint8_t* expected, size_t size)
 {
     uint8_t buffer[32] = {};
@@ -96,7 +147,9 @@ bool receiveExact(const uint8_t* expected, size_t size)
     std::printf("\n");
     return false;
 }
+#endif
 
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool receiveFill(size_t size)
 {
     uint8_t buffer[8] = {};
@@ -174,6 +227,122 @@ bool runPhase2()
     pass &= write1 && write2;
     return pass;
 }
+#endif
+
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+void prepareStreamWrite()
+{
+    for (size_t i = 0; i < kStreamLen; ++i) {
+        stream_buffer[i] = streamRxByte(i);
+    }
+}
+
+bool transmitPreparedStreamWrite()
+{
+    const esp_err_t error = i2c_master_transmit(dev, stream_buffer, kStreamLen, kStreamTimeoutMs);
+    if (error != ESP_OK) {
+        std::printf("      stream transmit failed: %s\n", esp_err_to_name(error));
+        return false;
+    }
+    return true;
+}
+
+// One write of kStreamLen bytes. The device verifies positionally as it drains;
+// this side only has to get the whole transaction accepted.
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+bool streamWrite()
+{
+    prepareStreamWrite();
+    return transmitPreparedStreamWrite();
+}
+#endif
+
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+bool streamRead()
+{
+    uint8_t received[64];
+    const esp_err_t error = i2c_master_receive(dev, received, sizeof(received), kStreamTimeoutMs);
+    if (error != ESP_OK) {
+        std::printf("      mixed-direction receive failed: %s\n", esp_err_to_name(error));
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(received); ++i) {
+        const uint8_t expected = streamTxByte(i);
+        if (received[i] != expected) {
+            std::printf("      mixed-direction RX mismatch at %u: got=%02X expected=%02X\n", static_cast<unsigned>(i),
+                        received[i], expected);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+#endif
+
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+bool streamRead256()
+{
+    uint8_t received[kStreamLen];
+    const esp_err_t error = i2c_master_receive(dev, received, sizeof(received), kStreamTimeoutMs);
+    if (error != ESP_OK) {
+        std::printf("      TX-stream receive failed: %s\n", esp_err_to_name(error));
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(received); ++i) {
+        const uint8_t expected = streamTxByte(i);
+        if (received[i] != expected) {
+            std::printf("      TX-stream RX mismatch at %u: got=%02X expected=%02X\n", static_cast<unsigned>(i),
+                        received[i], expected);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+bool rxBackpressureWrite()
+{
+    uint8_t payload[kRxBackpressureLen];
+    for (size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = streamRxByte(i);
+    }
+    const esp_err_t error = i2c_master_transmit(dev, payload, sizeof(payload), kStreamTimeoutMs);
+    if (error != ESP_OK) {
+        std::printf("      RX-backpressure transmit failed: %s\n", esp_err_to_name(error));
+        return false;
+    }
+    return true;
+}
+#endif
+
+#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+bool runPhase3()
+{
+    bool pass = true;
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+    const bool read = streamRead256();
+    check(read, "phase3 stream read 256B");
+    pass &= read;
+#elif M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+    // Keep these as adjacent transactions so phase3 exercises a read STOP
+    // followed immediately by a write STOP within the same Access.
+    prepareStreamWrite();
+    const bool read  = streamRead();
+    const bool write = transmitPreparedStreamWrite();
+    check(read, "phase3 mixed read 64B");
+    check(write, "phase3 stream write 256B");
+    pass &= read && write;
+#else
+    // Keep the default phase RX-only; TX streaming is isolated in its opt-in
+    // mode so failures remain attributable to one direction.
+    const bool write = streamWrite();
+    check(write, "phase3 stream write 256B");
+    pass &= write;
+#endif
+    return pass;
+}
+#endif
 
 void initMaster()
 {
@@ -190,7 +359,7 @@ void initMaster()
     device.dev_addr_length     = I2C_ADDR_BIT_LEN_7;
     device.device_address      = kAddress;
     device.scl_speed_hz        = 400000;
-    device.scl_wait_us         = 10000;
+    device.scl_wait_us         = M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE ? 20000 : 10000;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &device, &dev));
 }
 
@@ -205,6 +374,25 @@ extern "C" void app_main(void)
     initMaster();
 
     bool pass = waitForProbe(true, 5000);
+#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+    check(pass, "RX-backpressure Access visible");
+    if (pass) {
+        const bool write = rxBackpressureWrite();
+        check(write, "RX-backpressure write 195B");
+        pass &= write;
+    }
+    const bool inactive = waitForProbe(false, 5000);
+    check(inactive, "RX-backpressure inactive");
+    pass &= inactive;
+#elif M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+    check(pass, "phase3 Access visible");
+    if (pass) {
+        pass &= runPhase3();
+    }
+    const bool inactive3 = waitForProbe(false, 5000);
+    check(inactive3, "phase3 device inactive");
+    pass &= inactive3;
+#else
     check(pass, "phase1 Access visible");
     if (pass) {
         pass &= runPhase1();
@@ -223,11 +411,25 @@ extern "C" void app_main(void)
         pass &= runPhase2();
     }
 
-    // Final address disappearance happens only after second-phase endAccess, RX
+    // The address disappears only after second-phase endAccess, RX
     // drain/validation, and close all succeeded on the device.
     const bool inactive2 = waitForProbe(false, 5000);
     check(inactive2, "phase2 validated and closed");
     pass &= inactive2;
+    const bool active3 = inactive2 && waitForProbe(true, 5000);
+    check(active3, "phase3 Access visible");
+    pass &= active3;
+    if (active3) {
+        pass &= runPhase3();
+    }
+
+    // Observe the final disappearance. This side cannot distinguish the
+    // device's success close from its failure cleanup; the device RESULT is the
+    // oracle for the RX checks and close outcome.
+    const bool inactive3 = waitForProbe(false, 5000);
+    check(inactive3, "phase3 device inactive");
+    pass &= inactive3;
+#endif
 
     const bool final_pass = pass && failures == 0;
     for (;;) {

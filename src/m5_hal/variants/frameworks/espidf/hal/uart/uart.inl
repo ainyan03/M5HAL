@@ -152,6 +152,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         _installed  = false;
         _configured = false;
     }
+    resetReadDrainState();
     return bus::CloseOutcome::success();
 }
 

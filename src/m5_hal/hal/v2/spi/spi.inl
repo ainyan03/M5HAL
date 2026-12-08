@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "spi.hpp"
+#include "../bus/transfer_drain.hpp"
 #include "../data/memory.hpp"
 #include "../error.hpp"
 
@@ -547,23 +548,77 @@ m5::hal::v2::result_t<void> IBus::endOperationBackend(bus::OperationContext<Mast
     return {};
 }
 
+// ---- staged backend seam: tier-A default (paired drain driving tier B) ----
+
 m5::hal::v2::result_t<void> IBus::transferBackend(bus::OperationContext<MasterAccessConfig>& context,
                                                   const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                   data::Sink* dst, size_t rx_len)
 {
+    _seam_totals = bus::TransferTotals{};
+
+    const size_t tx_total = (src != nullptr) ? tx_len : 0;
+    const size_t rx_total = (dst != nullptr) ? rx_len : 0;
+    // begin runs before any Source byte is consumed: a tier-B-less bus
+    // surfaces begin's UNSUPPORTED with the caller's Source untouched,
+    // and the desc meta phases go on the wire even for data-less
+    // transfers (sendDummyClock).
+    auto begun = beginTransferBackend(context, desc, tx_total, rx_total);
+    if (!begun.has_value()) {
+        return begun;
+    }
+
+    auto drained = bus::drainPairedTransactional(
+        src, tx_total, dst, rx_total,
+        [&](data::ConstDataSpan tx, data::DataSpan rx) { return transferChunkBackend(context, tx, rx); });
+
+    // Cleanup guarantee: after a successful begin, end runs exactly once,
+    // errors included; the first error wins over the end error.
+    auto ended = endTransferBackend(context, error::isError(drained.first_error));
+
+    if (error::isError(drained.first_error)) {
+        return m5::stl::make_unexpected(drained.first_error);
+    }
+    if (!ended.has_value()) {
+        return m5::stl::make_unexpected(ended.error());
+    }
+    _seam_totals = bus::TransferTotals{drained.sent, drained.received};
+    return {};
+}
+
+// ---- tier-B defaults: the lowest tier has no functional default ----
+
+m5::hal::v2::result_t<void> IBus::beginTransferBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                       const TransferDesc& desc, size_t tx_total, size_t rx_total)
+{
     (void)context;
     (void)desc;
-    (void)src;
-    (void)tx_len;
-    (void)dst;
-    (void)rx_len;
+    (void)tx_total;
+    (void)rx_total;
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+}
+
+m5::hal::v2::result_t<void> IBus::transferChunkBackend(bus::OperationContext<MasterAccessConfig>& context,
+                                                       data::ConstDataSpan tx_chunk, data::DataSpan rx_chunk)
+{
+    (void)context;
+    (void)tx_chunk;
+    (void)rx_chunk;
+    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+}
+
+m5::hal::v2::result_t<void> IBus::endTransferBackend(bus::OperationContext<MasterAccessConfig>& context, bool aborted)
+{
+    (void)context;
+    (void)aborted;
+    return {};
 }
 
 m5::hal::v2::result_t<bus::TransferTotals> IBus::waitTransferBackend(bus::OperationContext<MasterAccessConfig>& context)
 {
     (void)context;
-    return bus::TransferTotals{};
+    auto totals  = _seam_totals;
+    _seam_totals = bus::TransferTotals{};
+    return totals;
 }
 
 bool IBus::transferBusyBackend(bus::OperationContext<MasterAccessConfig>& context)

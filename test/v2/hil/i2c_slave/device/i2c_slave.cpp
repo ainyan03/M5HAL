@@ -11,7 +11,8 @@
 // register-map accessor. This is the on-hardware consumer of SlaveBus_espidf +
 // SlaveRegMapAccessor, so it doubles as the HIL acceptance fixture, and as the
 // minimal "write an I2C slave register device with M5HAL" example: hand the
-// accessor a backing array and call serve() in a loop.
+// accessor a backing array, open an Access, and let the backend's ISR
+// register-map engine serve the wire (this task never touches a transaction).
 //
 // ESP-IDF app (NOT Arduino): the LL stretch backend needs IDF 5.x for the
 // stretch-cause SoC caps and i2c_ll_* helpers, which the project's Arduino
@@ -79,11 +80,10 @@ uint8_t reg_file[256];
 // the backing store for everything else. Returning a fresh value each read is
 // the differentiating point of a stretch-capable slave -- the value is produced
 // just-in-time while the master is held under clock stretch.
-// IRAM_ATTR: on a classic ESP32 (BE flavor) the accessor binds this hook into
-// the backend's ISR regmap fast path, so it runs in interrupt context with the
-// flash cache possibly disabled -- ISR-callable hooks must live in IRAM (see
-// spec/design/i2c_slave.md). Harmless on the stretch (LL) flavors, where the
-// hook runs in task context.
+// IRAM_ATTR: the accessor binds this hook into the backend's ISR regmap engine
+// on every flavor, so it runs in interrupt context with the flash cache possibly
+// disabled -- ISR-callable hooks must live in IRAM (see
+// spec/design/i2c_slave.md).
 uint8_t read_counter = 0;
 
 uint8_t IRAM_ATTR onReadRegister(uint8_t reg, void* ctx)
@@ -115,18 +115,16 @@ extern "C" void app_main(void)
     initRegFile();
 
     m5hal::i2c::SlaveBusConfig cfg;
-    // This register-map fixture still uses the legacy wire-frame-window API.
-    cfg.legacy_wire_frame_window = true;
-    cfg.pin_sda                  = PIN_SDA;
-    cfg.pin_scl                  = PIN_SCL;
-    cfg.address                  = SLAVE_ADDR;
-// stretch = hold the master while the accessor composes the reply. Chips
-// without stretch-cause support (classic ESP32) reject TxUnderrun::Stretch at
-// init(), so those fall back to Fill. On those chips the accessor binds its
-// register map into the backend's ISR fast path (bindIsrRegMap), which serves
-// WTR/SPLIT reads from the ISR itself -- best-effort (no stretch to hold the
-// master if the ISR is delayed), but correct data whenever the ISR wins the
-// race, which the reference sweeps show it does through 400 kHz.
+    cfg.pin_sda = PIN_SDA;
+    cfg.pin_scl = PIN_SCL;
+    cfg.address = SLAVE_ADDR;
+// The ISR register-map engine serves the wire on every flavor; stretch is what
+// makes it lossless on the TX side, by holding the master at the read's address
+// match while the ISR composes. Chips without stretch-cause support (classic
+// ESP32) reject TxUnderrun::Stretch at init(), so those fall back to Fill and
+// serve best-effort -- no hardware hold if the ISR is delayed, but correct data
+// whenever the ISR wins the race, which the reference sweeps show it does
+// through 400 kHz.
 #if defined(SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE) && SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE
     cfg.tx_underrun = m5hal::i2c::TxUnderrun::Stretch;
 #else
@@ -134,7 +132,6 @@ extern "C" void app_main(void)
 #endif
     cfg.tx_fill_byte       = 0xFF;  // only seen if the app never writes in time
     cfg.stretch_timeout_ms = 100;   // fall back to a fill byte past this budget
-    cfg.timeout_ms         = 1000;
 
     auto init_result = slave_bus.init(cfg);
     if (!init_result.has_value()) {
@@ -147,47 +144,44 @@ extern "C" void app_main(void)
         }
     }
 
-    // The register-map accessor services each transaction: it reads the
-    // register pointer, composes the read reply from reg_file (or onRead) under
-    // stretch, and stores write data back into reg_file. serve() blocks until
-    // one transaction completes; the backend ISR advances the bus meanwhile.
+    // The register-map accessor binds reg_file (and the onRead hook) into the
+    // backend's ISR engine, which reads the register pointer, composes each read
+    // reply from reg_file / onRead under stretch, and stores write data back into
+    // reg_file. beginAccess() arms the address comparator and is the whole of the
+    // app's per-wire work: no transaction ever passes through this task.
     m5hal::i2c::SlaveRegMapAccessor acc{slave_bus, m5hal::data::DataSpan{reg_file, sizeof(reg_file)}};
-    acc.setOnRead(&onReadRegister, nullptr);
+    if (!acc.setOnRead(&onReadRegister, nullptr).has_value()) {
+        ESP_LOGE("i2c_slave", "setOnRead refused -- fixture would serve raw bytes, not the onRead oracle");
+    }
+    auto begun = acc.beginAccess(1000);
+    if (!begun.has_value()) {
+        for (;;) {
+            ESP_LOGE("i2c_slave", "beginAccess failed (err=%d) -- the address is parked, nothing will ACK",
+                     static_cast<int>(begun.error()));
+            m5hal::runtime::delayMs(1000);
+        }
+    }
 
-#if defined(M5HAL_TEST_REGMAP_SERVE_STALL_EVERY)
-    uint32_t serve_count = 0;
-#endif
 #if defined(M5HAL_TEST_SLAVE_REINIT_AT_MS)
     bool reinit_done = false;
 #endif
     for (;;) {
-#ifdef M5HAL_TEST_REGMAP_SERVE_STALL_EVERY
-        // Diag knob (opt-in, pair with M5HAL_TEST_REGMAP_SERVE_STALL_MS): stall
-        // ONE serve() in every M5HAL_TEST_REGMAP_SERVE_STALL_EVERY calls, long
-        // enough to exceed the master's transaction timeout budget, so the
-        // master ABORTS that transaction mid-flight -- see i2c_echo.cpp's
-        // identical knob for the mechanism. This is a regression trigger for
-        // the master's STOP-on-abort contract: an aborted transaction must
-        // never leave the bus unterminated, since a slave left mid-transaction
-        // can misread the master's own bus-recovery pulses as continued data.
-        // The surrounding serves run undelayed: the stalled round may fail,
-        // but the register file must stay uncorrupted and the next round must
-        // go through clean. Never define this for ordinary acceptance runs.
-        if (++serve_count % M5HAL_TEST_REGMAP_SERVE_STALL_EVERY == 0) {
-            m5hal::runtime::delayMs(M5HAL_TEST_REGMAP_SERVE_STALL_MS);
-        }
-#endif
 #if defined(M5HAL_TEST_SLAVE_REINIT_AT_MS)
         // Diag knob (opt-in): once uptime crosses M5HAL_TEST_SLAVE_REINIT_AT_MS,
-        // close() + init() the slave bus exactly once, without touching
-        // reg_file / read_counter / acc. close() includes the backend's
-        // symmetric controller/bus clock teardown; init() re-enables and
-        // resets the peripheral.
+        // end the Access and close() + init() the slave bus exactly once, then
+        // re-arm, without touching reg_file / read_counter / acc. close()
+        // includes the backend's symmetric controller/bus clock teardown; init()
+        // re-enables and resets the peripheral (and parks the comparator, which
+        // is why the Access has to be reopened afterwards).
         // Never define this for ordinary acceptance runs.
         if (!reinit_done && m5hal::runtime::millis() > M5HAL_TEST_SLAVE_REINIT_AT_MS) {
             reinit_done = true;
             ESP_LOGI("i2c_slave", "diag reinit: begin (t=%lu ms)",
                      static_cast<unsigned long>(m5hal::runtime::millis()));
+            auto end_result = acc.endAccess(1000);
+            if (!end_result.has_value()) {
+                ESP_LOGE("i2c_slave", "diag reinit: endAccess failed (err=%d)", static_cast<int>(end_result.error()));
+            }
             auto close_result = slave_bus.close();
             if (close_result.has_value()) {
                 ESP_LOGI("i2c_slave", "diag reinit: close() ok");
@@ -208,15 +202,17 @@ extern "C" void app_main(void)
             // one register -- an acceptable trade because confirming the reinit
             // fired outweighs the single-byte content-preservation check.
             reg_file[0xF0] = 0xA5;
+            auto rearmed = acc.beginAccess(1000);
+            if (!rearmed.has_value()) {
+                ESP_LOGE("i2c_slave", "diag reinit: beginAccess failed (err=%d) -- nothing will ACK from here",
+                         static_cast<int>(rearmed.error()));
+            }
             ESP_LOGI("i2c_slave", "diag reinit: done");
         }
-        // TIMEOUT_FOREVER would block serve() on a transaction that never
-        // completes, so the reinit check above would never run past a wedge.
-        // A finite budget returns control to the loop periodically instead;
-        // the discarded return value matches the ordinary (non-knob) call.
-        (void)acc.serve(500);
-#else
-        (void)acc.serve();
 #endif
+        // Nothing to drive: the ISR engine owns the wire for as long as the
+        // Access is open. The delay is what keeps this task off the CPU (and the
+        // idle task, hence the watchdog, fed).
+        m5hal::runtime::delayMs(100);
     }
 }

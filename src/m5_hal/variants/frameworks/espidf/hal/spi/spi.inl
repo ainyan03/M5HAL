@@ -7,6 +7,7 @@
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_SPI_HAS_MASTER
 
 #include "../../detail/esp_err_map.hpp"
+#include "chunk_pump.hpp"
 
 #include <driver/gpio.h>
 #include <esp_err.h>
@@ -23,20 +24,10 @@ namespace m5::hal::v2::spi {
 namespace {
 namespace impl_espidf {
 
-struct DataChunk {
-    size_t tx = 0;
-    size_t rx = 0;
-};
-
-bool chunkUsesBothBuffers(const DataChunk& chunk)
-{
-    return chunk.tx > 0 && chunk.rx > 0;
-}
-
-int rxBufferIndexForChunk(const DataChunk& chunk, int tx_idx)
-{
-    return chunkUsesBothBuffers(chunk) ? (tx_idx ^ 1) : tx_idx;
-}
+// Chunk staging/accounting (DataChunk, prepareChunk, completeChunk, buffer
+// index helpers) lives in chunk_pump.hpp — IDF-free so the seam policies it
+// encodes are pinned by the native test_espidf_spi_chunk_pump.
+using namespace ::m5::hal::v2::spi::espidf_detail;
 
 error::error_t mapEspErr(::esp_err_t err)
 {
@@ -89,74 +80,6 @@ uint8_t metaByte(uint32_t value, uint8_t index, uint8_t bytes)
     return static_cast<uint8_t>(value >> shift);
 }
 
-size_t minSize(size_t a, size_t b)
-{
-    return a < b ? a : b;
-}
-
-result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining, data::Sink* dst, size_t& rx_remaining,
-                                 uint8_t* dma_buf, size_t max_len, bool sequential)
-{
-    data::ConstDataSpan tx_span{};
-    const bool can_tx = src != nullptr && tx_remaining > 0 && !src->eof();
-    const bool can_rx = dst != nullptr && rx_remaining > 0 && !dst->closed();
-    if (can_tx) {
-        auto peeked = src->peek(minSize(tx_remaining, max_len));
-        if (!peeked.has_value()) {
-            return m5::stl::make_unexpected(peeked.error());
-        }
-        tx_span = peeked.value().first(minSize(tx_remaining, max_len));
-    }
-
-    size_t tx_chunk = 0;
-    size_t rx_chunk = 0;
-    if (can_tx && can_rx && !sequential) {
-        const size_t common = minSize(tx_span.size, minSize(rx_remaining, max_len));
-        tx_chunk            = common;
-        rx_chunk            = common;
-    } else if (can_tx) {
-        tx_chunk = minSize(tx_span.size, max_len);
-    } else if (can_rx) {
-        rx_chunk = minSize(rx_remaining, max_len);
-    }
-
-    if (tx_chunk > 0) {
-        std::memcpy(dma_buf, tx_span.data, tx_chunk);
-        auto advanced = src->advance(tx_chunk);
-        if (!advanced.has_value()) {
-            return m5::stl::make_unexpected(advanced.error());
-        }
-        tx_remaining -= tx_chunk;
-    }
-    if (rx_chunk > 0) {
-        rx_remaining -= rx_chunk;
-    }
-    return DataChunk{tx_chunk, rx_chunk};
-}
-
-result_t<void> completeChunk(data::Sink* dst, uint8_t* dma_buf, const DataChunk& chunk, bus::TransferTotals& totals)
-{
-    if (chunk.tx > 0) {
-        totals.tx += chunk.tx;
-    }
-    if (chunk.rx > 0) {
-        auto reserved = dst->reserve(chunk.rx);
-        if (!reserved.has_value()) {
-            return m5::stl::make_unexpected(reserved.error());
-        }
-        if (reserved.value().size < chunk.rx) {
-            return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-        }
-        std::memcpy(reserved.value().data, dma_buf, chunk.rx);
-        auto committed = dst->commit(chunk.rx);
-        if (!committed.has_value()) {
-            return m5::stl::make_unexpected(committed.error());
-        }
-        totals.rx += chunk.rx;
-    }
-    return {};
-}
-
 result_t<void> startChunk(::spi_device_handle_t device, ::spi_transaction_t& trans, uint8_t* tx_buf, uint8_t* rx_buf,
                           const DataChunk& chunk)
 {
@@ -196,16 +119,19 @@ void Bus_espidf::workerLoop(void)
         (void)::ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         int front_tx_idx = 0;
-        impl_espidf::DataChunk front{_worker_front_tx_len, _worker_front_rx_len};
+        impl_espidf::DataChunk front{_worker_front_tx_len, _worker_front_rx_len, _worker_front_rx_lend};
         int front_rx_idx = impl_espidf::rxBufferIndexForChunk(front, front_tx_idx);
         auto worker_err  = error::error_t::OK;
 
         while (_in_flight.load(std::memory_order_relaxed)) {
             auto prepare_error = error::error_t::OK;
             impl_espidf::DataChunk next{};
-            const int next_tx_idx      = front_tx_idx ^ 1;
-            const bool front_uses_both = impl_espidf::chunkUsesBothBuffers(front);
-            if (!front_uses_both) {
+            const int next_tx_idx = front_tx_idx ^ 1;
+            // A chunk with RX owns a retained Sink lend until completeChunk()
+            // commits it. Preparing another RX chunk first would call reserve()
+            // and invalidate that borrow, so only a TX-only front may overlap
+            // preparation of the next chunk.
+            if (impl_espidf::canPrepareNextWhileInFlight(front)) {
                 auto prepared =
                     impl_espidf::prepareChunk(_worker_src, _worker_tx_remaining, _worker_dst, _worker_rx_remaining,
                                               _dma_buf[next_tx_idx], kMaxDmaChunk, _worker_half_duplex);
@@ -229,7 +155,7 @@ void Bus_espidf::workerLoop(void)
                 }
             }
 
-            if (front_uses_both && worker_err == error::error_t::OK) {
+            if (front.rx > 0 && worker_err == error::error_t::OK) {
                 auto prepared =
                     impl_espidf::prepareChunk(_worker_src, _worker_tx_remaining, _worker_dst, _worker_rx_remaining,
                                               _dma_buf[next_tx_idx], kMaxDmaChunk, _worker_half_duplex);
@@ -270,14 +196,15 @@ void Bus_espidf::workerLoop(void)
                 _worker_tx_remaining > _worker_rx_remaining ? _worker_tx_remaining : _worker_rx_remaining;
         }
 
-        _worker_src          = nullptr;
-        _worker_dst          = nullptr;
-        _worker_remaining    = 0;
-        _worker_tx_remaining = 0;
-        _worker_rx_remaining = 0;
-        _worker_front_tx_len = 0;
-        _worker_front_rx_len = 0;
-        _worker_half_duplex  = false;
+        _worker_src           = nullptr;
+        _worker_dst           = nullptr;
+        _worker_remaining     = 0;
+        _worker_tx_remaining  = 0;
+        _worker_rx_remaining  = 0;
+        _worker_front_tx_len  = 0;
+        _worker_front_rx_len  = 0;
+        _worker_front_rx_lend = {};
+        _worker_half_duplex   = false;
         // Publish every worker-side state update through one release store.
         // _worker_active remains true until the consumer observes this terminal
         // status, so an inactive+ASYNC_RUNNING state only denotes the synchronous
@@ -698,14 +625,15 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
         }
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
-    _worker_src          = src;
-    _worker_dst          = dst;
-    _worker_tx_remaining = tx_remaining;
-    _worker_rx_remaining = rx_remaining;
-    _worker_remaining    = remaining;
-    _worker_front_tx_len = first.value().tx;
-    _worker_front_rx_len = first.value().rx;
-    _worker_half_duplex  = half_duplex;
+    _worker_src           = src;
+    _worker_dst           = dst;
+    _worker_tx_remaining  = tx_remaining;
+    _worker_rx_remaining  = rx_remaining;
+    _worker_remaining     = remaining;
+    _worker_front_tx_len  = first.value().tx;
+    _worker_front_rx_len  = first.value().rx;
+    _worker_front_rx_lend = first.value().rx_lend;
+    _worker_half_duplex   = half_duplex;
     _worker_active.store(true, std::memory_order_relaxed);
     ::xTaskNotifyGive(_worker_task);
     return {};

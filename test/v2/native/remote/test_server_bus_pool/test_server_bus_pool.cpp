@@ -191,6 +191,44 @@ TEST_F(ServerBusPoolPhysicalSharing, SamePinsDifferentConfigBytesAreRejected)
     EXPECT_OK_RESULT(releaseI2C(a, 2));
 }
 
+TEST_F(ServerBusPoolPhysicalSharing, FailedCloseQuarantinesThePhysicalSlotInsteadOfFreeingIt)
+{
+    remote::ServerPhysicalBusPool phys;
+    ServerCtx a{phys};
+    const auto cfg = i2cConfig(22, 21);
+    EXPECT_OK_RESULT(createI2C(a, 1, spanOf(cfg)));
+    ASSERT_NE(firstUsedI2CSlot(phys), nullptr);
+
+    // Fault injection with no test-only seam: IBus::close() reports BUSY
+    // without touching the backend while an Access holds the close barrier,
+    // so an accessor of our own standing on the physical bus is enough to
+    // make the pool's close fail for real.
+    auto* phys_slot = const_cast<remote::PhysI2CSlot*>(firstUsedI2CSlot(phys));
+    i2c::MasterAccessConfig hold_cfg;
+    i2c::MasterAccessor holder{phys_slot->bus, hold_cfg};
+    EXPECT_OK_RESULT(holder.beginAccess());
+
+    // The release must not claim success: the driver is still up.
+    expectError(releaseI2C(a, 1), error::error_t::BUSY);
+    EXPECT_TRUE(phys_slot->used) << "a slot whose close failed was handed back to the free list";
+    EXPECT_TRUE(phys_slot->quarantined);
+    EXPECT_EQ(usedI2CSlots(phys), 1u);
+
+    // Even after the access ends, the slot stays out of service: nothing
+    // proved the backend ever tore down, so re-acquiring those pins would
+    // hand a second binding to a bus in an unknown state.
+    EXPECT_OK_RESULT(holder.endAccess());
+    expectError(createI2C(a, 2, spanOf(cfg)), error::error_t::INVALID_STATE);
+    EXPECT_EQ(usedI2CSlots(phys), 1u);
+
+    // The quarantine is per slot, not per pool -- other pins still work.
+    const auto other = i2cConfig(20, 19);
+    EXPECT_OK_RESULT(createI2C(a, 3, spanOf(other)));
+    EXPECT_EQ(usedI2CSlots(phys), 2u);
+    EXPECT_OK_RESULT(releaseI2C(a, 3));
+    EXPECT_EQ(usedI2CSlots(phys), 1u);
+}
+
 TEST_F(ServerBusPoolPhysicalSharing, ReleaseKeepsOtherBindingAndFreesWhenLastReferenceDrops)
 {
     remote::ServerPhysicalBusPool phys;
@@ -229,7 +267,7 @@ TEST_F(ServerBusPoolPhysicalSharing, ReleaseAllOnlyDropsThisConnectionReference)
     EXPECT_OK_RESULT(createI2C(a, 0, spanOf(cfg)));
     EXPECT_OK_RESULT(createI2C(b, 0, spanOf(cfg)));
 
-    a.pool.releaseAll();
+    EXPECT_OK_RESULT(a.pool.releaseAll());
     EXPECT_EQ(usedI2CSlots(phys), 1u);
     ASSERT_NE(firstUsedI2CSlot(phys), nullptr);
     EXPECT_EQ(firstUsedI2CSlot(phys)->refcount, 1u);
@@ -237,7 +275,7 @@ TEST_F(ServerBusPoolPhysicalSharing, ReleaseAllOnlyDropsThisConnectionReference)
     ASSERT_NE(findI2CBinding(b.pool, 0), nullptr);
     EXPECT_NE(findI2CBinding(b.pool, 0)->acc, nullptr);
 
-    b.pool.releaseAll();
+    EXPECT_OK_RESULT(b.pool.releaseAll());
     EXPECT_EQ(usedI2CSlots(phys), 0u);
 }
 

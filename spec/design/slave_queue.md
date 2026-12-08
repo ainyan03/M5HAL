@@ -68,6 +68,48 @@ backend capabilityに従いfill/stretch/NACK等でwireを進めるが、存在�
 `QueueStatus`はdropped byte/frame、underrun回数、sticky eventを32-bit counterで保持する。
 status clearはsnapshotを返し、queue dataを消去しない。queue dataの`clearTx/clearRx`はinactive時だけ許可する。
 
+### queue容量を超えるstreaming
+
+**queue容量は未読backlogの上限であって、一取引のbyte数の上限ではない。** 一取引あたりの転送量に
+API上限は無く、byte領域は容量を超えた時点でringとしてwrapする (wrapは観測面に現れない)。容量超の
+取引がbyte-perfectになる条件は方向ごとに異なり、**どちらも「間に合わなかったとき何が起きるか」が
+backend capabilityで決まる**:
+
+- **RX (受信)**: consumerが`read`/`popFrame`でdrainし続ける限り、容量の何倍の取引でも欠落しない。
+  drainが追いつかない場合の扱いは`BusFeature::SlaveRxBackPressure`で分かれるが、
+  **どちらも「消費を怠ってよい」という意味ではない**:
+  - 申告するbackendは、次のwrite addressまたは取引途中でwireを保持し、backend内部には最大HW FIFO
+    tailとその受信eventを保存できる固定reserveを残す。従ってSTOP境界で初めてdrainされる短いtailと
+    通常の`endAccess`最終drainもdropしない。consumerが再びdrainするまでmaster側の取引はstretchされ、
+    drain再開後はそのまま進行する。`endAccess(timeout)`の期限切れによる強制teardownはこの正常系保証の
+    外であり、Busをbrokenにする。
+  - 申告しないbackendは、取引の途中でもbacklog超過分をその場でdropする。
+  いずれもsilent truncateはしない。**「容量超でもbyte-perfect」が成立するのは、consumerが
+  drainを続けている限りにおいて**である。
+- **TX (送信)**: 容量超が送れるかは**backendがTX queueをいつ解放するか**で決まる。取引中に
+  「実際にwireへ出た」と確定できるbackendは、producerが`write`/`commitFrame`でrefillし続ける限り
+  容量超を送れる。refillが間に合わない場合は`SlaveBusConfig::tx_underrun`に従い、
+  `TxUnderrun::Stretch`を受理するbackendはwireを保持するので取引はbyte-perfectのまま延びる。
+  `TxUnderrun::Fill`だけを受理するbackendは`tx_fill_byte`をwireへ送出しunderrun counterを上げる
+  (**fill byteはwire上で実dataと区別できない**)。
+  ESP-IDF I2C slaveのqueued backend (LL / BE) も、HW FIFO占有と取引境界の証拠から確定したbyteを
+  caller queueへ返すため、容量超TXを提供する。LLは`Stretch`を選べるため、producerが
+  `stretch_timeout_ms`以内にrefillする限りbyte-perfectである。timeout後はfillへfallbackする。
+  LL / BEで`Fill`を選んだ場合はproducerのrefillがwireに間に合う保証はなく、間に合わなければ
+  fill送出とunderrun計上になる。BEはclock stretchを持たないため`Stretch`を受理しない。
+
+**未送出TXの残り方**: backendは「実際にwireへ出た」と証明できたTX byteだけをqueueからpopする。
+証明手段がFIFO占有の観測しかないbackendでは、取引終端でshifterに残った可能性のある最後の1 byteを
+未送出として保守的にqueueへ戻す (ESP-IDF I2C slaveのアルゴリズム正本 =
+[`slave_tx_ledger.hpp`](../../src/m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp)
+の`SlaveTxLedger` doc comment)。したがって**masterが全byteを受け取った直後でも、read取引1件につき
+最大1 byteがqueueに残って見える**ことがある。これは欠落ではなく、次のreadでこのbyteから再送される。
+
+consumer / producerのループ周期がそのまま律速になる。wireの1byteは100kHzで約90µs・400kHzで約23µs
+なので、`delayMs(1)`刻みのpollingループは100kHzで約11byte・400kHzで約44byte進む間眠る — 64byte級の
+queueでは1回の空振りで容量に達する。容量超streamingのループは、sleep無しのtight pollか
+`ISlaveBus::waitForActivity`による起床で組む。
+
 ## event
 
 callbackはfunction pointer + `void*`で登録し、ISRからuser callbackを直接呼ばない。backendはlevel eventを
@@ -89,7 +131,6 @@ lock解放を行う。Accessはnon-nestable。一つのAccessに任意個の外�
 
 TX preloadとinactive後のRX drainは許可するため、local `read/write`はAccess外でも使える。Config変更、callback
 交換、queue clear、mode変更はinactiveかつ該当queueが安全な状態でだけ許可する。
-legacy I2C wire-frame read/writeも別契約であり、checked queue lifecycleへ混ぜない。
 
 backendが要求mode、frame境界、abort、lifetime fenceを正確に実装できない場合、近似せず
 `UNSUPPORTED`を返す。silent fallbackでByteをFrameとして申告したり、複数wire frameを一つへ併合しない。

@@ -9,9 +9,7 @@ I2C slaveのBus / Accessor / 設定型 / 給仕モデルの仕様。master体系
 
 - [API 概要](#api-概要)
 - [backend の構築とコントローラの占有](#backend-の構築とコントローラの占有)
-- [serve() の polarity と timeout](#serve-の-polarity-と-timeout)
-- [legacy wire-frame窓モデル](#legacy-wire-frame窓モデル)
-- [アクセサの選択 (Stream vs RegMap)](#アクセサの選択-stream-vs-regmap)
+- [アクセサの選択 (Queued vs RegMap)](#アクセサの選択-queued-vs-regmap)
 - [応答ポリシーの詳細](#応答ポリシーの詳細)
   - [RegMap 利用者契約](#regmap-利用者契約)
   - [RegMap backend 制約と診断](#regmap-backend-制約と診断)
@@ -22,14 +20,15 @@ I2C slaveのBus / Accessor / 設定型 / 給仕モデルの仕様。master体系
 ## API 概要
 
 I2C slaveは`ISlaveBus` (抽象基底) / `SlaveBus_<variant>` (具象backend) /
-`SlaveBusConfig`に対し、次の二つのsurfaceを持つ。
+`SlaveBusConfig`に対し、単一のqueued surfaceを持つ (旧blocking `serve()` /
+wire-frame窓面は削除済み — 移行対応は[legacy_v2_migration.md](../style/legacy_v2_migration.md))。
 
-- **正準**: caller-owned SPSC queueを持つ`SlaveAccessor`。`beginAccess()`でaddress受付とslave
-  engineを開始し、`endAccess()`で受付停止・進行中frameの有界cleanup・lock解放を行う。
-  TXはAccess前にpreloadでき、RXはAccess終了後にもdrainできる。
-- **legacy opt-in**: blocking `SlaveStreamAccessor::serve()`と低レベルwire-frame seam。
-  `SlaveBusConfig::legacy_wire_frame_window = true`を明示した場合だけinit直後から受付する。
-  queue駆動lifecycleとの同時使用は拒否する。
+- caller-owned SPSC queueを持つ`SlaveAccessor`、またはregister fileを直接公開する
+  `SlaveRegMapAccessor`。どちらも`beginAccess()`でaddress受付とslave engineを開始し、
+  `endAccess()`で受付停止・進行中frameの有界cleanup・lock解放を行う。Access外はaddress
+  comparatorをparkし、wireに一切応答しない。`SlaveAccessor`のTXはAccess前にpreloadでき、
+  RXはAccess終了後にもdrainできる。`SlaveRegMapAccessor`ではbackingとhookがdata pathになり、
+  ESP-IDF LL / BEは共有ISR engineから直接給仕する。
 
 正準`SlaveAccessor`のlocal queue I/OはAccess外でも利用でき、wire発生時刻とapplication taskを
 分離する。byte modeでは`write`でTX enqueue、`read`でRX dequeueし、満杯・空のnon-zero操作は
@@ -37,19 +36,10 @@ I2C slaveは`ISlaveBus` (抽象基底) / `SlaveBus_<variant>` (具象backend) /
 segmentを正確に観測できない場合は`beginAccess`を`UNSUPPORTED`で拒否する。既定はportableな
 Byte/Byteである。
 
-**legacy高レベル API = `serve(Source* src, Sink* dst, timeout)`**: master の
-`transfer(desc, Source*, Sink*)` ([i2c.md](i2c.md) §transfer の wire semantics)
-と対称な per-transaction blocking 給仕。 1 取引 = master の 1 `transfer()` を、 write 取引なら
-受信を `dst` Sink へ流し込み、 read 取引なら `src` Source から応答を送出して、 STOP まで処理する。
-`src`/`dst` の polarity は master と一致 — **`src` Source = その側が送出するデータ / `dst` Sink =
-受信するデータ** (向きの正準規約と役割反転不変性は [data_io.md](data_io.md) §向き)。 取引あたりの
-容量上限は無く (back-pressure で律速)、 ストリーム消費者は
-backend の ISR / service tick が起こす (polling 固定遅延ではない)。 SPI の `transfer` と同じ
-使い勝手で、 タスク↔Source/Sink のコールバックは内部実装としてユーザーに開示しない。
-低レイヤ窓seam (`openWireFrame`/`read`/`write`/`closeWireFrame`) はserve()が内部で合成する。
-`openWireFrame`は外部masterが既に開始しbackendが観測したSTART〜STOP frameをclaimする操作で、
-STARTを生成せず、Access lifecycleも開始しない。`closeWireFrame`もSTOPを生成せずlocal claimを
-release/discardするprotocol primitiveである。
+待ちループを組む場合の通知seamは`ISlaveBus::waitForActivity(owner, timeout_ms)`
+(backendのRX/STOP/TX活動で起きるblocking wait。ISR backendは通知で起こし、既定は1ms poll。
+level型のqueuedイベント (`setEventCallback`/`dispatchEvents`) はtask文脈のpoll配送でこの
+blocking起床を運べないため、seamはbusに置く)。
 **Bus 型は master と分離** — 実装実態 (ESP-IDF は master/slave が
 別ドライバ) と排他意味論が別物のため。 同一ピンの役割切替は
 **「一方を `close()` → 他方を `init()`」を正規パターン**とする (バスを手放さない
@@ -66,11 +56,9 @@ struct SlaveBusConfig : public bus::IBusConfig {
     types::gpio_number_t pin_sda = -1;
     uint16_t address             = 0;      // 7-bit address 値
     bool address_is_10bit        = false;  // 形 parity 用。現 backend は true / >0x7F を INVALID_ARGUMENT で reject
-    uint32_t timeout_ms          = 1000;   // 低レベル read() のデータ待ち予算 (期限切れ = 0byte の正常短読み)
     TxUnderrun tx_underrun       = TxUnderrun::Fill;
     uint8_t tx_fill_byte         = 0xFF;
     uint32_t stretch_timeout_ms  = 100;    // TxUnderrun::Stretch の応答待ち上限 (超過で TxUnderrun::Fill へ)
-    bool legacy_wire_frame_window = false; // trueだけ旧Stream windowをinit直後から受付
     int8_t controller            = -1;     // 占有するハードウェアコントローラ (§コントローラの占有)
 };
 
@@ -93,62 +81,40 @@ class SlaveAccessor {
     result_t<void> acknowledgeEvents(slave::SlaveEvent);
 };
 
-class SlaveStreamAccessor /* : StreamReader, StreamWriter */ {
-    // 高レベル: 1 取引を Source/Sink で給仕 (master transfer(Source/Sink) の対称物)。
-    // master が write した取引 → 受信を dst Sink へ / master が read した取引 → src Source
-    // から応答を送出。STOP まで blocking。src/dst は片方 nullptr 可 (その向きの access を
-    // 期待しない指定。下の挙動表参照)。
-    // 戻り値 = 受信したデータ量 (write 取引 = master の書込を dst Sink に受けた数 = dst.written()、
-    //   read 取引 = 0)。応答 (src からの送出) は戻り値に含めない。write 取引の検知は戻り値 > 0
-    //   または dst.written() > 0。
-    // timeout_ms = wall-clock 総時間でなく「無進展 (stall) の最大許容時間」で、取引開始待ち
-    //   にも効く (idle のバスで取引が来ない間にも適用)。
-    //   既定 TIMEOUT_FOREVER = 取引が来るまで永久待ち + 取引中も永久 hold (ゼロロス)。
-    //   有限値 = 開始待ち or 取引中 stall がその期限を超えたら TIMEOUT_ERROR (取引中なら
-    //   残り write を捨てて master を完走させ wedge を回避。容量制限 Sink / null dst 用)。
-    result_t<size_t> serve(data::Source* src, data::Sink* dst,
-                           uint32_t timeout_ms = TIMEOUT_FOREVER);
+class SlaveRegMapAccessor : public bus::IAccessor {  // ISR fast path + step API
+    using OnReadFn  = RegMapOnReadFn;
+    using OnWriteFn = RegMapOnWriteFn;
 
-    // 自作 serve ループ用: backend のアクティビティ (RX 着信 / STOP / TX 空き) で起きる
-    // イベント駆動の待ち。ISR backend は通知で起こす (既定 = 1ms poll)。バスは止めない。
-    // 戻り値 = true:活動 wake を確認 / false:timeout 経過 (poll fallback は常に false)。
-    // unbound は INVALID_ARGUMENT。bool は advisory で、いずれにせよ readableBytes /
-    // wireFrameComplete で状態を再確認する。
-    result_t<bool> waitForActivity(uint32_t timeout_ms);
-
-    // 低レベル窓 seam — serve() / 取引ステップ API が内部で合成する素。自作 tick ループや
-    // 特殊プロトコル向けに直接叩ける (通常は serve() を使う)。
-    result_t<void> openWireFrame(uint32_t timeout_ms = TIMEOUT_FOREVER);
-    result_t<void> closeWireFrame();
-    result_t<size_t> read(data::DataSpan dst);       // 現窓のデータのみ
-    result_t<size_t> write(data::ConstDataSpan src); // 現窓への応答キュー
-    result_t<size_t> readableBytes();
-    result_t<bool> wireFrameComplete();            // master が STOP したか
-};
-// legacy wire claim RAII: ScopedWireFrame
-
-class SlaveRegMapAccessor {  // SlaveStreamAccessor を内部に合成するアダプタ
     SlaveRegMapAccessor(ISlaveBus& bus, data::DataSpan reg_file);
+
+    // 正準 lifecycle: beginAccess が ISR エンジンを checked bind (外来 binding /
+    // byte-queue Access 稼働中は拒否) してから受付を arm し、endAccess が park・
+    // 有界 quiesce の後 binding を必ず解放する。fast path を提供しない backend
+    // では beginAccess が UNSUPPORTED を返す (暗黙の縮退はしない)。byte queue
+    // I/O・イベント・queue 診断は公開しない — reg_file と hook が観測面の全て。
+    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
+    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    bool inAccess(void) const;
 
     // アプリ側レジスタアクセス (ワイヤ非依存、hook を発火しない)
     uint8_t getRegister(uint8_t reg) const;
     void    setRegister(uint8_t reg, uint8_t value);
-    uint8_t pointer() const;
+    // wire 側 pointer の観測。Access 中は ISR が進めている値の
+    // 「最良努力の観測」で、鮮度も reg_file との順序も保証しない
+    uint8_t pointer(void) const;
 
-    // hook (関数ポインタ + void* ctx、std::function 不使用)
-    void setOnRead(uint8_t (*cb)(uint8_t reg, void* ctx), void* ctx);
-    void setOnWrite(void (*cb)(uint8_t reg, uint8_t val, void* ctx), void* ctx);
-
-    // ブロッキング便利関数: 1 取引を給仕 (espidf の while ループ用)
-    result_t<void> serve(uint32_t timeout_ms = TIMEOUT_FOREVER);
+    // hook (関数ポインタ + void* ctx、std::function 不使用)。交換は inactive 時
+    // のみ — Access 中は INVALID_STATE (ISR が binding から hook 対を直接読む)。
+    // 溜めた hook 対は次の beginAccess で binding へ同期される
+    [[nodiscard]] result_t<void> setOnRead(OnReadFn cb, void* ctx);
+    [[nodiscard]] result_t<void> setOnWrite(OnWriteFn cb, void* ctx);
 
     // 取引ステップ API (純レジスタマップ・ロジック、bus I/O 非依存)。
-    // serve() が検証済みの順序で合成する素。ServiceRunner 用の自作 tick
-    // ループの素材にもなり、native 決定論テストが叩く seam でもある。
+    // native 決定論テストが叩く seam。wire への給仕は fast path backend の
+    // ISR が担い、ステップ API は wire に接続されない
     void   beginExchange();                  // 次の ingest バイト = ポインタ
     void   ingest(data::ConstDataSpan src);  // 書込相: 先頭=ポインタ、以降=書込
     size_t composeReply(data::DataSpan dst); // ポインタ窓から応答 compose
-    SlaveStreamAccessor& stream();           // 合成された stream accessor
 };
 
 }
@@ -160,8 +126,7 @@ class SlaveRegMapAccessor {  // SlaveStreamAccessor を内部に合成するア�
 (`cfg` は `SlaveBusConfig`)。 software / native backend (`SlaveBus_software`) は SCL/SDA を
 駆動する `SlaveLineDriver` を渡す `init(SlaveLineDriver&, cfg)` を使う (`init(cfg)` 単独呼びは
 `INVALID_ARGUMENT`)。 software backend を native の ServiceRunner tick から進めるモデルでは
-`ScopedSlaveServiceRegistration{runner, bus}` で service を runner に登録する (`serve()` の
-ブロッキング poll が使えない単一スレッド向け、後述の取引ステップ API と組む)。
+`ScopedSlaveServiceRegistration{runner, bus}` で service を runner に登録する。
 
 **コントローラの占有 (`SlaveBusConfig::controller`)**: 実機の I2C ハードウェアコントローラは
 master 体系と同じ有限プールを共有する物理資源であり、 台帳を経ずに固定ポートへ直書きすると
@@ -169,8 +134,8 @@ master 体系と同じ有限プールを共有する物理資源であり、 台
 コントローラを占有するかを指定する欄で、 正しい値は `bus::BusView::claimController(intent)`
 (既定 = Auto、 最小空きコントローラ) で取得する:
 
-claim / release はI2CのAccess/wire-frame windowを一つも保持していない箇所で呼ぶ。commitは
-allocation lockを保持したままbus lockを待つため、window内からのclaim / releaseはlock順を逆転させる。
+claim / release はI2CのAccess (master / slaveいずれも) を一つも保持していない箇所で呼ぶ。commitは
+allocation lockを保持したままbus lockを待つため、Access内からのclaim / releaseはlock順を逆転させる。
 
 ```cpp
 auto claim = M5_Hal.I2C.claimController();  // 既定 = Auto
@@ -203,124 +168,45 @@ HIL ベンチなど、 プールを経由しない生成経路との互換のた
 機構は HP コントローラ専用で、 LP 区画を指した `controller` は `init()` が `INVALID_ARGUMENT`
 で拒否する。
 
-## serve() の polarity と timeout
-
-**`serve(src, dst, timeout)` の polarity と nullptr** (`src`/`dst` は master API と同じ「この
-accessor が送る / 受ける」向き。 slave 視点ではなく master 動作を主語に読むと迷わない):
-
-| 引数 | 型 | これが効く master 取引 | slave 側の意味 | `nullptr` のとき |
-|---|---|---|---|---|
-| `src` | `Source*` | master read | slave が**送出**する応答データ | read 応答を作らない → backend の `tx_underrun` policy (`Fill` / `Stretch`) が出る |
-| `dst` | `Sink*` | master write | slave が**受信**する要求データ | write 受信を捨てる → drain しないので有限 `timeout_ms` 必須 (さもないと RX_FULL stretch で wedge) |
-
-**timeout は 3 つあり対象が違う** (いずれも `*timeout*` 名なので取り違え注意):
-
-| 設定 | 対象 | 期限時の挙動 |
-|---|---|---|
-| `serve(…, timeout_ms)` | 取引開始待ち + 取引中の無進展 (stall)。**wall-clock 総時間ではない** | `TIMEOUT_ERROR`。取引中 stall なら残り write を discard して master を完走させる (discard 中も master が無活動のままなら deadline もう 1 回分で取引ごと放棄 — 有限 timeout は必ず返る) |
-| `SlaveBusConfig::timeout_ms` | 低レベル `read()` が現窓の RX byte を待つ予算 | 0 byte の短読み (通常 error ではない) |
-| `SlaveBusConfig::stretch_timeout_ms` | `tx_underrun=TxUnderrun::Stretch` で窓未オープン / 応答未投入の read を stretch 保持する上限 | `tx_fill_byte` 送出へ fallback |
-
-## legacy wire-frame窓モデル
-
-この節はlegacy opt-inの`SlaveStreamAccessor`だけを扱う。**wire-frame窓モデル**: 1 窓 = master の 1 `transfer()` (write-then-read を
-repeated start で繋いだ全体、STOP まで)。 「トランザクション = データの寿命スコープ」:
-
-- **repeated start は窓を跨がない** — レジスタ読み出しエミュレーションは
-  「アドレスを読む → 応答を `write` → restart の read で応答が出る」と 1 窓で完結
-- **窓の中はストリーム契約** (UART と同型: 溜まり分から取れるだけ、 timeout 待ち、
-  期限切れは正常な短読み)。 受信は背後で進み続け、 窓は読み出しカーソルの区切り —
-  窓 N に窓 N+1 のデータは混入しない
-- **Tx 自動消滅**: master が STOP したら未送出の応答キューは破棄される。 積み残しが
-  次のトランザクションへ混入しないことを構造的に保証する (明示的な取下げ API は無い —
-  必要になれば非破壊で追加できる)
-- 窓未オープンで master に読まれたら **`tx_underrun` policy**: `TxUnderrun::Fill` = `tx_fill_byte`
-  を送出 / `TxUnderrun::Stretch` = SCL stretch で slave の `write` を待ち、 `stretch_timeout_ms`
-  超過で fill にフォールバック。 stretch は backend / SoC の capability に依存する
-  (software backend は両対応。 ESP32 無印の HW slave は stretch 非対応で
-  `TxUnderrun::Stretch` は `init()` が `INVALID_ARGUMENT` で拒否する — 無印の
-  レジスタマップ給仕は後述の **ISR fast path** が担う)
-
-## アクセサの選択 (Stream vs RegMap)
+## アクセサの選択 (Queued vs RegMap)
 
 **どちらのアクセサを使うか**:
 - レジスタアドレス + auto-increment + ポインタ保持の I2C 定番デバイス (センサ / PMIC / 設定
-  レジスタ) を作る → **`SlaveRegMapAccessor`**。 `serve()` を回すだけで、 `onRead` で live 値・
-  `onWrite` でコマンド副作用を挿す。 wire意味論とhookの注意は[RegMap利用者契約](#regmap-利用者契約)、
-  ring/stretch/SoC差は[RegMap backend制約と診断](#regmap-backend-制約と診断)を参照する。
-- 可変長フレーム / echo / ブリッジ / 独自プロトコル → 基底
-  **`SlaveStreamAccessor::serve(Source*, Sink*)`** で能動給仕。
-
-最小 echo (基底 Stream、 完全版は `test/v2/hil/i2c_slave/device/i2c_echo.cpp`):
-
-```cpp
-uint8_t echo_buf[1024];
-size_t  echo_len = 0;
-SlaveStreamAccessor slave{bus};
-for (;;) {
-    // Source/Sink は cursor を持つので取引ごとに作り直す
-    data::MemorySource reply{data::ConstDataSpan{echo_buf, echo_len}};  // master read の応答
-    data::MemorySink   request{data::DataSpan{echo_buf, sizeof(echo_buf)}};  // master write の受信先
-    auto r = slave.serve(&reply, &request);  // serve は 1 取引ごとに返る → ループ必須
-    if (!r.has_value()) { continue; }
-    if (request.written() > 0) { echo_len = request.written(); }  // 書込長は written() で取る
-}
-```
-
-I2C echo は **write 取引で受けた内容を、続く別取引の read で返す split プロトコル** (同一取引内で
-即返すのではない)。 そのため write 長を `echo_len` として取引を跨いで保持する。
+  レジスタ) を作る → **`SlaveRegMapAccessor`**。hookを`setOnRead` / `setOnWrite`で登録してから
+  長寿命の`beginAccess()`を1回開き、停止時に`endAccess()`する。`onRead`でlive値、
+  `onWrite`でコマンド副作用を挿す。wire意味論とhookの注意は
+  [RegMap利用者契約](#regmap-利用者契約)、ring/stretch/SoC差は
+  [RegMap backend制約と診断](#regmap-backend-制約と診断)を参照する。
+- byte streamの送受・frame観測・独自プロトコル → queued **`SlaveAccessor`**
+  ([slave_queue.md](slave_queue.md))。TXはAccess前にpreloadし、RXはqueueからdrainする。
+  queue容量は未読backlogの上限であって一取引の上限ではなく、容量を超える取引の契約
+  (方向ごとの成立条件・間に合わなかった場合の挙動) は
+  [slave_queue.md §queue容量を超えるstreaming](slave_queue.md#queue容量を超えるstreaming)。
+  返信composeがwire発生時刻と結合するプロトコル (同一取引内echo等) は、queued面の
+  イベントがtask文脈配送であるため原理的に給仕できない — 対応しない
+  (near-real-time応答が要る用途はRegMapのhookで表現する)。
 
 ## 応答ポリシーの詳細
 
-**backend = stretch プリミティブ / accessor = 応答ポリシー**: backend が提供する土台は
-「master の read 要求に対しデータが無ければ SCL stretch でバスを保持し、 `write` が来たら
-応答を載せて解除する」プリミティブ (= 窓モデルの `tx_underrun=TxUnderrun::Stretch` 経路)。 stretch を
-持たない SoC (ESP32 無印) ではこのプリミティブは提供できず、 代わりに backend が
-`bindIsrRegMap` (後述の ISR fast path) を提供する。 この土台の上に
-**アクセサが応答ポリシーを載せる**:
-
-- **`SlaveStreamAccessor`** (基底): プロトコルブリッジやカスタムデバイス向けの純ストリーム。
-  通常は **`serve(Source* src, Sink* dst, timeout)`** で 1 取引を給仕する (`while (running)
-  acc.serve(&src, &sink);`)。 master が write した取引なら受信を `dst` Sink へ、 read した取引なら
-  `src` Source から応答を送出し、 STOP で**受信したデータ量** (write 取引は dst Sink に受けた数、 read 取引は 0) を返す。 direction は serve() 内で実行時に
-  判別する (バスは direction を露出しない) — 受信が無いときだけ応答を compose するので、 write
-  する master が無駄な応答生成を起こさない。
-  - **back-pressure は自動 (backend の RING/HW 層が保証)**: serve() は欠落保証ロジックを持たない。
-    **write 側** = `dst` Sink が一杯 (`reserve()` が短い / ゼロ span を返す) になると drain を止め、
-    backend が **RX_FULL stretch** で master を待たせる。 serve() が Sink を捌いて ring に空きが
-    できると stretch が解け、 master が再開する (1 取引で `kRxCapacity` を遥かに超える write を
-    欠落なく受けられる)。 **read 側** = 応答は **`kTxCapacity` = 64B の 2 の冪リング** (RX リングの
-    対称物) を介して送出され、 long read が送出 FIFO を空にするたびに `src` Source から再充填される
-    (空になる手前で先回り補充する。 reactive な **TX_EMPTY stretch** は fallback)。 これで read
-    側も取引あたり上限が無く、 1 取引で 1KB の応答をストリーミングできる。
-  - **stall escape (`timeout_ms`)**: `timeout_ms` は「無進展 (stall) で master を SCL stretch
-    保持する最大時間」。 既定 `TIMEOUT_FOREVER` は永久 hold = **ゼロロス** — `dst` Sink が master の
-    write 全量を受けられる容量を持つ前提なら常にこれでよい。 容量制限の Sink (や `dst == nullptr`)
-    が write の途中で満杯になると `reserve()` が 0 を返し drain が止まる → RX_FULL stretch のまま
-    master が待たされる。 **Sink が `closed()` を返すなら** (固定 `MemorySink` が満杯 / `LimitedSink` が
-    cap 到達) `TIMEOUT_FOREVER` でも **即 escape** する — closed Sink がバスを wedge することはない
-    (残りを破棄して `TIMEOUT_ERROR`)。 一方 **`closed()==false` の full-but-open な Sink** (リング等で
-    一時的に満杯・後で空く) を無期限に待たせたくないときは **有限値**を渡す: その期限を超えて
-    1 バイトも drain/fill が進まなければ serve() は **escape** — 残りの write を破棄バッファへ流して
-    stretch を解除し master を完走させ、 `TIMEOUT_ERROR` を返す。 backend 非依存 (公開面の
-    `read`/`readableBytes` で完結)。 **`TIMEOUT_ERROR` を受けた caller の作法**: `dst` Sink に入った
-    分は有効 (`sink.written()` で回収可) — 部分成功 + エラーの二重結果として扱う。 捨てた tail は
-    具象 backend の診断 `rxOverflowCount()` (software / espidf にあり、 抽象 `ISlaveBus` には無い) でも
-    surface されるが、 **移植性が要るコードは `serve()` の `TIMEOUT_ERROR` を一次シグナルにする**。
-    最大 write 長が読めないなら有限 `timeout_ms` を必ず付ける (`TIMEOUT_FOREVER` + 小 Sink は wedge の素)。
-  - **イベント駆動 consumer**: serve() の待ちは固定 poll 遅延ではなく `waitForActivity` で
-    backend のアクティビティ (RX 着信 / STOP / TX 空き) を待つ。 ISR を持つ backend (espidf LL) は
-    割込通知で起こすため、 sub-1ms の小 write でも ring 境界でテールを落とさず即ドレインできる。
-    polling backend (software / v2 driver) は既定 1ms poll にフォールバックする。
-  - **低レベル窓 seam**: 自作 tick ループや特殊プロトコルでは `read` → `write` で応答を能動構成
-    できる。 応答を `write` した後は `wireFrameComplete()` が真になるまで取引を開いたまま待って
-    から `closeWireFrame` する (早い `closeWireFrame` は read 途中の応答を破棄)。 純粋な write 取引
-    は STOP で即 `wireFrameComplete()` が真。 serve() はこの seam を検証済み順序で合成したもの。
+**backend = stretch プリミティブ + ISR engine / accessor = 応答ポリシー**: stretch対応SoCの
+backendは「応答が無ければ SCL stretch でバスを保持する」プリミティブを持ち、ISR regmap engine
+(後述) がその下で応答をcomposeする。stretchを持たないSoC (ESP32 無印) では同じengineが
+best-effortのpre-composeで給仕する。queued `SlaveAccessor`のTXは、LLでは
+`TxUnderrun::Fill` / `TxUnderrun::Stretch`、BEでは`Fill`のみを受理する。ESP-IDFのqueued backendは、
+HW FIFO占有と取引境界から送出済みと確定したTX byteを取引中にもcaller queueへ返す。producerが
+`waitForActivity`で起床してrefillを続ける限り、queue容量は未送出backlogの上限であって一取引の
+上限ではない。`Stretch`では実dataが届くまでwireを保持し、`stretch_timeout_ms`を超えた場合だけ
+fillへfallbackする。`Fill`ではrefillがwireに間に合わなければ直ちにfill byteを送り、いずれの
+fill送出もunderrun counterへ計上する。RX側はLLの
+`SlaveRxBackPressure`が次のwrite addressまたは取引途中でwireを保持し、最大HW FIFO tail用の
+内部reserveによってSTOP境界と通常の`endAccess`最終drainも含めてoverrunを防ぐ。consumerがdrainを
+再開すれば取引は継続するため、queue容量は一取引の上限にならない。方向ごとの成立条件は
+[slave_queue.md §queue容量を超えるstreaming](slave_queue.md#queue容量を超えるstreaming)。
 
 ### RegMap 利用者契約
 
-`SlaveRegMapAccessor`は`SlaveStreamAccessor`を内部に合成し、アプリ所有の
-`data::DataSpan`を8-bit pointer + auto-incrementのレジスタファイルとして自動給仕する。
+`SlaveRegMapAccessor`はアプリ所有の`data::DataSpan`を8-bit pointer + auto-incrementの
+レジスタファイルとしてbackendのISR engineに給仕させる。
 利用者が依存してよいwire契約は次のとおり:
 
 | master操作 | 観測される意味 |
@@ -336,66 +222,73 @@ read byteは`onRead(reg)`があればその戻り値、無ければ`reg_file[reg
 read/writeのwire処理でのみ発火する。backing span外のreadはhookが無ければ0、span外のwriteは
 backingを変更しないが`onWrite`には通知する。
 
-RegMap readの取引長にAPI上限はない。`kReplyWindowBytes` = 64Bはcompose chunkであり、masterが
-読み続ける限り次chunkを供給する。ただし応答はwireより先行してcomposeされる。同梱backendでは
-TX queue + 1 chunk、すなわち1 byte readでも最大128B分の`onRead`が先に発火し得る。未読分はSTOPで
+RegMap readの取引長にAPI上限はない — engineはmasterが読み続ける限り次のbyteを供給する。
+ただし応答はwireより先行してcomposeされる: 同梱backendでは最大でTX staging (HW FIFO) 深さ分の
+`onRead`が先に発火し得る (1 byte readでもFIFO充填分)。未読分はSTOPで
 破棄されるため、read-to-clearなど副作用を持つhookはこの先行実行を許容できる設計にする。
 
 給仕方法は二つある:
 
-- **`serve(timeout_ms)`**: 1取引をblocking給仕して返るため、アプリはループで呼ぶ。既定
-  `TIMEOUT_FOREVER`は完走まで待ち、有限値は無進展の取引を放棄して`TIMEOUT_ERROR`を返す。
-  放棄前に適用済みのregister writeは残る。
+- **正準 lifecycle (`beginAccess` / `endAccess`)**: hook設定後に長寿命のAccessを開く。
+  Access中はbackendのISR engineがwireを給仕するため、アプリtaskが取引ごとにpollする必要はない。
+  engineを提供しないbackendでは`beginAccess`を`UNSUPPORTED`で拒否する (暗黙の縮退はしない)。
 - **step API** (`beginExchange` / `ingest` / `composeReply`): wire I/Oから分離した同じRegMapロジック。
-  busが同一threadの`ServiceRunner` tickで進みblocking pollできない場合の自作loopと、決定論testに使う。
+  wire非依存の自作loopと、native決定論testに使う。
 
 最小例 (温度センサ風、`onRead`でlive値を合成):
 
 ```cpp
-struct State { uint8_t regs[256] = {}; int16_t temp = 0; };
+struct State { uint8_t regs[256] = {}; uint32_t temperature = 0; };
 State state;
 
-uint8_t onRead(uint8_t reg, void* ctx) {
+uint8_t IRAM_ATTR onRead(uint8_t reg, void* ctx) {
     auto* s = static_cast<State*>(ctx);
-    if (reg == 0x10) return uint8_t(s->temp & 0xFF);
-    if (reg == 0x11) return uint8_t((s->temp >> 8) & 0xFF);
+    if (reg == 0x10) {
+        return static_cast<uint8_t>(__atomic_load_n(&s->temperature, __ATOMIC_RELAXED));
+    }
     return s->regs[reg];
 }
 
 SlaveRegMapAccessor regs{bus, data::DataSpan{state.regs, sizeof(state.regs)}};
-regs.setOnRead(onRead, &state);
-for (;;) { state.temp = readSensor(); regs.serve(); }
+if (!regs.setOnRead(onRead, &state)) { /* Access 中のみ INVALID_STATE — ここでは到達しない */ }
+auto begun = regs.beginAccess();
+if (!begun) { /* backend非対応または受付開始失敗 */ }
+while (running) {
+    __atomic_store_n(&state.temperature, readSensorByte(), __ATOMIC_RELAXED);
+}
+auto ended = regs.endAccess();
 ```
 
 ### RegMap backend 制約と診断
 
-RX容量はRegMapのwire長上限ではなく、consumerがまだ適用していない**未読backlog**への制約である。
-`rxOverflowCount()`はoverflow event数ではなく、init以降に破棄した受信byteの累積数を返す。
+RegMapの正準lifecycleでは、ESP-IDF LL / BEとも共有ISR engineがRX FIFOからbackingへ直接
+適用するため、中間ringのbacklog overflowは存在しない。
 
-| backend経路 | RX back-pressure / 上限 | overflowの扱い |
-|---|---|---|
-| software | 64B ring。consumerが捌けば取引長は無制限 | backlog超過byteを破棄してcountへ加算 |
-| ESP-IDF LL | 32BでSCL stretch、物理ring 64Bの後半はSTOP時のFIFO tail予約 | 通常は破棄なし。取引slot枯渇など防御経路だけcountへ加算 |
-| ESP-IDF BE + ISR RegMap fast path | RX FIFOからbackingへ直接適用しringを経由しない | この経路ではoverflowなし |
-| ESP-IDF BE stream path | stretchなしのbest effort ring | backlog超過byteを破棄してcountへ加算 |
-| ESP-IDF callback fallback | STOP後に取引全体を一括受領。64B/取引がhard limit | tail切り詰めをcountへ加算 |
-
-LL経路で取引slotを再利用するときは、最古の未open取引の受信総量ではなく未読量
-`rx_size - rx_read`だけを破棄数へ加算する。TX側は全経路で64B ringを継続補充するため、RegMap readの
-取引長上限にはならない。独自protocolで逐次応答を制御したい場合はRegMapではなく
-`SlaveStreamAccessor`を使う。
-
-実行文脈もbackendで異なる。通常の応答composeとhookは、bus自体がISRで進むESP-IDFでも
-**タスク文脈**で動く。stretch対応SoCはその間masterを保持できる。software backendのnative
-single-thread modelではbusもServiceRunner tickで進むため、step APIをtick loopから駆動する。
-stretchを持たないESP32無印でのhook文脈だけは、次節のISR fast path契約に従う。
+LL / BEとも応答composeと登録済み`RegMapOnReadFn` /
+`RegMapOnWriteFn` hookを共有ISR engineから呼ぶ。hookはIRAM配置・非ブロッキング・短時間完了が
+必須であり、task文脈を前提にしてはならない。hookとtaskが共有する状態にはISR-safeなatomic等を使う。
+backingをAccess中にtaskから直接更新する場合も同じ同期が必要になる。software backendは正準RegMap
+lifecycleを提供せず、wire非依存のstep APIをnativeの決定論testやsingle-thread loopから駆動する。
 
 ## ISR regmap fast path (`bindIsrRegMap`)
 
-**ISR regmap fast path (`bindIsrRegMap`)**: stretch を持たない SoC (ESP32 無印) では
-タスク文脈の組成が write-then-read (repeated start) の間合い (400kHz で数十 µs) に原理的に
-間に合わないため、 レジスタマップの給仕自体を backend の ISR へ委譲する経路を持つ。
-契約は `ISlaveBus` の optional 仮想関数 (既定実装は `false` = 未対応):
+**ISR regmap fast path (`bindIsrRegMap`)**: タスク文脈の組成は write-then-read
+(repeated start) の間合い (400kHz で数十 µs) に原理的に間に合わないため、レジスタマップの
+給仕自体を backend の ISR へ委譲する。espidf の LL / BE 両 flavor が単一の共有エンジンで
+これを提供し、`SlaveRegMapAccessor` の正準 lifecycle (`beginAccess` が bind → arm、
+`endAccess` が park → 解放) がこの経路に乗る。**応答の compose 順序は全 flavor 共通**:
+pointer byte を受けた時点で応答を再構成し (pre-write compose — RegMap 利用者契約の
+「応答は data write 適用前に compose」を ISR レベルで保証)、以降の data byte は backing への
+適用のみで応答を再構成しない。flavor 差は「取引間の応答の持ち方」だけ:
+
+- **LL (stretch SoC)**: 取引間で TX FIFO を空に保ち、read の ADDRESS_MATCH stretch 下で
+  compose して即解放する。実シリコンは TX FIFO 非空の read を stretch しないため、
+  取引間 prefill は旧 pointer の stale 応答を放流してしまう — 空 + stretch 下 compose が
+  鮮度の HW 保証になる。bind 中は hold machine (back-pressure hold) に入らない。
+- **BE (無印 ESP32)**: stretch が無いので TX FIFO を常時 pre-compose で満たし (begin /
+  STOP / pointer 受領時に rebuild)、ISR が間に合う限りの best-effort で鮮度を保つ。
+
+契約は `ISlaveBus` の optional 仮想関数 (既定実装 = `UNSUPPORTED`):
 
 ```cpp
 using RegMapOnReadFn  = uint8_t (*)(uint8_t reg, void *ctx);
@@ -411,31 +304,40 @@ struct IsrRegMapBinding {
     uint32_t write_offset = 0;
     uint32_t tx_offset    = 0;
 };
-virtual bool bindIsrRegMap(IsrRegMapBinding *binding);
+virtual result_t<void> bindIsrRegMap(bus::IAccessor *owner, IsrRegMapBinding *binding);
 virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
 ```
 
-`binding` は呼び出し側 (`SlaveRegMapAccessor`) が所有し、bind の間じゅう存続させる (デストラクタで
-unbind する)。backend は単一の可変スロットだけを持ち、bind は常に「後勝ち」— 新しい bind は前の
-binding に触れず単にスロットを差し替える。unbind は渡された `binding` が現在のスロットと一致する
-ときだけ解除する (所有権照合。一致しなければ no-op — 既に他の bind に上書きされた古い binding を
-誤って解除しない)。
+`binding` は呼び出し側 (`SlaveRegMapAccessor`) が所有し、bind の間じゅう存続させる。backend は
+単一の可変スロットだけを持ち、**保持中の別 struct の bind は `INVALID_STATE` で拒否する**
+(後勝ちはしない)。同一 struct の再 bind は許可し、per-transaction 状態を
+リセットする (`pointer` 自体は触らない — 持ち越し SPLIT read の契約)。null binding =
+`INVALID_ARGUMENT`、byte-queue Access 稼働中 = `INVALID_STATE`、fast path の無い backend =
+`UNSUPPORTED`。unbind は渡された `binding` が現在のスロットと一致するときだけ解除する
+(所有権照合。一致しなければ no-op)。bind は `SlaveRegMapAccessor::beginAccess` の内部
+(comparator が park された状態) からのみ到達し、live な wire と競合する bind 経路は存在しない。
 
-`SlaveRegMapAccessor` が構築時 (および hook 差し替え時) に自動で bind を試み、 成立した
-backend では受信の解釈 (先頭 byte = ポインタ、 以降 = レジスタ書込み + `onWrite`) と読出し
-応答の先読み充填 (`onRead` / `reg_file` から TX FIFO を再構成) を **ISR が直接**行う。
-`serve()` は取引完了待ちに縮退し、 アプリの使い方は変わらない。 制約:
+正準経路は `SlaveRegMapAccessor::beginAccess` が bind → `beginOperation` (backend が park 状態
+から arm する) の順で組み、begin 失敗時は bind を巻き戻す。`endAccess` は `endOperation`
+(park → 有界 quiesce) の後、成否に関わらず binding を解放する。成立した backend では受信の解釈
+(先頭 byte = ポインタ、以降 = レジスタ書込み + `onWrite`) と読出し応答の充填 (`onRead` /
+`reg_file` から TX FIFO を再構成) を **ISR が直接**行う。制約:
 
 - **hook は ISR 文脈で呼ばれる**: `onRead`/`onWrite` は IRAM 配置 (`IRAM_ATTR`)・非ブロッキング・
-  短時間で返ることが**アプリの責務**になる (タスク文脈給仕の backend では従来どおり)
+  短時間で返ることが**アプリの責務**になる (全 flavor 共通の契約)
 - `reg_file` へのアプリ直接アクセス (`getRegister`/`setRegister`) は byte 単位アトミック前提
-  (従来と同じ保証水準 — 複数 byte のスナップショット一貫性は保証しない)
+  (複数 byte のスナップショット一貫性は保証しない)
+- **`pointer()` の観測契約 = 最良努力の観測**: Access 中の wire 側 pointer は ISR が進める。
+  task からの読み出しは競合しない (ISR 側の store と対になる relaxed atomic 読み) が、
+  **鮮度は保証しない** — 読んだ直後の取引が値を動かしうる。`reg_file` の内容との順序も保証しないため、
+  `pointer()` と `getRegister()` を組にしても整合スナップショットにはならない。特定の取引が使った
+  pointer が必要なら wire 順で走る `onRead`/`onWrite` hook 側で観測する
 - 読出し応答は wire より最大 TX FIFO 深さ (32B) 先行して充填される。 `onRead` の live 値は
   「master が読む瞬間」でなく「充填された瞬間」の値になり、 呼び出し回数も読出し byte 数とは
-  一致しない (per-read 厳密カウンタ的な意味論は stretch 対応 SoC 限定)
-- best-effort: stretch が無いため ISR が間に合わない場合 (長い割込み禁止区間との重なり等) に
-  古い応答が返る・ゼロ間隔連続 write が連結解釈される可能性は残る (稀。 確実性が要る用途は
-  stretch 対応 SoC を使う)
+  一致しない (per-read 厳密カウンタ的な意味論は提供しない — 全 flavor 共通)
+- **BE のみ** best-effort: stretch が無いため ISR が間に合わない場合 (長い割込み禁止区間との
+  重なり等) に古い応答が返る・ゼロ間隔連続 write が連結解釈される可能性は残る (稀。確実性が
+  要る用途は stretch 対応 SoC を使う — LL は stretch が ISR 遅延を吸収し応答の鮮度を HW 保証する)
 
 ## backend 実装
 
@@ -443,18 +345,29 @@ backend では受信の解釈 (先頭 byte = ポインタ、 以降 = レジス�
   protocol engine (`service::IService`、 ServiceRunner で poll)。 native test では
   `VirtualOpenDrainBus` と組み合わせ、 probe ACK、 write、 read-only、 write-then-read、
   address NACK、 data NACK、 clock stretch timeout、 STOP 時 SDA stuck-low、 read 末尾
-  master NACK 観測に加え、 窓の分離・Tx 自動消滅・underrun fill を固定している。
-- 実機向け ESP-IDF backend (`SlaveBus_espidf`) は3 flavorをコンパイル時に自動選択する:
+  master NACK 観測、 queued lifecycle の受付スコープと underrun fill を固定している。
+  **RegMap の正準 lifecycle (`SlaveRegMapAccessor::beginAccess`) は申告しない**
+  (`UNSUPPORTED`): fast path を持たず、 queued byte 面のイベントは level 型で取引境界の
+  ordered facts (どの byte がどの取引に属すか) を運べないため、 近似給仕を作らない
+  (callback driver と同じ判断)。 RegMap の取引ステップ API は wire 非依存の純ロジックとして
+  native 決定論テストで使う。
+- 実機向け ESP-IDF backend (`SlaveBus_espidf`) は2 flavorをコンパイル時に自動選択する:
   ESP-IDF 5.0付属の`hal/i2c_ll.h`はC++からincludeできないためslave backendを公開せず、
   ESP-IDF 5.1以降で以下のflavorを提供する (M5HALの他backendとI2C masterは5.0でも利用可能)。
   queue駆動`SlaveAccessor`のcapabilityは次のとおり。要求を近似できない場合は`beginAccess()`または
   `init()`で`UNSUPPORTED`を返し、異なるframe境界や消費量を申告しない。
 
-  | flavor | queue lifecycle | frame / segment | legacy wire-frame window |
-  |---|---|---|---|
-  | LL stretch | Byte TX / Byte RX + `TxUnderrun::Fill` | `UNSUPPORTED` | opt-in |
-  | BE direct LL | Byte TX / Byte RX + `TxUnderrun::Fill` | `UNSUPPORTED` | opt-in。ISR RegMap fast pathとqueueは排他 |
-  | v2 callback fallback | `UNSUPPORTED`。read STOP、実TX量、repeated START理由を観測不能 | `UNSUPPORTED` | opt-inのみ |
+  | flavor | queue lifecycle | frame / segment |
+  |---|---|---|
+  | LL stretch | Byte TX / Byte RX + `TxUnderrun::Fill` / `Stretch` | `UNSUPPORTED` |
+  | BE direct LL | Byte TX / Byte RX + `TxUnderrun::Fill` | `UNSUPPORTED` |
+
+  **ESP-IDF の callback slave driver に載る第3の flavor は持たない**。 read STOP・実TX量・
+  repeated START 理由という ordered facts をこの driver から観測できず、 どの lifecycle も
+  給仕できないためで、 どちらの直接 flavor も成立しない SoC (I2C slave HW を持たない esp32c2 等) は
+  **I2C slave kind 自体を申告しない** — 「init が常に失敗する公開面」を残すより、 近似できない
+  backend は名乗らない ([slave_queue.md](slave_queue.md)、 variants 表の `—` と同型)。 将来の IDF
+  callback API が上記 facts を提供するようになれば再評価の余地はある (現行 API に対する判断)。
 
   LL/BEのqueue経路はISR内でcaller queueを直接操作せず、backend-owned固定staging/event ringからworker taskが
   replayする。FIFO占有からTX byteの実消費 (`Real`/`Fill`) を確定するアルゴリズム (shifter候補の保留基準、
@@ -470,14 +383,28 @@ backend では受信の解釈 (先頭 byte = ポインタ、 以降 = レジス�
   backendがcaller-owned storageへ触れてはならない。
 
   **LL flavor** (stretch-cause SoC: S2/S3/C3/C6/H2/P4 等) は HW clock stretch で上記
-  プリミティブを提供し、 write-then-read を HW 保証する。 **BE (best-effort) flavor**
-  (ESP32 無印) は同じ `i2c_ll_*` 直叩き構造 (IDF driver / Kconfig 非依存) で、 stretch の
-  代わりに上記 ISR regmap fast path で write-then-read を給仕する — 受入基準は
-  100/400kHz、 800kHz は参考 (informational)。 fast path を bind しない純ストリーム利用
-  (`SlaveStreamAccessor`) の BE は **fill 意味論**: read 開始までに応答が投入されて
-  いなければ、 その read は `tx_fill_byte` で埋まる (途中投入の反映は FIFO 水位補充以降)。
+  プリミティブを提供し、 write-then-read を HW 保証する。 RX back-pressure (address / RX_FULL
+  stretchとHW FIFO tail用reserveにより、通常のSTOP / `endAccess`境界を含むoverrunを防ぐ) を
+  `BusFeature::SlaveRxBackPressure` として宣言する (BE / software は宣言しない — 品質差は
+  capabilityで読む)。 **BE (best-effort) flavor** (ESP32 無印) は同じ
+  `i2c_ll_*` 直叩き構造 (IDF driver / Kconfig 非依存)。 **ISR regmap fast path
+  (`BusFeature::IsrRegMap`) は LL / BE 共通の単一エンジン**で、 受入基準は 100/400kHz、
+  800kHz は参考 (informational)。
   remote 公開とarduino backendは現行スコープ外 (BE flavor 自体は Kconfig 非依存のため
   arduino ビルドでもコンパイル対象になる)。
+  - **flavor 選択の probe と fallback ガード**: LL / BE の選択条件は SoC capability と
+    ベンダヘッダの `__has_include` の積で、ヘッダの綴りは IDF 世代で動く (例: ESP-IDF 6.0 は
+    `soc/i2c_periph.h` を `hal/i2c_periph.h` へ、 `SOC_I2C_FIFO_LEN` を `I2C_LL_FIFO_LEN` へ
+    移した)。 積の 1 項が黙って false になると **ビルドは通ったまま slave role だけが消える**ため、
+    次の 2 段で表明する。 ①「SoC が `SOC_I2C_SUPPORT_SLAVE` を申告し ESP-IDF が 5.1 以降なら
+    LL / BE のどちらかが必ず選ばれている」を `#error` で表明する。 I2C slave を使わない
+    プロジェクトは `M5HAL_CONFIG_ESPIDF_I2C_SLAVE_ALLOW_NO_BACKEND=1` で明示的に backend 無しビルドを
+    許可する ([configuration.md](configuration.md))。 ②**選ばれた flavor が正しいか**を、
+    capability macro と独立な signal (`CONFIG_IDF_TARGET_*`) で突き合わせる。 BE の選択条件は
+    stretch-cause capability の**不在**であり (`soc_caps.h` の規約上、false の capability は
+    値 0 でなく未定義で表現される)、 不在は capability 自体の改名・移動と区別できない。 ESP32 無印
+    以外が BE に落ちたら probe が壊れた証拠なので `#error` で止める — でなければ
+    `SlaveRxBackPressure` の宣言だけが黙って消え、 実機の wire 挙動まで誰も気付かない。
   - **ISR の IRAM 配置 (`M5HAL_CONFIG_ESPIDF_I2C_SLAVE_IRAM_ISR`、 既定 1)**: LL stretch backend の
     slave ISR と到達コードは既定で IRAM に置き、 `ESP_INTR_FLAG_IRAM` で登録する — flash cache が
     無効な間 (別タスクの OTA / NVS / SPIFFS write 中) も外部 master にクロックされる slave が応答を

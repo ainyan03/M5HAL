@@ -57,6 +57,7 @@ void RxAccessor::recordTransferResult(const result_t<size_t>& result, size_t req
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
     if (!result.has_value()) {
+        _last_transfer_status.totals.rx  = _context.runtime.transfer_progress;
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return;
@@ -167,10 +168,15 @@ result_t<void> IBus::endOperation(bus::OperationContext<AccessConfig>& context)
 
 result_t<size_t> IBus::read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len)
 {
+    context.runtime.beginTransfer();
     if (!_operation_slot.valid(context, this, _lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return readBackend(context, dst, len);
+    auto result = readBackend(context, dst, len);
+    if (result.has_value()) {
+        context.runtime.transfer_progress = result.value();
+    }
+    return result;
 }
 
 result_t<size_t> IBus::readableBytes(bus::OperationContext<AccessConfig>& context)

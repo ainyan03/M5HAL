@@ -4,7 +4,7 @@
 //
 // Companion to ../device/i2c_slave.cpp (SlaveBus_espidf + SlaveRegMapAccessor,
 // addr 0x42, a 256-byte register file with reg_file[i] == i and an
-// auto-incrementing pointer). Unlike i2c_echo_master.cpp, this master does NOT
+// auto-incrementing pointer). This master does NOT
 // go through the M5HAL master API: it drives the vendor transport directly
 // (Arduino Wire, or the ESP-IDF `i2c_master` driver on chips without Arduino
 // support) so the slave is validated by an implementation independent of
@@ -181,8 +181,8 @@ bool rawRead(uint8_t ptr, uint8_t *dst, size_t len, bool restart)
         return false;
     }
     // Size cap, not an overload issue: classic-ESP32 Arduino Wire caps a
-    // single requestFrom() at 255 bytes regardless of the call-site types (see
-    // i2c_echo_sweep_master.cpp's kEchoLens comment) -- moot here since this
+    // single requestFrom() at 255 bytes regardless of the call-site types --
+    // moot here since this
     // suite never reads more than 96 bytes, but keep any future extension of
     // this sweep past 255 bytes on the ESP-IDF i2c_master transport instead.
     size_t n = Wire.requestFrom(SLAVE_ADDR, len);
@@ -215,6 +215,29 @@ bool rawProbe(void)
 {
     Wire.beginTransmission(SLAVE_ADDR);
     return Wire.endTransmission(true) == 0;
+}
+
+// Write [ptr, data...] AND read back inside the SAME transaction via a
+// repeated START -- the pre-write-compose probe (T15) needs the write phase
+// and the read phase within one wire frame.
+bool rawWriteThenRead(uint8_t ptr, const uint8_t *data, size_t len, uint8_t *dst, size_t rlen)
+{
+    Wire.beginTransmission(SLAVE_ADDR);
+    Wire.write(ptr);
+    if (len) {
+        Wire.write(data, len);
+    }
+    if (Wire.endTransmission(false) != 0) {
+        return false;
+    }
+    size_t n = Wire.requestFrom(SLAVE_ADDR, rlen);
+    if (n != rlen) {
+        return false;
+    }
+    for (size_t i = 0; i < rlen; ++i) {
+        dst[i] = Wire.read();
+    }
+    return true;
 }
 
 #else  // ESP-IDF (driver/i2c_master.h)
@@ -266,6 +289,9 @@ void busSetClock(uint32_t freq)
 bool rawWrite(uint8_t ptr, const uint8_t *data, size_t len)
 {
     uint8_t buf[128];
+    if (len > sizeof(buf) - 1) {
+        return false;
+    }
     buf[0] = ptr;
     if (len) {
         memcpy(buf + 1, data, len);
@@ -295,6 +321,21 @@ bool rawPureRead(uint8_t *dst, size_t len)
 bool rawProbe(void)
 {
     return i2c_master_probe(s_bus, SLAVE_ADDR, XFER_TIMEOUT_MS) == ESP_OK;
+}
+
+// Write [ptr, data...] AND read back inside the SAME transaction (repeated
+// START) -- see the Arduino transport's comment.
+bool rawWriteThenRead(uint8_t ptr, const uint8_t *data, size_t len, uint8_t *dst, size_t rlen)
+{
+    uint8_t buf[128];
+    if (len > sizeof(buf) - 1) {
+        return false;
+    }
+    buf[0] = ptr;
+    if (len) {
+        memcpy(buf + 1, data, len);
+    }
+    return i2c_master_transmit_receive(s_dev, buf, len + 1, dst, rlen, XFER_TIMEOUT_MS) == ESP_OK;
 }
 
 #endif
@@ -342,6 +383,23 @@ bool probeBus(void)
         return false;
     }
     return noteResult(rawProbe());
+}
+
+// [ptr, data...] + repeated-START read in ONE transaction. Advances the
+// write-mirror on success -- the store lands regardless of what the reply
+// showed, so T15 captures the PRE-write expectation before calling this.
+bool writeThenReadRegs(uint8_t ptr, const uint8_t *data, size_t len, uint8_t *dst, size_t rlen)
+{
+    if (pass_aborted) {
+        return false;
+    }
+    if (!noteResult(rawWriteThenRead(ptr, data, len, dst, rlen))) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        ref[(uint8_t)(ptr + i)] = data[i];
+    }
+    return true;
 }
 
 // dst[0..len) against ref[ptr..ptr+len) (mod 256), skipping COUNTER_REG.
@@ -478,10 +536,9 @@ void runSuite(uint32_t freq, int pass_index)
 
 #if !defined(SWEEP_SKIP_T6)
     // T6 long read: 96 bytes in ONE transaction (3x the 32-byte HW FIFO, and
-    // past the 64-byte compose chunk). Exercises the serve() reply pump: the
-    // continuation chunk must stream while the master keeps clocking (before
-    // the reply-pump streaming fix, a single read was capped at one 64B
-    // window and this test timed out).
+    // past the 64-byte compose chunk). Exercises the ISR engine's continuation
+    // refill: it must keep topping the TX FIFO from the register map while the
+    // master keeps clocking (a reply capped at one window makes this time out).
     {
         bool pass = readRegs(0x00, buf, 96, true) && verify(0x00, buf, 96, "T6");
         report("T6 read96", pass);
@@ -613,6 +670,36 @@ void runSuite(uint32_t freq, int pass_index)
             LOGF("  MISMATCH T14: v1=0x%02X v2=0x%02X (expect v2==v1+1)\n", v1, v2);
         }
         report("T14 ctr smoke", pass);
+    }
+#endif
+
+    // T15 pre-write WTR: [reg][data] + repeated-START read in ONE transaction.
+    // The reply must be composed from the register value BEFORE the data byte
+    // applies (the RegMap user contract: a same-transaction write may not leak
+    // into the reply) while the store still lands -- the follow-up pure read
+    // sees the NEW value from the persisted pointer. This is the wire-level
+    // guard for the slave's compose-at-pointer ordering; no other case in this
+    // suite combines a data write and a read inside one transaction.
+#if !defined(SWEEP_SKIP_T15)
+    {
+        uint8_t reg  = 0x2C;
+        uint8_t oldv = ref[reg];
+        uint8_t newv = (uint8_t)(oldv ^ 0x5A);
+        uint8_t got  = 0;
+        bool pass    = writeThenReadRegs(reg, &newv, 1, &got, 1);
+        if (pass && got != oldv) {
+            LOGF("  MISMATCH T15: reply expect PRE-write 0x%02X got 0x%02X\n", oldv, got);
+            pass = false;
+        }
+        if (pass) {
+            uint8_t after = 0;
+            pass          = pureRead(&after, 1);
+            if (pass && after != newv) {
+                LOGF("  MISMATCH T15: post-STOP read expect 0x%02X got 0x%02X\n", newv, after);
+                pass = false;
+            }
+        }
+        report("T15 prewrite", pass);
     }
 #endif
 

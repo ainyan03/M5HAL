@@ -341,6 +341,11 @@ ESP8266はESP-IDF API面を持たないため原則fallback経路を使い、利
 UART `SerialConfig`だけを専用分岐で使う。
 
 **スコープと既知の制約**:
+- 配布metadata (PlatformIO `library.json` の `platforms`、Arduino `library.properties` の
+  `architectures`) はESP32のみを宣言する。非ESP coreはregistry配布の対象でなく、libraryを
+  sourceとして取り込んだ上で`frameworks/_checker.hpp`のallowlistが受理するsource-levelサポート
+  である (metadataへ載せるとregistry検索・依存解決が「全面対応」を示唆してしまうため、
+  build-check保証との差を境界として維持する)
 - v0はarduino-esp32専用であり、非ESP32 Arduinoではv2だけを利用できる。`M5HAL_v0.cpp`は
   配布treeの全TU compileを許すempty TUとなるが、v0 headerのincludeは`#error`で拒否する
 - 非ESP32コアの保証範囲はbuild-checkであり、I2C / SPI / UARTの実機動作を保証しない

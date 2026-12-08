@@ -196,7 +196,14 @@ void BsdTcpRemoteServer::teardownSlot(ConnectionSlot& slot)
 {
     const bool was_active = slot.active.load(std::memory_order_relaxed);
     if (slot.server_ok) {
-        slot.pool.releaseAll();
+        // Teardown cannot refuse to finish, so the failure is diagnosed rather
+        // than propagated. The physical pool outlives this slot and keeps any
+        // slot whose close failed quarantined, so the next connection cannot
+        // re-acquire it.
+        auto released = slot.pool.releaseAll();
+        if (!released.has_value()) {
+            M5HAL_DIAG("slot teardown: bus release failed err=%d", static_cast<int>(released.error()));
+        }
     }
     if (slot.adapter_ok) {
         slot.adapter()->~RemoteServerAdapter();

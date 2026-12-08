@@ -13,16 +13,12 @@
 # Harmless for the compile-only check envs.
 CONFIG_FREERTOS_HZ=1000
 
-# CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2=y: on IDF 5.4/5.5, classic ESP32 has
-# no stretch-cause HW so M5HAL's SlaveBus_espidf falls back to the "v2 driver"
-# fill-only best-effort path (M5HAL_ESPIDF_I2C_HAS_SLAVE_V2, see
-# variants/frameworks/espidf/detail/espidf_version.hpp). Without this Kconfig
-# option that macro is 0 and SlaveBus_espidf::init isn't compiled at all on
-# classic ESP32 -- this is what makes Core2 usable as an I2C slave in the multi-board
-# master-role-rotation HIL rig. No-op on stretch-cause SoCs (S3/C6/H2/...):
-# they already select the LL path regardless of this option (slave.hpp's gate
-# is `LL || HAS_SLAVE_V2`, and LL wins when both are available).
-CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2=y
+# CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2 is deliberately absent. It used to be
+# set here because the classic ESP32 had no stretch-cause HW and fell back to a
+# flavor of SlaveBus_espidf built on ESP-IDF's callback slave driver, which that
+# option selected. There is no such flavor any more: every I2C slave backend
+# drives the peripheral through the LL headers, the classic ESP32 included (the
+# best-effort flavor), so the option selects nothing M5HAL compiles.
 
 # TCP tuning for the remote-bus stream path (RemoteServerTCP examples). The IDF
 # defaults (TCP_WND 5744 = 4xMSS, no SACK) turn a single lost WiFi segment into

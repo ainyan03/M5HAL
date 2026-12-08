@@ -53,6 +53,7 @@ result_t<void> Bus_espidf_usb_jtag::initWithBufferSizes(uint32_t rx_buffer_size,
 bus::CloseOutcome Bus_espidf_usb_jtag::teardownBackend(void)
 {
     if (!_installed) {
+        resetReadDrainState();
         return bus::CloseOutcome::success();
     }
     // Transactional teardown (matches uart.inl / i2c gen4): clear _installed
@@ -67,6 +68,7 @@ bus::CloseOutcome Bus_espidf_usb_jtag::teardownBackend(void)
     _installed    = false;
     _driver_owned = false;
     clearRxCache();
+    resetReadDrainState();
     return bus::CloseOutcome::success();
 }
 

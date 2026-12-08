@@ -25,6 +25,15 @@
 
 #include "../../../freertos/hal/runtime/time.hpp"
 
+// i2c_master_multi_buffer_transmit exists from IDF v5.4. The gen5 window
+// below that (5.2/5.3, where the bus-device driver already exists) has no
+// automated build lane — the CI matrices pin v5.0 / 5.5 / 6.x and only the
+// manual `local-ci.sh idf-matrix` covers it — so every use of the capability
+// goes through this ONE macro: two hand-written version tests can drift
+// apart, and a drift between the split-prefix declaration and the
+// multi-buffer call would otherwise drop a split write's payload silently.
+#define M5HAL_ESPIDF_I2C_GEN5_HAS_MULTI_BUFFER (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0))
+
 namespace m5::hal::v2::i2c {
 
 namespace {
@@ -411,13 +420,24 @@ result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg)
     return {};
 }
 
-result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                           const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
-                                           data::Sink* dst, size_t rx_len)
+bool Bus_espidf::splitPrefixSupportedBackend(void) const
 {
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
+#if M5HAL_ESPIDF_I2C_GEN5_HAS_MULTI_BUFFER
+    // i2c_master_multi_buffer_transmit chains raw buffers after ADDR|W,
+    // so the base may deliver the prefix span unmerged and the dominant
+    // register-write path stays copy-free.
+    return true;
+#else
+    return false;
+#endif
+}
+
+result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                                     const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
+                                                     data::ConstDataSpan tx, data::DataSpan rx)
+{
+    (void)desc;
     const auto& cfg = context.config;
-    (void)owner;
     if (_bus_handle == nullptr) {
         if (!_rebuild_pending) {
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -436,17 +456,10 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAcce
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 
-    impl_espidf_gen5::detail::TempWriteBuffer write_bytes;
-    auto built = write_bytes.build(data::ConstDataSpan{desc.prefix, desc.prefix_len}, src, tx_len);
-    if (!built.has_value()) {
-        return m5::stl::make_unexpected(built.error());
-    }
-
-    const bool have_tx = !write_bytes.empty();
-    const bool have_rx = (dst != nullptr && rx_len > 0);
+    const bool have_tx = (prefix.size + tx.size) > 0;
+    const bool have_rx = rx.size > 0;
     const int timeout  = impl_espidf_gen5::transactionTimeoutMs(
-        cfg.wire_timeout_ms, static_cast<uint64_t>(write_bytes.size()) + (have_rx ? rx_len : 0),
-        clampMasterClockHz(cfg.freq));
+        cfg.wire_timeout_ms, static_cast<uint64_t>(prefix.size) + tx.size + rx.size, clampMasterClockHz(cfg.freq));
 
     if (!have_tx && !have_rx) {
         if (cfg.address_is_10bit) {
@@ -471,80 +484,68 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<i2c::MasterAcce
         return m5::stl::make_unexpected(ensured.error());
     }
 
-    // Data phase only: the staged buffer holds prefix + src, but the
-    // prefix is not counted in the return value (matches SPI).
-    size_t total    = write_bytes.size() - desc.prefix_len;
-    size_t received = 0;
-
     auto finish = [&](::esp_err_t result) -> result_t<void> {
         auto result_map = impl_espidf_gen5::mapEspErr(result);
         if (error::isError(result_map)) {
             recoverBusAfterWireFault(result_map, cfg.wire_timeout_ms);
             return m5::stl::make_unexpected(result_map);
         }
-        _transfer_totals.tx += total - received;
-        _transfer_totals.rx += received;
         return {};
     };
 
     if (!have_rx) {
-        return finish(::i2c_master_transmit(_dev_handle, write_bytes.data(), write_bytes.size(), timeout));
+#if M5HAL_ESPIDF_I2C_GEN5_HAS_MULTI_BUFFER
+        if (prefix.size > 0 && tx.size > 0) {
+            // Split-prefix write: chain both spans in one transaction,
+            // copy-free (raw byte continuation after ADDR|W).
+            ::i2c_master_transmit_multi_buffer_info_t buffers[2] = {};
+            buffers[0].write_buffer                              = const_cast<uint8_t*>(prefix.data);
+            buffers[0].buffer_size                               = prefix.size;
+            buffers[1].write_buffer                              = const_cast<uint8_t*>(tx.data);
+            buffers[1].buffer_size                               = tx.size;
+            return finish(::i2c_master_multi_buffer_transmit(_dev_handle, buffers, 2, timeout));
+        }
+#else
+        if (prefix.size > 0) {
+            // splitPrefixSupportedBackend() == false in this translation, so
+            // the base merges and a non-empty prefix here means the split
+            // declaration and this capability test drifted apart — fail
+            // loudly instead of transmitting the prefix and silently
+            // dropping the payload.
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+#endif
+        const auto only = (prefix.size > 0) ? prefix : tx;
+        return finish(::i2c_master_transmit(_dev_handle, only.data, only.size, timeout));
     }
 
-    auto rsv = dst->reserve(rx_len);
-    if (!rsv.has_value()) {
-        return m5::stl::make_unexpected(rsv.error());
-    }
-    auto rx_span = rsv.value().first(rx_len);
-    if (rx_span.size == 0) {
-        // A sink that reserves 0 bytes degrades this to write-only: the
-        // src phase must still hit the wire — returning early here
-        // reported "sent" without ever transmitting.
-        if (have_tx) {
-            return finish(::i2c_master_transmit(_dev_handle, write_bytes.data(), write_bytes.size(), timeout));
-        }
-        return finish(ESP_OK);
+    if (!have_tx) {
+        return finish(::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout));
     }
 
-    ::esp_err_t err = ESP_OK;
-    if (have_tx && cfg.use_restart) {
-        err = ::i2c_master_transmit_receive(_dev_handle, write_bytes.data(), write_bytes.size(), rx_span.data,
-                                            rx_span.size, timeout);
-    } else {
-        if (have_tx) {
-            err = ::i2c_master_transmit(_dev_handle, write_bytes.data(), write_bytes.size(), timeout);
+    // Write-then-read needs one contiguous tx for the vendor call; merge
+    // locally only when the split declaration delivered both parts (the
+    // register-read sugar arrives as a prefix-only write phase, so this
+    // path stays rare).
+    data::ConstDataSpan tx_all = (prefix.size > 0) ? prefix : tx;
+    impl_espidf_gen5::detail::TempWriteBuffer merged;
+    if (prefix.size > 0 && tx.size > 0) {
+        data::MemorySource payload{tx};
+        auto built = merged.build(prefix, &payload, tx.size);
+        if (!built.has_value()) {
+            return m5::stl::make_unexpected(built.error());
         }
-        if (err == ESP_OK) {
-            err = ::i2c_master_receive(_dev_handle, rx_span.data, rx_span.size, timeout);
-        }
+        tx_all = data::ConstDataSpan{merged.data(), merged.size()};
     }
+
+    if (cfg.use_restart) {
+        return finish(::i2c_master_transmit_receive(_dev_handle, tx_all.data, tx_all.size, rx.data, rx.size, timeout));
+    }
+    auto err = ::i2c_master_transmit(_dev_handle, tx_all.data, tx_all.size, timeout);
     if (err == ESP_OK) {
-        auto com = dst->commit(rx_span.size);
-        if (!com.has_value()) {
-            return m5::stl::make_unexpected(com.error());
-        }
-        total += rx_span.size;
-        received += rx_span.size;
+        err = ::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout);
     }
     return finish(err);
-}
-
-result_t<bus::TransferTotals> Bus_espidf::waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
-{
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
-    const auto& cfg = context.config;
-    (void)owner;
-    (void)cfg;
-    auto totals = _transfer_totals;
-    _transfer_totals.clear();
-    return totals;
-}
-
-bool Bus_espidf::transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
-{
-    auto* owner = &bus::OperationSlot::contextOwner(context);
-    (void)owner;
-    return false;
 }
 
 }  // namespace m5::hal::v2::i2c

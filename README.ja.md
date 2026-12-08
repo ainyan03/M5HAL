@@ -15,11 +15,17 @@ M5HAL は M5 製品向けの HAL (ハードウェア抽象化レイヤ) です�
 - v0 は ESP32 系ボードを対象とします。v2 は allowlist 対象の非 ESP Arduino core も
   build-check していますが、runtime の保証範囲は core ごとに異なります
   ([詳細](spec/design/variants.md#arduino-variant-の対応コア-build-gate))。
-  ESP-IDF component として直接使う場合は ESP-IDF 5.0 以降が必要です。
-  Arduino-ESP32 は、内部 SDK が ESP-IDF 4.4 の core 2.x も対応範囲です。
+  registry metadata (PlatformIO の `platforms`、Arduino の `architectures`) は
+  ESP32 のみを宣言します。非 ESP core では library を source として取り込んで
+  ください (例: Git 参照の `lib_deps`)。そこでの対応範囲はソース内の core
+  allowlist が定義します。
+- ESP-IDF component として直接使う場合は ESP-IDF 5.0 以降が必要です。preview
+  SoC はより新しい下限が必要です: esp32h21 は 5.5 以降、esp32h4 は 6.0 以降
+  (compile 時の明示エラーで強制されます)。Arduino-ESP32 は、内部 SDK が
+  ESP-IDF 4.4 の core 2.x も対応範囲です。
 - C++17 に対応したコンパイラ。
-- [M5Utility](https://github.com/m5stack/M5Utility)。PlatformIO と ESP-IDF
-  component manager は自動解決します。Arduino IDE では M5HAL と併せて
+- [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 以降。PlatformIO と
+  ESP-IDF component manager は自動解決します。Arduino IDE では M5HAL と併せて
   インストールしてください。
 
 <!-- pair: installation -->

@@ -12,6 +12,14 @@ v2 HAL の**失敗し得るoperation**は `result_t<T>`
 
 - **負値 = 失敗**、`OK` (0) と `ASYNC_RUNNING` (1) は非失敗
 
+## loud break 原則 (契約違反を黙って縮退させない)
+
+契約違反・未対応経路・実行できなかった要求は、黙って縮退させず (silent break) 明示的な
+エラーで返す (loud break)。「segment が抜けたのに全体は成功」「未対応の設定値を近似して続行」の
+ような無言の縮退は呼び出し元の検知手段を奪うため、既定で採らない。例外として silent 縮退を
+許すのは、**診断可能 (カウンタ等で観測できる) かつ当該 design 文書に明記されている**場合のみ
+(例: [uart.md](uart.md) §state mutex の reconfigure skip = `reconfigSkips()`)。
+
 ## エラー対処 hint 表
 
 「このコードを見たらまず何を疑うか」の早見表。コードの**意味**は

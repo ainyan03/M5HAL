@@ -63,30 +63,6 @@ protected:
     }
 
 public:
-    result_t<void> tryOpenWireFrame(bus::IAccessor*) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    result_t<void> closeWireFrame(bus::IAccessor*) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    result_t<size_t> read(bus::IAccessor*, data::DataSpan) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    result_t<size_t> write(bus::IAccessor*, data::ConstDataSpan) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    result_t<size_t> readableBytes(bus::IAccessor*) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
-    result_t<bool> wireFrameComplete(bus::IAccessor*) override
-    {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
-    }
     service::IService* service() override
     {
         return nullptr;

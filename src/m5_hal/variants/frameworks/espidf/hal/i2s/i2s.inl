@@ -7,6 +7,7 @@
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2S_HAS_STD
 
 #include "../../detail/esp_err_map.hpp"
+#include "../../../../../hal/v2/bus/transfer_drain.hpp"
 
 #include <driver/gpio.h>
 #include <esp_err.h>
@@ -26,31 +27,16 @@ error::error_t mapEspErr(::esp_err_t err)
     return ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(err, error::error_t::IO_ERROR);
 }
 
-// Choose DMA descriptor count and frame count so that
-//   dma_desc_num * dma_frame_num * frame_bytes  ≈  target_bytes.
-// Constraints: dma_desc_num in [2..128], dma_frame_num in [16..4092].
-// We pin dma_frame_num = 120 (480 B / 3.75 ms at 16-bit stereo) and vary
-// dma_desc_num to approach the target. Finer descriptors give the driver
-// more top-up granularity (a partially filled tail descriptor is smaller)
-// and make the on_sent in-flight tracking proportionally smoother; the
-// 128-descriptor cap bounds how fine the split can go for large buffers.
-void calcDmaParams(size_t target_bytes, size_t frame_bytes, uint32_t& out_desc_num, uint32_t& out_frame_num,
-                   size_t& out_capacity)
+// esp_err_t → the guard-free chunk-policy classification (chunk_policy.hpp).
+detail_espidf_i2s::ChunkIoStatus classifyEspErr(::esp_err_t err)
 {
-    constexpr uint32_t kFrameNum   = 120;
-    constexpr uint32_t kMinDescNum = 2;
-    constexpr uint32_t kMaxDescNum = 128;
-    const size_t bytes_per_desc    = kFrameNum * frame_bytes;
-    uint32_t desc_num              = static_cast<uint32_t>((target_bytes + bytes_per_desc - 1) / bytes_per_desc);
-    if (desc_num < kMinDescNum) {
-        desc_num = kMinDescNum;
+    if (err == ESP_OK) {
+        return detail_espidf_i2s::ChunkIoStatus::Ok;
     }
-    if (desc_num > kMaxDescNum) {
-        desc_num = kMaxDescNum;
+    if (err == ESP_ERR_TIMEOUT) {
+        return detail_espidf_i2s::ChunkIoStatus::Timeout;
     }
-    out_desc_num  = desc_num;
-    out_frame_num = kFrameNum;
-    out_capacity  = static_cast<size_t>(desc_num) * kFrameNum * frame_bytes;
+    return detail_espidf_i2s::ChunkIoStatus::Fatal;
 }
 
 bool sameAccessConfig(const i2s::AccessConfig& a, const i2s::AccessConfig& b)
@@ -63,42 +49,17 @@ bool sameAccessConfig(const i2s::AccessConfig& a, const i2s::AccessConfig& b)
     return ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
 }
 
-// Swap the two 16-bit halves of every 32-bit word while copying dst <- src
-// (memcpy-like). dst == src does the swap in place; otherwise dst and src must
-// not overlap. Both must be >= 2-byte aligned; len need not be a multiple of 4 —
-// a trailing 2-byte tail (len % 4 == 2) is copied verbatim (no pair to swap).
-// This undoes the I2S HW v1 L/R-slot transpose (see Bus_espidf::_swap16).
-//
-// The shape — two INDEPENDENT 16-bit loads, then 16-bit stores to the SWAPPED
-// offsets (the swap is the addressing, no ALU op in the load->store chain) — is
-// deliberate for the Xtensa LX6/LX7 of HW v1 (classic ESP32 / ESP32-S2): an
-// l32i + funnel-shift would stall on the 2-cycle load-use latency (the shift
-// waits on the load), the two l16ui do not. At -O2/-Os/-O3 GCC compiles this C
-// to exactly that (a zero-overhead `loop` + l16ui x2 + s16i x2 — verified by
-// disassembly, identical to hand asm), so it stays readable C and portable
-// (RISC-V SoCs compile it too, though _swap16 is never set there — one impl, no
-// #ifdef). The function attribute pins -O3 LOCALLY: noinline + noclone keep it a
-// single standalone copy so optimize() reliably applies even when the caller or
-// the whole file is built at -Os / -O0 (i.e. the codegen does not depend on the
-// downstream optimization level).
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, noclone, optimize("-O3")))
-#endif
-void swapHalfwords(void* dst, const void* src, size_t len)
+// Clamped subtraction on an atomic byte counter (never underflows even if
+// the ISR-side producer and this consumer race; the next-value math is the
+// native-tested clampedSubtract).
+inline void decrementClamped(std::atomic<size_t>& counter, size_t dec_by)
 {
-    uint16_t* d       = static_cast<uint16_t*>(dst);
-    const uint16_t* s = static_cast<const uint16_t*>(src);
-    size_t words      = len >> 2;
-    while (words-- != 0u) {
-        const uint16_t a = s[0];  // load both halves before storing -> in-place safe
-        const uint16_t b = s[1];
-        d[0]             = b;  // store the two halves swapped
-        d[1]             = a;
-        d += 2;
-        s += 2;
-    }
-    if ((len & 2u) != 0u) {
-        *d = *s;  // odd trailing halfword: nothing to pair with
+    size_t cur = counter.load(std::memory_order_relaxed);
+    while (cur != 0) {
+        if (counter.compare_exchange_weak(cur, detail_espidf_i2s::clampedSubtract(cur, dec_by),
+                                          std::memory_order_relaxed)) {
+            break;
+        }
     }
 }
 
@@ -118,9 +79,8 @@ bool Bus_espidf::onSentCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data
     // an underrun also land here, but must not push in-flight below zero.
     size_t cur = self->_dma_in_flight.load(std::memory_order_relaxed);
     while (cur != 0) {
-        const size_t dec  = (event->size < cur) ? event->size : cur;
-        const size_t next = cur - dec;
-        if (self->_dma_in_flight.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+        if (self->_dma_in_flight.compare_exchange_weak(cur, detail_espidf_i2s::clampedSubtract(cur, event->size),
+                                                       std::memory_order_relaxed)) {
             break;
         }
     }
@@ -137,13 +97,12 @@ bool Bus_espidf::onRecvCallback(::i2s_chan_handle_t /*handle*/, ::i2s_event_data
     // Each captured DMA block bumps the available count, capped at the RX DMA
     // capacity so a reader that falls behind (the driver overwrites the oldest
     // descriptor) cannot make readableBytes() over-report what the DMA holds.
-    const size_t cap = self->_dma_rx_capacity;
-    size_t cur       = self->_dma_rx_available.load(std::memory_order_relaxed);
+    // A zero capacity means "not sized yet" — unbounded, never clamp-to-zero.
+    const size_t cap           = self->_dma_rx_capacity;
+    const size_t effective_cap = (cap != 0) ? cap : static_cast<size_t>(-1);
+    size_t cur                 = self->_dma_rx_available.load(std::memory_order_relaxed);
     for (;;) {
-        size_t next = cur + event->size;
-        if (cap != 0 && next > cap) {
-            next = cap;
-        }
+        const size_t next = detail_espidf_i2s::accumulateSaturating(cur, event->size, effective_cap);
         if (next == cur) {
             break;
         }
@@ -186,7 +145,12 @@ result_t<void> Bus_espidf::init(const IBusConfig& config)
     _dma_rx_capacity = 0;
     _dma_tx_frames   = 0;
     _dma_rx_frames   = 0;
-    return markInitializationSucceeded(false);
+    auto marked      = markInitializationSucceeded(false);
+    if (marked.has_value()) {
+        _tx_stream_broken.store(false, std::memory_order_relaxed);
+        _rx_stream_broken.store(false, std::memory_order_relaxed);
+    }
+    return marked;
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +235,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     _dma_rx_capacity = 0;
     _dma_tx_frames   = 0;
     _dma_rx_frames   = 0;
+    _rx_drain_state.reset();
     detail_espidf_i2s_controller::release(_controller);
     _controller = -1;
     return bus::CloseOutcome::success();
@@ -315,6 +280,10 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<i2s::Acce
     bus::IAccessor* opposite = (tx ? _active_rx_owner : _active_tx_owner).load(std::memory_order_acquire);
     if (opposite != nullptr && _operation_configured &&
         !impl_espidf::sameAccessConfig(_active_operation_cfg, context.config)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if (opposite == nullptr && _rx_drain_state.pendingBytes() != 0 &&
+        (!_configured || !impl_espidf::sameAccessConfig(_applied_cfg, context.config))) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto ensured = ensureChannel(context.config);
@@ -554,11 +523,16 @@ result_t<void> Bus_espidf::ensureChannel(const i2s::AccessConfig& cfg)
         uint32_t rx_desc_num  = 0;
         uint32_t rx_frame_num = 0;
         if (want_tx) {
-            impl_espidf::calcDmaParams(_config.tx_buffer_size, frame_bytes, tx_desc_num, tx_frame_num, _dma_capacity);
+            const auto geometry = detail_espidf_i2s::planDmaDescriptors(_config.tx_buffer_size, frame_bytes);
+            tx_desc_num         = geometry.desc_num;
+            tx_frame_num        = geometry.frame_num;
+            _dma_capacity       = geometry.capacity_bytes;
         }
         if (want_rx) {
-            impl_espidf::calcDmaParams(_config.rx_buffer_size, frame_bytes, rx_desc_num, rx_frame_num,
-                                       _dma_rx_capacity);
+            const auto geometry = detail_espidf_i2s::planDmaDescriptors(_config.rx_buffer_size, frame_bytes);
+            rx_desc_num         = geometry.desc_num;
+            rx_frame_num        = geometry.frame_num;
+            _dma_rx_capacity    = geometry.capacity_bytes;
         }
 
         // --- Channel allocation. Role sets the clock direction (master generates
@@ -772,174 +746,129 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
     if (_tx_handle == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-
-    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.write_timeout_ms);
-    size_t done                      = 0;
-
-    while (src != nullptr && !src->eof() && done < len) {
-        auto span = src->peek(len - done);
-        if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
-        }
-        if (span.value().size == 0) {
-            break;
-        }
-
-        if (_expand_mono) {
-            // Duplicate each 16-bit sample into both slots via a bounce
-            // buffer. `written`/`done` stay in logical (mono) bytes for the
-            // caller; only _dma_in_flight counts physical bytes.
-            uint8_t bounce[960];
-            size_t avail = span.value().size;
-            if (avail > sizeof(bounce) / 2) {
-                avail = sizeof(bounce) / 2;
-            }
-            const size_t samples = avail / 2;
-            if (samples == 0) {
-                break;  // less than one whole sample available
-            }
-            for (size_t i = 0; i < samples; ++i) {
-                bounce[i * 4 + 0] = span.value().data[i * 2 + 0];
-                bounce[i * 4 + 1] = span.value().data[i * 2 + 1];
-                bounce[i * 4 + 2] = span.value().data[i * 2 + 0];
-                bounce[i * 4 + 3] = span.value().data[i * 2 + 1];
-            }
-            size_t written_phys = 0;
-            esp_err_t mret      = ::i2s_channel_write(_tx_handle, bounce, samples * 4, &written_phys, timeout_ticks);
-            // Same hazard as the plain path below: never leave the DMA on a
-            // partial frame. Complete the frame with short blocking writes
-            // (at most 3 bytes; one frame's space frees every frame period).
-            while ((written_phys & 3) != 0 && written_phys < samples * 4) {
-                size_t completed = 0;
-                (void)::i2s_channel_write(_tx_handle, bounce + written_phys, 4 - (written_phys & 3), &completed, 50);
-                if (completed == 0) {
-                    break;
-                }
-                written_phys += completed;
-            }
-            if (written_phys > 0) {
-                _dma_in_flight.fetch_add(written_phys, std::memory_order_relaxed);
-            }
-            const size_t written_logical = (written_phys / 4) * 2;
-            if (written_logical > 0) {
-                auto advanced = src->advance(written_logical);
-                if (!advanced.has_value()) {
-                    return m5::stl::make_unexpected(advanced.error());
-                }
-                done += written_logical;
-            }
-            if (mret != ESP_OK && mret != ESP_ERR_TIMEOUT) {
-                if (done == 0) {
-                    return m5::stl::make_unexpected(impl_espidf::mapEspErr(mret));
-                }
-                break;
-            }
-            if (mret == ESP_ERR_TIMEOUT || written_logical == 0) {
-                break;
-            }
-            continue;
-        }
-
-        if (_swap16) {
-            // HW v1 16-bit stereo: write through a bounce with each frame's L/R
-            // 16-bit halves transposed so the silicon's transpose lands the data
-            // back in standard order on the wire. Accounting is 1:1 (no mono
-            // expansion); only whole 4-byte frames are written so the swap never
-            // straddles a frame boundary.
-            alignas(4) uint8_t bounce[960];
-            size_t avail = span.value().size;
-            if (avail > sizeof(bounce)) {
-                avail = sizeof(bounce);
-            }
-            avail &= ~static_cast<size_t>(3);  // whole frames only
-            if (avail == 0) {
-                break;  // less than one whole frame available
-            }
-            // Copy into the bounce with each frame's L/R 16-bit halves transposed
-            // (one fused pass; leaves the caller's source buffer untouched).
-            impl_espidf::swapHalfwords(bounce, span.value().data, avail);
-            size_t written = 0;
-            esp_err_t sret = ::i2s_channel_write(_tx_handle, bounce, avail, &written, timeout_ticks);
-            // Never leave the DMA on a partial frame: a frame-straddling resume
-            // would desync the L/R swap from then on. One frame frees every frame
-            // period, so the short blocking completion is effectively instant.
-            while ((written & 3) != 0 && written < avail) {
-                size_t completed = 0;
-                (void)::i2s_channel_write(_tx_handle, bounce + written, 4 - (written & 3), &completed, 50);
-                if (completed == 0) {
-                    break;
-                }
-                written += completed;
-            }
-            // Fatal error first (mirror the plain path): on a first-chunk fatal
-            // error propagate it rather than returning a short success.
-            if (sret != ESP_OK && sret != ESP_ERR_TIMEOUT) {
-                if (done == 0) {
-                    return m5::stl::make_unexpected(impl_espidf::mapEspErr(sret));
-                }
-                break;
-            }
-            if (written > 0) {
-                _dma_in_flight.fetch_add(written, std::memory_order_relaxed);
-                // Advance the source only by whole frames: if completion above
-                // could not finish a frame (DMA wedged), never advance a partial
-                // frame's worth — that would desync the L/R swap on resume.
-                const size_t whole = written & ~static_cast<size_t>(3);
-                if (whole > 0) {
-                    auto advanced = src->advance(whole);
-                    if (!advanced.has_value()) {
-                        return m5::stl::make_unexpected(advanced.error());
-                    }
-                    done += whole;
-                }
-            }
-            if (sret == ESP_ERR_TIMEOUT || written == 0) {
-                break;
-            }
-            continue;
-        }
-
-        size_t written = 0;
-        esp_err_t ret  = ::i2s_channel_write(_tx_handle, span.value().data, span.value().size, &written, timeout_ticks);
-
-        // Never leave the stream on a half-sample boundary: with non-blocking
-        // writes against a nearly full DMA the driver can accept an odd byte
-        // count, and a one-byte phase shift turns all subsequent playback into
-        // harsh fs/2-sideband noise until the channel is re-initialised. One
-        // sample's worth of space frees every sample period, so a short
-        // blocking completion is effectively instant.
-        if ((written & 1) != 0 && written < span.value().size) {
-            size_t completed = 0;
-            (void)::i2s_channel_write(_tx_handle, span.value().data + written, 1, &completed, 50);
-            written += completed;
-        }
-
-        // Short write due to timeout is normal (design spec: short write OK).
-        // Other errors are propagated.
-        if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) {
-            if (done == 0) {
-                return m5::stl::make_unexpected(impl_espidf::mapEspErr(ret));
-            }
-            break;
-        }
-
-        if (written > 0) {
-            _dma_in_flight.fetch_add(written, std::memory_order_relaxed);
-            auto advanced = src->advance(written);
-            if (!advanced.has_value()) {
-                return m5::stl::make_unexpected(advanced.error());
-            }
-            done += written;
-        }
-
-        // A timeout ends the write: looping again would wait another full
-        // timeout window per chunk, exceeding the write_timeout_ms contract.
-        if (ret == ESP_ERR_TIMEOUT || written == 0) {
-            break;
-        }
+    if (_tx_stream_broken.load(std::memory_order_relaxed)) {
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
 
-    return done;
+    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.write_timeout_ms);
+
+    // Never leave the DMA on a partial frame: a frame-straddling resume would
+    // desync the mono duplication / L/R swap pairing, and even on the plain
+    // path a one-byte phase shift turns all subsequent playback into harsh
+    // fs/2-sideband noise until the channel is re-initialised. One frame's
+    // space frees every frame period, so the short blocking completion is
+    // effectively instant; a retry that accepts nothing means the DMA is
+    // wedged and the completion stops (chunk_policy.hpp owns the request
+    // math and, via the shape flags, the partial-tail consumption decision).
+    auto complete_tx_frames = [&](const uint8_t* base, size_t& written, size_t requested, size_t frame_bytes) -> bool {
+        if (!detail_espidf_i2s::driverProgressWithinRequest(requested, written)) {
+            return false;
+        }
+        size_t need = 0;
+        while ((need = detail_espidf_i2s::frameCompletionRequest(written, requested, frame_bytes)) != 0) {
+            size_t completed = 0;
+            (void)::i2s_channel_write(_tx_handle, base + written, need, &completed, 50);
+            if (!detail_espidf_i2s::driverProgressWithinRequest(need, completed)) {
+                return false;
+            }
+            if (completed == 0) {
+                break;
+            }
+            written += completed;
+        }
+        return true;
+    };
+    // Apply one chunk's verdict (chunk_policy.hpp): bytes the DMA accepted
+    // are counted in-flight and consumed unconditionally — even on a fatal
+    // driver error — so a retry can never replay audio that already reached
+    // the wire (the same consume-what-hit-the-wire rule as
+    // drainPairedTransactional). prior_done stays 0: the TX-side fatal
+    // short-success conversion lives in drainSourceStreaming itself.
+    auto settle_tx = [&](size_t written_phys, esp_err_t err,
+                         const detail_espidf_i2s::StreamChunkShape& shape) -> result_t<bus::StreamChunkOutcome> {
+        const auto verdict =
+            detail_espidf_i2s::judgeStreamChunk(written_phys, shape, impl_espidf::classifyEspErr(err), 0);
+        if (verdict.accounting_delta > 0) {
+            _dma_in_flight.fetch_add(verdict.accounting_delta, std::memory_order_relaxed);
+        }
+        if (verdict.incomplete_frame) {
+            _tx_stream_broken.store(true, std::memory_order_relaxed);
+        }
+        if (verdict.propagate_error) {
+            return m5::stl::make_unexpected(impl_espidf::mapEspErr(err));
+        }
+        if (verdict.incomplete_frame && verdict.logical_accepted == 0) {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        return bus::StreamChunkOutcome{verdict.logical_accepted, verdict.stop};
+    };
+
+    // Streaming drain (bus/transfer_drain.hpp): the shared loop owns the
+    // peek/advance ordering and the progress-vs-error policy; each chunk
+    // callable reports the LOGICAL source bytes the DMA consumed. A
+    // chunk-level timeout stops the drain: looping again would wait another
+    // full timeout window per chunk, exceeding the write_timeout_ms contract.
+    auto drained =
+        bus::drainSourceStreaming(src, len, [&](data::ConstDataSpan span, size_t) -> result_t<bus::StreamChunkOutcome> {
+            if (_expand_mono) {
+                // Duplicate each 16-bit sample into both slots via a bounce
+                // buffer. Accepted bytes stay logical (mono) for the caller;
+                // only _dma_in_flight counts physical bytes.
+                uint8_t bounce[960];
+                const size_t samples = detail_espidf_i2s::planMonoConversionSamples(span.size, sizeof(bounce));
+                if (samples == 0) {
+                    return bus::StreamChunkOutcome{0, true};  // less than one whole sample available
+                }
+                const size_t physical_request =
+                    detail_espidf_i2s::duplicateMono16ToStereoPairs(bounce, span.data, samples);
+                size_t written_phys = 0;
+                esp_err_t mret =
+                    ::i2s_channel_write(_tx_handle, bounce, physical_request, &written_phys, timeout_ticks);
+                if (!complete_tx_frames(bounce, written_phys, physical_request, 4)) {
+                    _tx_stream_broken.store(true, std::memory_order_relaxed);
+                    return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                }
+                return settle_tx(written_phys, mret, detail_espidf_i2s::kMonoExpandTxShape);
+            }
+
+            if (_swap16) {
+                // HW v1 16-bit stereo: write through a bounce with each frame's
+                // L/R 16-bit halves transposed so the silicon's transpose lands
+                // the data back in standard order on the wire. Accounting is 1:1
+                // (no mono expansion); only whole 4-byte frames are written so
+                // the swap never straddles a frame boundary.
+                alignas(4) uint8_t bounce[960];
+                const size_t avail = detail_espidf_i2s::planWholeFrameChunk(span.size, 4, sizeof(bounce));
+                if (avail == 0) {
+                    return bus::StreamChunkOutcome{0, true};  // less than one whole frame available
+                }
+                // Copy into the bounce with each frame's L/R 16-bit halves
+                // transposed (one fused pass; leaves the caller's source buffer
+                // untouched).
+                detail_espidf_i2s::swapHalfwords(bounce, span.data, avail);
+                size_t written = 0;
+                esp_err_t sret = ::i2s_channel_write(_tx_handle, bounce, avail, &written, timeout_ticks);
+                if (!complete_tx_frames(bounce, written, avail, 4)) {
+                    _tx_stream_broken.store(true, std::memory_order_relaxed);
+                    return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                }
+                return settle_tx(written, sret, detail_espidf_i2s::kStereoSwap16Shape);
+            }
+
+            const size_t want = detail_espidf_i2s::planWholeFrameChunk(span.size, 2);
+            if (want == 0) {
+                return bus::StreamChunkOutcome{0, true};
+            }
+            size_t written = 0;
+            esp_err_t ret  = ::i2s_channel_write(_tx_handle, span.data, want, &written, timeout_ticks);
+            if (!complete_tx_frames(span.data, written, want, 2)) {
+                _tx_stream_broken.store(true, std::memory_order_relaxed);
+                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            }
+            return settle_tx(written, ret, detail_espidf_i2s::kPlainSample16Shape);
+        });
+    context.runtime.transfer_progress = drained.sent;
+    return drained.publicResult();
 }
 
 // ---------------------------------------------------------------------------
@@ -958,6 +887,9 @@ result_t<size_t> Bus_espidf::writableBytesBackend(bus::OperationContext<i2s::Acc
     // No TX channel on this bus (RX-only wiring): nothing is writable.
     if (_tx_handle == nullptr) {
         return static_cast<size_t>(0);
+    }
+    if (_tx_stream_broken.load(std::memory_order_relaxed)) {
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
 
     const size_t in_flight = _dma_in_flight.load(std::memory_order_relaxed);
@@ -983,200 +915,167 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
     if (_rx_handle == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-
-    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.read_timeout_ms);
-    size_t done                      = 0;
-
-    while (dst != nullptr && !dst->closed() && done < len) {
-        // Reserve scratch from the sink; the captured DMA bytes land there.
-        auto reserved = dst->reserve(len - done);
-        if (!reserved.has_value()) {
-            return m5::stl::make_unexpected(reserved.error());
+    if (_rx_stream_broken.load(std::memory_order_relaxed)) {
+        // The fence blocks NEW transport I/O, not delivery: logical bytes
+        // already decoded into the retained staging predate the phase loss
+        // and are still valid, and spec/design/i2s.md promises pending is
+        // delivered before anything else and discarded only by a successful
+        // close()+init(). Drain the staging with a callable that never
+        // touches i2s_channel_read; once it runs dry, the error surfaces.
+        if (_rx_drain_state.pendingBytes() == 0) {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
         }
-        size_t want = reserved.value().size;
-        if (want == 0) {
-            break;  // sink is full
-        }
-
-        if (_collapse_mono_rx) {
-            // Mono capture: the DMA delivers stereo-shaped physical pairs, so
-            // read them into a bounce buffer and keep the left slot of each
-            // frame as the logical mono sample. With a mono TX the pair is
-            // duplicated. `want` (and `done`) stay in logical bytes; only the
-            // i2s_channel_read size is physical.
-            uint8_t bounce[960];
-            size_t logical_cap = want;
-            if (logical_cap > sizeof(bounce) / 2) {
-                logical_cap = sizeof(bounce) / 2;
-            }
-            const size_t samples = logical_cap / 2;  // 2 bytes per 16-bit mono sample
-            if (samples == 0) {
-                break;  // less than one whole sample of room
-            }
-            size_t read_phys = 0;
-            esp_err_t rret   = ::i2s_channel_read(_rx_handle, bounce, samples * 4, &read_phys, timeout_ticks);
-            // Never leave the stream on a partial physical frame (4 bytes): a
-            // one-sample phase shift would swap the L/R slots from then on.
-            while ((read_phys & 3) != 0 && read_phys < samples * 4) {
-                size_t completed = 0;
-                (void)::i2s_channel_read(_rx_handle, bounce + read_phys, 4 - (read_phys & 3), &completed, 50);
-                if (completed == 0) {
-                    break;
-                }
-                read_phys += completed;
-            }
-            const size_t got_samples = read_phys / 4;
-            if (got_samples > 0) {
-#if SOC_I2S_HW_VERSION_1
-                // HW v1 transposes the two 16-bit halves in every DMA word;
-                // raw pair[1] is therefore the physical left slot. Mono TX
-                // duplicates L/R so the distinction only shows with an
-                // external source whose slots differ.
-                constexpr bool kHwVersion1 = true;
-#else
-                constexpr bool kHwVersion1 = false;
-#endif
-                const size_t got_logical = detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(
-                    reserved.value().data, bounce, got_samples, kHwVersion1);
-                auto committed = dst->commit(got_logical);
-                if (!committed.has_value()) {
-                    return m5::stl::make_unexpected(committed.error());
-                }
-                // Clamped subtraction on the physical accounting.
-                size_t cur = _dma_rx_available.load(std::memory_order_relaxed);
-                while (cur != 0) {
-                    const size_t dec  = (read_phys < cur) ? read_phys : cur;
-                    const size_t next = cur - dec;
-                    if (_dma_rx_available.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
-                        break;
-                    }
-                }
-                done += got_logical;
-            }
-            if (rret != ESP_OK && rret != ESP_ERR_TIMEOUT) {
-                if (done == 0) {
-                    return m5::stl::make_unexpected(impl_espidf::mapEspErr(rret));
-                }
-                break;
-            }
-            if (rret == ESP_ERR_TIMEOUT || got_samples == 0) {
-                break;
-            }
-            continue;
-        }
-
-        if (_swap16) {
-            // HW v1 16-bit stereo: capture whole frames, then transpose each
-            // frame's L/R 16-bit halves in place to undo the silicon's transpose
-            // (the wire carries standard Philips). Round to 4-byte frames and
-            // complete any partial frame so the swap never straddles a boundary.
-            want &= ~static_cast<size_t>(3);
-            if (want == 0) {
-                break;  // less than one whole frame of room
-            }
-            size_t read_bytes = 0;
-            esp_err_t sret    = ::i2s_channel_read(_rx_handle, reserved.value().data, want, &read_bytes, timeout_ticks);
-            while ((read_bytes & 3) != 0 && read_bytes < want) {
-                size_t completed = 0;
-                (void)::i2s_channel_read(_rx_handle, reserved.value().data + read_bytes, 4 - (read_bytes & 3),
-                                         &completed, 50);
-                if (completed == 0) {
-                    break;
-                }
-                read_bytes += completed;
-            }
-            impl_espidf::swapHalfwords(reserved.value().data, reserved.value().data, read_bytes);
-            if (sret != ESP_OK && sret != ESP_ERR_TIMEOUT) {
-                if (done == 0) {
-                    return m5::stl::make_unexpected(impl_espidf::mapEspErr(sret));
-                }
-                break;
-            }
-            if (read_bytes > 0) {
-                // Commit only whole frames: swap16Frames leaves a trailing partial
-                // frame untouched (completion above could not finish it), so never
-                // expose an unswapped half-frame to the caller. The partial bytes
-                // were still drained from the DMA, so decrement the full count.
-                const size_t whole = read_bytes & ~static_cast<size_t>(3);
-                if (whole > 0) {
-                    auto committed = dst->commit(whole);
-                    if (!committed.has_value()) {
-                        return m5::stl::make_unexpected(committed.error());
-                    }
-                    done += whole;
-                }
-                size_t cur = _dma_rx_available.load(std::memory_order_relaxed);
-                while (cur != 0) {
-                    const size_t dec  = (read_bytes < cur) ? read_bytes : cur;
-                    const size_t next = cur - dec;
-                    if (_dma_rx_available.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
-                        break;
-                    }
-                }
-            }
-            if (sret == ESP_ERR_TIMEOUT || read_bytes == 0) {
-                break;
-            }
-            continue;
-        }
-
-        // Round the request DOWN to a whole 16-bit sample before reading: when
-        // `want` is odd and i2s_channel_read happens to return exactly `want`,
-        // the completion guard below (which only fires on a short read) is
-        // skipped and an odd byte count would be committed — a one-byte phase
-        // shift that turns every later sample into fs/2-sideband noise.
-        want &= ~static_cast<size_t>(1);
-        if (want == 0) {
-            break;  // less than one whole sample of room
-        }
-
-        size_t read_bytes = 0;
-        esp_err_t ret     = ::i2s_channel_read(_rx_handle, reserved.value().data, want, &read_bytes, timeout_ticks);
-
-        // Never leave the stream on a half-sample boundary (2 bytes): a one-byte
-        // phase shift turns subsequent samples into noise (the TX path guards the
-        // same hazard). One sample's worth frees every sample period, so a short
-        // blocking completion is effectively instant.
-        if ((read_bytes & 1) != 0 && read_bytes < want) {
-            size_t completed = 0;
-            (void)::i2s_channel_read(_rx_handle, reserved.value().data + read_bytes, 1, &completed, 50);
-            read_bytes += completed;
-        }
-
-        // Short read due to timeout is normal (continuous stream, short read OK).
-        // Other errors are propagated.
-        if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) {
-            if (done == 0) {
-                return m5::stl::make_unexpected(impl_espidf::mapEspErr(ret));
-            }
-            break;
-        }
-
-        if (read_bytes > 0) {
-            auto committed = dst->commit(read_bytes);
-            if (!committed.has_value()) {
-                return m5::stl::make_unexpected(committed.error());
-            }
-            // Clamped subtraction on the captured-bytes accounting.
-            size_t cur = _dma_rx_available.load(std::memory_order_relaxed);
-            while (cur != 0) {
-                const size_t dec  = (read_bytes < cur) ? read_bytes : cur;
-                const size_t next = cur - dec;
-                if (_dma_rx_available.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
-                    break;
-                }
-            }
-            done += read_bytes;
-        }
-
-        // A timeout ends the read: looping again would wait another full timeout
-        // window per chunk, exceeding the read_timeout_ms contract.
-        if (ret == ESP_ERR_TIMEOUT || read_bytes == 0) {
-            break;
-        }
+        auto drained =
+            bus::drainSinkStreaming(_rx_drain_state, *localResources().memory, dst, len,
+                                    [](data::DataSpan, size_t) -> result_t<bus::StreamChunkOutcome> {
+                                        return bus::StreamChunkOutcome{0, true};  // pending only, no transport
+                                    });
+        context.runtime.transfer_progress = drained.committed;
+        return drained.publicResult();
     }
 
-    return done;
+    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.read_timeout_ms);
+
+    // Never leave the stream on a partial physical frame: a phase shift would
+    // swap the L/R slots (conversion paths) or turn every later sample into
+    // fs/2-sideband noise (plain path). One frame's worth frees every frame
+    // period, so the short blocking completion is effectively instant; a
+    // retry that delivers nothing means the DMA is wedged and the completion
+    // stops (chunk_policy.hpp owns the request math).
+    auto complete_rx_frames = [&](uint8_t* base, size_t& read_bytes, size_t requested, size_t frame_bytes) -> bool {
+        if (!detail_espidf_i2s::driverProgressWithinRequest(requested, read_bytes)) {
+            return false;
+        }
+        size_t need = 0;
+        while ((need = detail_espidf_i2s::frameCompletionRequest(read_bytes, requested, frame_bytes)) != 0) {
+            size_t completed = 0;
+            (void)::i2s_channel_read(_rx_handle, base + read_bytes, need, &completed, 50);
+            if (!detail_espidf_i2s::driverProgressWithinRequest(need, completed)) {
+                return false;
+            }
+            if (completed == 0) {
+                break;
+            }
+            read_bytes += completed;
+        }
+        return true;
+    };
+    // Apply one chunk's verdict (chunk_policy.hpp): the physical bytes left
+    // the DMA either way, so the accounting delta is applied even when the
+    // verdict then surfaces a fatal error; captured audio is committed even
+    // when the driver reports a fatal error after progress (the transfer
+    // prefers reporting progress; the error resurfaces on the next read —
+    // the verdict swallows it and stops, per the drainSinkStreaming
+    // contract, which is why prior_done participates here unlike settle_tx).
+    auto settle_rx = [&](size_t read_phys, esp_err_t err, const detail_espidf_i2s::StreamChunkShape& shape,
+                         size_t done) -> result_t<bus::StreamChunkOutcome> {
+        const auto verdict =
+            detail_espidf_i2s::judgeStreamChunk(read_phys, shape, impl_espidf::classifyEspErr(err), done);
+        if (verdict.accounting_delta > 0) {
+            impl_espidf::decrementClamped(_dma_rx_available, verdict.accounting_delta);
+        }
+        if (verdict.incomplete_frame) {
+            _rx_stream_broken.store(true, std::memory_order_relaxed);
+        }
+        if (verdict.propagate_error) {
+            return m5::stl::make_unexpected(impl_espidf::mapEspErr(err));
+        }
+        if (verdict.incomplete_frame && verdict.logical_accepted == 0 && done == 0) {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        return bus::StreamChunkOutcome{verdict.logical_accepted, verdict.stop};
+    };
+    auto reject_rx_integrity = [&](size_t done) -> result_t<bus::StreamChunkOutcome> {
+        _rx_stream_broken.store(true, std::memory_order_relaxed);
+        if (done > 0) {
+            return bus::StreamChunkOutcome{0, true};
+        }
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    };
+
+    // Streaming drain (bus/transfer_drain.hpp): the shared loop owns the
+    // reserve/commit ordering; each chunk callable reports the LOGICAL bytes
+    // it filled into the lent span. A chunk-level timeout stops the drain:
+    // looping again would wait another full timeout window per chunk,
+    // exceeding the read_timeout_ms contract.
+    auto drained = bus::drainSinkStreaming(
+        _rx_drain_state, *localResources().memory, dst, len,
+        [&](data::DataSpan span, size_t done) -> result_t<bus::StreamChunkOutcome> {
+            if (_collapse_mono_rx) {
+                // Mono capture: the DMA delivers stereo-shaped physical pairs,
+                // so read them into a bounce buffer and keep the left slot of
+                // each frame as the logical mono sample. With a mono TX the
+                // pair is duplicated. Accepted bytes stay logical; only the
+                // i2s_channel_read size is physical.
+                uint8_t bounce[960];
+                const size_t samples = detail_espidf_i2s::planMonoConversionSamples(span.size, sizeof(bounce));
+                if (samples == 0) {
+                    return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
+                }
+                size_t read_phys = 0;
+                esp_err_t rret   = ::i2s_channel_read(_rx_handle, bounce, samples * 4, &read_phys, timeout_ticks);
+                if (!complete_rx_frames(bounce, read_phys, samples * 4, 4)) {
+                    return reject_rx_integrity(done);
+                }
+                const size_t got_samples = read_phys / 4;
+                if (got_samples > 0) {
+#if SOC_I2S_HW_VERSION_1
+                    // HW v1 transposes the two 16-bit halves in every DMA word;
+                    // raw pair[1] is therefore the physical left slot. Mono TX
+                    // duplicates L/R so the distinction only shows with an
+                    // external source whose slots differ.
+                    constexpr bool kHwVersion1 = true;
+#else
+                    constexpr bool kHwVersion1 = false;
+#endif
+                    (void)detail_espidf_i2s::collapseStereo16RxPairsToMonoLeft(span.data, bounce, got_samples,
+                                                                               kHwVersion1);
+                }
+                return settle_rx(read_phys, rret, detail_espidf_i2s::kMonoCollapseRxShape, done);
+            }
+
+            if (_swap16) {
+                // HW v1 16-bit stereo: capture whole frames, then transpose
+                // each frame's L/R 16-bit halves in place to undo the
+                // silicon's transpose (the wire carries standard Philips).
+                // Round to 4-byte frames and complete any partial frame so the
+                // swap never straddles a boundary; the shape commits only
+                // whole frames — an unswapped half-frame must never reach the
+                // caller — while the full physical count leaves the accounting.
+                const size_t want = detail_espidf_i2s::planWholeFrameChunk(span.size, 4);
+                if (want == 0) {
+                    return bus::StreamChunkOutcome{0, true};  // less than one whole frame of room
+                }
+                size_t read_bytes = 0;
+                esp_err_t sret    = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, timeout_ticks);
+                if (!complete_rx_frames(span.data, read_bytes, want, 4)) {
+                    return reject_rx_integrity(done);
+                }
+                // In-place transpose; a trailing partial frame is left as-is
+                // (the whole-frames-only commit hides it from the caller).
+                detail_espidf_i2s::swapHalfwords(span.data, span.data, read_bytes);
+                return settle_rx(read_bytes, sret, detail_espidf_i2s::kStereoSwap16Shape, done);
+            }
+
+            // Round the request DOWN to a whole 16-bit sample before reading:
+            // when the lent span is odd-sized and i2s_channel_read happens to
+            // return exactly that size, the completion pass (which only fires
+            // on a short read) is skipped and an odd byte count would be
+            // committed — a one-byte phase shift that turns every later sample
+            // into fs/2-sideband noise.
+            const size_t want = detail_espidf_i2s::planWholeFrameChunk(span.size, 2);
+            if (want == 0) {
+                return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
+            }
+            size_t read_bytes = 0;
+            esp_err_t ret     = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, timeout_ticks);
+            if (!complete_rx_frames(span.data, read_bytes, want, 2)) {
+                return reject_rx_integrity(done);
+            }
+            return settle_rx(read_bytes, ret, detail_espidf_i2s::kPlainSample16Shape, done);
+        });
+    context.runtime.transfer_progress = drained.committed;
+    return drained.publicResult();
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,11 +1095,22 @@ result_t<size_t> Bus_espidf::readableBytesBackend(bus::OperationContext<i2s::Acc
     if (_rx_handle == nullptr) {
         return static_cast<size_t>(0);
     }
+    if (_rx_stream_broken.load(std::memory_order_relaxed)) {
+        // Retained pending stays readable through the fence (see readBackend);
+        // the error surfaces only once nothing deliverable remains.
+        const size_t pending = _rx_drain_state.pendingBytes();
+        if (pending == 0) {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        return pending;
+    }
 
     const size_t available = _dma_rx_available.load(std::memory_order_relaxed);
     // Public accounting stays in logical (mono) bytes; the physical capture is
     // stereo-shaped physical pairs in mono mode, so halve it.
-    return _collapse_mono_rx ? available / 2 : available;
+    const size_t logical = _collapse_mono_rx ? available / 2 : available;
+    const size_t pending = _rx_drain_state.pendingBytes();
+    return logical > static_cast<size_t>(-1) - pending ? static_cast<size_t>(-1) : logical + pending;
 }
 
 }  // namespace m5::hal::v2::i2s

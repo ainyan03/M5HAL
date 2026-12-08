@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Host regression harness for the espidf I2C slave backend's classic-ESP32
 // (no clock-stretch) BE flavor register-map ISR fast path
-// (m5_hal/variants/frameworks/espidf/hal/i2c/slave.inl's
-// M5HAL_ESPIDF_I2C_SLAVE_LL_BE section, bound via
+// (m5_hal/variants/frameworks/espidf/hal/i2c/slave_ll_be.inl, the flavor body
+// slave.inl selects under M5HAL_ESPIDF_I2C_SLAVE_LL_BE, bound via
 // m5_hal/hal/v2/i2c/slave.hpp's ISlaveBus::bindIsrRegMap). The backend under
 // test compiles UNMODIFIED against the same fake IDF header tree as
 // ../test_espidf_i2c_slave/, except this env's M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_NO_STRETCH_CAPABILITY
-// build flag flips soc/soc_caps.h's SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE to 0,
-// which selects M5HAL_ESPIDF_I2C_SLAVE_LL_BE instead of
+// build flag leaves soc/soc_caps.h's SOC_I2C_SLAVE_CAN_GET_STRETCH_CAUSE
+// undefined, which selects M5HAL_ESPIDF_I2C_SLAVE_LL_BE instead of
 // M5HAL_ESPIDF_I2C_SLAVE_LL -- see ../fakes/README.md.
 //
-// The LL flavor's harness (../test_espidf_i2c_slave/) exercises the shared
-// legacy wire-frame-window machinery (RX/TX rings, STOP races); this one is scoped
-// to what is DIFFERENT about the BE fast path: the ISR interprets RX bytes as
-// register-map pointer/data directly (bypassing the Transaction rx[]/tx[]
-// rings entirely) and keeps the TX FIFO pre-composed from reg_file/onRead.
+// The LL flavor's harness (../test_espidf_i2c_slave/) exercises the queued and
+// RegMap lifecycles under clock stretch. This one additionally pins what differs
+// about the BE fast path: the ISR interprets RegMap RX bytes as pointer/register
+// data directly and keeps the TX FIFO pre-composed from reg_file/onRead.
 // Each TEST scripts fake ISR events (fireIsr(), which pokes the fake
 // i2c_dev_t model and synchronously invokes the captured ISR handler) and
 // inspects the resulting fake TX/RX FIFO content and hook call counts --
@@ -23,14 +22,11 @@
 // what IS in reach, and is what these tests pin, is that the compose/ingest
 // happens INSIDE one ISR pass rather than needing a later task wakeup.
 //
-// serve()'s fast-path branch itself (SlaveRegMapAccessor::serve() waiting on
-// wireFrameComplete()) is NOT exercised here: this harness's fake
-// FreeRTOS never actually blocks a task (../fakes/README.md "No scheduler"),
-// so a serve() call on a transaction that has not yet been completed by a
-// STOP fireIsr() would spin the test process forever instead of failing.
-// Every scenario below instead drives the underlying SlaveStreamAccessor
-// (acc.stream()) directly with a non-blocking openWireFrame(0), mirroring
-// ../test_espidf_i2c_slave/'s kBeginNonBlocking pattern.
+// Every scenario opens the regmap Access through Harness's embedded
+// beginAccess() (BE has no clock stretch to compose a reply under, so
+// beginAccess primes the TX FIFO from reg_file/onRead right there) and then
+// drives fake ISR events directly, inspecting the resulting fake TX/RX FIFO
+// content, reg_file, and hook call counts.
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -66,22 +62,15 @@ using m5::hal::v2::i2c::SlaveAccessor;
 using m5::hal::v2::i2c::SlaveBus_espidf;
 using m5::hal::v2::i2c::SlaveBusConfig;
 using m5::hal::v2::i2c::SlaveRegMapAccessor;
-using m5::hal::v2::i2c::SlaveStreamAccessor;
-
-// Same non-blocking-open rationale as ../test_espidf_i2c_slave/: every
-// scenario fires the ISR before the accessor opens, so the transaction it
-// wants is ALWAYS already allocated.
-constexpr uint32_t kBeginNonBlocking = 0;
 
 i2c_dev_t& fakeHw();
 
 SlaveBusConfig makeConfig()
 {
     SlaveBusConfig cfg;
-    cfg.pin_scl                  = 1;
-    cfg.pin_sda                  = 2;
-    cfg.address                  = 0x42;
-    cfg.legacy_wire_frame_window = true;
+    cfg.pin_scl = 1;
+    cfg.pin_sda = 2;
+    cfg.address = 0x42;
     // TxUnderrun::Fill is the default already -- BE rejects ::Stretch at
     // init() (no clock stretch to hold a reply compose on), so this is the
     // only legal value here.
@@ -101,6 +90,18 @@ TEST(EspidfI2cSlaveBeHostHarness, DefaultQueuedLifecycleStartsFenced)
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
     EXPECT_TRUE(fakeHw().slave_address_10bit);
     EXPECT_EQ(fakeHw().int_ena, 0u);
+}
+
+TEST(EspidfI2cSlaveBeHostHarness, InitRejectsNonFillTxUnderrunPolicy)
+{
+    for (auto policy : {m5::hal::v2::i2c::TxUnderrun::Stretch, static_cast<m5::hal::v2::i2c::TxUnderrun>(0xFF)}) {
+        SlaveBus_espidf bus;
+        auto cfg          = makeConfig();
+        cfg.tx_underrun   = policy;
+        const auto result = bus.init(cfg);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    }
 }
 
 // Fake device model access -- see ../test_espidf_i2c_slave/'s identical
@@ -160,15 +161,16 @@ void countingOnWrite(uint8_t reg, uint8_t value, void* ctx)
 
 // Owns a fresh SlaveBus_espidf, inits it (BE flavor: M5HAL_TEST_ESPIDF_I2C_SLAVE_HOST_NO_STRETCH_CAPABILITY
 // makes M5HAL_ESPIDF_I2C_SLAVE_LL_BE win -- see this file's header comment),
-// THEN constructs the SlaveRegMapAccessor -- that ORDER matters:
-// SlaveRegMapAccessor's constructor calls bindIsrRegMap immediately, which
-// primes the TX FIFO from reg_file right away only once _hw is set (a no-op
-// otherwise, see rebuildTxRegMapLocked's header contract), matching the
-// real device fixture's own bus.init() -> accessor construction order
-// (test/v2/hil/i2c_slave/device/i2c_slave.cpp). acc is built in the
-// constructor BODY (not a same-class member with in-class initializers) so
-// it runs strictly after bus.init(), not interleaved by member declaration
-// order.
+// constructs the SlaveRegMapAccessor, wires the optional hooks (inactive-only,
+// so they must be set BEFORE the Access binds), then opens the Access --
+// beginAccess() is what binds and primes the TX FIFO from reg_file/onRead
+// (BE has no clock stretch to compose a reply under: a read arriving before
+// the first write/STOP must find the reply already staged), matching the
+// real device fixture's own bus.init() -> accessor construction ->
+// beginAccess order (test/v2/hil/i2c_slave/device/i2c_slave.cpp). The
+// destructor ends the still-live Access (SlaveRegMapAccessor's own
+// destructor calls endAccess() while inAccess()), so tests need no explicit
+// teardown call.
 struct Harness {
     uint8_t reg_file[256] = {};
     SlaveBus_espidf bus;
@@ -177,11 +179,7 @@ struct Harness {
     // counters == nullptr: no hooks (fast path serves reg_file directly).
     // counters != nullptr: wires countingOnRead/countingOnWrite in, with
     // counters->reg_file pointed at THIS Harness's own backing store BEFORE
-    // setOnRead/setOnWrite can trigger a bind-time compose that calls them --
-    // acc->setOnRead's immediate rebind+rebuild (see SlaveRegMapAccessor::
-    // rebindIsrRegMapIfBound) invokes countingOnRead synchronously, so
-    // counters->reg_file must already be valid at that point, not wired up
-    // by the caller afterwards.
+    // beginAccess's prime can call them.
     explicit Harness(HookCounters* counters = nullptr)
     {
         for (int i = 0; i < 256; ++i) {
@@ -194,21 +192,14 @@ struct Harness {
         acc = std::make_unique<SlaveRegMapAccessor>(bus, DataSpan{reg_file, sizeof(reg_file)});
         if (counters != nullptr) {
             counters->reg_file = reg_file;
-            acc->setOnRead(&countingOnRead, counters);
-            acc->setOnWrite(&countingOnWrite, counters);
+            auto on_read_set   = acc->setOnRead(&countingOnRead, counters);
+            EXPECT_TRUE(on_read_set.has_value()) << "err=" << m5::hal::v2::error::toString(on_read_set.error());
+            auto on_write_set = acc->setOnWrite(&countingOnWrite, counters);
+            EXPECT_TRUE(on_write_set.has_value()) << "err=" << m5::hal::v2::error::toString(on_write_set.error());
         }
-    }
-};
-
-struct StreamHarness {
-    SlaveBus_espidf bus;
-    SlaveStreamAccessor acc{bus};
-
-    StreamHarness()
-    {
-        auto r = bus.init(makeConfig());
-        if (!r.has_value()) {
-            ADD_FAILURE() << "bus.init failed: err=" << m5::hal::v2::error::toString(r.error());
+        auto begun = acc->beginAccess(100);
+        if (!begun.has_value()) {
+            ADD_FAILURE() << "beginAccess failed: err=" << m5::hal::v2::error::toString(begun.error());
         }
     }
 };
@@ -229,9 +220,7 @@ struct QueueHarness {
 
     QueueHarness()
     {
-        auto cfg                     = makeConfig();
-        cfg.legacy_wire_frame_window = false;
-        auto r                       = bus.init(cfg);
+        auto r = bus.init(makeConfig());
         if (!r.has_value()) ADD_FAILURE() << "bus.init failed: " << m5::hal::v2::error::toString(r.error());
     }
 };
@@ -270,6 +259,42 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, ByteRxAndEndLifecycle)
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
 }
 
+TEST(EspidfI2cSlaveBeQueuedHostHarness, EndAccessRxCommitFailureAccountsDroppedBytesAndBreaksAcceptance)
+{
+    QueueHarness h;
+    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    const std::array<uint8_t, 3> wire{0x41, 0x42, 0x43};
+    primeRxFifo(wire);
+    h.bus.testFailNextQueuedRxCommit();
+
+    auto ended = h.acc.endAccess(100);
+    ASSERT_FALSE(ended.has_value());
+    EXPECT_EQ(ended.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(h.acc.rxStatus().dropped_bytes, wire.size());
+    EXPECT_FALSE(h.acc.beginAccess(0).has_value());
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, QueuedTxProgressWakesConsumerAfterWritableAdvances)
+{
+    QueueHarness h;
+    std::array<uint8_t, 128> reply{};
+    std::iota(reply.begin(), reply.end(), 0);
+    ASSERT_TRUE(h.acc.write({reply.data(), reply.size()}).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    EXPECT_EQ(h.acc.writable(), 0u);
+
+    // BE preloads one hardware FIFO. Only observed clock progress may pop
+    // caller bytes; the producer wake must follow that visible capacity change.
+    // Drive progress before the first wait to pin init-time latch creation.
+    fakeHw().txfifo_count = 0;
+    fireIsr(I2C_TXFIFO_WM_INT_ENA_M, /*is_read=*/true);
+    EXPECT_GT(h.acc.writable(), 0u);
+    auto woken = h.bus.waitForActivity(&h.acc, 0);
+    ASSERT_TRUE(woken.has_value());
+    EXPECT_TRUE(*woken);
+    EXPECT_TRUE(h.acc.endAccess(100).has_value());
+}
+
 TEST(EspidfI2cSlaveBeQueuedHostHarness, EndFenceCannotBeReopenedByPendingWorker)
 {
     QueueHarness h;
@@ -295,12 +320,144 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapBindingIsRejectedDuringQueuedAcces
     std::array<uint8_t, 256> registers{};
     m5::hal::v2::i2c::IsrRegMapBinding binding;
     binding.reg_file = {registers.data(), registers.size()};
-    EXPECT_FALSE(h.bus.bindIsrRegMap(&binding));
+    auto bound       = h.bus.bindIsrRegMap(nullptr, &binding);
+    ASSERT_FALSE(bound.has_value());
+    EXPECT_EQ(bound.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
     EXPECT_TRUE(std::equal(queued_prefix.begin(), queued_prefix.end(), fakeHw().txfifo));
     ASSERT_TRUE(h.acc.endAccess(100).has_value());
-    EXPECT_TRUE(h.bus.bindIsrRegMap(&binding));
+    EXPECT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding).has_value());
     h.bus.unbindIsrRegMap(&binding);
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, OwnedBindingDispatchesBeginToRegMapLifecycle)
+{
+    QueueHarness h;
+    std::array<uint8_t, 256> registers{};
+    for (int i = 0; i < 256; ++i) {
+        registers[i] = static_cast<uint8_t>(i);
+    }
+    m5::hal::v2::i2c::IsrRegMapBinding binding;
+    binding.reg_file = {registers.data(), registers.size()};
+    ASSERT_TRUE(h.bus.bindIsrRegMap(&h.acc, &binding).has_value());
+
+    // The bound accessor's beginAccess dispatches to the regmap lifecycle:
+    // armed at the real address with the TX FIFO primed from the register map
+    // (BE prime -- no stretch to compose under), no worker/bridge involved.
+    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    EXPECT_EQ(fakeHw().slave_address, makeConfig().address);
+    EXPECT_FALSE(fakeHw().slave_address_10bit);
+    ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
+    EXPECT_EQ(fakeHw().txfifo[0], 0x00);
+
+    // endAccess parks and quiesces; the binding itself stays with the caller
+    // (unbinding is the accessor's teardown, not the operation's).
+    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
+    EXPECT_TRUE(fakeHw().slave_address_10bit);
+    EXPECT_TRUE(h.bus.bindIsrRegMap(&h.acc, &binding).has_value()) << "same-struct re-bind after end";
+    h.bus.unbindIsrRegMap(&binding);
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, CapabilitiesDeclareIsrRegMapButNoBackPressure)
+{
+    SlaveBus_espidf bus;
+    SlaveBusConfig cfg;
+    cfg.pin_scl = 1;
+    cfg.pin_sda = 2;
+    cfg.address = 0x42;
+    ASSERT_TRUE(bus.init(cfg).has_value());
+    auto caps = bus.capabilities();
+    EXPECT_FALSE(caps.supports(m5::hal::v2::bus::BusFeature::SlaveRxBackPressure))
+        << "BE has no stretch: overrun drops and must not claim back-pressure";
+    EXPECT_TRUE(caps.supports(m5::hal::v2::bus::BusFeature::IsrRegMap));
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapAccessorBindsInsideItsOwnAccess)
+{
+    SlaveBus_espidf bus;
+    SlaveBusConfig cfg;
+    cfg.pin_scl = 1;
+    cfg.pin_sda = 2;
+    cfg.address = 0x42;
+    ASSERT_TRUE(bus.init(cfg).has_value());
+    EXPECT_EQ(fakeHw().slave_address, 0x3FFu) << "init parks until an Access arms";
+
+    uint8_t reg_file[256];
+    for (int i = 0; i < 256; ++i) {
+        reg_file[i] = static_cast<uint8_t>(i);
+    }
+    SlaveRegMapAccessor acc{bus, DataSpan{reg_file, sizeof(reg_file)}};
+    EXPECT_EQ(fakeHw().slave_address, 0x3FFu) << "the construction bind must not arm the comparator";
+
+    ASSERT_TRUE(acc.beginAccess(100).has_value());
+    EXPECT_TRUE(acc.inAccess());
+    EXPECT_EQ(fakeHw().slave_address, 0x42u);
+    EXPECT_FALSE(fakeHw().slave_address_10bit);
+    ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen) << "BE primes at begin";
+    EXPECT_EQ(fakeHw().txfifo[0], 0x00);
+
+    // Hook exchange is inactive-only inside an Access.
+    auto swap = acc.setOnRead(nullptr, nullptr);
+    ASSERT_FALSE(swap.has_value());
+    EXPECT_EQ(swap.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+
+    // One WTR served entirely by the ISR inside the Access.
+    primeRxFifo(std::vector<uint8_t>{0x10, 0xAA});
+    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
+    EXPECT_EQ(reg_file[0x10], 0xAA);
+    EXPECT_EQ(fakeHw().txfifo[0], 0x10) << "pre-write compose inside the Access";
+    fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);
+
+    ASSERT_TRUE(acc.endAccess(100).has_value());
+    EXPECT_FALSE(acc.inAccess());
+    EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
+    EXPECT_TRUE(fakeHw().slave_address_10bit);
+
+    // The binding was released at end and re-binds for the next Access.
+    ASSERT_TRUE(acc.beginAccess(100).has_value());
+    ASSERT_TRUE(acc.endAccess(100).has_value());
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, ForeignBindingRefusesByteQueueBegin)
+{
+    QueueHarness h;
+    std::array<uint8_t, 16> file{};
+    m5::hal::v2::i2c::IsrRegMapBinding binding;
+    binding.reg_file = {file.data(), file.size()};
+    ASSERT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding).has_value());  // standalone: foreign to h.acc
+
+    auto begun = h.acc.beginAccess(100);
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+
+    // With the binding released the byte-queue lifecycle proceeds normally.
+    h.bus.unbindIsrRegMap(&binding);
+    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+}
+
+TEST(EspidfI2cSlaveBeQueuedHostHarness, ForeignRegMapBindIsRejectedWhileAnotherBindingIsHeld)
+{
+    QueueHarness h;
+    std::array<uint8_t, 16> file_a{};
+    std::array<uint8_t, 16> file_b{};
+    m5::hal::v2::i2c::IsrRegMapBinding binding_a;
+    m5::hal::v2::i2c::IsrRegMapBinding binding_b;
+    binding_a.reg_file = {file_a.data(), file_a.size()};
+    binding_b.reg_file = {file_b.data(), file_b.size()};
+
+    ASSERT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding_a).has_value());
+    auto foreign = h.bus.bindIsrRegMap(nullptr, &binding_b);
+    ASSERT_FALSE(foreign.has_value());
+    EXPECT_EQ(foreign.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    // The losing struct was not touched and unbinding it is a no-op that must
+    // not rip out the live binding: a re-bind of the live struct still works.
+    h.bus.unbindIsrRegMap(&binding_b);
+    EXPECT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding_a).has_value());
+    h.bus.unbindIsrRegMap(&binding_a);
+    EXPECT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding_b).has_value());
+    h.bus.unbindIsrRegMap(&binding_b);
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, StuckWorkerEndDeletesTaskDetachesAndKeepsBackendBroken)
@@ -318,9 +475,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, StuckWorkerEndDeletesTaskDetachesAndKeep
     EXPECT_FALSE(h.acc.beginAccess(0).has_value());
     h.bus.testReleaseHeldQueuedWorkerSession();
     ASSERT_TRUE(h.bus.close().has_value());
-    auto cfg                     = makeConfig();
-    cfg.legacy_wire_frame_window = false;
-    ASSERT_TRUE(h.bus.init(cfg).has_value());
+    ASSERT_TRUE(h.bus.init(makeConfig()).has_value());
     ASSERT_TRUE(h.acc.beginAccess(100).has_value());
     ASSERT_TRUE(h.acc.endAccess(100).has_value());
 }
@@ -339,34 +494,19 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, BeginRollbackStopsStuckWorkerAndDetaches
     h.bus.testReleaseHeldQueuedWorkerSession();
 }
 
-TEST(EspidfI2cSlaveBeQueuedHostHarness, FrameAndLegacyOperationAreExplicitlyUnsupported)
+TEST(EspidfI2cSlaveBeQueuedHostHarness, FrameOperationIsExplicitlyUnsupported)
 {
-    {
-        SlaveBus_espidf bus;
-        auto cfg                     = makeConfig();
-        cfg.legacy_wire_frame_window = false;
-        ASSERT_TRUE(bus.init(cfg).has_value());
-        m5::hal::v2::slave::StaticSlaveQueueStorage<128, 128, 1, 1> queues;
-        m5::hal::v2::i2c::StaticI2cSegmentStorage<1> segments;
-        SlaveAccessConfig frame_config;
-        frame_config.rx_mode = m5::hal::v2::slave::QueueMode::Frame;
-        SlaveAccessor acc{bus, queues.tx(), queues.rx(), segments.storage(), frame_config};
-        auto begun = acc.beginAccess(0);
-        ASSERT_FALSE(begun.has_value());
-        EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
-        m5hal_hostharness::runCreatedTaskOnNextDelay();
-    }
-    {
-        SlaveBus_espidf bus;
-        ASSERT_TRUE(bus.init(makeConfig()).has_value());
-        m5::hal::v2::slave::StaticSlaveQueueStorage<128, 128, 1, 1> queues;
-        m5::hal::v2::i2c::StaticI2cSegmentStorage<1> segments;
-        SlaveAccessor acc{bus, queues.tx(), queues.rx(), segments.storage(), byteQueueConfig()};
-        auto begun = acc.beginAccess(0);
-        ASSERT_FALSE(begun.has_value());
-        EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
-        m5hal_hostharness::runCreatedTaskOnNextDelay();
-    }
+    SlaveBus_espidf bus;
+    ASSERT_TRUE(bus.init(makeConfig()).has_value());
+    m5::hal::v2::slave::StaticSlaveQueueStorage<128, 128, 1, 1> queues;
+    m5::hal::v2::i2c::StaticI2cSegmentStorage<1> segments;
+    SlaveAccessConfig frame_config;
+    frame_config.rx_mode = m5::hal::v2::slave::QueueMode::Frame;
+    SlaveAccessor acc{bus, queues.tx(), queues.rx(), segments.storage(), frame_config};
+    auto begun = acc.beginAccess(0);
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+    m5hal_hostharness::runCreatedTaskOnNextDelay();
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, TxIsPoppedOnlyAfterStopAndEarlyNackSuffixIsReplayed)
@@ -450,12 +590,13 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, BusyEndHardStopsAndKeepsBackendBroken)
 //    AND composes the TX FIFO reply in that SAME fireIsr() call -- no later
 //    task wakeup is involved. This one-pass completion is the fast path's
 //    entire reason to exist (a repeated-START read follows within
-//    microseconds, well inside a serve() task's scheduling latency).
+//    microseconds -- far inside the scheduling latency of any task-context
+//    reply path, which is why the reply is composed in the ISR at all).
 // ---------------------------------------------------------------------------
 
 TEST(EspidfI2cSlaveBeHostHarness, PointerByteComposesReplyWithinSameIsrPass)
 {
-    Harness h;
+    Harness h;  // beginAccess() has already run: BE primes the TX FIFO at begin.
 
     primeRxFifo(std::vector<uint8_t>{0x10});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
@@ -464,17 +605,41 @@ TEST(EspidfI2cSlaveBeHostHarness, PointerByteComposesReplyWithinSameIsrPass)
     const auto want = expectedWindow(0x10, i2c_dev_t::kFifoLen);
     EXPECT_TRUE(std::equal(want.begin(), want.end(), fakeHw().txfifo));
 
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
-    auto readable = h.acc->stream().readableBytes();
-    ASSERT_TRUE(readable.has_value());
-    EXPECT_EQ(*readable, 0u) << "the pointer byte itself is not a readable payload byte";
-
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/true);  // STOP
-    auto complete = h.acc->stream().wireFrameComplete();
-    ASSERT_TRUE(complete.has_value());
-    EXPECT_TRUE(*complete);
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
-    EXPECT_EQ(h.bus.rxOverflowCount(), 0u) << "the fast path never touches Transaction.rx[], so it cannot overflow";
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Pre-write compose: a `[reg][data]` write followed by a repeated-START
+//     read must answer with the register value from BEFORE the data byte was
+//     applied (the RegMap user contract, same ordering the task-context path
+//     pins in SlaveRegMapAccessorWire.SameTransactionWriteThenReadSeesPreWriteValue)
+//     while the store still lands in the backing file. The recompose at STOP
+//     then serves the post-write value to the NEXT transaction.
+// ---------------------------------------------------------------------------
+
+TEST(EspidfI2cSlaveBeHostHarness, RegMapComposesReplyBeforeApplyingSameTransactionData)
+{
+    Harness h;
+    ASSERT_EQ(h.reg_file[0x10], 0x10);
+
+    // Master writes [0x10, 0xAA] in one FIFO batch: pointer + one data byte.
+    primeRxFifo(std::vector<uint8_t>{0x10, 0xAA});
+    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
+
+    EXPECT_EQ(h.reg_file[0x10], 0xAA) << "the data byte must still land in the backing store";
+    ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
+    EXPECT_EQ(fakeHw().txfifo[0], 0x10)
+        << "the reply must be composed from the PRE-write value: a repeated-START read may not observe "
+           "the same transaction's data byte";
+    const auto want_pre = expectedWindow(0x10, i2c_dev_t::kFifoLen);
+    std::vector<uint8_t> got_pre(fakeHw().txfifo, fakeHw().txfifo + i2c_dev_t::kFifoLen);
+    EXPECT_EQ(got_pre, want_pre) << "the whole prefill window reflects pre-write register state";
+
+    // STOP: per-transaction state resets and the reply recomposes from the
+    // CURRENT backing store -- the next transaction's pure read sees 0xAA.
+    fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);
+    ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
+    EXPECT_EQ(fakeHw().txfifo[0], 0xAA) << "a follow-up transaction reads the post-write value";
 }
 
 TEST(EspidfI2cSlaveBeHostHarness, ForcedCloseCompletesCleanupAndAllowsReinit)
@@ -502,6 +667,43 @@ TEST(EspidfI2cSlaveBeHostHarness, ForcedCloseCompletesCleanupAndAllowsReinit)
                                           I2cClockEvent::BusEnable, I2cClockEvent::ControllerEnable}));
 }
 
+// Reinit no longer preserves a "standalone" fast path (there is none -- the
+// engine only binds inside an Access, see SlaveRegMapAccessor::beginAccess).
+// What must survive is the ACCESSOR ITSELF: after an Access ends, the bus
+// closes/reinits, and the same accessor opens a fresh Access, the engine
+// rebinds -- priming from the wire pointer the accessor's OWN binding struct
+// still holds (bindIsrRegMap never touches `binding->pointer`, only the
+// per-transaction fields) -- and starts a clean per-transaction phase.
+TEST(EspidfI2cSlaveBeHostHarness, BeginAccessRecoversAfterBusCloseAndReinit)
+{
+    Harness h;  // beginAccess() has already run.
+
+    // Leave the transaction mid-flight (no STOP), then end the Access:
+    // endAccess unbinds; only then can close() acquire the bus lock (a live
+    // Access holds it for the whole beginAccess..endAccess span).
+    primeRxFifo(std::vector<uint8_t>{0x33});
+    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
+    EXPECT_EQ(h.acc->pointer(), 0x33);
+    ASSERT_TRUE(h.acc->endAccess(100).has_value());
+
+    auto closed = h.bus.close();
+    ASSERT_TRUE(closed.has_value()) << "err=" << m5::hal::v2::error::toString(closed.error());
+    auto reinitialized = h.bus.init(makeConfig());
+    ASSERT_TRUE(reinitialized.has_value()) << "err=" << m5::hal::v2::error::toString(reinitialized.error());
+
+    // The same accessor's fresh beginAccess rebinds and primes the TX FIFO
+    // from the retained wire pointer (0x33), not from fill bytes.
+    ASSERT_TRUE(h.acc->beginAccess(100).has_value());
+    ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
+    EXPECT_EQ(fakeHw().txfifo[0], 0x33) << "beginAccess must prime from the retained wire pointer, not fill bytes";
+
+    // The rebind still receives wire writes through the ISR fast path.
+    primeRxFifo(std::vector<uint8_t>{0x24, 0xA5});
+    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
+    fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);
+    EXPECT_EQ(h.reg_file[0x24], 0xA5);
+}
+
 TEST(EspidfI2cSlaveBeHostHarness, SuccessfulCloseDisablesClocksInReverseOrder)
 {
     using m5hal_hostharness::I2cClockEvent;
@@ -521,35 +723,6 @@ TEST(EspidfI2cSlaveBeHostHarness, SuccessfulCloseDisablesClocksInReverseOrder)
                                           I2cClockEvent::ControllerDisable, I2cClockEvent::BusDisable}));
 }
 
-TEST(EspidfI2cSlaveBeHostHarness, RxOverflowCountsDroppedBytesNotEvents)
-{
-    StreamHarness h;
-
-    std::vector<uint8_t> first(i2c_dev_t::kFifoLen, 0x11);
-    std::vector<uint8_t> second(i2c_dev_t::kFifoLen, 0x22);
-    std::vector<uint8_t> dropped(7, 0x33);
-    primeRxFifo(first);
-    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    primeRxFifo(second);
-    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    primeRxFifo(dropped);
-    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-
-    EXPECT_EQ(h.bus.rxOverflowCount(), dropped.size());
-    auto opened = h.acc.openWireFrame(kBeginNonBlocking);
-    ASSERT_TRUE(opened.has_value()) << "err=" << m5::hal::v2::error::toString(opened.error());
-    std::vector<uint8_t> received(SlaveBus_espidf::kRxArrayCapacity);
-    auto read = h.acc.read(DataSpan{received.data(), received.size()});
-    ASSERT_TRUE(read.has_value()) << "err=" << m5::hal::v2::error::toString(read.error());
-    ASSERT_EQ(*read, received.size());
-    EXPECT_TRUE(std::equal(first.begin(), first.end(), received.begin()));
-    EXPECT_TRUE(std::equal(second.begin(), second.end(), received.begin() + first.size()));
-
-    fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);
-    auto ended = h.acc.closeWireFrame();
-    ASSERT_TRUE(ended.has_value()) << "err=" << m5::hal::v2::error::toString(ended.error());
-}
-
 // ---------------------------------------------------------------------------
 // 2. SPLIT: a register-pointer write, STOP, then a separate pure-read
 //    transaction resolves against the pointer the write set -- with NO new
@@ -564,9 +737,7 @@ TEST(EspidfI2cSlaveBeHostHarness, SplitReadAfterStopUsesPersistedPointer)
 
     primeRxFifo(std::vector<uint8_t>{0x30});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP of the write
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 
     // No RX_WM at all for the follow-up pure read -- the STOP rebuild above
     // already composed this window from the persisted pointer.
@@ -574,9 +745,7 @@ TEST(EspidfI2cSlaveBeHostHarness, SplitReadAfterStopUsesPersistedPointer)
     const auto want = expectedWindow(0x30, i2c_dev_t::kFifoLen);
     EXPECT_TRUE(std::equal(want.begin(), want.end(), fakeHw().txfifo));
 
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/true);  // STOP of the read
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -621,14 +790,11 @@ TEST(EspidfI2cSlaveBeHostHarness, StopResetsPointerReceivedForNextTransaction)
 
     primeRxFifo(std::vector<uint8_t>{0x05, 0xAA});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
     EXPECT_EQ(h.reg_file[0x05], 0xAA) << "regMapWriteByte applies synchronously, in the ISR pass itself";
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 
     primeRxFifo(std::vector<uint8_t>{0xBB});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
 
     // If STOP had NOT reset pointer-received, 0xBB would have been stored as
     // DATA at reg_file[0x05 + 1] = reg_file[0x06] instead of becoming the new
@@ -639,7 +805,6 @@ TEST(EspidfI2cSlaveBeHostHarness, StopResetsPointerReceivedForNextTransaction)
     EXPECT_TRUE(std::equal(want.begin(), want.end(), fakeHw().txfifo)) << "TX FIFO rebuilt from the NEW pointer 0xBB";
 
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/true);  // STOP
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -653,9 +818,7 @@ TEST(EspidfI2cSlaveBeHostHarness, PointerPersistsAcrossRepeatedPureReads)
 
     primeRxFifo(std::vector<uint8_t>{0x50});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP of the write
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 
     const auto want = expectedWindow(0x50, i2c_dev_t::kFifoLen);
 
@@ -664,9 +827,7 @@ TEST(EspidfI2cSlaveBeHostHarness, PointerPersistsAcrossRepeatedPureReads)
     for (int i = 0; i < 2; ++i) {
         ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
         EXPECT_TRUE(std::equal(want.begin(), want.end(), fakeHw().txfifo)) << "iteration " << i;
-        ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
         fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/true);  // STOP
-        EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
     }
 }
 
@@ -683,18 +844,16 @@ TEST(EspidfI2cSlaveBeHostHarness, HooksFireExpectedByteCounts)
 {
     HookCounters counters;
     Harness h{&counters};
-    // Harness's own setOnRead/setOnWrite calls each trigger their own
-    // rebindIsrRegMapIfBound() -> bindIsrRegMap() -> rebuildTxRegMapLocked()
-    // rebuild (a fresh compose per rebind, unconditionally -- see
-    // bindIsrRegMap's header contract), so on_read_calls is already nonzero
-    // here. Measure DELTAS from this baseline, not absolute counts, so the
-    // assertions below pin only the RX-drain/STOP-triggered composition this
-    // scenario is actually about.
+    // Harness's beginAccess() (folded into construction) primes the TX FIFO
+    // from reg_file/onRead once via rebuildTxRegMapLocked(), so on_read_calls
+    // is already kFifoLen here. Measure DELTAS from this baseline, not
+    // absolute counts, so the assertions below pin only the RX-drain/
+    // STOP-triggered composition this scenario is actually about.
     const int baseline_reads = counters.on_read_calls;
+    EXPECT_EQ(baseline_reads, static_cast<int>(i2c_dev_t::kFifoLen)) << "beginAccess primes the TX FIFO once";
 
     primeRxFifo(std::vector<uint8_t>{0x20, 0x01, 0x02, 0x03});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
 
     EXPECT_EQ(counters.on_write_calls, 3) << "3 data bytes after the pointer byte";
     const std::vector<std::pair<uint8_t, uint8_t>> want_writes = {{0x20, 0x01}, {0x21, 0x02}, {0x22, 0x03}};
@@ -705,7 +864,6 @@ TEST(EspidfI2cSlaveBeHostHarness, HooksFireExpectedByteCounts)
     EXPECT_EQ(counters.on_read_calls - baseline_reads, static_cast<int>(i2c_dev_t::kFifoLen));
 
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP: another full rebuild.
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
     EXPECT_EQ(counters.on_read_calls - baseline_reads, static_cast<int>(i2c_dev_t::kFifoLen) * 2);
     EXPECT_EQ(counters.on_write_calls, 3) << "STOP does not re-ingest already-applied writes";
 }
@@ -722,21 +880,26 @@ TEST(EspidfI2cSlaveBeHostHarness, AccessorPointerReflectsIsrFastPathPointer)
 
     primeRxFifo(std::vector<uint8_t>{0x77});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
 
     EXPECT_EQ(h.acc->pointer(), 0x77) << "pointer() must reflect the ISR fast path's wire-side pointer";
 
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 }
 
 // ---------------------------------------------------------------------------
-// 8. Binding ownership: a LATER accessor's bind supersedes an EARLIER one's,
-//    and destroying the superseded (earlier) accessor must NOT tear out the
-//    later one's still-active fast path.
+// 8. Binding ownership: while an accessor's Access is live, a LATER
+//    accessor's beginAccess is refused (the bus-level Access lock that
+//    serializes ALL Access attempts -- regmap or byte-queue -- on one bus
+//    is what actually refuses it: a 0-timeout attempt against an already-
+//    held lock reports TIMEOUT_ERROR, the same lock-contention outcome any
+//    other accessor sees; bindIsrRegMap's own foreign-binding INVALID_STATE
+//    guards the separate standalone-bind entry point exercised by
+//    ForeignRegMapBindIsRejectedWhileAnotherBindingIsHeld above) and must
+//    not disturb the held binding. Once the holder's Access ends, the slot
+//    is free for the next accessor.
 // ---------------------------------------------------------------------------
 
-TEST(EspidfI2cSlaveBeHostHarness, LaterAccessorBindSurvivesEarlierAccessorDestruction)
+TEST(EspidfI2cSlaveBeHostHarness, HeldBindingRefusesLaterAccessorUntilEndAccess)
 {
     SlaveBus_espidf bus;
     ASSERT_TRUE(bus.init(makeConfig()).has_value());
@@ -748,53 +911,70 @@ TEST(EspidfI2cSlaveBeHostHarness, LaterAccessorBindSurvivesEarlierAccessorDestru
         reg_b[i] = static_cast<uint8_t>(0xFF - i);
     }
 
-    auto acc_a = std::make_unique<SlaveRegMapAccessor>(bus, DataSpan{reg_a, sizeof(reg_a)});
-    auto acc_b = std::make_unique<SlaveRegMapAccessor>(bus, DataSpan{reg_b, sizeof(reg_b)});
+    SlaveRegMapAccessor acc_a{bus, DataSpan{reg_a, sizeof(reg_a)}};
+    SlaveRegMapAccessor acc_b{bus, DataSpan{reg_b, sizeof(reg_b)}};
 
-    // acc_b's construction bind is the "later wins" bind: the backend's single
-    // slot now points at acc_b's binding, not acc_a's.
-    acc_a.reset();  // destroying the SUPERSEDED accessor must not unbind acc_b.
+    ASSERT_TRUE(acc_a.beginAccess(100).has_value());
+
+    // acc_b's beginAccess is refused while acc_a holds the Access lock: the
+    // fast path keeps serving acc_a's reg_file.
+    auto begun_b = acc_b.beginAccess(0);
+    ASSERT_FALSE(begun_b.has_value());
+    EXPECT_EQ(begun_b.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
 
     primeRxFifo(std::vector<uint8_t>{0x10});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-
     ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
+    const auto want_a = expectedWindow(0x10, i2c_dev_t::kFifoLen);
+    EXPECT_TRUE(std::equal(want_a.begin(), want_a.end(), fakeHw().txfifo))
+        << "fast path must keep serving the holder's reg_file after a refused foreign beginAccess";
+    fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
+
+    // Once acc_a's Access ends, the slot is free: acc_b's beginAccess
+    // succeeds and the fast path switches to serving its reg_file.
+    ASSERT_TRUE(acc_a.endAccess(100).has_value());
+    ASSERT_TRUE(acc_b.beginAccess(100).has_value());
+    primeRxFifo(std::vector<uint8_t>{0x10});
+    fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
     std::vector<uint8_t> want_b(i2c_dev_t::kFifoLen);
     for (size_t i = 0; i < want_b.size(); ++i) {
         want_b[i] = static_cast<uint8_t>(0xFF - static_cast<uint8_t>(0x10 + i));
     }
     EXPECT_TRUE(std::equal(want_b.begin(), want_b.end(), fakeHw().txfifo))
-        << "fast path still serves acc_b's reg_file after acc_a (the superseded binder) was destroyed";
-
-    ASSERT_TRUE(acc_b->stream().openWireFrame(kBeginNonBlocking).has_value());
+        << "acc_b's beginAccess binds once acc_a's Access has ended";
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
-    EXPECT_TRUE(acc_b->stream().closeWireFrame().has_value());
+    ASSERT_TRUE(acc_b.endAccess(100).has_value());
 }
 
 // ---------------------------------------------------------------------------
 // 9. A (re)bind resets the binding's per-transaction wire state
-//    (pointer_received / write_offset / tx_offset), so a hook change
-//    mid-transaction cannot leave a byte misinterpreted as data at the OLD
-//    write offset once the binding comes back.
+//    (pointer_received / write_offset / tx_offset) but leaves `pointer`
+//    itself as-is -- the only rebind path left is endAccess() followed by a
+//    fresh beginAccess() (hooks are inactive-only and no longer trigger a
+//    mid-Access rebind), so a STOP-less mid-transaction end cannot leave a
+//    later byte misinterpreted as data at the OLD write offset once the
+//    Access reopens.
 // ---------------------------------------------------------------------------
 
-TEST(EspidfI2cSlaveBeHostHarness, RebindResetsPerTransactionState)
+TEST(EspidfI2cSlaveBeHostHarness, RebindResetsPerTransactionStateButPointerPersists)
 {
-    HookCounters counters;
-    Harness h{&counters};
+    Harness h;  // beginAccess() has already run.
 
-    // Start a write, ingest the pointer byte + one data byte -- pointer_received
-    // and write_offset are now both live in the mid-transaction binding.
+    // Ingest the pointer byte + one data byte mid-transaction (no STOP) --
+    // pointer_received and write_offset are now both live on the binding.
     primeRxFifo(std::vector<uint8_t>{0x40, 0xCC});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
-    ASSERT_TRUE(h.acc->stream().openWireFrame(kBeginNonBlocking).has_value());
     EXPECT_EQ(h.reg_file[0x40], 0xCC);
+    EXPECT_EQ(h.acc->pointer(), 0x40);
 
-    // Re-bind mid-transaction (a hook change): per the bind contract this
-    // resets pointer_received/write_offset/tx_offset on the binding, so the
-    // NEXT byte is treated as a fresh pointer rather than data at 0x40+1.
-    h.acc->setOnRead(&countingOnRead, &counters);
+    // endAccess()/beginAccess() -- the only rebind path left -- resets the
+    // binding's per-transaction fields but leaves `pointer` itself alone.
+    ASSERT_TRUE(h.acc->endAccess(100).has_value());
+    EXPECT_EQ(h.acc->pointer(), 0x40) << "pointer persists across the end/begin boundary";
+    ASSERT_TRUE(h.acc->beginAccess(100).has_value());
 
+    // The next byte is treated as a FRESH pointer, not data at the stale
+    // 0x40 + 1 write offset.
     primeRxFifo(std::vector<uint8_t>{0x99});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
 
@@ -802,7 +982,6 @@ TEST(EspidfI2cSlaveBeHostHarness, RebindResetsPerTransactionState)
     EXPECT_EQ(h.acc->pointer(), 0x99);
 
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
-    EXPECT_TRUE(h.acc->stream().closeWireFrame().has_value());
 }
 
 int main(int argc, char** argv)

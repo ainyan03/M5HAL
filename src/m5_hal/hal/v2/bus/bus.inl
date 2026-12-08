@@ -149,8 +149,16 @@ result_t<void> IBus::markInitializationSucceeded(bool registry_bound)
     if (state == CloseState::Open) {
         return {};
     }
-    if (registry_bound || state != CloseState::Closed ||
-        !_close_state.compare_exchange_strong(state, CloseState::Open, std::memory_order_acq_rel,
+    if (registry_bound || state != CloseState::Closed) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    // Reaching Closed proves the close barrier locked and unlocked every
+    // covered mutex (an unlock failure quarantines instead of closing), so
+    // the access-broken poison -- unknown lock state after a failed unlock --
+    // is disproven on this transition. Re-init while Open never runs the
+    // barrier and must keep the poison.
+    _access_broken.store(false, std::memory_order_relaxed);
+    if (!_close_state.compare_exchange_strong(state, CloseState::Open, std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }

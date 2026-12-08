@@ -172,6 +172,23 @@ latching binary event。 「タスクを起こす通知」 の最小プリミテ
   ([service.md](service.md) §stub が対象外である理由 — auto-run が posix のみに開放され
   stub を対象外とする根拠と同じ)。threadlessまたは例外無効stubはtaskを生成せず`UNSUPPORTED`を返す。
 
+## 待ちループの設計規約 (spin / poll / block の選択)
+
+完了を待つループは「待ちの完了が何に依存するか」で待ち方を選ぶ。どの待ち方でも
+**実時間の予算 (timeout) でバウンドすることは必須** — 反復回数によるバウンドは CPU
+速度・コア数・スケジューリングで実時間が不定になるため用いない
+([service.md](service.md) R2 で確立した教訓の一般形)。
+
+| 場面 | 待ち方 |
+|---|---|
+| 完了がタスクの進行に**依存しない** (HW 信号・ISR・外部デバイス) かつ短い (tick 未満〜数 ms) | `yield()` スピン + `delayUs()` 可。時間予算必須。tick 未満の粒度は blocking 待ちでは表現できないため、これが唯一の現実解でもある |
+| 完了が**別タスクの進行に依存する**、または待機時間が読めない | `Event` 等の blocking 待ち (timeout 付き。`TIMEOUT_FOREVER` は避け、失敗を予算で検出する)。`yield()` は同優先度にしか譲らないため、yield-only スピンは低優先度の相手の進行を永遠に待ち得る (service.md R2) |
+| 通知手段が無いポーリング (外部ペリフェラルの状態変化・通知できない相手) | `delayMs(1)` 等の blocking ポーリング + 時間予算。tick 量子化の応答遅延を許容できないホットパスは、通知の seam (`Event`・backend hook) の導入を検討する |
+
+「典型は短いが、優先度逆転時のみ長引く」複合形には `SpinBackoff` (service 層) の形を使う:
+yield フェーズを wall-clock 予算で回し、超過後は blocking delay を liveness backstop にする。
+yield スピンの予算を反復回数で見積もってはならない理由も SpinBackoff の注記が正本。
+
 ## variant 申告
 
 | variant | RUNTIME (time) | RUNTIME_MUTEX | RUNTIME_TASK | RUNTIME_EVENT |

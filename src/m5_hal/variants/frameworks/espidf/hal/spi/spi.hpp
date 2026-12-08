@@ -249,7 +249,8 @@ private:
     size_t _worker_rx_remaining     = 0;
     size_t _worker_front_tx_len     = 0;
     size_t _worker_front_rx_len     = 0;
-    bool _worker_half_duplex        = false;
+    data::DataSpan _worker_front_rx_lend{};
+    bool _worker_half_duplex = false;
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::LocalResourceContext& resources,

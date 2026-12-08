@@ -36,7 +36,9 @@ def require(condition: bool, message: str, failures: list[str]) -> None:
 
 
 def class_body(text: str, class_name: str) -> str:
-    match = re.search(rf"\b(?:class|struct)\s+{re.escape(class_name)}\b[^{{]*{{", text)
+    # [^{;]* keeps a forward declaration (`struct IBus;`) from swallowing
+    # everything up to the next class's opening brace.
+    match = re.search(rf"\b(?:class|struct)\s+{re.escape(class_name)}\b[^{{;]*{{", text)
     if match is None:
         raise ValueError(f"class {class_name} not found")
     start = match.end()
@@ -83,6 +85,9 @@ def self_test() -> None:
     assert enum_members(plain, "E") == ["A", "B", "C", "D"]
     assert enum_members(commented, "E") == ["A", "B", "C", "D"]
     assert enum_members(dropped, "E") == ["A", "B", "D"]
+    forward_declared = "struct IBus;\nstruct Other {\n  void notHook();\n};\nstruct IBus {\nprotected:\n  void hook();\n};"
+    assert member_access(class_body(forward_declared, "IBus"), "hook") == "protected"
+    assert member_access(class_body(forward_declared, "IBus"), "notHook") is None
 
 
 def main() -> int:
@@ -149,16 +154,54 @@ def main() -> int:
                 failures,
             )
 
+    # SPI staged seam: the hook spellings reproduced in the spec table must
+    # exist as protected hooks on the base bus (spec-ahead-of-code drift on
+    # seam hooks recurred on both I2C and SPI).
+    spi_spec = read("spec/design/spi.md")
+    try:
+        spi_body = class_body(strip_cpp_comments(read("src/m5_hal/hal/v2/spi/spi.hpp")), "IBus")
+    except ValueError as exc:
+        failures.append(f"spi::IBus: {exc}")
+    else:
+        spi_seam_hooks = (
+            "transferBackend",
+            "beginTransferBackend",
+            "transferChunkBackend",
+            "endTransferBackend",
+            "waitTransferBackend",
+        )
+        for hook in spi_seam_hooks:
+            require(
+                hook in spi_spec,
+                f"spi.md §backend 実装 seam must name {hook}",
+                failures,
+            )
+            require(
+                member_access(spi_body, hook) == "protected",
+                f"spi::IBus::{hook} must be a protected staged-seam hook",
+                failures,
+            )
+        require(
+            not has_member_declaration(spi_body, "transferContiguousBackend"),
+            "spi::IBus must not grow a contiguous tier (SPI seam is 2-tier by design; see spi.md)",
+            failures,
+        )
+
     provider_hooks = (
         (
             "src/m5_hal/variants/frameworks/arduino/hal/i2c/i2c.hpp",
             "Bus_arduino",
-            ("transferBackend", "waitTransferBackend"),
+            ("beginTransferBackend", "transferContiguousBackend", "splitPrefixSupportedBackend"),
+        ),
+        (
+            "src/m5_hal/variants/frameworks/arduino/hal/spi/spi.hpp",
+            "Bus_arduino",
+            ("beginTransferBackend", "transferChunkBackend"),
         ),
         (
             "src/m5_hal/variants/frameworks/espidf/hal/i2c/i2c.hpp",
             "Bus_espidf",
-            ("transferBackend", "waitTransferBackend", "transferBusyBackend"),
+            ("transferContiguousBackend", "splitPrefixSupportedBackend"),
         ),
         (
             "src/m5_hal/variants/frameworks/remote/hal/i2c/i2c.hpp",

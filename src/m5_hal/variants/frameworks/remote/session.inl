@@ -32,6 +32,15 @@ RemoteSession::RemoteSession(data::MuxFrameEncoder& enc, data::MuxFrameDecoder& 
 
 RemoteSession::~RemoteSession()
 {
+    // The constructor handed the decoder a raw `this`. The decoder is owned by
+    // the caller and can outlive this session in a hand-composed low-level
+    // setup, so leaving the registration in place would let a later pump()
+    // call into freed storage. Clearing is conditional on still being the
+    // registered context, which keeps a successor session's registration.
+    if (_dec != nullptr) {
+        (void)_dec->clearFrameHandler(this);
+        (void)_dec->clearStaleDataObserver(this);
+    }
     if (_session_handle) {
         (void)_session_handle->close();
     }

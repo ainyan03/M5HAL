@@ -80,6 +80,7 @@ public:
         uint32_t timeout_ms = 50);
 
 protected:
+    // 段 A (streaming)。デフォルト実装が Source/Sink を drain して段 B を駆動する。
     virtual result_t<void> transferBackend(
         bus::OperationContext<MasterAccessConfig>& context,
         const TransferDesc& desc,
@@ -87,6 +88,31 @@ protected:
         size_t tx_len,
         data::Sink* dst,
         size_t rx_len);
+
+    // 段 B (chunk)。デフォルト実装が staging へ蓄積して段 C を 1 回呼ぶ。
+    virtual result_t<void> beginTransferBackend(
+        bus::OperationContext<MasterAccessConfig>& context,
+        const TransferDesc& desc,
+        size_t tx_total,
+        size_t rx_total);
+    virtual result_t<void> writeChunkBackend(
+        bus::OperationContext<MasterAccessConfig>& context,
+        data::ConstDataSpan chunk);
+    virtual result_t<void> readChunkBackend(
+        bus::OperationContext<MasterAccessConfig>& context,
+        data::DataSpan chunk);
+    virtual result_t<void> endTransferBackend(
+        bus::OperationContext<MasterAccessConfig>& context);
+
+    // 段 C (contiguous 一括)。
+    virtual result_t<void> transferContiguousBackend(
+        bus::OperationContext<MasterAccessConfig>& context,
+        const TransferDesc& desc,
+        data::ConstDataSpan prefix,
+        data::ConstDataSpan tx,
+        data::DataSpan rx);
+    // false (既定) = 基底が prefix と tx をマージした単一連続 span を渡す (prefix は空 span)。
+    virtual bool splitPrefixSupportedBackend() const;
 
     // 簡易 probe sugar。
     // Accessor を構築せず単一 device の存在確認ができる短縮 API。
@@ -101,8 +127,8 @@ protected:
 `transfer` は **atomic な 1 回の I2C トランザクション** を表す。
 
 公開`transfer(context, ...)`はactive ContextのBus・Accessor・generationを検査するnon-virtual入口であり、
-providerはprotected `transferBackend(context, ...)`だけをoverrideする。設定は`context.config`、診断用ownerは
-検査済みContextから取得し、raw `IAccessor*`を所有証明として受けない。
+providerはprotected backend hookをoverrideして実体を供給する (段の選択は§backend 実装 seam)。設定は
+`context.config`、診断用ownerは検査済みContextから取得し、raw `IAccessor*`を所有証明として受けない。
 
 I2C masterの`beginOperation`はBus排他と共通runtimeを確立するが、START/STOPやdevice handleを生成しない。
 target address、frequency、wire timeoutは一つの物理transactionに属するため、`transfer`がwireへ触れる前に
@@ -127,7 +153,7 @@ STOP
 - `desc.prefix_len == 0` かつ `src == nullptr` の場合は write phase をスキップ (dst がある場合は ADDR|R から開始)
 - `dst == nullptr` の場合は read phase をスキップ
 - `desc.prefix_len == 0` かつ `src == nullptr` かつ `dst == nullptr` の **全空** = **probe path** として扱う (下記)
-- 成功時の戻り値は **caller data phase の転送量**。`read` / `readRegister` は `dst` Sink に入った受信バイト数、`write` / `writeRegister` は `src` Source から送った書き込みバイト数を `result_t<size_t>` で返す。 write 系は full-or-fail なので成功時の値は要求 `len` と一致する。 `desc.prefix` は数えない (SPI の command/address 相と同じ分離。`readRegister(reg, buf, 4)` の成功は受信した 4 を返す)
+- 成功時の戻り値は **caller data phase の転送量**。`read` / `readRegister` は `dst` Sink に入った受信バイト数、`write` / `writeRegister` は `src` から送った書き込みバイト数を `result_t<size_t>` で返す。 write 系の span 入力は全量送信か error かの二値だが、Source 入力は EOF での自然な short transfer を成功として実送量で返す (滞留 Source との弁別は §backend 実装 seam の transactional underflow 政策)。 例外は remote proxy: atomic 集約は宣言長の全量を要し、EOF/closed でも `BUFFER_UNDERFLOW` で送信前に返す ([remote.md](remote.md) §I2C / SPI atomic transfer が正本)。 `desc.prefix` は数えない (SPI の command/address 相と同じ分離。`readRegister(reg, buf, 4)` の成功は受信した 4 を返す)
 - `MasterAccessConfig::wire_timeout_ms` は **転送 1 回のワイヤ進行の全体上限** (espidf の per-transfer 意味に全 backend を統一)。software はクロックストレッチ個別上限に加えて転送全体デッドラインを持ち、arduino は `Wire::setTimeOut` へ遅延適用する。bus-lock の取得待ちはここに含まれない (`beginAccess` の呼び出し引数)
 - **master 側の終端責務**: master がバスを放棄するとき (timeout / abort) は、可能な限り
   速やかに定義された終端 (STOP、または stuck な SDA からの回復パルス列 + STOP) を打って
@@ -157,6 +183,98 @@ STOP
   `error_t::I2C_NO_ACK`とする。内部transferのtx/rx totalsはいずれも0
 
 `MasterAccessor::probe()` がこの path を sugar として提供する (下記)。
+
+副作用なしの probe (`ADDR|W` + ACK 確認) を打てない controller が存在する (DesignWare 系
+= RP2040 等はゼロ長 write を発行できない)。そのような backend は probe を `UNSUPPORTED` で
+返し、`BusFeature::MasterProbe` ([bus_capabilities.md](bus_capabilities.md)) を申告しない。
+dummy の 1 byte read/write による代用は device 側に副作用を持ちうるため、backend が黙って
+行ってはならない。
+
+### backend 実装 seam (段階 hook)
+
+provider が実装する protected hook は抽象度の異なる 3 段があり、**どれか 1 段だけを実装すれば
+動作する**。上段には基底のデフォルト実装があり、未 override の段は下段へ委譲する。移植者は
+対象 SDK の API 形状に合う段を選ぶ。
+
+| 段 | hook | 実装が自然な対象 |
+|---|---|---|
+| A (streaming) | `transferBackend(context, desc, Source*, tx_len, Sink*, rx_len)` | Source/Sink を直接消費できる実装 (software bit-bang、remote proxy) |
+| B (chunk) | `beginTransferBackend` / `writeChunkBackend` / `readChunkBackend` / `endTransferBackend` | byte / FIFO 粒度の逐次 driver (controller FIFO 直叩き) |
+| C (contiguous) | `transferContiguousBackend(context, desc, prefix, tx, rx)` | 全量一括 / local-buffer 型 vendor API (Arduino TwoWire、ESP-IDF、STM32 HAL、nRF TWIM、RP2040 高レベル API) |
+
+**段 A のデフォルト実装** は Source を peek/advance で drain し、段 B のプロトコルを次の決定的
+順序で駆動する:
+
+```text
+beginTransferBackend(desc, tx_total, rx_total)
+  writeChunkBackend(chunk) × N      (Source の peek が返すたび)
+  readChunkBackend(chunk)  × 0..1   (単一 reserve が貸した連続範囲)
+endTransferBackend(aborted)
+```
+
+- `tx_total` / `rx_total` は**上限** (short transfer 規約 [bus_accessor.md](bus_accessor.md) と同じ)。
+  Source が早期 EOF なら write chunk 列は宣言より短く終わる。write 相の実在は
+  `desc.prefix_len > 0` または最初の `writeChunkBackend` 到着で確定する (`tx_total` は
+  予約であり保証ではない)
+- **自然な短転送と生産者の滞留を `closed()` で弁別する**: peek が空 span を返しても
+  `closed() == false` (滞留 — stream 系 Source の一時的な無進行) なら自然終了ではなく
+  `BUFFER_UNDERFLOW` エラーとする。滞留を終端扱いすると、無言で切り詰めた write が
+  完結した transaction としてワイヤに出て成功報告される。エラー化により段 B/C 既定では
+  abort が実行前に効き、部分 transaction はワイヤに出ない
+- **rx は Sink の reserve が連続で貸した範囲に読み長を切り詰める** (short transfer)。
+  全量を staging に受けてから配り直す形は採らない — sink が受け取れないバイトを
+  ワイヤから過剰読出しすると、FIFO 型 device では観測可能な副作用になる。reserve が
+  0 を貸した場合は write-only に降格する (write 相は必ずワイヤへ出す)。**write 相の
+  実体も無ければワイヤには何も出さない** — 宣言された read が 0 lend に縮退した
+  transfer を probe (`ADDR|W`) に化けさせない
+- **write→read の遷移 = 最初の `readChunkBackend` 呼び出し**。backend はこの時点で write 相の
+  終端 (`use_restart` に従い RESTART か STOP+START) を確定する。read を持たない transfer では
+  `endTransferBackend` が STOP を打つ
+- **`beginTransferBackend` が成功したら、途中エラーの有無によらず `endTransferBackend` を必ず
+  1 回呼ぶ** (cleanup 保証)。エラーは最初のものを報告し、end のエラーで上書きしない。失敗時の
+  ワイヤ終端は §master 側の終端責務に従う
+- **`endTransferBackend(aborted)` の `aborted`** は途中エラーによる中断を表す。中断時、backend は
+  自分が開いたワイヤ状態の終端だけを行い、**新たなワイヤ活動を開始しない** — 特に、chunk 到着前に
+  中断した probe 形の transfer はここで `ADDR|W` を出してはならない (このフラグが無いと B 段
+  backend は正当な probe と区別できない)。非中断で write 相の実体が無く、**かつ read 相が
+  宣言されていなかった** (`rx_total == 0`) 場合の probe 送出はここで行う — 宣言済み read の
+  0 lend 縮退は probe ではない
+- 同期 pre-flight 拒否 (config 検証等) は `beginTransferBackend` がワイヤに触れる前に行う
+
+**段 B のデフォルト実装** は write chunk を bus 所有の staging へ蓄積し、read 相の開始
+(または read が無ければ end) の時点で段 C を 1 回呼ぶ。staging の容量は transfer を跨いで
+保持し (register write の定常経路を割当ゼロにする)、肥大した buffer はその transfer の
+終端で解放する。
+
+**zero-copy 契約**: 連続 span を無コピーで下段へ渡せる場合 — 単一 peek が tx 全量を連続で
+返す (span sugar / `MemorySource` 経路)、Sink の reserve が rx 全量を連続で貸す — 基底は
+staging を経由せず**コピーゼロ・割当ゼロで直渡しする**。これは性能契約であり、実装都合で
+常時 staging へ退行させない。staging の割当は非連続 Source/Sink 経路でのみ発生する。
+
+**段 C の prefix 分離とマージ既定**: `prefix` / `tx` / `rx` は分離 span で渡す形だが、既定では
+基底が prefix と tx をマージした単一連続 `tx` (prefix は空 span) を渡す。`ADDR|W` 後の
+**生バイト継続**として複数バッファを受けられる backend (ESP-IDF gen5
+`i2c_master_multi_buffer_transmit` 等) だけが `splitPrefixSupportedBackend() = true` を宣言して
+分離のまま受け取る。マージが既定なのは、複数バッファの生継続を受けられる SDK が少数派のため
+(nRF TWIM の TXTX や RP2040 の呼び出し連鎖は buffer 間に repeated start が挿入され、register
+write の生継続には使えない)。
+
+**契約 (段によらず不変)**:
+
+- chunk span の有効期間は **hook 呼び出し中のみ**。呼び出し後も参照したい backend は自分で
+  コピーする (基底のデフォルト実装どうしは内部連携としてより強い寿命保証を使ってよいが、
+  override 実装はこの契約だけに依存する)
+- どの段で実装しても外形は同じ: 公開 `transfer` 1 回 = atomic な START〜STOP 1 回、エラーは
+  `transfer` の戻り値と `TransferStatus` に現れる。段の選択は利用者から観測できない
+  (エラー時の Source 消費位置が backend 実装形により異なる点は従来どおり)
+- staging は bus 所有で、Access lock 下でのみ使う (transfer は Access 内で直列)
+
+**なぜ段階 hook か**: 主要 SDK の I2C master API は「全量一括 / local-buffer」(TwoWire /
+ESP-IDF / STM32 HAL / nRF TWIM / RP2040) と「逐次」(bit-bang / FIFO) の 2 形に分かれる。seam を 1 形に
+固定すると、反対側の形の移植者が変換層 (staging または chunk 分解) を毎回書くことになる。
+基底が両方向の変換を一度だけ持てば、移植者はベンダ API と同形の hook を 1 つ実装するだけで
+よく、staging 実装の重複も消える。段 A を直接 override する provider (software bit-bang、
+remote proxy) は streaming 性を保ったまま従来どおり動作する。
 
 ### Bus (runtime facade) と acquire (所有レジストリ — `M5_Hal.I2C`)
 
@@ -368,9 +486,9 @@ software I2C を高め (例: 2MHz) に設定しても、wire 実測は pull-up �
 ## I2C slave
 
 I2C slave はmaster体系と相似のBus型 (`ISlaveBus` / `SlaveBus_<variant>` / `SlaveBusConfig`) と、
-caller-owned queueを持つ正準`SlaveAccessor`で提供する。`beginAccess/endAccess`が外部受付期間、Access外でも使える
-`read/write`がRX drain/TX preloadを表す。blocking `SlaveStreamAccessor::serve()`とレジスタマップadapterは
-`legacy_wire_frame_window=true`のopt-in互換面である。frame/segment、queue、timeout、backend capabilityの詳細は
+caller-owned queueを持つ正準`SlaveAccessor`と、register deviceを表現する`SlaveRegMapAccessor`で提供する。
+`beginAccess/endAccess`が外部受付期間、Access外でも使える
+`read/write`がRX drain/TX preloadを表す。frame/segment、queue、backend capabilityの詳細は
 [i2c_slave.md](i2c_slave.md)を参照する。
 
 詳細は [i2c_slave.md](i2c_slave.md) を参照。
@@ -385,6 +503,8 @@ ESP-IDF gen5 I2C master backend (`driver/i2c_master.h`) は `freq == 0`、アド
 
 `driver/i2c_master.h` が無く `driver/i2c.h` がある ESP-IDF 世代では gen4 master backend (`driver/i2c.h`) を使う。これは Arduino-ESP32 2.x 系のように SPI master driver はあるが gen5 I2C master driver は無い環境で、ESP-IDF I2C variant を明示利用できるようにするためである。 gen4 backend は 7-bit address の master transfer / probe を対象とし、10-bit address は driver 呼び出し前に `INVALID_ARGUMENT` とする。
 
+gen4 / gen5 とも、vendor の blocking 呼び出しへ `wire_timeout_ms` を tick へ直変換して渡さない。FreeRTOS の N tick 待ちは実時間では (N-1)〜N tick しか保証せず、直渡しは健全な配線でも境界で早期打ち切りになりうる。timeout 予算は予想ワイヤ時間 + `wire_timeout_ms` (進行許容) + 2 tick 周期で組む (両 backend の transaction timeout 算出部)。
+
 master の SCL クロック (`MasterAccessConfig::freq`) は、ESP ターゲットでフェールセーフ上限 (`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ`、`hal/v2/i2c/master_clock_limit.hpp`) に**クランプ**する。これは spec / バス品質の制限ではなく、過大なクロックで I2C master ペリフェラルが**異常動作** (波形停止・ライン張り付き) に陥り利用者をデバッグ沼に陥れることを防ぐ安全弁である (弱い pull-up による通信不能は利用者の配線責務であり対象外)。上限超過は**エラーにせず最も近い設定可能クロックに丸める** (利用者が上限値を知らなくても「最速を設定」が機能する)。gen4 / gen5 / Arduino-on-ESP の各 master backend に適用し、超過時は `M5_LIB_LOGW` を一度出す。既定はクロスターゲット保守値で、HW 実測済みは ESP32 classic のみ (~1.25MHz 動作 / 1.3MHz で異常動作)。非 ESP ターゲット (software bit-bang は守るべきペリフェラルが無い / 他コアへの Arduino port) は上限 0 = 無効で、`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ` で上書きできる。
 
 ## RAII (ScopedAccess) との組み合わせ
@@ -393,7 +513,7 @@ master の SCL クロック (`MasterAccessConfig::freq`) は、ESP ターゲッ�
 
 ## 関連
 
-- [i2c_slave.md](i2c_slave.md) — I2C slave機構 (queue駆動SlaveAccessor + legacy Stream/RegMap)
+- [i2c_slave.md](i2c_slave.md) — I2C slave機構 (queue駆動SlaveAccessor + RegMap)
 - [bus_accessor.md](bus_accessor.md) — Bus / Accessor 責務分離 + RAII
 - [transfer_desc.md](transfer_desc.md) — `i2c::TransferDesc` 詳細
 - [data_io.md](data_io.md) — Source / Sink + Limited 装飾

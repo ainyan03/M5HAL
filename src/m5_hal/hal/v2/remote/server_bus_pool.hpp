@@ -34,6 +34,7 @@ using pins_claimed_fn_t = void (*)(void* ctx, const types::gpio_number_t* pins, 
 
 struct PhysI2CSlot {
     bool used        = false;
+    bool quarantined = false;
     bool adopted     = false;
     uint8_t refcount = 0;
     i2c::Bus bus;
@@ -46,6 +47,7 @@ struct PhysI2CSlot {
 
 struct PhysSPISlot {
     bool used        = false;
+    bool quarantined = false;
     bool adopted     = false;
     uint8_t refcount = 0;
     spi::Bus bus;
@@ -58,6 +60,7 @@ struct PhysSPISlot {
 
 struct PhysUARTSlot {
     bool used        = false;
+    bool quarantined = false;
     uint8_t refcount = 0;
     uart::Bus bus;
     uint8_t cfg[kServerPinConfigMax];
@@ -66,6 +69,7 @@ struct PhysUARTSlot {
 
 struct PhysI2SSlot {
     bool used        = false;
+    bool quarantined = false;
     uint8_t refcount = 0;
     i2s::Bus bus;
     uint8_t cfg[kServerPinConfigMax];
@@ -74,6 +78,7 @@ struct PhysI2SSlot {
 
 struct PhysPDMSlot {
     bool used        = false;
+    bool quarantined = false;
     uint8_t refcount = 0;
     pdm::Bus bus;
     uint8_t cfg[kServerPinConfigMax];
@@ -110,7 +115,8 @@ struct I2CSlot {
 result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx);
 
-void releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner);
+result_t<void> releaseI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                          bytecode::BytecodeRunner& runner);
 
 // ---- SPI pool ---------------------------------------------------------------
 
@@ -126,7 +132,8 @@ struct SPISlot {
 result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx);
 
-void releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner);
+result_t<void> releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                          bytecode::BytecodeRunner& runner);
 
 // ---- UART pool --------------------------------------------------------------
 
@@ -142,7 +149,8 @@ struct UARTSlot {
 result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                           Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx);
 
-void releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner);
+result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                           bytecode::BytecodeRunner& runner);
 
 // ---- I2S pool ---------------------------------------------------------------
 
@@ -162,7 +170,8 @@ struct I2SSlot {
 result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx);
 
-void releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner);
+result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                          bytecode::BytecodeRunner& runner);
 
 // ---- PDM pool ---------------------------------------------------------------
 
@@ -177,7 +186,8 @@ struct PDMSlot {
 
 result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx);
-void releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, bytecode::BytecodeRunner& runner);
+result_t<void> releasePDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id,
+                          bytecode::BytecodeRunner& runner);
 
 // ---- unified pool -----------------------------------------------------------
 
@@ -192,7 +202,7 @@ struct ServerBusPool {
     pins_claimed_fn_t pins_claimed_fn = nullptr;
     void* pins_claimed_ctx            = nullptr;
 
-    void releaseAll();
+    result_t<void> releaseAll();
     spi::MasterAccessor* findSPIAccessor(uint8_t bus_id) const;
     static result_t<void> handler(void* ctx, bool create, types::bus_kind_t kind, uint8_t bus_id,
                                   data::ConstDataSpan pin_config);

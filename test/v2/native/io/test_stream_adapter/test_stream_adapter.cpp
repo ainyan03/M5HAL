@@ -299,6 +299,43 @@ TEST(StreamSource, AdvancePastBufferBecomesSkipReservation)
     EXPECT_EQ(after->data[1], 0x57);
 }
 
+TEST(StreamSource, SkipReservationOverflowIsRejectedAsNoOp)
+{
+    FakeStreamReader reader;
+    uint8_t scratch[8];
+    StreamSource src{reader, DataSpan{scratch, sizeof scratch}};
+
+    // Saturate the reservation exactly: nothing buffered, so the whole
+    // request becomes debt.
+    ASSERT_TRUE(src.advance(SIZE_MAX).has_value());
+    EXPECT_EQ(src.pendingSkip(), SIZE_MAX);
+
+    // One more byte would wrap the counter to 0 and expose the next
+    // arriving byte instead of skipping it. The call must fail without
+    // touching the reservation or faulting the adapter.
+    auto overflowed = src.advance(1);
+    ASSERT_FALSE(overflowed.has_value());
+    EXPECT_EQ(overflowed.error(), error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(src.pendingSkip(), SIZE_MAX);
+    EXPECT_TRUE(src.advance(0).has_value());
+
+    // Buffered bytes reduce the debt a request creates: with 4 bytes
+    // buffered, headroom is exactly 4, one past it must still fail.
+    FakeStreamReader reader2;
+    StreamSource src2{reader2, DataSpan{scratch, sizeof scratch}};
+    ASSERT_TRUE(src2.advance(SIZE_MAX - 4).has_value());
+    reader2.feedCounting(4, 0x00);
+    auto peeked = src2.peek(8);
+    ASSERT_TRUE(peeked.has_value());
+    EXPECT_EQ(peeked->size, 0u);  // arrivals feed the skip, not the buffer
+    EXPECT_EQ(src2.pendingSkip(), SIZE_MAX - 8);
+    ASSERT_TRUE(src2.advance(8).has_value());
+    EXPECT_EQ(src2.pendingSkip(), SIZE_MAX);
+    auto rejected = src2.advance(1);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error_t::INVALID_ARGUMENT);
+}
+
 TEST(StreamSource, SkipReservationDrainsOpportunisticallyOnAdvance)
 {
     FakeStreamReader reader;

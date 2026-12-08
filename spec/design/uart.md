@@ -183,7 +183,14 @@ state mutex を保持したまま行うため、TX 側が未 flush のバイト�
 呼ばれると、その flush が完了するまで（最大 `write_timeout_ms`、既定 1000 ms — この
 timeout は flush を要求した RX 側の `AccessConfig::write_timeout_ms` が効く）待たされる。
 これは意図したトレードオフである（flush をロック外で行うと TX の write と RX 起点の flush が
-同時に raw write することになり、かえって危険なため）。
+同時に raw write することになり、かえって危険なため）。timeout 等で raw write が短く終わった
+場合、kernel が受理した prefix だけを coalesce buffer から除き、未送信 suffix は次の flush まで
+保持する。元の `write` は buffer 受理時点の byte 数を既に返しているため caller は再送せず、
+失敗した `endAccess` 後の次回 operation、または RX 起点の flush に配送を委ねる。異なる線路設定へ
+変更する場合は旧設定のまま suffix を先に flush し、それが完了するまで再設定を行わない。
+temporary Access の flush errorで `write` 自体がerrorを返す場合も、buffer受理済み全量を
+`StreamWriter::partialWriteAccepted()` で公開するため `StreamSink` 等の上流は再送しない。
+successful close / re-init は残った suffix を破棄する明示的な transport reset 境界である。
 
 ## read semantics
 
@@ -204,13 +211,27 @@ timeout は部分行（0 を含む短い戻り）で表れ、エラーではな�
 
 `write(src, len)` は最大 `len` byte を `Source` から送信する。戻り値は driver
 へ受け渡した byte 数。I/O 本体の error は `endOperation` error より優先する。
+
+**Source が語る中断は正常な短転送**: 転送中に Source の peek が空 span を返した場合
+(producer の供給待ち)、受理済み byte 数を成功として返す。transaction 系 (I2C/SPI) が
+同じ状況を `BUFFER_UNDERFLOW` とするのと対照的で、stream には切り詰めから守るべき
+transaction 境界がなく、続きは次の write でそのまま送れる。read 側の Sink 0 lend も
+同様に read を打ち切る。この弁別を含む streaming drain 政策 — Source/Sink 自身の
+エラーは常に伝播 / 送信進行後の transport エラーは受理済み prefix を short success
+で返す (再送重複の防止) / RX commit errorはerrorを返しつつ実受理prefixを
+`TransferStatus.totals.rx`へ残す / 未受理tailはBus側stagingに保持し次回readでtransportより先に配送 /
+通常のinfallible Sinkではstagingを省略 — の共有機構は `bus/transfer_drain.hpp` の streaming 系
+関数が正本で、uart / i2s / pdm 各 kind の local backend が共有する (remote proxy は
+wire streaming の別経路 — [remote.md](remote.md))。
 I/O 本体が成功して物理 drain / flush を担う `endOperation` が失敗した場合、公開戻り値は
 その終了 error とするが、個別 I/O の `TransferStatus` は成功状態と受理済み prefix を保持する。
 caller は status の totals を retry boundary とし、受理済みprefixの重複送信を避ける。
 
 各 `write` / `read` と複合 `transfer` は転送ごとに `TransferStatus` を更新し、
 `getLastTransferStatus()` で取得できる。正常な個別 I/O は `Complete`、短い正常転送は
-`Partial`、I/O 開始後の失敗は `Aborted`。`endAccess` / `endOperation` の結果は lifecycle の
+`Partial`、I/O 開始後の失敗は `Aborted`。失敗前にSinkが受理したRX prefixがあれば
+`Aborted + error + totals.rx`を同時に保持し、その値がcallerのretry境界になる。
+`endAccess` / `endOperation` の結果は lifecycle の
 戻り値であり、個別 I/O status へ混ぜない。一時 Access の開始自体が失敗した場合も新しい転送を
 開始していないため、直前の status を保持する。
 
@@ -224,7 +245,7 @@ caller は status の totals を retry boundary とし、受理済みprefixの�
 | ESP-IDF USB CDC | TinyUSB queue投入後にflush | 0 byte受理時のflush失敗はerror、受理済みならshort success |
 | ESP-IDF USB Serial/JTAG | driver bufferへ受理された時点 | 0 byteのtimeoutは`TIMEOUT_ERROR`、受理済みならshort success |
 | Arduino | `endAccess()` の `HardwareSerial::flush()` で物理送信完了まで | `write_timeout_ms` は **使われない** (flush に timeout 引数がなく無期限待ち)。利用者は baud と len から所要時間を見積もれる |
-| POSIX | OS の tx buffer へ受理された時点 (**drain しない**。await-reply パターンが buffered output でデッドロックしない設計上の選択) | 使われない |
+| POSIX | OS の tx buffer へ受理された時点 (**drain しない**。await-reply パターンが buffered output でデッドロックしない設計上の選択) | write-through / buffer overflow / RX起点flushは `write_timeout_ms`、TX end flushは `endAccess(timeout_ms)` が上限。ready 復帰後に再度 EAGAIN となっても期限は更新せず、各待機には操作開始時からの残余だけを充てる |
 | remote | peer backendが要求stream全体を受理し、終端Responseが届いた時点 | 正のshort writeはpeer側でsuffixを継続するexact stream。応答期限とRX short readは[remote.md](remote.md) §UART stream timeout / short transfer |
 
 ## error semantics
@@ -256,6 +277,15 @@ caller は status の totals を retry boundary とし、受理済みprefixの�
   callback teardown、受信cache、`readableBytes()` の契約は直接利用時と同じである。USB Serial/JTAG driverが
   既にinstall済みなら非所有で借用し、自身がinstallした場合だけ`closeBackend()`でuninstallする。console UARTは
   既存console設定を変更しない借用経路を維持するため、通常の`Bus_espidf`へは置き換えない。
+  USB経路のbackendはVFS経由の`select()`/`fread()`でなくドライバAPI (`usb_serial_jtag_write_bytes`/
+  `read_bytes`等) を直接呼ぶ (USB Serial/JTAGはVFS経由のread検出が信頼できない)。自動選択は
+  `CONFIG_ESP_CONSOLE_*`系sdkconfigでなく各backendの実initの成否でruntimeに判定し、TinyUSB CDC有効時は
+  CDCを先に試す (OTGブートでもUSB Serial/JTAG driverのinstall自体は成功しうるため、JTAG先行は
+  サイレントな死経路になる)。
+  TinyUSB CDC (`Bus_espidf_usb_cdc`) は、利用側プロジェクトが `esp_tinyusb` コンポーネントを
+  `idf_component.yml` で導入した場合だけ有効になる (未導入ビルドでは該当 backend ごと
+  コンパイルアウトされ、他の経路に影響しない)。重い外部依存はライブラリの必須依存にせず、
+  利用側の opt-in とする。
 - `variants::frameworks::posix` は POSIX host の termios serial に委譲する。
   device path（`/dev/ttyUSB0`等）は`acquire(cfg, native::managed(NativePath{path}))`で
   M5HAL所有として開き、caller-owned fd（ptyの片端など）は

@@ -16,6 +16,65 @@ void LocalBackend::registerPortableProvider(ILocalPortableProvider& provider)
     _slots[kindIndex(provider.kind())].portable_provider = &provider;
 }
 
+void LocalBackend::adoptKind(std::unique_ptr<ILocalKindAdapter> adapter)
+{
+    if (!adapter) {
+        return;
+    }
+    auto& slot = _slots[kindIndex(adapter->kind())];
+    if (slot.adapter != nullptr) {
+        return;  // borrowed registration wins; discard the offered object
+    }
+    if (auto lifetime = _lifetime.lock()) {
+        adapter->bindLifetime(lifetime);
+    }
+    slot.owned_adapter = std::move(adapter);
+    slot.adapter       = slot.owned_adapter.get();
+}
+
+void LocalBackend::adoptPortableProvider(std::unique_ptr<ILocalPortableProvider> provider)
+{
+    if (!provider) {
+        return;
+    }
+    auto& slot = _slots[kindIndex(provider->kind())];
+    if (slot.portable_provider != nullptr) {
+        return;
+    }
+    slot.owned_provider    = std::move(provider);
+    slot.portable_provider = slot.owned_provider.get();
+}
+
+result_t<void> LocalBackend::ensureKindRegistered(types::bus_kind_t kind, KindRegistrarFn registrar)
+{
+    if (registrar == nullptr) {
+        return {};
+    }
+    auto& slot = _slots[kindIndex(kind)];
+    if (slot.registration_attempted.load(std::memory_order_acquire)) {
+        return {};
+    }
+    auto locked = _registration_mutex.lock(types::TIMEOUT_FOREVER);
+    if (!locked.has_value()) {
+        return m5::stl::make_unexpected(locked.error());
+    }
+    result_t<void> result{};
+    if (!slot.registration_attempted.load(std::memory_order_relaxed)) {
+        result = registrar(*this);
+        if (result.has_value()) {
+            // Latch only a successful run: a failed registrar (OOM) leaves
+            // the slot unlatched so a later use can retry once memory is
+            // available, instead of freezing the kind as NOT_IMPLEMENTED.
+            slot.registration_attempted.store(true, std::memory_order_release);
+        }
+    }
+    auto unlocked = _registration_mutex.unlock();
+    if (result.has_value() && !unlocked.has_value()) {
+        return m5::stl::make_unexpected(unlocked.error());
+    }
+    return result;
+}
+
 result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusPortable(types::bus_kind_t kind, const ResourceKey& id,
                                                                  const IBusConfig& cfg)
 {

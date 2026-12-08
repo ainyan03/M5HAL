@@ -11,6 +11,7 @@
 // directly where an in-process master/slave harness is needed.
 
 #include "./slave.hpp"
+#include "./slave_accessor.hpp"
 #include "../gpio/group.hpp"
 
 #include <cassert>
@@ -277,8 +278,10 @@ private:
     types::gpio_slot_t _slot;
 };
 
-// Owns a `SlaveBus_software` + its `SlaveStreamAccessor`. The
-// `VirtualOpenDrainBus&` overload binds the bus's single un-indexed
+// Owns a `SlaveBus_software` + a queued `SlaveAccessor` with a long-lived
+// Access opened at construction, so the configured address ACKs as soon as the
+// service ticks -- the "a device exists on this wire" victim for probe/scan
+// tests. The `VirtualOpenDrainBus&` overload binds the bus's single un-indexed
 // external puller — fine for exactly one slave. Hanging SEVERAL slaves
 // off one bus needs a distinct `VirtualOpenDrainSlaveLineDriver` (indexed
 // mask bit) per slave passed to the `SlaveLineDriver&` overload; sharing
@@ -286,20 +289,27 @@ private:
 class SlaveEndpoint {
 public:
     SlaveEndpoint(VirtualOpenDrainBus& bus, uint8_t address, TxUnderrun tx_underrun = TxUnderrun::Fill)
-        : _accessor{_bus}
+        : _accessor{_bus, _queues.tx(), _queues.rx(), _segments.storage()}
     {
         initBus(bus, address, tx_underrun);
     }
-    SlaveEndpoint(SlaveLineDriver& lines, uint8_t address, TxUnderrun tx_underrun = TxUnderrun::Fill) : _accessor{_bus}
+    SlaveEndpoint(SlaveLineDriver& lines, uint8_t address, TxUnderrun tx_underrun = TxUnderrun::Fill)
+        : _accessor{_bus, _queues.tx(), _queues.rx(), _segments.storage()}
     {
         initBus(lines, address, tx_underrun);
+    }
+    ~SlaveEndpoint()
+    {
+        if (_accessor.inAccess()) {
+            (void)_accessor.endAccess(0);
+        }
     }
 
     SlaveBus_software& bus()
     {
         return _bus;
     }
-    SlaveStreamAccessor& accessor()
+    SlaveAccessor& accessor()
     {
         return _accessor;
     }
@@ -308,14 +318,6 @@ public:
         return _bus;
     }
 
-    void setMaxAckedWriteBytes(size_t count)
-    {
-        _bus.setMaxAckedWriteBytes(count);
-    }
-    size_t maxAckedWriteBytes() const
-    {
-        return _bus.maxAckedWriteBytes();
-    }
     size_t stopCount() const
     {
         return _bus.stopCount();
@@ -326,19 +328,21 @@ private:
     {
         SlaveBusConfig cfg;
         cfg.address     = address;
-        cfg.timeout_ms  = 0;
         cfg.tx_underrun = tx_underrun;
-        // SlaveEndpoint is the legacy wire-frame-window test helper. New
-        // queue-driven endpoints leave this false and accept wire traffic only
-        // between SlaveAccessor::beginAccess()/endAccess().
-        cfg.legacy_wire_frame_window = true;
-        auto r                       = _bus.init(lines, cfg);
+        auto r          = _bus.init(lines, cfg);
         assert(r.has_value() && "SlaveEndpoint: init failed");
         (void)r;
+        // Wire acceptance is scoped to the Access; open it for the endpoint's
+        // lifetime so the address responds like a resident device.
+        auto begun = _accessor.beginAccess();
+        assert(begun.has_value() && "SlaveEndpoint: beginAccess failed");
+        (void)begun;
     }
 
     SlaveBus_software _bus;
-    SlaveStreamAccessor _accessor;
+    slave::StaticSlaveQueueStorage<64, 64, 0, 1> _queues;
+    StaticI2cSegmentStorage<4> _segments;
+    SlaveAccessor _accessor;
 };
 
 }  // namespace m5::hal::v2::i2c

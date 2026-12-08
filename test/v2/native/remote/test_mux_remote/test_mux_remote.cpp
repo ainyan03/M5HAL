@@ -1118,6 +1118,67 @@ static bool scriptContainsOpcode(const std::vector<uint8_t>& script, bytecode::O
     return false;
 }
 
+TEST(MuxRemoteCallbackLifetime, SessionAndAdapterUnregisterFromALongerLivedDecoder)
+{
+    // Both classes hand the decoder a raw `this` at construction. The decoder
+    // belongs to the caller and can outlive them, so a registration left
+    // behind is a pump() away from calling into freed storage. clearing is
+    // observable without touching dead memory: nothing may still answer to
+    // the destroyed object's address.
+    SessionPair pair;
+    void* session_addr = nullptr;
+    {
+        remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+        session_addr = &session;
+        // The constructor registered; prove that before relying on it below.
+        EXPECT_TRUE(pair.dec_a.clearFrameHandler(session_addr)) << "the session did not register itself";
+        EXPECT_TRUE(pair.dec_a.clearStaleDataObserver(session_addr));
+        pair.dec_a.setFrameHandler([](void*, const frame::View&) {}, session_addr);
+        pair.dec_a.setStaleDataObserver([](void*, uint8_t) {}, session_addr);
+    }
+    // Comparing the address is safe; dereferencing it would not be. A `true`
+    // here means the decoder would still have dispatched into dead storage.
+    EXPECT_FALSE(pair.dec_a.clearFrameHandler(session_addr))
+        << "the decoder still holds the destroyed session as its frame-handler context";
+    EXPECT_FALSE(pair.dec_a.clearStaleDataObserver(session_addr))
+        << "the decoder still holds the destroyed session as its stale-data context";
+
+    void* adapter_addr = nullptr;
+    {
+        remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
+        adapter_addr = &adapter;
+        EXPECT_TRUE(pair.dec_b.clearFrameHandler(adapter_addr)) << "the adapter did not register itself";
+        pair.dec_b.setFrameHandler([](void*, const frame::View&) {}, adapter_addr);
+    }
+    EXPECT_FALSE(pair.dec_b.clearFrameHandler(adapter_addr))
+        << "the decoder still holds the destroyed adapter as its frame-handler context";
+}
+
+TEST(MuxRemoteCallbackLifetime, TeardownKeepsASuccessorRegistration)
+{
+    // Why the clear is conditional: an unconditional one would unhook whoever
+    // registered after the dying object, which is exactly the handover a
+    // reconnect performs.
+    SessionPair pair;
+    struct Successor {
+        uint32_t frames = 0;
+    } successor;
+
+    {
+        remote::RemoteSession session{pair.enc_a, pair.dec_a, pair.wire_ba.source(), pair.wire_ab.sink()};
+        pair.dec_a.setFrameHandler([](void* ctx, const frame::View&) { ++static_cast<Successor*>(ctx)->frames; },
+                                   &successor);
+        pair.dec_a.setStaleDataObserver([](void*, uint8_t) {}, &successor);
+    }
+
+    // The successor is still the registered context after the session died.
+    const uint8_t payload[] = {0x01, 0x02};
+    ASSERT_TRUE(pair.enc_b.writeFrame(frame::Kind::Response, 0, {payload, sizeof(payload)}).has_value());
+    pair.pump();
+    EXPECT_EQ(successor.frames, 1u) << "the destructor unhooked a registration it did not own";
+    EXPECT_TRUE(pair.dec_a.clearStaleDataObserver(&successor));
+}
+
 TEST(MuxRemoteSession, RequestResponseRoundtrip)
 {
     SessionPair pair;

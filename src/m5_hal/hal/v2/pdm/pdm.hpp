@@ -194,6 +194,8 @@ struct BusTraits {
         return current.pin_clk == requested.pin_clk && current.pin_din == requested.pin_din &&
                current.rx_buffer_size == requested.rx_buffer_size;
     }
+    /*! @brief Pull-registration hook (see `i2c::BusTraits::registerLocal`). */
+    static result_t<void> registerLocal(bus::LocalBackend& backend);
 };
 
 struct Bus : public bus::FacadeCore<BusTraits> {

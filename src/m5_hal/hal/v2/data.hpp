@@ -222,6 +222,11 @@ public:
     failing `commit()` there accepts nothing, so callers only need to
     query this after an erroring `commit()` on a derivation that
     documents a non-default override.
+  - `commitNeverFails()` is a separate optimization promise, stronger
+    than atomicity: true means every contract-valid commit accepts all N
+    bytes and succeeds. Its conservative default is false. A caller that
+    irreversibly consumes upstream bytes may bypass recovery staging only
+    when this method returns true.
  */
 class Sink {
 public:
@@ -230,6 +235,15 @@ public:
     virtual m5::hal::v2::result_t<DataSpan> reserve(size_t max_len) = 0;
     virtual m5::hal::v2::result_t<void> commit(size_t N)            = 0;
     virtual bool closed() const                                     = 0;
+
+    /// True only when every contract-valid `commit()` is guaranteed to
+    /// accept all N bytes and return success. Generic sinks default to the
+    /// conservative answer so a transport drain can stage bytes before an
+    /// irreversible read.
+    virtual bool commitNeverFails() const
+    {
+        return false;
+    }
 
     /// Bytes actually accepted by the most recently *failing* `commit()`
     /// call. See the "Partial commit" contract block above.

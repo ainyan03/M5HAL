@@ -3,29 +3,13 @@
 #define M5_HAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_I2S_I2S_HPP
 
 #include "../../detail/espidf_version.hpp"
+#include "chunk_policy.hpp"
 #include "controller_lease.hpp"
 #include "../../../../../hal/v2/bus/bus.hpp"
 #include "../../../../../hal/v2/bus/hal_backend.hpp"
 #include "../../../../../hal/v2/bus/portable_factory.hpp"
+#include "../../../../../hal/v2/bus/transfer_drain.hpp"
 #include "../../../../../hal/v2/i2s/i2s.hpp"
-
-namespace m5::hal::v2::i2s::detail_espidf_i2s {
-
-// Collapse stereo-shaped 16-bit DMA frames to the physical left slot. I2S HW
-// v1 transposes the two halfwords in each DMA word; later hardware does not.
-// Kept outside the ESP guard so the production primitive is native-testable.
-inline size_t collapseStereo16RxPairsToMonoLeft(uint8_t* dst, const uint8_t* src, size_t physical_frame_count,
-                                                bool hw_version_1)
-{
-    const size_t left_offset = hw_version_1 ? 2u : 0u;
-    for (size_t i = 0; i < physical_frame_count; ++i) {
-        dst[i * 2 + 0] = src[i * 4 + left_offset + 0];
-        dst[i * 2 + 1] = src[i * 4 + left_offset + 1];
-    }
-    return physical_frame_count * 2;
-}
-
-}  // namespace m5::hal::v2::i2s::detail_espidf_i2s
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2S_HAS_STD
 
@@ -137,6 +121,13 @@ private:
     // read() subtracts what it drains. The mirror of _dma_in_flight on the
     // read side: it bounds readableBytes() to what the DMA actually holds.
     std::atomic<size_t> _dma_rx_available{0};
+
+    // A driver call that leaves a physical sample/frame incomplete destroys
+    // the byte/slot phase for that direction. It must not resume: only a
+    // successful close + init establishes a fresh stream boundary.
+    std::atomic<bool> _tx_stream_broken{false};
+    std::atomic<bool> _rx_stream_broken{false};
+    bus::StreamingRxState _rx_drain_state;
 
     // Effective TX DMA buffer capacity computed from dma_desc_num *
     // dma_frame_num * frame_size, set in ensureChannel.

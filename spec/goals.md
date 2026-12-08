@@ -65,6 +65,8 @@ M5HAL は **API 世代** (spec の系統番号) と **リリース版数** (ラ�
 `2.x`ではv2 APIのbreaking changeを次のmajorまで行わない。`stable`宣言したcontractは、major更新でも
 非互換変更しないという、より強い約束に従う。
 v0 APIは`<M5HAL_v0.hpp>`経由で明示選択できる互換面として扱い、削除はmajor releaseでのみ行う。
+v0の実装・仕様は現行`1.x`から廃止までの間、内容を現状維持とする — 互換性の維持に必要な
+不具合修正を除き、能動的な変更 (リファクタリング・整理・減量を含む) は行わない。
 API安定度の意味と宣言方法は[stability.md](stability.md)を参照する。
 
 ## スコープ
@@ -78,6 +80,6 @@ API安定度の意味と宣言方法は[stability.md](stability.md)を参照す�
 
 | カテゴリ | 内容 |
 |---|---|
-| **MCU platform variant** | ESP32 family (`esp32`, `esp32s2`, `esp32s3`, `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`) |
+| **MCU platform variant** | ESP32 family (`esp32`, `esp32s2`, `esp32s3`, `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`)。 preview SoC は `esp32h21` (ESP-IDF v5.5+) と `esp32h4` (v6.0+ 必須 — v5.5 の esp_driver_i2c/spi は header-only で link に失敗するため、 ビルド時に明示エラーで拒否する) |
 | **Framework** | allowlist対象のArduino core、 ESP-IDF、 software bit-bang、 POSIX UART、 remote proxy、 BSD socket TCP transport。Arduino coreと保証範囲は[design/variants.md](design/variants.md) §arduino variantの対応コアを正本とする |
 | **Host (テスト用)** | native ビルド (macOS / Linux) |

@@ -121,6 +121,34 @@ TEST(BusCapabilitiesWire, UnknownFeatureAndLimitIdsAreSkipped)
     EXPECT_EQ(tx.error(), error::error_t::UNSUPPORTED);
 }
 
+TEST(BusCapabilitiesWire, RetiredFeatureIdFromOlderPeerIsAcceptedAndIgnored)
+{
+    // ID 12 carried the retired legacy wire-frame window surface. An older
+    // peer may still advertise it; the decoder must accept the record and
+    // drop the bit instead of failing (the ID stays reserved on the wire).
+    const uint8_t record[] = {
+        1,
+        0x44,
+        0x33,
+        0x22,
+        0x11,
+        2,
+        static_cast<uint8_t>(bus::BusFeature::RetiredSlaveLegacyWireFrame),
+        static_cast<uint8_t>(bus::BusFeature::SlaveByteTx),
+        0,
+    };
+
+    auto decoded = decodeBusCapabilitiesWire({record, sizeof(record)});
+    ASSERT_TRUE(decoded.has_value()) << "err=" << error::toString(decoded.error());
+    EXPECT_TRUE(decoded->supports(bus::BusFeature::SlaveByteTx));
+    EXPECT_FALSE(decoded->supports(bus::BusFeature::RetiredSlaveLegacyWireFrame));
+    // The local encoder never emits the retired ID either: a round-trip of
+    // every known feature stays inside the known-record-size bound.
+    for (const auto feature : remote::detail::kKnownBusFeatures) {
+        EXPECT_NE(feature, bus::BusFeature::RetiredSlaveLegacyWireFrame);
+    }
+}
+
 TEST(BusCapabilitiesWire, DuplicateKnownIdsPermitSameMeaningAndRejectConflict)
 {
     const uint8_t same[] = {

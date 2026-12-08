@@ -2,9 +2,9 @@
 #pragma once
 
 // Peripheral-agnostic ESP-IDF error-code fake (real values from
-// esp_err_defs.h -- kept identical so a mapper like slave.inl's mapEspErr
-// would see the same numbers, even though that non-LL branch is not
-// exercised by this harness).
+// esp_err_defs.h -- kept identical so an esp_err_t mapper compiled against
+// this tree, like the I2C master backends' mapEspErr, would see the same
+// numbers even though the harness does not exercise one).
 
 using esp_err_t = int;
 

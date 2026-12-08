@@ -478,8 +478,15 @@ inline result_t<void> SlaveQueue::writeObservedFrame(data::ConstDataSpan payload
     if (payload.data == nullptr && payload.size != 0) {
         return detail::queueError<void>(error::error_t::INVALID_ARGUMENT);
     }
-    const size_t stored = payload.size < writable() ? payload.size : writable();
-    auto reservation    = reserveFrame(stored);
+    // Snapshot the capacity ONCE. `writable()` derives from the consumer-owned
+    // byte head, so evaluating it twice lets a popFrame() landing between the
+    // two reads raise the second value above payload.size -- the copy below
+    // would then read past the caller's span and `payload.size - stored` would
+    // underflow. A snapshot that a concurrent pop makes stale can only be too
+    // small, which truncates rather than over-reads.
+    const size_t available = writable();
+    const size_t stored    = payload.size < available ? payload.size : available;
+    auto reservation       = reserveFrame(stored);
     if (!reservation.has_value()) {
         if (reservation.error() == error::error_t::WOULD_BLOCK) {
             recordDroppedFrame(static_cast<uint32_t>(payload.size > UINT32_MAX ? UINT32_MAX : payload.size));

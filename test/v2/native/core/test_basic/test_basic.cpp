@@ -94,6 +94,26 @@ TEST(OperationRuntime, UsesWrapSafeRemainingBudgetAndNonzeroGeneration)
     EXPECT_EQ(runtime.mode, bus::OperationMode::Slave);
 }
 
+// The raw overload is the single implementation of shared-deadline budget
+// arithmetic (backends that measure their own start, e.g. the POSIX UART
+// state-mutex waits, call it directly).
+TEST(OperationRuntime, RawRemainingBudgetClampsWrapsAndPassesForever)
+{
+    namespace bus   = m5::hal::v2::bus;
+    namespace types = m5::hal::v2::types;
+
+    EXPECT_EQ(bus::remainingTimeout(100u, 10u, 109u), 1u);
+    // Exact expiry yields zero, never a fresh window.
+    EXPECT_EQ(bus::remainingTimeout(100u, 10u, 110u), 0u);
+    EXPECT_EQ(bus::remainingTimeout(100u, 10u, 200u), 0u);
+    // Wrap-safe subtraction across the uint32 clock rollover.
+    EXPECT_EQ(bus::remainingTimeout(UINT32_MAX - 1u, 10u, 3u), 5u);
+    // A zero budget stays zero regardless of the clock.
+    EXPECT_EQ(bus::remainingTimeout(7u, 0u, 7u), 0u);
+    // FOREVER passes through untouched.
+    EXPECT_EQ(bus::remainingTimeout(0u, types::TIMEOUT_FOREVER, 12345u), types::TIMEOUT_FOREVER);
+}
+
 TEST(TransferStatus, ZeroIdIsTheUninitializedSentinel)
 {
     m5::hal::v2::bus::TransferStatus status;

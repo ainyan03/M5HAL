@@ -396,6 +396,7 @@ public:
             .enable(bus::BusFeature::MasterTransfer)
             .enable(bus::BusFeature::Transmit)
             .enable(bus::BusFeature::Receive)
+            .enable(bus::BusFeature::MasterProbe)
             .build();
     }
 

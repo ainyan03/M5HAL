@@ -3,8 +3,11 @@
 #define M5_HAL_VARIANTS_FRAMEWORKS_POSIX_HAL_UART_UART_INL
 
 #include "uart.hpp"
+#include "write_drain.hpp"
 
 #if M5HAL_FRAMEWORK_HAS_POSIX && M5HAL_CONFIG_POSIX_UART
+
+#include "../../../../../hal/v2/bus/transfer_drain.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -412,6 +415,7 @@ bus::CloseOutcome Bus_posix::teardownBackend(void)
             _owns_fd = false;
             _begun   = false;
             _co_used = 0;
+            resetReadDrainState();
             return bus::CloseOutcome::partialOrUnknown(impl_posix::posixIOError());
         }
         mutated = true;
@@ -428,6 +432,7 @@ bus::CloseOutcome Bus_posix::teardownBackend(void)
         auto token_released = _native_interner->release(_native_token);
         if (!token_released.has_value()) {
             if (mutated) {
+                resetReadDrainState();
                 return bus::CloseOutcome::partialOrUnknown(token_released.error());
             }
             return bus::CloseOutcome::noMutation(token_released.error());
@@ -436,6 +441,7 @@ bus::CloseOutcome Bus_posix::teardownBackend(void)
     }
     _native_interner = nullptr;
     _native_token    = {};
+    resetReadDrainState();
     // Preserve the init-time coalescing policy across attach(fd), as before.
     return bus::CloseOutcome::success();
 }
@@ -548,7 +554,11 @@ result_t<void> Bus_posix::applyConfig(bus::IAccessor* owner, Channel entered, co
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 
-    auto locked = _state_mutex.lock(timeout_ms);
+    // One deadline for the whole reconfigure: the state-mutex wait below and
+    // the pre-reconfigure flush share this budget (uart.md §POSIX row) —
+    // measured locally because this seam receives only the raw timeout.
+    const uint32_t started_ms = runtime::millis();
+    auto locked               = _state_mutex.lock(timeout_ms);
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
     }
@@ -583,6 +593,18 @@ result_t<void> Bus_posix::applyConfig(bus::IAccessor* owner, Channel entered, co
         ++_reconfig_skips;
         M5HAL_DIAG("uart reconfig rejected: opposite channel busy (skips=%u)", static_cast<unsigned>(_reconfig_skips));
         return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+    // A drained budget still allows one non-blocking flush attempt
+    // (write_drain.hpp waits only on WouldBlock), so a reconfigure that just
+    // made its deadline is not converted into a failure by the lock wait.
+    // TIMEOUT_FOREVER passes through remainingTimeout() and the min() then
+    // selects the plain write timeout.
+    const uint32_t remaining     = bus::remainingTimeout(started_ms, timeout_ms, runtime::millis());
+    const uint32_t flush_timeout = std::min(remaining, _applied_cfg.write_timeout_ms);
+    auto flushed                 = flushCoalescedLocked(flush_timeout);
+    if (!flushed.has_value()) {
+        ibus.releaseOppositeChannel(owner, grant);
+        return flushed;
     }
     auto applied = applyConfigLocked(cfg);
     ibus.releaseOppositeChannel(owner, grant);
@@ -672,27 +694,33 @@ result_t<void> Bus_posix::applyConfigLocked(const uart::AccessConfig& cfg)
 
 result_t<size_t> Bus_posix::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = ::write(_fd, data + done, len - done);
-        if (n < 0) {
+    auto drained = posix_detail::drainWrite(
+        len, timeout_ms,
+        [&](size_t offset, size_t remaining) {
+            const ssize_t written = ::write(_fd, data + offset, remaining);
+            if (written >= 0) {
+                return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Accepted,
+                                                  static_cast<size_t>(written)};
+            }
             if (errno == EINTR) {
-                continue;
+                return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Interrupted, 0};
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (impl_posix::waitFd(_fd, true, timeout_ms) > 0) {
-                    continue;
-                }
-                break;  // write timeout
+                return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::WouldBlock, 0};
             }
-            return m5::stl::make_unexpected(impl_posix::posixIOError());
-        }
-        if (n == 0) {
-            break;
-        }
-        done += static_cast<size_t>(n);
+            return posix_detail::WriteAttempt{posix_detail::WriteAttemptKind::Failed, 0};
+        },
+        [&](uint32_t remaining_ms) {
+            const int waited = impl_posix::waitFd(_fd, true, remaining_ms);
+            return waited > 0    ? posix_detail::WaitOutcome::Ready
+                   : waited == 0 ? posix_detail::WaitOutcome::TimedOut
+                                 : posix_detail::WaitOutcome::Failed;
+        },
+        [] { return runtime::millis(); });
+    if (drained.failed) {
+        return m5::stl::make_unexpected(impl_posix::posixIOError());
     }
-    return done;
+    return drained.accepted;
 }
 
 result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
@@ -701,7 +729,6 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
         return {};
     }
     const size_t pending = _co_used;
-    _co_used             = 0;  // reset first: a failed flush must not replay stale bytes
     // B12: rawWrite runs while _state_mutex is still held (the accepted
     // trade-off — see spec/design/uart.md — a concurrent RX-side flush call
     // waits up to write_timeout_ms behind this write instead of racing it).
@@ -709,7 +736,17 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
     if (!w.has_value()) {
         return m5::stl::make_unexpected(w.error());
     }
-    if (w.value() != pending) {
+    if (w.value() > pending) {
+        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    }
+    if (w.value() != 0) {
+        const size_t remaining = pending - w.value();
+        ::memmove(_co_buf, _co_buf + w.value(), remaining);
+        _co_used = remaining;
+    }
+    if (_co_used != 0) {
+        // The prefix is already in the kernel TX queue. Keep only the suffix:
+        // the next flush resumes from its exact retry boundary.
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
     return {};
@@ -717,12 +754,18 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
 
 result_t<void> Bus_posix::flushCoalesced(uint32_t timeout_ms)
 {
-    auto locked = _state_mutex.lock(timeout_ms);
+    // One deadline for the whole call: the state-mutex wait spends from the
+    // same budget as the flush itself (uart.md §POSIX row — waits get only
+    // the remainder measured from the operation start, never a fresh window).
+    // A budget that ran dry during the lock wait still allows one
+    // non-blocking flush attempt (write_drain.hpp waits only on WouldBlock).
+    const uint32_t started_ms = runtime::millis();
+    auto locked               = _state_mutex.lock(timeout_ms);
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
-    return flushCoalescedLocked(timeout_ms);
+    return flushCoalescedLocked(bus::remainingTimeout(started_ms, timeout_ms, runtime::millis()));
 }
 
 result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
@@ -730,31 +773,34 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
 {
     const auto& cfg  = context.config;
     const size_t cap = _tx_coalesce == 0 ? 0 : std::min(_tx_coalesce, kCoalesceCapacity);
-    size_t done      = 0;
-    while (src != nullptr && !src->eof() && done < len) {
-        auto span = src->peek(len - done);
-        if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
-        }
-        if (span.value().size == 0) {
-            break;
-        }
-        size_t n = 0;
-        if (cap == 0 || span.value().size >= cap) {
-            // Write-through (coalescing off, or the span alone fills a batch).
-            // flushCoalesced() (self-locking) drains any stale coalesced
-            // bytes first; this rawWrite of the NEW span is deliberately NOT
-            // under _state_mutex (B12: only _co_buf/_co_used need it).
-            auto f = flushCoalesced(cfg.write_timeout_ms);
-            if (!f.has_value()) {
-                return m5::stl::make_unexpected(f.error());
+    // Streaming drain (bus/transfer_drain.hpp) with the coalescing policy in
+    // the chunk callable; the shared loop owns the peek/advance ordering and
+    // the progress-vs-error policy.
+    //
+    // No tcdrain(): the bytes are handed to the OS write buffer here, and
+    // draining the line discipline can block indefinitely on a pty (the
+    // loopback used by tests). Flushing the physical UART FIFO is the OS
+    // driver's job; callers that need a hard drain can add one out of band.
+    auto drained =
+        bus::drainSourceStreaming(src, len, [&](data::ConstDataSpan span, size_t) -> result_t<bus::StreamChunkOutcome> {
+            if (cap == 0 || span.size >= cap) {
+                // Write-through (coalescing off, or the span alone fills a
+                // batch). flushCoalesced() (self-locking) drains any stale
+                // coalesced bytes first; this rawWrite of the NEW span is
+                // deliberately NOT under _state_mutex (B12: only
+                // _co_buf/_co_used need it).
+                auto f = flushCoalesced(cfg.write_timeout_ms);
+                if (!f.has_value()) {
+                    return m5::stl::make_unexpected(f.error());
+                }
+                auto w = rawWrite(span.data, span.size, cfg.write_timeout_ms);
+                if (!w.has_value()) {
+                    return m5::stl::make_unexpected(w.error());
+                }
+                // A short raw write means the write timeout hit: stop and
+                // report the short write instead of stacking another window.
+                return bus::StreamChunkOutcome{w.value(), w.value() < span.size};
             }
-            auto w = rawWrite(span.value().data, span.value().size, cfg.write_timeout_ms);
-            if (!w.has_value()) {
-                return m5::stl::make_unexpected(w.error());
-            }
-            n = w.value();
-        } else {
             // Coalesce-buffer append (B12): capacity check + optional flush +
             // memcpy + size update must be one atomic step against a
             // concurrent RX-side flushCoalesced() call.
@@ -763,33 +809,18 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
                 return m5::stl::make_unexpected(locked.error());
             }
             runtime::ScopedUnlock state_unlock{_state_mutex};
-            if (_co_used + span.value().size > cap) {
+            if (_co_used + span.size > cap) {
                 auto f = flushCoalescedLocked(cfg.write_timeout_ms);
                 if (!f.has_value()) {
                     return m5::stl::make_unexpected(f.error());
                 }
             }
-            ::memcpy(_co_buf + _co_used, span.value().data, span.value().size);
-            _co_used += span.value().size;
-            n = span.value().size;
-        }
-        if (n == 0) {
-            break;
-        }
-        auto advanced = src->advance(n);
-        if (!advanced.has_value()) {
-            return m5::stl::make_unexpected(advanced.error());
-        }
-        done += n;
-        if (n < span.value().size) {
-            break;  // write timeout: report the short write
-        }
-    }
-    // No tcdrain(): the bytes are handed to the OS write buffer here, and
-    // draining the line discipline can block indefinitely on a pty (the
-    // loopback used by tests). Flushing the physical UART FIFO is the OS
-    // driver's job; callers that need a hard drain can add one out of band.
-    return done;
+            ::memcpy(_co_buf + _co_used, span.data, span.size);
+            _co_used += span.size;
+            return bus::StreamChunkOutcome{span.size, false};
+        });
+    context.runtime.transfer_progress = drained.sent;
+    return drained.publicResult();
 }
 
 result_t<size_t> Bus_posix::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)

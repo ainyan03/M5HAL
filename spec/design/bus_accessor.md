@@ -60,13 +60,22 @@ kindごとのwire効果は同じhook名の実装差として表す。
 | UART / I2S / PDM | 方向別channelを占有し、必要な設定・flush/drainを開始終了hookで行う |
 | I2C / SPI slave | `beginAccess`で外部masterからの受付を開始し、`endAccess`で受付停止・進行中frameの有界cleanupを行う |
 
-I2C slaveの旧`SlaveStreamAccessor::openWireFrame` / `closeWireFrame`は、外部masterが開始した
-START〜STOP frameをclaim/releaseするprotocol seamであり、Access lifecycleではない。新しいqueue駆動
-`SlaveAccessor`は`beginAccess` / `endAccess`を使う。
-
 **共有の単位 (契約)**: `Bus` はスレッド間で共有してよいが、**`Accessor` は共有してはならない**
 (スレッドごとにAccessorを作って同じBusへbindする)。UART/I2SのTXとRXは独立channel lockなので、
 `TxAccessor` / `RxAccessor`は同時にAccessを持てる。
+
+## backend hook の段階実装 (デフォルト実装連鎖)
+
+転送 backend hook は kind によって**抽象度の異なる複数の段**を持ってよい。上段には基底の
+デフォルト実装を与え、未 override の段は下段へ委譲する — provider は移植先 SDK の API 形状に
+合う段を **1 つだけ**実装すれば動作する。どの段で実装しても公開 API から観測できる外形
+(atomic 転送の単位・エラーの現れ方・checked facade の検査) は不変であり、段の選択は移植の
+実装手段にとどまる。Source/Sink と連続バイト列の相互変換 (staging・zero-copy 直渡し) は基底が
+一度だけ持ち、各 provider に重複させない。現在この段階 hook を定義する kind は I2C master
+([i2c.md](i2c.md) §backend 実装 seam、3 段) と SPI master ([spi.md](spi.md) §backend 実装 seam、
+2 段 — transaction 境界が CS = Access 側にあるため全量一括段と staging を持たない) で、
+他 kind への適用は必要になった時点で同じ原則に従う。段数と staging の要否は kind の
+transaction 形が決める。
 
 ## OperationContext capabilityとchecked facade
 
@@ -408,8 +417,7 @@ Accessorの`beginAccess` / `endAccess`だけがprotected seam
 
 詳細は[../style/coding_style.md](../style/coding_style.md) §動詞規約を参照。
 公開lifecycleは`beginAccess` / `endAccess`、Bus checked入口は`beginOperation` / `endOperation`、
-派生hookは`beginOperationBackend` / `endOperationBackend`、
-protocol frameはkind固有語 (`openWireFrame` / `closeWireFrame`) を使う。
+派生hookは`beginOperationBackend` / `endOperationBackend`を使う。
 
 ## RAII 型
 

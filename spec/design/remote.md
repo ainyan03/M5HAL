@@ -278,9 +278,11 @@ frame chunkやSourceの短い`peek()`ごとにSTART/prefixまたはcommand/addre
 対象外)。実長を持たない旧protocol v1 serverに新hostが接続した場合だけ、互換動作として要求長を
 実長とみなす。実長が要求長を超える応答は`PROTOCOL_ERROR`である。
 
-転送の完了条件は `tx_consumed >= tx_len` **かつ** `rx_produced >= rx_len` である。device 側 stream
-実行はチャンク単位で write/read を呼ぶため、転送全体にわたる TX+RX 両チャネルロック保持や真の
-同時性は wire 越しには保証されない (ローカル既定実装も方向独立の逐次合成であり、remote だけが
+転送の一般完了条件は `tx_consumed >= tx_len` **かつ** `rx_produced >= rx_len` である。ただし
+UART RX は backend が要求長未満を正常に返した時点で成功 short read として完了し、その実長を
+host へ返す。UART TX は一般条件どおり要求長まで受理する exact operation である。device 側
+stream 実行はチャンク単位で write/read を呼ぶため、転送全体にわたる TX+RX 両チャネルロック保持や
+真の同時性は wire 越しには保証されない (ローカル既定実装も方向独立の逐次合成であり、remote だけが
 劣るわけではない)。
 
 ### I2C / SPI atomic transfer
@@ -500,7 +502,10 @@ shared session handle を backend / GPIO / proxy へ配布し、各 RPC は hand
 完了を待ってから session/transport を破棄する。旧 proxy 自体はメモリ上生存できるが、
 以後の操作は `CLOSED` で失敗し、旧 connection を延命や操作し続けない。
 handle は connection 側が別々に作るのではなく `RemoteSession` が持つ canonical な 1 個であり、
-`RemoteSession&` を受ける低レベル互換 constructor もその handle を取得する。従って同一 session を
+`RemoteSession&` を受ける低レベル互換 constructor もその handle を取得する。
+`RemoteSession` / `RemoteServerAdapter` は constructor で `this` を decoder の frame-handler に
+登録するため copy / move を禁止する (moved/copied インスタンスは登録が死骸を指し、応答が黙って
+失効オブジェクトへ書かれる)。再バインドは destroy + placement-new で行う。従って同一 session を
 包む proxy 経路の違いで serializer が分裂しない。
 
 kind別`Bus_remote`型は`RemoteBackend`がbus id / leaseと組み合わせて生成するconnection-bound proxyで、

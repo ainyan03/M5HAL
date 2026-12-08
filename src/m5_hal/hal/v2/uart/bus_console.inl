@@ -94,6 +94,7 @@ result_t<void> Bus_console::init(FILE* in, FILE* out)
 bus::CloseOutcome Bus_console::teardownBackend(void)
 {
     if (_transport == Transport::None) {
+        resetReadDrainState();
         return bus::CloseOutcome::success();
     }
 
@@ -109,6 +110,7 @@ bus::CloseOutcome Bus_console::teardownBackend(void)
     _fd_in     = -1;
     _fd_out    = -1;
     _transport = Transport::None;
+    resetReadDrainState();
     return bus::CloseOutcome::success();
 }
 

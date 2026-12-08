@@ -253,6 +253,26 @@ void MuxFrameDecoder::setStaleDataObserver(stale_data_fn fn, void* ctx)
     _stale_data_ctx = ctx;
 }
 
+bool MuxFrameDecoder::clearFrameHandler(void* ctx)
+{
+    if (_handler_ctx != ctx) {
+        return false;
+    }
+    _handler     = nullptr;
+    _handler_ctx = nullptr;
+    return true;
+}
+
+bool MuxFrameDecoder::clearStaleDataObserver(void* ctx)
+{
+    if (_stale_data_ctx != ctx) {
+        return false;
+    }
+    _stale_data_fn  = nullptr;
+    _stale_data_ctx = nullptr;
+    return true;
+}
+
 Source* MuxFrameDecoder::createStream(uint8_t stream_id, uint8_t* buf, size_t buf_size)
 {
     if (stream_id >= kMaxStreams) {
@@ -274,13 +294,22 @@ Source* MuxFrameDecoder::createStream(uint8_t stream_id, size_t buf_size)
     if (_alloc == nullptr || stream_id >= kMaxStreams) {
         return nullptr;
     }
+    // Decide BEFORE allocating. The raw-buffer overload hands an already
+    // active stream its existing Source without adopting the buffer, so
+    // allocating first meant overwriting owned_buf with a buffer the ring
+    // never used: the previously owned buffer lost its only owner and
+    // destroyStream() went on to free the unused new one instead.
+    auto& s = _streams[stream_id];
+    if (s.active) {
+        return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
+    }
     auto* buf = static_cast<uint8_t*>(_alloc->allocate(buf_size, memory::usage_t::Persistent));
     if (buf == nullptr) {
         return nullptr;
     }
     auto* src = createStream(stream_id, buf, buf_size);
     if (src != nullptr) {
-        _streams[stream_id].owned_buf = buf;
+        s.owned_buf = buf;
     } else {
         _alloc->deallocate(buf);
     }

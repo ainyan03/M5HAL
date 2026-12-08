@@ -5,6 +5,7 @@
 #include "../bus/capabilities.hpp"
 #include "../data.hpp"
 
+#include <array>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -13,15 +14,66 @@ namespace m5::hal::v2::remote::detail {
 constexpr uint8_t kBusCapabilitiesWireSchemaVersion = 1;
 
 constexpr bus::BusFeature kKnownBusFeatures[] = {
-    bus::BusFeature::ManagedAllocation,    bus::BusFeature::HardwareBackend, bus::BusFeature::LowPowerBackend,
-    bus::BusFeature::MasterTransfer,       bus::BusFeature::Transmit,        bus::BusFeature::Receive,
-    bus::BusFeature::FullDuplex,           bus::BusFeature::MosiSharedRx,    bus::BusFeature::SlaveByteTx,
-    bus::BusFeature::SlaveByteRx,          bus::BusFeature::SlaveFrameTx,    bus::BusFeature::SlaveFrameRx,
-    bus::BusFeature::SlaveLegacyWireFrame, bus::BusFeature::ClockStretch,    bus::BusFeature::IsrRegMap,
+    bus::BusFeature::ManagedAllocation, bus::BusFeature::HardwareBackend, bus::BusFeature::LowPowerBackend,
+    bus::BusFeature::MasterTransfer,    bus::BusFeature::Transmit,        bus::BusFeature::Receive,
+    bus::BusFeature::FullDuplex,        bus::BusFeature::MosiSharedRx,    bus::BusFeature::SlaveByteTx,
+    bus::BusFeature::SlaveByteRx,       bus::BusFeature::SlaveFrameTx,    bus::BusFeature::SlaveFrameRx,
+    bus::BusFeature::ClockStretch,      bus::BusFeature::IsrRegMap,       bus::BusFeature::SlaveRxBackPressure,
+    bus::BusFeature::MasterProbe,
 };
-static_assert(sizeof(kKnownBusFeatures) / sizeof(kKnownBusFeatures[0]) ==
-                  static_cast<size_t>(bus::BusFeature::IsrRegMap) + 1,
-              "Every public BusFeature ID must be represented by the v1 wire encoder");
+
+// Highest feature ID the v1 wire encoder knows. The table is checked for
+// uniqueness and bounds rather than density: a retired ID may leave a hole
+// (its value stays reserved on the wire and decodes as skip-and-ignore).
+constexpr uint8_t kMaxKnownBusFeatureId = static_cast<uint8_t>(bus::BusFeature::Count) - 1;
+
+// Feature IDs intentionally retired from the table (holes left on the wire).
+// Removing a known feature requires listing its reserved ID here.
+// 12 = the legacy wire-frame window surface (deleted): an older peer may
+// still send it; the decoder accepts and ignores the ID.
+constexpr std::array<uint8_t, 1> kRetiredBusFeatureIds{
+    static_cast<uint8_t>(bus::BusFeature::RetiredSlaveLegacyWireFrame)};
+
+constexpr bool busFeaturePartitionIsExact()
+{
+    constexpr size_t known_count = sizeof(kKnownBusFeatures) / sizeof(kKnownBusFeatures[0]);
+    for (size_t i = 0; i < known_count; ++i) {
+        if (static_cast<uint8_t>(kKnownBusFeatures[i]) > kMaxKnownBusFeatureId) {
+            return false;
+        }
+        for (size_t j = i + 1; j < known_count; ++j) {
+            if (kKnownBusFeatures[i] == kKnownBusFeatures[j]) {
+                return false;
+            }
+        }
+    }
+    for (size_t i = 0; i < kRetiredBusFeatureIds.size(); ++i) {
+        if (kRetiredBusFeatureIds[i] > kMaxKnownBusFeatureId) {
+            return false;
+        }
+        for (size_t j = i + 1; j < kRetiredBusFeatureIds.size(); ++j) {
+            if (kRetiredBusFeatureIds[i] == kRetiredBusFeatureIds[j]) {
+                return false;
+            }
+        }
+    }
+    for (uint16_t id = 0; id <= kMaxKnownBusFeatureId; ++id) {
+        bool known = false;
+        for (const auto feature : kKnownBusFeatures) {
+            known = known || static_cast<uint8_t>(feature) == id;
+        }
+        bool retired = false;
+        for (const auto retired_id : kRetiredBusFeatureIds) {
+            retired = retired || retired_id == id;
+        }
+        if (known == retired) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(busFeaturePartitionIsExact(),
+              "Known and retired BusFeature IDs must exactly partition the v1 wire ID range");
 
 constexpr bus::BusLimit kKnownBusLimits[] = {
     bus::BusLimit::MaxFrequencyHz,
@@ -37,7 +89,7 @@ constexpr size_t kBusCapabilitiesWireHeaderSize         = 7;
 constexpr size_t kBusCapabilitiesWireMaxKnownRecordSize = kBusCapabilitiesWireHeaderSize +
                                                           sizeof(kKnownBusFeatures) / sizeof(kKnownBusFeatures[0]) +
                                                           5 * sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0]);
-static_assert(kBusCapabilitiesWireMaxKnownRecordSize == 42,
+static_assert(kBusCapabilitiesWireMaxKnownRecordSize == 43,
               "Bus capability wire size must be updated when known IDs change");
 
 namespace bus_capabilities_wire {

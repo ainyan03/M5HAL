@@ -21,9 +21,10 @@ struct NativeProvider_arduino;
 namespace arduino_i2c_capability_detail {
 
 // TwoWire has no portable runtime capacity query. Use each supported core's
-// published default, and stay conservative on an unknown core. A caller-
-// expanded setBufferSize() is intentionally not inferred.
-constexpr size_t wireRxBufferLength()
+// published default, and stay conservative on an unknown core. Cores with
+// setBufferSize() are normalized to this value during init, so a short local
+// write cannot strand a core-internal transaction lock.
+constexpr size_t wireTxBufferLength()
 {
 #if defined(I2C_BUFFER_LENGTH)
     return I2C_BUFFER_LENGTH;
@@ -32,8 +33,7 @@ constexpr size_t wireRxBufferLength()
 #elif (defined(ARDUINO_ARCH_STM32) || defined(ARDUINO_ARCH_SPRESENSE)) && defined(BUFFER_LENGTH)
     return BUFFER_LENGTH;
 #elif defined(ARDUINO_ARCH_SAMD) && defined(__SAMD51__)
-    // The Wire ring holds 256 bytes, but requestFrom() returns uint8_t.
-    return 255u;
+    return 256u;
 #elif defined(ARDUINO_ARCH_NRF52) && defined(ARDUINO_NRF52_ADAFRUIT) && defined(SERIAL_BUFFER_SIZE)
     return SERIAL_BUFFER_SIZE;
 #else
@@ -41,6 +41,17 @@ constexpr size_t wireRxBufferLength()
 #endif
 }
 
+constexpr size_t wireRxBufferLength()
+{
+#if defined(ARDUINO_ARCH_SAMD) && defined(__SAMD51__)
+    // The Wire ring holds 256 bytes, but requestFrom() returns uint8_t.
+    return 255u;
+#else
+    return wireTxBufferLength();
+#endif
+}
+
+static_assert(wireTxBufferLength() > 0, "Arduino Wire TX buffer length must be nonzero");
 static_assert(wireRxBufferLength() > 0, "Arduino Wire RX buffer length must be nonzero");
 
 }  // namespace arduino_i2c_capability_detail
@@ -71,6 +82,9 @@ public:
             .enable(bus::BusFeature::MasterTransfer)
             .enable(bus::BusFeature::Transmit)
             .enable(bus::BusFeature::Receive)
+            .enable(bus::BusFeature::MasterProbe)
+            .setLimit(bus::BusLimit::MaxAtomicTxBytes,
+                      static_cast<uint32_t>(arduino_i2c_capability_detail::wireTxBufferLength()))
             .setLimit(bus::BusLimit::MaxAtomicRxBytes,
                       static_cast<uint32_t>(arduino_i2c_capability_detail::wireRxBufferLength()))
             .build();
@@ -91,10 +105,15 @@ private:
     result_t<void> teardown(void);
 
 protected:
-    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                   const i2c::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override;
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override;
+    // Tier-C implementation of the staged backend seam. The base validates
+    // and stages the complete Source before this hook touches TwoWire, so an
+    // aborted transfer cannot flush a partial local TX buffer onto the wire.
+    result_t<void> beginTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                        const i2c::TransferDesc& desc, size_t tx_total, size_t rx_total) override;
+    result_t<void> transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                             const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
+                                             data::ConstDataSpan tx, data::DataSpan rx) override;
+    bool splitPrefixSupportedBackend(void) const override;
     bus::CloseOutcome closeBackend(void) override;
 
 private:
@@ -102,7 +121,6 @@ private:
     bool _owns_wire           = false;
     uint32_t _last_freq       = 0;            // 0 sentinel: no setClock call has been made yet
     uint32_t _last_timeout_ms = 0xFFFFFFFFu;  // sentinel: no setTimeOut call yet
-    bus::TransferTotals _transfer_totals{};
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
     bus::NativeToken _native_token{};
 };

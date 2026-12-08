@@ -65,6 +65,10 @@ public:
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
+        }
         const ResourceKey id = Traits::identityFromConfig(cfg);
         auto acquired        = _backend->acquireBusPortable(KIND, id, cfg);
         if (!acquired.has_value()) {
@@ -89,6 +93,10 @@ public:
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
+        }
         return Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy));
     }
 
@@ -96,6 +104,10 @@ public:
     {
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+        }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
         }
         // Let the backend complete/validate the request (e.g. a low-power
         // controller's fixed-pin auto-fill) BEFORE identity derivation, so
@@ -123,6 +135,10 @@ public:
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
+        }
         return _backend->commitBuses(KIND, timeout_ms);
     }
 
@@ -146,6 +162,10 @@ public:
         }
         if (!bus) {
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
         }
         const ResourceKey* registered = bus->registryResourceKey();
         ResourceKey id = registered != nullptr ? *registered : Traits::identityFromConfig(bus->getConfig());
@@ -180,6 +200,10 @@ public:
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
+        }
         return _backend->claimController(KIND, intent);
     }
 
@@ -189,6 +213,10 @@ public:
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
         }
+        auto ensured = ensureLocalKind();
+        if (!ensured.has_value()) {
+            return m5::stl::make_unexpected(ensured.error());
+        }
         return _backend->releaseClaimedController(KIND, controller);
     }
 
@@ -196,6 +224,11 @@ public:
     {
         if constexpr (Traits::MANAGED_ALLOCATION) {
             if (_backend == nullptr) {
+                return 0;
+            }
+            // The uint8_t surface cannot carry an ensure failure; an
+            // unregistered kind legitimately reports zero controllers in use.
+            if (!ensureLocalKind().has_value()) {
                 return 0;
             }
             return _backend->hardwareInUse(KIND);
@@ -211,6 +244,21 @@ protected:
     ~BusViewCore() = default;
 
 private:
+    /*!
+      @brief Pull registration: hand this kind's registrar to the backend.
+
+      The `&Traits::registerLocal` reference here is the ONLY path from
+      kind-neutral code into a kind's local backend graph. A consumer that
+      never touches this kind's BusView never references its registrar, so
+      the whole kind graph stays collectable by `--gc-sections`. A failure
+      (registrar OOM, registration mutex error) is propagated by the caller
+      instead of degrading into `NOT_IMPLEMENTED` on an empty slot.
+     */
+    result_t<void> ensureLocalKind(void) const
+    {
+        return _backend->ensureKindRegistered(KIND, &Traits::registerLocal);
+    }
+
     IHalBackend* _backend;
 };
 

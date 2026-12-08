@@ -16,12 +16,18 @@ clean-slate API under active development; select it explicitly with
 - v0 requires an ESP32-family board. v2 also has build-checked support for an
   allowlist of non-ESP Arduino cores; their runtime guarantees vary by core
   ([details](spec/design/variants.md#arduino-variant-の対応コア-build-gate)).
-  Direct ESP-IDF component use requires ESP-IDF 5.0 or later. Arduino-ESP32
-  support includes core 2.x, whose bundled SDK is ESP-IDF 4.4.
+  Registry metadata (PlatformIO `platforms`, Arduino `architectures`) declares
+  ESP32 only: on non-ESP cores, consume the library as source (for example a
+  Git `lib_deps` entry) — the in-source core allowlist is what defines support
+  there.
+- Direct ESP-IDF component use requires ESP-IDF 5.0 or later. Preview SoCs
+  need newer floors: esp32h21 needs 5.5+, and esp32h4 needs 6.0+ (enforced by
+  an explicit compile-time error). Arduino-ESP32 support includes core 2.x,
+  whose bundled SDK is ESP-IDF 4.4.
 - A C++17 compiler.
-- [M5Utility](https://github.com/m5stack/M5Utility). PlatformIO and the ESP-IDF
-  component manager resolve it automatically; Arduino IDE users install it
-  alongside M5HAL.
+- [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 or later. PlatformIO
+  and the ESP-IDF component manager resolve it automatically; Arduino IDE
+  users install it alongside M5HAL.
 
 <!-- pair: installation -->
 ## Installation

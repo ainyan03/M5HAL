@@ -160,6 +160,7 @@ result_t<void> Bus_espidf_usb_cdc::init(tinyusb_cdcacm_itf_t itf)
 bus::CloseOutcome Bus_espidf_usb_cdc::teardownBackend(void)
 {
     if (!_installed) {
+        resetReadDrainState();
         return bus::CloseOutcome::success();
     }
 
@@ -187,6 +188,7 @@ bus::CloseOutcome Bus_espidf_usb_cdc::teardownBackend(void)
     }
 
     _installed = false;
+    resetReadDrainState();
     return bus::CloseOutcome::success();
 }
 

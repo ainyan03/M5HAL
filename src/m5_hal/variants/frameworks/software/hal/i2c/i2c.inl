@@ -1021,6 +1021,17 @@ private:
                 _transaction.beginWriteBuffer(_lines, _timing, span.data, span.size, now_tick);
                 return service::ServiceResult::Progress;
             }
+            if (!_src->closed()) {
+                // Transactional underflow policy (spec/design/i2c.md
+                // §backend 実装 seam): an empty peek from a producer that
+                // is still attached is a stall, not a natural short
+                // transfer -- falling through here would put a silently
+                // truncated write on the wire and report success. ADDR|W
+                // (and any sent chunks) are already out, so terminate the
+                // open transaction with STOP before reporting the error
+                // (§master 側の終端責務).
+                return beginStopAfterError(error::error_t::BUFFER_UNDERFLOW, now_tick);
+            }
         }
         if (haveRx()) {
             if ((_header.size || _totals.tx > 0) && !_cfg.use_restart) {

@@ -70,6 +70,11 @@ private:
 
         bool closed() const override;
 
+        bool commitNeverFails() const override
+        {
+            return true;
+        }
+
         // Drop any in-flight reserve(): called from RingFIFO::reset()/setBuf()
         // so a stale commit() after a reset cannot pass the `N <= _reserved`
         // check and hand the consumer bytes that were never written.

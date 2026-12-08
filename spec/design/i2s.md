@@ -29,6 +29,9 @@ I2S の最も重要な契約 — Audio 層実装者が最初に必要とする�
 - 戻り値は **受理できたバイト数** (DMA バッファへコピーできた量)。`write_timeout_ms` 内に
   全量を受理できなければ短い戻りになるが、これは**正常** (uart の short read と同じ思想)。
   `write_timeout_ms = 0` は non-blocking (いま入る分だけ受理)。
+- **Source の空 peek (供給待ち) も正常な短転送**: 受理済み量で戻る。transaction 系の
+  `BUFFER_UNDERFLOW` とは対照の streaming 契約で、弁別と共有 drain 機構は
+  [uart.md](uart.md) §write semantics (`bus/transfer_drain.hpp` streaming 系) が正本。
 - **underrun はエラーにしない**: DMA が枯れたら無音を出力し、次の write から再開する。
   エラー扱いにしない理由は、連続再生では「途切れたら静かに継続」が常に正しい縮退であり、
   呼び出し側に回復処理を強いる価値がないため。
@@ -46,6 +49,13 @@ I2S の最も重要な契約 — Audio 層実装者が最初に必要とする�
     受理されて戻ることはある。ただし DMA はバイト列として連続するので、**次の write
     を続きのバイトから再開すれば壊れない** — 呼び出し側の端数持ち回りは「受理されな
     かった残りを次回先頭に回す」だけでよく、チャネル整合の再計算は不要
+  - backend が短い補完 I/O を行っても物理サンプル / 変換フレームを完結できなかった場合、
+    完結済みの論理サンプルだけを短い進捗として返し、途中フレームは公開しない。この時点で
+    物理ストリームの byte/slot 位相は回復不能なので、その方向の後続 I/O は `IO_ERROR` とし、
+    `close()` 後の成功した `init()` でのみ再開する。driver が要求量を超える進捗を報告した
+    場合も、caller buffer 契約を破った同じ回復不能状態として扱う。この遮断が止めるのは
+    **新規の transport I/O** であり、遮断前にデコード済みで Bus 内に保持されている RX pending
+    は先に配送される (可読量報告にも現れる)。pending が尽きた後の I/O から `IO_ERROR` になる。
   - 入力の与え方: フレーム整列したバイト列を渡すのが基本 (16bit stereo なら 4 byte
     単位)。整列していない端数を渡しても上記契約により音声は壊れない
 
@@ -58,10 +68,13 @@ write の鏡像。RX チャネル (`pin_din` 配線時) の DMA が取り込ん�
 - `readableBytes()` は「いまブロックせず read できる量」(DMA 取込済み未排出のバイト数)。
 - **overrun はエラーにしない**: 読み手が遅れて DMA が最古ディスクリプタを上書きしても、
   欠落として静かに継続する (underrun を無音で継続するのと対称の縮退)。
+- **Sink の 0 lend (受け皿なし) は read の正常な打ち切り**: 読み出せた量で戻る。streaming
+  契約と共有 drain 機構は [uart.md](uart.md) §write semantics が正本。
 - **切れ目契約は write と同じ**: 半サンプルで戻さない (1 byte 位相ズレ防止に短いブロッキング
   読みで完結)。ESP-IDF backend が 2 physical slot の capture を内部で collapse する場合は
   物理フレーム単位で完結し、左スロットを 1 sample の論理 mono として返す。この正規化は
-  backend 内部処理であり、公開契約は一貫して `channels=1`。
+  backend 内部処理であり、公開契約は一貫して `channels=1`。完結不能な物理 tail は公開 progress
+  には含めず RX を fence するが、driver が DMA から排出した byte として可読量会計からは除く。
 - `channels` は DMA バッファの**論理 PCM 形状**を表す。`channels=1` の read は物理配線や
   backend にかかわらず 1 sample/frame の mono 列を返す。`channels=2` は L/R interleaved 列を返すため、
   送信元が同じ mono sample を両スロットへ出していれば `x,x,y,y...` と見える。mono 入力を
@@ -127,6 +140,13 @@ struct Accessor;  // TX + RX 束ね (全二重を 1 つで)
   RX→TX。子 accessor が直接 Access 中なら複合開始を `INVALID_STATE` で拒否する。
 - 各 `write` / `read` / 複合 `transfer` は個別の `result_t` を返し、成功・short transfer・失敗を
   `getLastTransferStatus()` でも直近1件として取得できる。Access 全体の totals は集計しない。
+- temporary AccessでTX body成功後の`endOperation`だけが失敗した場合、`write`はlifecycle errorを返すが、
+  bodyの`TransferStatus`は成功のまま保持し、受理済みbyte数を`partialWriteAccepted()`でも公開する。
+  `StreamSink`等の上流はこの値をretry boundaryとして既送信prefixを再送しない。
+- fallible SinkのRX commit errorでは、受理済みprefixをstatusへ残し、未受理tailをBus内に保持して
+  次回readの先頭で配送する。pending中は旧sample formatのbyteを新設定へ混ぜないため再構成を拒否し、
+  successful close / re-initでpendingを破棄する。error statusのprefix会計はbyte単位であり、
+  Sinkがsample途中まで受理した場合に限りsample幅の倍数でないことがある
 
 ## Bus の入手
 
@@ -182,7 +202,7 @@ variant config は `using IBusConfig::IBusConfig;` でこのタグ ctor を継�
   `I2S_ROLE_MASTER`/`SLAVE` に渡すだけで、別クラスは不要。`readableBytes` の源泉は **取込済み未排出
   バイト数の直接追跡**: `on_recv` で加算 (容量クランプ)、read で減算 (`writableBytes` の鏡像)。
   **release のピン後始末は backend が担う**: `i2s_del_channel` は GPIO matrix 経路と
-  peripheral 制御の output enable を残置するため、削除後もコアピンが凍結レベルを能動駆動し
+  peripheral 制御の output enable を残置するため、削除後もコアピンが削除時点の出力レベルを能動駆動し
   続ける (ESP32 / ESP32-S3 実測 — 外部 pull を無視する)。SPI (`gpio_reset_pin`) /
   I2C (`gpio_output_disable`) の vendor 後始末と揃え、チャネル破棄時に設定済みピンを
   `gpio_reset_pin` で chip default (high-Z + pull-up) へ戻す。

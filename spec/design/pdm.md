@@ -21,6 +21,11 @@ hardware PDM-to-PCM filterで得る16-bit mono PCM RXである。WAV、codec、g
   `beginOperationBackend/endOperationBackend/readBackend/readableBytesBackend`だけをoverrideする。
 - 各`read()`は個別の`result_t<size_t>`を返す。`getLastTransferStatus()`は直近read 1件のtransfer id、
   bytes、complete/partial/aborted、errorを保持し、Access全体のbyte totalsは集計しない。
+- read timeoutとSink 0 lendは正常な短いread (i2s RXと同じstreaming契約)。弁別と共有drain機構は
+  [uart.md](uart.md) §write semantics (`bus/transfer_drain.hpp` streaming系) が正本。
+- fallible Sinkのpartial commitは受理prefixをerror statusへ記録し、未受理tailをBus内に保持して
+  次回readで先に配送する。pending中のsample rate変更は拒否し、successful close / re-initで破棄する。
+  error statusのprefixはSinkの実受理byte数なので、sample途中のpartial commit時だけ奇数になり得る。
 
 現行scopeにPDM TX、raw PDM byte stream、複数DIN lineは含めない。これらをPCM RXのmode fieldや無効pinとして
 先行公開せず、SoC間で共通の意味と利用要求が確定した時点で方向別APIを追加する。standard I2SのBCLK/WS要件は

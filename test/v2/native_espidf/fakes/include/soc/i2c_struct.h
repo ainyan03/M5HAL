@@ -24,7 +24,8 @@ struct i2c_dev_t {
     static constexpr size_t kFifoLen = 32;  // must match soc/soc_caps.h's SOC_I2C_FIFO_LEN
 
     // ---- direct register pokes the product code makes (field names/nesting
-    // must match slave.inl's `hw->ctr.*` / `hw->fifo_conf.*` accesses) ----
+    // must match the `hw->ctr.*` / `hw->fifo_conf.*` accesses in slave.inl and
+    // its two flavor bodies slave_ll.inl / slave_ll_be.inl) ----
     struct {
         unsigned sda_force_out : 1;
         unsigned scl_force_out : 1;

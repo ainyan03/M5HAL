@@ -28,6 +28,17 @@ public:
         _dec->setFrameHandler(frameHandlerThunk, this);
     }
 
+    // The decoder is owned by the caller and can outlive this adapter, so the
+    // raw `this` handed to it in the constructor has to come back out here --
+    // otherwise a later pump() calls into freed storage. Conditional on still
+    // being the registered context so a successor adapter keeps its own.
+    ~RemoteServerAdapter()
+    {
+        if (_dec != nullptr) {
+            (void)_dec->clearFrameHandler(this);
+        }
+    }
+
     // Same self-registration constraint as RemoteSession: not copyable,
     // not movable (the decoder holds `this` as its handler context).
     RemoteServerAdapter(const RemoteServerAdapter&)            = delete;

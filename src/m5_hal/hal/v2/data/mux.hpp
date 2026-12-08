@@ -119,6 +119,21 @@ public:
 
     void setStaleDataObserver(stale_data_fn fn, void* ctx);
 
+    /*!
+      @brief Unregister a callback, but only while `ctx` is still the registered one.
+      @return true when this call cleared the registration.
+
+      Registrants that hand the decoder a raw `this` (RemoteSession,
+      RemoteServerAdapter) call these from their destructors: a decoder that
+      outlives them would otherwise pump straight into freed storage. The
+      match on `ctx` is what makes that safe to do unconditionally -- a
+      successor that has already registered itself keeps its registration
+      instead of being silently unhooked by its predecessor's teardown.
+     */
+    bool clearFrameHandler(void* ctx);
+
+    bool clearStaleDataObserver(void* ctx);
+
     Source* createStream(uint8_t stream_id, uint8_t* buf, size_t buf_size);
 
     Source* createStream(uint8_t stream_id, size_t buf_size);

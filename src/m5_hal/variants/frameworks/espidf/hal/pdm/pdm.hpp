@@ -5,6 +5,7 @@
 #include "../../detail/espidf_version.hpp"
 #include "../../../../../hal/v2/bus/hal_backend.hpp"
 #include "../../../../../hal/v2/bus/portable_factory.hpp"
+#include "../../../../../hal/v2/bus/transfer_drain.hpp"
 #include "../../../../../hal/v2/pdm/pdm.hpp"
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_PDM_HAS_RX_PCM
@@ -58,6 +59,7 @@ private:
     AccessConfig _applied_cfg;
     size_t _dma_capacity = 0;
     std::atomic<size_t> _dma_available{0};
+    bus::StreamingRxState _rx_drain_state;
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::LocalResourceContext& resources,

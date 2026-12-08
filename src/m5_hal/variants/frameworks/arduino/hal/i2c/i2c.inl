@@ -8,6 +8,7 @@
 #include "../../../../../hal/v2/resource_domain.hpp"
 #include <M5Utility.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <new>
 
@@ -85,6 +86,18 @@ void wireEnd(::TwoWire& wire)
 #endif
 }
 
+bool ensureWireBufferCapacity(::TwoWire& wire)
+{
+#if defined(WIRE_HAS_BUFFER_SIZE)
+    const size_t required = std::max(arduino_i2c_capability_detail::wireTxBufferLength(),
+                                     arduino_i2c_capability_detail::wireRxBufferLength());
+    return wire.setBufferSize(required) >= required;
+#else
+    (void)wire;
+    return true;
+#endif
+}
+
 }  // namespace impl_arduino
 }  // namespace
 
@@ -101,6 +114,9 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
+    }
+    if (!impl_arduino::ensureWireBufferCapacity(wire)) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     _config          = config;
     _wire            = &wire;
@@ -124,6 +140,9 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
+    }
+    if (!impl_arduino::ensureWireBufferCapacity(*wire)) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     bool began = false;
 
@@ -171,6 +190,9 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::Tw
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
+    }
+    if (!impl_arduino::ensureWireBufferCapacity(policy.resource())) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     _config          = config;
     _wire            = &policy.resource();
@@ -274,12 +296,10 @@ result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::TwoWir
     return std::static_pointer_cast<IBus>(acquired.value());
 }
 
-result_t<void> Bus_arduino::transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                            const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
-                                            data::Sink* dst, size_t rx_len)
+result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                                 const i2c::TransferDesc& desc, size_t tx_total, size_t rx_total)
 {
     const auto& cfg = context.config;
-    _transfer_totals.clear();
     if (_wire == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -318,23 +338,54 @@ result_t<void> Bus_arduino::transferBackend(bus::OperationContext<i2c::MasterAcc
     }
 #endif
 
-    // Pass `desc.prefix` into the legacy code path (header.data /
-    // header.size) as a local `ConstDataSpan`. `desc` lives as a
-    // const reference parameter so its lifetime covers this entire
-    // function body.
-    data::ConstDataSpan header{desc.prefix, desc.prefix_len};
+    // Preserve the tier-B default's staging state. No TwoWire transaction is
+    // opened here: Source stall and Sink reserve failures must abort without
+    // any new wire activity.
+    return IBus::beginTransferBackend(context, desc, tx_total, rx_total);
+}
 
-    size_t transmitted = 0;
-    size_t received    = 0;
-    bool write_phase   = (header.size > 0) || (src != nullptr && tx_len > 0 && !src->eof());
-    bool read_phase    = (dst != nullptr && rx_len > 0);
+bool Bus_arduino::splitPrefixSupportedBackend(void) const
+{
+    return true;
+}
 
-    // Probe contract (see i2c.hpp): an all-empty descriptor sends
-    // only address+W and inspects the ACK. We implement this with
-    // `beginTransmission` -> `endTransmission(true)` (`Wire` still
-    // emits the address+W byte even at zero payload, and
-    // `endTransmission`'s return value tells us ACK vs NACK).
-    if (!write_phase && !read_phase) {
+result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                                      const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
+                                                      data::ConstDataSpan tx, data::DataSpan rx)
+{
+    const auto& cfg = context.config;
+    (void)desc;
+
+    const size_t tx_capacity = arduino_i2c_capability_detail::wireTxBufferLength();
+    if (prefix.size > tx_capacity || tx.size > tx_capacity - prefix.size) {
+        return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+    }
+    // Reject before any write phase too: an oversized combined write/read
+    // must not send the register prefix and then fail locally.
+    if (rx.size > arduino_i2c_capability_detail::wireRxBufferLength()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+
+    const bool has_write = prefix.size > 0 || tx.size > 0;
+    if (has_write) {
+        _wire->beginTransmission(static_cast<uint8_t>(cfg.i2c_addr));
+
+        // beginTransmission only resets/fills the core-local TX buffer. If a
+        // supposedly in-range write is unexpectedly short, do NOT call
+        // endTransmission: that would turn local overflow into a partial
+        // device-visible write. The next beginTransmission resets the stale
+        // local buffer before reuse.
+        if ((prefix.size > 0 && _wire->write(prefix.data, prefix.size) != prefix.size) ||
+            (tx.size > 0 && _wire->write(tx.data, tx.size) != tx.size)) {
+            return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+        }
+
+        auto err = impl_arduino::mapWireEndTransmission(_wire->endTransmission(rx.size == 0 || !cfg.use_restart));
+        if (error::isError(err)) {
+            return m5::stl::make_unexpected(err);
+        }
+    } else if (rx.size == 0) {
+        // All-empty is the explicit probe shape.
         _wire->beginTransmission(static_cast<uint8_t>(cfg.i2c_addr));
         auto err = impl_arduino::mapWireEndTransmission(_wire->endTransmission(true));
         if (error::isError(err)) {
@@ -343,107 +394,26 @@ result_t<void> Bus_arduino::transferBackend(bus::OperationContext<i2c::MasterAcc
         return {};
     }
 
-    if (write_phase) {
-        _wire->beginTransmission(static_cast<uint8_t>(cfg.i2c_addr));
-        if (header.size) {
-            size_t w = _wire->write(header.data, header.size);
-            if (w != header.size) {
-                // Wire only buffers here; a short write means the local TX
-                // buffer is full, not a wire fault. Wire has no abort, so the
-                // endTransmission below sends the partial buffer (best effort).
-                (void)_wire->endTransmission(true);
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            // Prefix bytes are NOT counted: the return value is the data
-            // phase only (src + dst), matching SPI.
-        }
-        if (src) {
-            // Drain Source via peek/advance loop. SIZE_MAX requests "all
-            // remaining bytes"; memory-backed sources return them in one
-            // peek, stream-backed sources may chunk.
-            size_t tx_remaining = tx_len;
-            while (tx_remaining > 0 && !src->eof()) {
-                auto peeked = src->peek(tx_remaining);
-                if (!peeked.has_value()) {
-                    _wire->endTransmission(true);
-                    return m5::stl::make_unexpected(peeked.error());
-                }
-                auto span = peeked.value().first(tx_remaining);
-                if (span.size == 0) {
-                    break;  // explicit end-of-stream
-                }
-                size_t w = _wire->write(span.data, span.size);
-                if (w != span.size) {
-                    // Local TX buffer full (see the header-write comment).
-                    (void)_wire->endTransmission(true);
-                    return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-                }
-                auto adv = src->advance(w);
-                if (!adv.has_value()) {
-                    _wire->endTransmission(true);
-                    return m5::stl::make_unexpected(adv.error());
-                }
-                tx_remaining -= w;
-                transmitted += w;
-            }
-        }
-        bool send_stop = (dst == nullptr) || !cfg.use_restart;
-        auto err       = impl_arduino::mapWireEndTransmission(_wire->endTransmission(send_stop));
-        if (error::isError(err)) {
-            return m5::stl::make_unexpected(err);
-        }
+    if (rx.size == 0) {
+        return {};
     }
 
-    if (dst) {
-        // Reserve "everything the sink can hold for this transfer". The
-        // returned span size is what we request over the wire; len is no
-        // longer carried by the signature.
-        auto rsv = dst->reserve(rx_len);
-        if (!rsv.has_value()) {
-            return m5::stl::make_unexpected(rsv.error());
-        }
-        auto rx_span = rsv.value().first(rx_len);
-        if (rx_span.size > 0) {
-            // Reject before requestFrom(): some cores truncate, while others
-            // trust the length and can overwrite their internal RX array.
-            if (rx_span.size > arduino_i2c_capability_detail::wireRxBufferLength()) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
-            size_t got = _wire->requestFrom(static_cast<uint8_t>(cfg.i2c_addr), static_cast<size_t>(rx_span.size),
-                                            static_cast<size_t>(true));
-            if (got != rx_span.size) {
-                // Zero bytes back means the address byte was NACKed (no
-                // device answered); a partial count is a transfer that broke
-                // mid-read. Wire exposes no finer diagnostics than this.
-                return m5::stl::make_unexpected(got == 0 ? error::error_t::I2C_NO_ACK : error::error_t::I2C_BUS_ERROR);
-            }
-            for (size_t i = 0; i < rx_span.size; ++i) {
-                int b = _wire->read();
-                if (b < 0) {
-                    return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
-                }
-                rx_span.data[i] = static_cast<uint8_t>(b);
-            }
-            auto com = dst->commit(rx_span.size);
-            if (!com.has_value()) {
-                return m5::stl::make_unexpected(com.error());
-            }
-            received += rx_span.size;
-        }
+    size_t got =
+        _wire->requestFrom(static_cast<uint8_t>(cfg.i2c_addr), static_cast<size_t>(rx.size), static_cast<size_t>(true));
+    if (got != rx.size) {
+        // Zero bytes back means the address byte was NACKed (no
+        // device answered); a partial count is a transfer that broke
+        // mid-read. Wire exposes no finer diagnostics than this.
+        return m5::stl::make_unexpected(got == 0 ? error::error_t::I2C_NO_ACK : error::error_t::I2C_BUS_ERROR);
     }
-
-    _transfer_totals.tx += transmitted;
-    _transfer_totals.rx += received;
+    for (size_t i = 0; i < rx.size; ++i) {
+        int b = _wire->read();
+        if (b < 0) {
+            return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
+        }
+        rx.data[i] = static_cast<uint8_t>(b);
+    }
     return {};
-}
-
-result_t<bus::TransferTotals> Bus_arduino::waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
-{
-    const auto& cfg = context.config;
-    (void)cfg;
-    auto totals = _transfer_totals;
-    _transfer_totals.clear();
-    return totals;
 }
 
 }  // namespace m5::hal::v2::i2c

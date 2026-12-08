@@ -3,6 +3,7 @@
 #define M5_HAL_UART_BUS_STREAMING_HPP_
 
 #include "uart.hpp"
+#include "../bus/transfer_drain.hpp"
 
 namespace m5::hal::v2::uart {
 
@@ -53,9 +54,17 @@ protected:
     // the completion error remains visible.
     static result_t<size_t> completeWrite(result_t<size_t>&& accepted, error::error_t completion_error);
 
+    void resetReadDrainState()
+    {
+        _rx_state.reset();
+    }
+
     virtual result_t<size_t> rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms) = 0;
     virtual result_t<size_t> rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)         = 0;
     virtual result_t<size_t> rawReadableBytes()                                             = 0;
+
+private:
+    bus::StreamingRxState _rx_state;
 };
 
 }  // namespace m5::hal::v2::uart

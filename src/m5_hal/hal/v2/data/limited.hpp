@@ -169,6 +169,11 @@ public:
         return _base != nullptr ? _base->partialCommitAccepted() : 0;
     }
 
+    bool commitNeverFails() const override
+    {
+        return _base == nullptr || _base->commitNeverFails();
+    }
+
     bool closed() const override
     {
         return _remaining == 0 || _base == nullptr || _base->closed();

@@ -178,7 +178,8 @@ ESP/Arduino では最初の `add()` が専用タスクを自動起動し、以�
   (生成前に公開すると、高優先度のスピナーがまだ存在しないタスクの完了を待ち続け、生成スレッド
   自身を飢餓させ得る)。runner の進行を待つスピンは有限回の yield の後、blocking な delay へ
   フォールバックすること (FreeRTOS の `taskYIELD` は同優先度のタスクにしか譲らないため、より
-  高い優先度で待つ呼び出し元は無限に spin し得る)。
+  高い優先度で待つ呼び出し元は無限に spin し得る)。待ち方選択の一般形は
+  [runtime.md](runtime.md) §待ちループの設計規約。
   制御mutexの`unlock()`失敗は排他機構の健全性喪失であり、lockに依存しないBroken flagを設定する。
   以後のcommandはmutexを再利用せず`INVALID_STATE`を返す。本処理とunlockが共に失敗した場合は本処理の
   errorを返し、Broken flagがcleanup失敗を保持する。本処理が成功していた場合はunlock errorを返す。

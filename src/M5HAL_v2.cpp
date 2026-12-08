@@ -159,93 +159,160 @@ M5HAL_INLINE_V2 namespace v2
     }  // namespace bus
 
     namespace detail {
+    // Kind adapters/providers are NOT members here: each kind installs its
+    // own on first use through the pull-registration hook
+    // (`BusTraits::registerLocal` below, reached via
+    // `IHalBackend::ensureKindRegistered` from that kind's BusView). A
+    // consumer that never touches a kind therefore never links that kind's
+    // backend graph, and never pays its construction cost either.
     struct LocalConnectionState {
         bus::LocalBackend backend;
-        bus::LocalKindAdapter<i2c::BusTraits> i2c_adapter;
-        bus::LocalKindAdapter<spi::BusTraits> spi_adapter;
-#if M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE
-        bus::LocalPortableProvider<i2c::BusTraits> i2c_portable{&i2c::makeSelectedPortableBackend};
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_SPI != M5HAL_V2_VARIANT_ID_NONE
-        bus::LocalPortableProvider<spi::BusTraits> spi_portable{&spi::makeSelectedPortableBackend};
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_UART != M5HAL_V2_VARIANT_ID_NONE
-        bus::LocalPortableProvider<uart::BusTraits> uart_portable{&uart::makeSelectedPortableBackend};
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_I2S != M5HAL_V2_VARIANT_ID_NONE
-        bus::LocalPortableProvider<i2s::BusTraits> i2s_portable{&i2s::makeSelectedPortableBackend};
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_PDM != M5HAL_V2_VARIANT_ID_NONE
-        bus::LocalPortableProvider<pdm::BusTraits> pdm_portable{&pdm::makeSelectedPortableBackend};
-#endif
 
-#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_) && defined(M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_)
-        explicit LocalConnectionState(const ResourceDomain& domain)
-            : backend{domain},
-              i2c_adapter{backend.busRegistry(),           &i2c::makeSoftwareBackendForI2C,
-                          &i2c::makeHardwareBackendForI2C, i2c::hardwareControllerCountForI2C(),
-                          i2c::controllerTopologyForI2C(), backend.localResources()},
-              spi_adapter
+        explicit LocalConnectionState(const ResourceDomain& domain) : backend{domain}
         {
-            backend.busRegistry(), &spi::makeSoftwareBackendForSPI, &spi::makeHardwareBackendForSPI,
-                spi::hardwareControllerCountForSPI(), {}, backend.localResources()
-        }
-#elif defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
-        explicit LocalConnectionState(const ResourceDomain& domain)
-            : backend{domain},
-              i2c_adapter{backend.busRegistry(),           &i2c::makeSoftwareBackendForI2C,
-                          &i2c::makeHardwareBackendForI2C, i2c::hardwareControllerCountForI2C(),
-                          i2c::controllerTopologyForI2C(), backend.localResources()},
-              spi_adapter
-        {
-            backend.busRegistry(), &spi::makeSoftwareBackendForSPI, nullptr, 0, {}, backend.localResources()
-        }
-#elif defined(M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_)
-        explicit LocalConnectionState(const ResourceDomain& domain)
-            : backend{domain},
-              i2c_adapter{backend.busRegistry(),   &i2c::makeSoftwareBackendForI2C, nullptr, 0, {},
-                          backend.localResources()},
-              spi_adapter
-        {
-            backend.busRegistry(), &spi::makeSoftwareBackendForSPI, &spi::makeHardwareBackendForSPI,
-                spi::hardwareControllerCountForSPI(), {}, backend.localResources()
-        }
-#else
-        explicit LocalConnectionState(const ResourceDomain& domain)
-            : backend{domain},
-              i2c_adapter{backend.busRegistry(),   &i2c::makeSoftwareBackendForI2C, nullptr, 0, {},
-                          backend.localResources()},
-              spi_adapter{backend.busRegistry(),   &spi::makeSoftwareBackendForSPI, nullptr, 0, {},
-                          backend.localResources()}
-#endif
-        {
-            backend.registerKind(i2c_adapter);
-            backend.registerKind(spi_adapter);
-#if M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE
-            backend.registerPortableProvider(i2c_portable);
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_SPI != M5HAL_V2_VARIANT_ID_NONE
-            backend.registerPortableProvider(spi_portable);
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_UART != M5HAL_V2_VARIANT_ID_NONE
-            backend.registerPortableProvider(uart_portable);
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_I2S != M5HAL_V2_VARIANT_ID_NONE
-            backend.registerPortableProvider(i2s_portable);
-#endif
-#if M5HAL_V2_SELECTED_VARIANT_PDM != M5HAL_V2_VARIANT_ID_NONE
-            backend.registerPortableProvider(pdm_portable);
-#endif
         }
 
         void bindLifetime(const std::shared_ptr<LocalConnectionState>& self)
         {
             backend.bindLifetime(self);
-            i2c_adapter.bindLifetime(self);
-            spi_adapter.bindLifetime(self);
         }
     };
     }  // namespace detail
+
+    // ---- Pull registration: one registrar per kind ----
+    //
+    // Each registrar builds the same adapter/provider set the old eager
+    // LocalConnectionState members did, but only when its kind is first used.
+    // Construction failure returns OUT_OF_RESOURCE without publishing
+    // anything, so the ensure latch stays unset and a later use retries.
+
+    namespace i2c {
+    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
+    {
+        // The ctor resources must NOT carry the connection lifetime: the
+        // adapter is owned by the backend, and a strong lifetime inside its
+        // `_resources` would make the connection state own itself (the
+        // adapter re-locks its weak lifetime binding on every use instead).
+        std::unique_ptr<bus::LocalKindAdapter<BusTraits>> adapter{
+#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
+            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{
+                backend.busRegistry(), &makeSoftwareBackendForI2C, &makeHardwareBackendForI2C,
+                hardwareControllerCountForI2C(), controllerTopologyForI2C(), backend.resourceDomain().localResources()}
+#else
+            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
+                                                                &makeSoftwareBackendForI2C,
+                                                                nullptr,
+                                                                0,
+                                                                {},
+                                                                backend.resourceDomain().localResources()}
+#endif
+        };
+        if (!adapter) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+#if M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE
+        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
+            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
+        if (!portable) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        backend.adoptKind(std::move(adapter));
+        backend.adoptPortableProvider(std::move(portable));
+#else
+        backend.adoptKind(std::move(adapter));
+#endif
+        return {};
+    }
+    }  // namespace i2c
+
+    namespace spi {
+    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
+    {
+        std::unique_ptr<bus::LocalKindAdapter<BusTraits>> adapter{
+#if defined(M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_)
+            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
+                                                                &makeSoftwareBackendForSPI,
+                                                                &makeHardwareBackendForSPI,
+                                                                hardwareControllerCountForSPI(),
+                                                                {},
+                                                                backend.resourceDomain().localResources()}
+#else
+            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
+                                                                &makeSoftwareBackendForSPI,
+                                                                nullptr,
+                                                                0,
+                                                                {},
+                                                                backend.resourceDomain().localResources()}
+#endif
+        };
+        if (!adapter) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+#if M5HAL_V2_SELECTED_VARIANT_SPI != M5HAL_V2_VARIANT_ID_NONE
+        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
+            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
+        if (!portable) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        backend.adoptKind(std::move(adapter));
+        backend.adoptPortableProvider(std::move(portable));
+#else
+        backend.adoptKind(std::move(adapter));
+#endif
+        return {};
+    }
+    }  // namespace spi
+
+    namespace uart {
+    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
+    {
+#if M5HAL_V2_SELECTED_VARIANT_UART != M5HAL_V2_VARIANT_ID_NONE
+        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
+            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
+        if (!portable) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        backend.adoptPortableProvider(std::move(portable));
+#else
+        (void)backend;
+#endif
+        return {};
+    }
+    }  // namespace uart
+
+    namespace i2s {
+    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
+    {
+#if M5HAL_V2_SELECTED_VARIANT_I2S != M5HAL_V2_VARIANT_ID_NONE
+        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
+            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
+        if (!portable) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        backend.adoptPortableProvider(std::move(portable));
+#else
+        (void)backend;
+#endif
+        return {};
+    }
+    }  // namespace i2s
+
+    namespace pdm {
+    result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
+    {
+#if M5HAL_V2_SELECTED_VARIANT_PDM != M5HAL_V2_VARIANT_ID_NONE
+        std::unique_ptr<bus::LocalPortableProvider<BusTraits>> portable{
+            new (std::nothrow) bus::LocalPortableProvider<BusTraits>{&makeSelectedPortableBackend}};
+        if (!portable) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        backend.adoptPortableProvider(std::move(portable));
+#else
+        (void)backend;
+#endif
+        return {};
+    }
+    }  // namespace pdm
 
     namespace {
 

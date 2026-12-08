@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace m5hal        = m5::hal::v2;
@@ -46,6 +47,10 @@ struct MuxHostEndpoint {
     // TCP transport (used when the port string starts with "tcp:").
     posix_tcp::TcpStream tcp_stream;
     bool is_tcp = false;
+    // Per-request response timeout override; 0 keeps the session default.
+    // Stored here because bindEndpoint() reconstructs the session (and its
+    // config) on every connect.
+    uint32_t response_timeout_ms = 0;
 
     uint8_t rx_scratch[4096];
     uint8_t tx_scratch[4096];
@@ -157,6 +162,11 @@ struct MuxHostEndpoint {
         sess.~RemoteSession();
         new (&sess) m5hal::remote::RemoteSession{enc, dec, wire_src, wire_snk};
         session = &sess;
+        if (response_timeout_ms != 0) {
+            auto scfg                = sess.getConfig();
+            scfg.response_timeout_ms = response_timeout_ms;
+            sess.setConfig(scfg);
+        }
     }
 
     void close()
@@ -168,6 +178,13 @@ struct MuxHostEndpoint {
         }
     }
 };
+
+uint64_t monotonicMs()
+{
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
 
 // ---------------------------------------------------------------------------
 // Auto-discover serial port (walk candidates, try mux hello)
@@ -874,10 +891,14 @@ void printCaps(MuxHostEndpoint& host)
 
 void printUsage(const char* prog)
 {
-    ::printf("Usage: %s [port] [baud] [command [args...]]\n", prog);
+    ::printf("Usage: %s [options] [port] [baud] [command [args...]]\n", prog);
     ::printf("\n");
     ::printf("  port            Serial device path or tcp:<host>:<port> (default: auto-discover)\n");
     ::printf("  baud            Baud rate (default: 3000000)\n");
+    ::printf("\nOptions:\n");
+    ::printf("  --hello-deadline-ms <ms>    Retry the initial hello until this deadline\n");
+    ::printf("                              (default: single attempt; for endpoints still booting)\n");
+    ::printf("  --response-timeout-ms <ms>  Override the per-request response timeout\n");
     ::printf("\n");
     ::printf("With a command, runs that single command and exits. With no command,\n");
     ::printf("reads commands line-by-line from stdin (REPL mode) until EOF or quit.\n");
@@ -1026,18 +1047,36 @@ int main(int argc, char** argv)
 {
     ::setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    if (argc > 1 &&
-        (::strcmp(argv[1], "help") == 0 || ::strcmp(argv[1], "--help") == 0 || ::strcmp(argv[1], "-h") == 0)) {
+    // Leading options (before the positional port/baud/command arguments).
+    uint32_t hello_deadline_ms   = 0;
+    uint32_t response_timeout_ms = 0;
+    int argi                     = 1;
+    while (argi < argc && ::strncmp(argv[argi], "--", 2) == 0 && ::strcmp(argv[argi], "--help") != 0) {
+        if (::strcmp(argv[argi], "--hello-deadline-ms") == 0 && argi + 1 < argc) {
+            hello_deadline_ms = static_cast<uint32_t>(::strtoul(argv[++argi], nullptr, 10));
+        } else if (::strcmp(argv[argi], "--response-timeout-ms") == 0 && argi + 1 < argc) {
+            response_timeout_ms = static_cast<uint32_t>(::strtoul(argv[++argi], nullptr, 10));
+        } else {
+            ::fprintf(stderr, "unknown option: %s (try '%s --help')\n", argv[argi], argv[0]);
+            return 2;
+        }
+        ++argi;
+    }
+
+    if (argi < argc && (::strcmp(argv[argi], "help") == 0 || ::strcmp(argv[argi], "--help") == 0 ||
+                        ::strcmp(argv[argi], "-h") == 0)) {
         printUsage(argv[0]);
         return 0;
     }
 
-    const char* port    = argc > 1 ? argv[1] : nullptr;
-    const uint32_t baud = argc > 2 ? static_cast<uint32_t>(::strtoul(argv[2], nullptr, 10)) : 3000000;
-    char port_buf[128]  = {};
+    const char* port = argi < argc ? argv[argi] : nullptr;
+    const uint32_t baud =
+        argi + 1 < argc ? static_cast<uint32_t>(::strtoul(argv[argi + 1], nullptr, 10)) : 3000000;
+    char port_buf[128] = {};
 
     MuxHostEndpoint host{baud};
-    bool hello_done = false;
+    host.response_timeout_ms = response_timeout_ms;
+    bool hello_done          = false;
 
     if (port != nullptr) {
         ::snprintf(port_buf, sizeof(port_buf), "%s", port);
@@ -1057,6 +1096,17 @@ int main(int argc, char** argv)
     // Hello (capture caps for the `caps` command and the proto banner).
     if (!hello_done) {
         auto hello_r = host.session->hello();
+        // A device that is still booting (slow hardware or emulation) can
+        // lose HelloReq bytes that arrive before its serve loop is up. With
+        // --hello-deadline-ms, keep re-sending hello until the deadline
+        // instead of failing on the first silent attempt.
+        if (!hello_r.has_value() && hello_deadline_ms != 0) {
+            const uint64_t t0 = monotonicMs();
+            while (!hello_r.has_value() && monotonicMs() - t0 < hello_deadline_ms) {
+                ::usleep(200 * 1000);
+                hello_r = host.session->hello();
+            }
+        }
         if (!hello_r.has_value()) {
             ::fprintf(stderr, "hello failed: %d\n", static_cast<int>(hello_r.error()));
             return 1;
@@ -1076,12 +1126,12 @@ int main(int argc, char** argv)
     ::printf("remote proto v%u, flags 0x%02X, %u bus(es)\n", static_cast<unsigned>(host.proto_ver),
              static_cast<unsigned>(host.caps_flags), static_cast<unsigned>(host.bus_count));
 
-    // argv mode: argv[3..] joined into a single command line, run once.
-    if (argc > 3) {
+    // argv mode: remaining arguments joined into a single command line, run once.
+    if (argc > argi + 2) {
         char cmdline[1024] = {};
         size_t off         = 0;
-        for (int i = 3; i < argc; ++i) {
-            int w = ::snprintf(cmdline + off, sizeof(cmdline) - off, (i == 3) ? "%s" : " %s", argv[i]);
+        for (int i = argi + 2; i < argc; ++i) {
+            int w = ::snprintf(cmdline + off, sizeof(cmdline) - off, (i == argi + 2) ? "%s" : " %s", argv[i]);
             if (w < 0 || static_cast<size_t>(w) >= sizeof(cmdline) - off) {
                 break;
             }

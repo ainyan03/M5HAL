@@ -6,10 +6,12 @@
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_PDM_HAS_RX_PCM
 
+#include "../i2s/chunk_policy.hpp"
 #include "../i2s/controller_lease.hpp"
 #include "../../../freertos/hal/runtime/time.hpp"
 
 #include "../../detail/esp_err_map.hpp"
+#include "../../../../../hal/v2/bus/transfer_drain.hpp"
 
 #include <driver/gpio.h>
 #include <esp_err.h>
@@ -41,10 +43,7 @@ bool Bus_espidf::onRecvCallback(i2s_chan_handle_t, i2s_event_data_t* event, void
     const size_t cap = self->_dma_capacity;
     size_t current   = self->_dma_available.load(std::memory_order_relaxed);
     for (;;) {
-        size_t next = current + event->size;
-        if (next > cap) {
-            next = cap;
-        }
+        const size_t next = i2s::detail_espidf_i2s::accumulateSaturating(current, event->size, cap);
         if (self->_dma_available.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
             break;
         }
@@ -83,6 +82,10 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<AccessCon
     if (context.runtime.mode != bus::OperationMode::Rx) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    if (_rx_drain_state.pendingBytes() != 0 &&
+        (!_configured || context.config.sample_rate_hz != _applied_cfg.sample_rate_hz)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     return ensureChannel(context.config);
 }
 
@@ -116,6 +119,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     _configured   = false;
     _dma_capacity = 0;
     _dma_available.store(0, std::memory_order_relaxed);
+    _rx_drain_state.reset();
     return bus::CloseOutcome::success();
 }
 
@@ -156,25 +160,14 @@ result_t<void> Bus_espidf::ensureChannel(const AccessConfig& cfg)
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
 
-    constexpr uint32_t kFramesPerDescriptor = 120;
-    constexpr uint32_t kMinDescriptors      = 2;
-    constexpr uint32_t kMaxDescriptors      = 128;
-    constexpr size_t kFrameBytes            = 2;
-    const size_t bytes_per_descriptor       = kFramesPerDescriptor * kFrameBytes;
-    uint32_t descriptor_count =
-        static_cast<uint32_t>((_config.rx_buffer_size + bytes_per_descriptor - 1) / bytes_per_descriptor);
-    if (descriptor_count < kMinDescriptors) {
-        descriptor_count = kMinDescriptors;
-    }
-    if (descriptor_count > kMaxDescriptors) {
-        descriptor_count = kMaxDescriptors;
-    }
+    constexpr size_t kFrameBytes = 2;  // 16-bit mono PCM
+    const auto geometry          = i2s::detail_espidf_i2s::planDmaDescriptors(_config.rx_buffer_size, kFrameBytes);
 
     const auto port_id            = static_cast<decltype(i2s_chan_config_t{}.id)>(_controller);
     i2s_chan_config_t channel_cfg = I2S_CHANNEL_DEFAULT_CONFIG(port_id, I2S_ROLE_MASTER);
-    channel_cfg.dma_desc_num      = descriptor_count;
-    channel_cfg.dma_frame_num     = kFramesPerDescriptor;
-    _dma_capacity                 = static_cast<size_t>(descriptor_count) * kFramesPerDescriptor * kFrameBytes;
+    channel_cfg.dma_desc_num      = geometry.desc_num;
+    channel_cfg.dma_frame_num     = geometry.frame_num;
+    _dma_capacity                 = geometry.capacity_bytes;
 
     esp_err_t err = i2s_new_channel(&channel_cfg, nullptr, &_rx_handle);
     if (err != ESP_OK) {
@@ -216,40 +209,44 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<AccessConfig>& co
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
 
-    size_t done = 0;
-    while (done < len && dst != nullptr && !dst->closed()) {
-        auto span = dst->reserve(len - done);
-        if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
-        }
-        const size_t request = span->size & ~size_t{1};
-        if (request == 0) {
-            break;
-        }
-        size_t captured = 0;
-        esp_err_t err   = i2s_channel_read(_rx_handle, span->data, request, &captured, ticks(cfg.read_timeout_ms));
-        if (captured > request || (captured & 1) != 0) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-        }
-        if (captured != 0) {
-            auto committed = dst->commit(captured);
-            if (!committed.has_value()) {
-                return m5::stl::make_unexpected(committed.error());
+    // Streaming drain (bus/transfer_drain.hpp): the shared loop owns the
+    // reserve/commit ordering; the chunk callable reports the captured bytes.
+    // A chunk-level timeout stops the drain (looping again would stack
+    // another full timeout window per chunk); a fatal error after progress is
+    // swallowed with the captured audio reported (it resurfaces on the next
+    // read), and only a zero-progress first-chunk fatal error propagates.
+    auto drained = bus::drainSinkStreaming(
+        _rx_drain_state, *localResources().memory, dst, len,
+        [&](data::DataSpan span, size_t done) -> result_t<bus::StreamChunkOutcome> {
+            namespace policy     = i2s::detail_espidf_i2s;
+            const size_t request = policy::planWholeFrameChunk(span.size, 2);
+            if (request == 0) {
+                return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
             }
-            size_t current = _dma_available.load(std::memory_order_relaxed);
-            while (!_dma_available.compare_exchange_weak(current, (captured < current) ? current - captured : 0,
-                                                         std::memory_order_relaxed)) {
+            size_t captured = 0;
+            esp_err_t err   = i2s_channel_read(_rx_handle, span.data, request, &captured, ticks(cfg.read_timeout_ms));
+            if (policy::pcm16CaptureViolatesRequest(request, captured)) {
+                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
             }
-            done += captured;
-        }
-        if (err == ESP_ERR_TIMEOUT || captured == 0) {
-            break;
-        }
-        if (err != ESP_OK) {
-            return (done != 0) ? result_t<size_t>{done} : m5::stl::make_unexpected(mapEspErr(err));
-        }
-    }
-    return done;
+            const auto verdict = policy::judgeStreamChunk(
+                captured, policy::kPlainSample16Shape,
+                (err == ESP_OK)
+                    ? policy::ChunkIoStatus::Ok
+                    : (err == ESP_ERR_TIMEOUT ? policy::ChunkIoStatus::Timeout : policy::ChunkIoStatus::Fatal),
+                done);
+            if (verdict.accounting_delta != 0) {
+                size_t current = _dma_available.load(std::memory_order_relaxed);
+                while (!_dma_available.compare_exchange_weak(
+                    current, policy::clampedSubtract(current, verdict.accounting_delta), std::memory_order_relaxed)) {
+                }
+            }
+            if (verdict.propagate_error) {
+                return m5::stl::make_unexpected(mapEspErr(err));
+            }
+            return bus::StreamChunkOutcome{verdict.logical_accepted, verdict.stop};
+        });
+    context.runtime.transfer_progress = drained.committed;
+    return drained.publicResult();
 }
 
 result_t<size_t> Bus_espidf::readableBytesBackend(bus::OperationContext<AccessConfig>& context)
@@ -258,7 +255,9 @@ result_t<size_t> Bus_espidf::readableBytesBackend(bus::OperationContext<AccessCo
     if (_rx_handle == nullptr || !_configured) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return _dma_available.load(std::memory_order_relaxed) & ~size_t{1};
+    const size_t available = _dma_available.load(std::memory_order_relaxed) & ~size_t{1};
+    const size_t pending   = _rx_drain_state.pendingBytes();
+    return available > static_cast<size_t>(-1) - pending ? static_cast<size_t>(-1) : available + pending;
 }
 
 }  // namespace m5::hal::v2::pdm

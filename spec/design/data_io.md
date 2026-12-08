@@ -87,7 +87,7 @@ public:
 - **`peek(max_len)`**: cursor 位置から最大 `max_len` bytes を借用 Span として返す。 連続呼び出し (advance を挟まない) では **monotonic non-decreasing** — 前回返した先頭部分のバイト列は不変、 size は減少せず末尾に追加されることがある。 pointer は同一とは限らないが、 内容の整合性は保証
 - **借用 Span の lifetime**: 次の `peek` または `advance` 呼び出しまで有効
 - **空 Span = 現時点の no progress**: `peek` で size 0 の Span が返っても、 それだけでは終端を意味しない。 ringbuffer が空、 stream が idle、 skip 予約の消化待ち、有限 Source の終端などを同じ値で表す。 caller は `eof()` / `closed()` で「今後増えない」かを別途判定する
-- **`advance(N)`**: cursor を N 進める独立 cursor 操作。 peek の有無・サイズと無関係 (peek なしで advance を呼ぶことも許可)。 N の上限は仕様で制約しない
+- **`advance(N)`**: cursor を N 進める独立 cursor 操作。 peek の有無・サイズと無関係 (peek なしで advance を呼ぶことも許可)。 N 自体の上限は仕様で制約しないが、 **skip 予約の合計は `SIZE_MAX` が上限** — 超過する advance は `INVALID_ARGUMENT` を返し、 cursor・予約とも変更しない (呼び出し全体が no-op。 unchecked な加算は wrap して「skip したはずのバイトの露出」になるため)
 - **シーケンシャル読み出しでの読み捨ては正規の使い方** — protocol parse 時の skip-ahead や preamble 読み飛ばし等で普遍的なパターン
 - **未到達範囲を advance 要求された場合**:
   - stream 系 Source: 内部に **skip 予約** として保持し、 データが届くたびに自動消費される (caller の while ループを不要にする)
@@ -107,6 +107,7 @@ public:
     virtual result_t<DataSpan> reserve(size_t max_len) = 0;
     virtual result_t<void>     commit(size_t N)        = 0;
     virtual bool                                 closed() const          = 0;
+    virtual bool commitNeverFails() const { return false; }
     virtual size_t partialCommitAccepted() const { return 0; }
 };
 
@@ -120,6 +121,7 @@ public:
 - **契約違反は未定義動作 (UB)** — `commit size > reserve size`、 `reserve` なしで `commit`、 等は派生実装に依存し一般に未定義。 派生実装は size 検証ロジックを **持たなくてよい** (任意で debug assert を持つことを推奨)
 - **`closed()`**: 「これ以上書き込めない」 final state の問い合わせ
 - **`partialCommitAccepted()` (部分 commit の受理数)**: ほとんどの派生では `commit(N)` は atomic (成功なら N 全量、 失敗なら 0) だが、 `commit` 自体が内部でブロッキング I/O を行う派生 (`StreamSink` が transport `write` をラップする場合など) は、 その I/O が N より短いプレフィックスだけ受理してからエラーを返し得る。 `partialCommitAccepted()` は直近の失敗した `commit()` が実際に受理したバイト数を返す。 デフォルト実装は 0 で、 commit が atomic な派生 (`MemorySink`/`RingFIFO::SinkView` 等) はこれで正しい。 デコレータ (`LimitedSink`) は base の受理数を転送する。`StreamWriter` にも同じ理由で `partialWriteAccepted()` があり、`StreamSink` は hard error 前に writer が受理した prefix を転送する。`StdioSink` は `fwrite` の短い戻りまたは `fflush` 失敗を `IO_ERROR` として返し、`fwrite` が受理したプレフィックス長を `partialCommitAccepted()` で公開する。 `Source`/`Sink` を介して転送を中継する caller (§stream 系: `remote::detail::drainToSink` 等) は、 `commit` 失敗時にこの値だけ upstream の `Source::advance` を呼ぶことで、「受理済みバイトを二度と再送しない・未受理バイトを捨てない」という中継契約を実装する。`StreamSink`のshort-write `TIMEOUT_ERROR`はretryable backpressureとしてwould-blockへ変換し、tailを次回pumpに残す。`IO_ERROR` / `CLOSED`等はprefix反映後もhard errorとして返す。open な空 Source/Sinkはwould-block、closed/drainedは終端として区別する
+- **`commitNeverFails()` (回復 staging の省略可否)**: `true` は「契約どおりの `reserve` / `commit` 呼出しなら、`commit(N)` が必ず N 全量を受理して成功する」という atomic より強い保証。汎用派生の default は安全側の `false`。`MemorySink` と `RingFIFO::SinkView` は `true`、`LimitedSink` は base の値を転送する。transport/DMAから先にbyteを不可逆消費する callerは、この保証が無い Sink に対して commit 前に回復用 staging を確保しなければならない
 
 ## Source と Sink の意図的な非対称性
 
@@ -221,7 +223,7 @@ UART の split accessor (`TxAccessor` / `RxAccessor`、 [uart.md](uart.md)) は�
 - **idle は空 Span、hard error は error**: データ未着のまま実装側 timeout が切れた `peek` は、 届いた分だけの短い span を返し、 バッファが空のままなら size 0 の span を返す。これは recoverable な no-progress で、 caller は再 peek してよい。 transport の I/O error や invalid state は error path で返す
 - **ブロッキング規約**: 要求 (`max_len`) をバッファで満たせない `peek` は、 不足分を実装側 read で 1 回ブロックして補充する (UART なら first_byte / inter_byte timeout 準拠)。要求が既にバッファ内にあれば即座に返る。 ブロックさせたくない caller は先に `readableBytes` を確認し、 その分だけ peek する
 - **peek 上限 = scratch 容量**: `peek(max_len)` は scratch 容量までしか返さない (契約は「最大 max_len」 なので適合)。 consumer は短い peek を前提に書く
-- **skip 予約**: バッファを超える `advance` は超過分を予約として保持し、 readable な分を即時読み捨て、 残りは後続の `peek` / `advance` が自動消費する (§Source の stream 系規約)
+- **skip 予約**: バッファを超える `advance` は超過分を予約として保持し、 readable な分を即時読み捨て、 残りは後続の `peek` / `advance` が自動消費する (§Source の stream 系規約)。 予約合計が `SIZE_MAX` を超える advance は §Source の上限規約どおり `INVALID_ARGUMENT` の no-op (adapter は fault しない — 上限内の advance は引き続き有効)
 - **`StreamSink` はパススルー**: `reserve` は scratch を貸し出し (連続 reserve は同一 span で冪等)、 `commit(N)` が scratch 先頭 N byte を `write` する。 writer が N byte 未満しか受理しなかった場合は `TIMEOUT_ERROR` (retryable。 short write の支配的要因は writer 自身の write timeout で、 fatal に見せる `IO_ERROR` より read 側と対称な TIMEOUT_ERROR が適切 — `stream.inl` 参照)。 detached (null writer) への `commit` は黙って捨てず `CLOSED` を返す。short writeだけでなくhard error前にwriterが受理したprefixも`partialWriteAccepted()`から取り込み、`partialCommitAccepted()` (§Sink の契約) 経由で公開する。中継 caller はこれで受理済み分だけ upstream を進め、未受理分を再送しない
 - **過大報告はadapter fault**: `read(dst)` が `dst.size` より大きい値、`write(src)` または `partialWriteAccepted()` が `src.size` より大きい値を返すのはtransport実装の契約違反。cursor・buffered・accepted countを更新する前に検査し、debugではassert、releaseでは`IO_ERROR`を返す。そのadapterは以後も`IO_ERROR`を返し、回復には再構築を要する。値をclampして継続しない
 - **接続開始時の flush**: `StreamSource::discardBuffered()` がアダプタ内のバッファ済みバイトと skip 予約を破棄する (相手のブートノイズや前回接続の残骸を次の peek に持ち越さないための入口。 TCP server の接続受入が利用 — [remote.md](remote.md) §TCP トランスポート、 実装 = `variants/frameworks/bsd/hal/remote/tcp_server.inl`)。 transport 側の受信キューは対象外 — 完全な flush が要る場合は transport レベル (posix なら `tcflush`) と併用する。 過去の peek で借用した span は無効化される

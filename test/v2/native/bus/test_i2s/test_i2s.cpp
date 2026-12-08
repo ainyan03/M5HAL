@@ -106,6 +106,9 @@ public:
         last_owner = operationOwner(context);
         ++end_count;
         lifecycle_order.push_back(context.runtime.mode == m5::hal::v2::bus::OperationMode::Tx ? 't' : 'r');
+        if (fail_end) {
+            return m5::stl::make_unexpected(m5::hal::v2::error::error_t::IO_ERROR);
+        }
         return {};
     }
 
@@ -206,6 +209,7 @@ public:
     size_t readable_calls = 0;
     bool fail_rx_begin    = false;
     bool fail_write       = false;
+    bool fail_end         = false;
     size_t max_write      = static_cast<size_t>(-1);
 };
 
@@ -505,6 +509,38 @@ TEST(TxAccessor, StandaloneWriteSugarStillWorks)
     EXPECT_EQ(bus.begin_count, 1u);
     EXPECT_EQ(bus.end_count, 1u);
     ASSERT_EQ(bus.tx_recorded.size(), sizeof(payload));
+}
+
+TEST(TxAccessor, EndFailurePublishesStreamWriterRetryBoundary)
+{
+    StubIBus bus;
+    bus.fail_end = true;
+    m5::hal::v2::i2s::TxAccessor tx{bus, {}};
+    const uint8_t payload[]          = {0xA0, 0xA1, 0xA2};
+    uint8_t scratch[sizeof(payload)] = {};
+    m5::hal::v2::data::StreamSink sink{tx, m5::hal::v2::data::DataSpan{scratch, sizeof(scratch)}};
+
+    auto reserved = sink.reserve(sizeof(payload));
+    ASSERT_TRUE(reserved.has_value());
+    std::memcpy(reserved->data, payload, sizeof(payload));
+    auto committed = sink.commit(sizeof(payload));
+    ASSERT_FALSE(committed.has_value());
+    EXPECT_EQ(committed.error(), m5::hal::v2::error::error_t::IO_ERROR);
+    EXPECT_EQ(tx.partialWriteAccepted(), sizeof(payload));
+    EXPECT_EQ(sink.partialCommitAccepted(), sizeof(payload));
+    EXPECT_EQ(bus.tx_recorded, std::vector<uint8_t>(payload, payload + sizeof(payload)));
+
+    auto status = tx.getLastTransferStatus();
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->totals.tx, sizeof(payload));
+    EXPECT_EQ(status->error, m5::hal::v2::error::error_t::OK);
+    EXPECT_EQ(status->completion, m5::hal::v2::bus::CompletionLevel::Complete);
+
+    bus.fail_end         = false;
+    const uint8_t next[] = {0xB0};
+    auto next_write      = tx.write(next, sizeof(next));
+    ASSERT_TRUE(next_write.has_value());
+    EXPECT_EQ(tx.partialWriteAccepted(), 0u);
 }
 
 TEST(TxAccessor, LastTransferStatusDistinguishesPartialAndAborted)

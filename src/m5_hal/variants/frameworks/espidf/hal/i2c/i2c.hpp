@@ -115,7 +115,8 @@ public:
         auto builder = bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()};
         builder.enable(bus::BusFeature::MasterTransfer)
             .enable(bus::BusFeature::Transmit)
-            .enable(bus::BusFeature::Receive);
+            .enable(bus::BusFeature::Receive)
+            .enable(bus::BusFeature::MasterProbe);
 #if M5HAL_ESPIDF_I2C_LP_POOL
         builder.enable(bus::BusFeature::LowPowerBackend, isLowPowerControllerForI2C(controllerId()));
 #endif
@@ -142,11 +143,14 @@ public:
 #endif
 
 protected:
-    result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
-                                   const i2c::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
-                                   size_t rx_len) override;
-    result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override;
-    bool transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override;
+    // Tier-C (contiguous) implementation of the staged backend seam: the
+    // base drains Source/Sink, stages fragments, and hands whole spans
+    // over (see spec/design/i2c.md §backend 実装 seam). Totals come from
+    // the base seam; this backend keeps no transfer bookkeeping of its own.
+    result_t<void> transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
+                                             const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
+                                             data::ConstDataSpan tx, data::DataSpan rx) override;
+    bool splitPrefixSupportedBackend(void) const override;
     bus::CloseOutcome closeBackend(void) override
     {
         return teardownBackend();
@@ -182,7 +186,6 @@ private:
     // re-config on every transfer when unchanged (0 = none applied).
     uint32_t _applied_freq = 0;
 #endif
-    bus::TransferTotals _transfer_totals{};
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
     bus::NativeToken _native_token{};
