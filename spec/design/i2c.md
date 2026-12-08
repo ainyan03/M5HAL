@@ -31,7 +31,7 @@ struct MasterAccessConfig : public bus::IWaitAccessConfig {
 }
 ```
 
-セッターの全一覧は [i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) を参照。
+セッターの全一覧は [i2c.hpp](../../src/lhal/v2/hal/i2c/i2c.hpp) を参照。
 `use_restart` は write-then-read 時の repeated start 制御に使う。`MasterAccessConfig cfg;` で既定設定を作れる。
 `stall_limit` は連続した1回のSCL停止をその時間までは切らない保証であり、バスの確保待ちと独立する。
 `setStallLimit` は、古い C++17 標準ライブラリの `std::optional` で代入を定数式にできないため、実行時に使う。
@@ -370,7 +370,7 @@ auto bus = M5_Hal.I2C.acquire(req);                    // commit 前は software
 auto r = M5_Hal.I2C.commitBuses(m5::hal::v2::bus::WaitForever{});                    // 一括解決: HW を優先度順に配り、残りは software
 ```
 
-- **意図ヘルパー** ([i2c](../../src/m5_hal/hal/v2/i2c/i2c.hpp)、いずれも `AllocationIntent` を返す):
+- **意図ヘルパー** ([i2c](../../src/lhal/v2/hal/i2c/i2c.hpp)、いずれも `AllocationIntent` を返す):
   `requireHardware()` (HW 必須、取れなければ commit でエラー) / `preferHardware()` (空きがあれば HW、無ければ
   software へ降格) / `automatic()` (既定、余れば HW) / `software()` (常に bit-bang、HW を他へ譲る) /
   `requireController(n)` (特定コントローラ必須) / `preferController(n)` (特定コントローラ優先、満杯なら他 HW) /
@@ -556,7 +556,7 @@ SPI 由来で `writeCommand` を探した場合は `write` / `writeRegister` を
 `service::sharedNowUs()` を使う。転送中は service の仮想時計で個々の SCL 停止時間を測る。
 ポールを跨ぐ測定と gap-drop は [service.md](service.md) の時間契約に従う。
 
-内部アルゴリズム (fast tick 変換、 位相維持、 fast path 分岐等) は [i2c.inl](../../src/m5_hal/variants/frameworks/software/hal/i2c/i2c.inl) の実装コメントを正本とする。
+内部アルゴリズム (fast tick 変換、 位相維持、 fast path 分岐等) は [i2c.inl](../../impl/lhal/v2/variants/frameworks/software/hal/i2c/i2c.inl) の実装コメントを正本とする。
 transaction service が公開する開始操作は、 製品の組立て経路で使う address / buffer read-write / STOP に限定する。 START や単発 byte の primitive は各専用 service を直接 test し、 transaction 側に test 専用 dispatch を持たせない。
 
 ### timing と物理層の注意

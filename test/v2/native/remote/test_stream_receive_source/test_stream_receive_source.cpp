@@ -3,16 +3,16 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
-#include <m5_hal/hal/v2/remote/stream_receive_source.hpp>
-#include <m5_hal/hal/v2/data/limited.hpp>
-#include <m5_hal/hal/v2/data/memory.hpp>
-#include <m5_hal/hal/v2/data/mux.hpp>
+#include <lhal/v2/hal/remote/stream_receive_source.hpp>
+#include <lhal/v2/hal/data/limited.hpp>
+#include <lhal/v2/hal/data/memory.hpp>
+#include <lhal/v2/hal/data/mux.hpp>
 
 #include <cstring>
 
 namespace {
 
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 using remote::detail::StreamReceiveSource;
 
 constexpr uint8_t kStreamId = 0;
@@ -188,6 +188,6 @@ TEST_F(RemoteStreamReceiveSource, LeaseCommitCountsBytesAndFailedSubmitReturnsTh
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

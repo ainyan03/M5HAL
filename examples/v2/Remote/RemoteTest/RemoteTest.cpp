@@ -16,8 +16,8 @@
 #if !defined(ARDUINO)
 
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/variants/frameworks/remote/detail_helpers.hpp>
-#include <m5_hal/variants/frameworks/posix/hal/remote/wire_dump.hpp>
+#include <lhal/v2/variants/frameworks/remote/detail_helpers.hpp>
+#include <lhal/v2/variants/frameworks/posix/hal/remote/wire_dump.hpp>
 
 #include <new>
 #include <poll.h>
@@ -30,9 +30,9 @@
 #include <unistd.h>
 
 namespace m5hal        = m5::hal::v2;
-namespace posix_uart   = m5::variants::frameworks::posix::hal::v2::uart;
-namespace posix_tcp    = m5::variants::frameworks::posix::hal::v2::tcp;
-namespace posix_remote = m5::variants::frameworks::posix::hal::v2::remote;
+namespace posix_uart   = m5::variants::v2::frameworks::posix::hal::uart;
+namespace posix_tcp    = m5::variants::v2::frameworks::posix::hal::tcp;
+namespace posix_remote = m5::variants::v2::frameworks::posix::hal::remote;
 
 // ---------------------------------------------------------------------------
 // Serial port connection (mux hello instead of v2 frame hello)
@@ -65,7 +65,7 @@ struct MuxHostEndpoint {
     uint8_t bus_count  = 0;
     m5hal::remote::Capabilities capabilities;
 
-    // M5HAL_WIRE_DUMP capture taps, one pair per transport. Pass-through when
+    // LHAL_WIRE_DUMP capture taps, one pair per transport. Pass-through when
     // the env var is unset.
     posix_remote::WireDump* wire_dump = posix_remote::WireDump::fromEnv();
     posix_remote::WireDumpWriter dump_uart_rx{wire_dump, "uart", '<'};
@@ -518,7 +518,7 @@ void testSpiTransfer(MuxHostEndpoint& host, size_t frame_size)
     m5hal::data::MemorySource src{tx_buf, frame_size};
     m5hal::data::MemorySink dst{rx_buf, frame_size};
 
-    auto t0    = m5::utility::millis();
+    auto t0    = lhal::v2::runtime::millis();
     auto begun = accessor.beginAccess();
     if (!begun.has_value()) {
         ::printf("  transfer begin failed: %d\n", static_cast<int>(begun.error()));
@@ -526,7 +526,7 @@ void testSpiTransfer(MuxHostEndpoint& host, size_t frame_size)
     }
     auto r       = accessor.transfer(desc, &src, frame_size, &dst, frame_size);
     auto ended   = accessor.endAccess();
-    auto elapsed = static_cast<uint32_t>(m5::utility::millis()) - static_cast<uint32_t>(t0);
+    auto elapsed = static_cast<uint32_t>(lhal::v2::runtime::millis()) - static_cast<uint32_t>(t0);
     if (!r.has_value()) {
         ::printf("  transfer failed: %d\n", static_cast<int>(r.error()));
         return;
@@ -843,13 +843,13 @@ void testPing(MuxHostEndpoint& host, int count)
         count = 10;
     }
     int ok  = 0;
-    auto t0 = m5::utility::millis();
+    auto t0 = lhal::v2::runtime::millis();
     for (int i = 0; i < count; ++i) {
         if (host.session->ping().has_value()) {
             ++ok;
         }
     }
-    auto elapsed = static_cast<uint32_t>(m5::utility::millis()) - static_cast<uint32_t>(t0);
+    auto elapsed = static_cast<uint32_t>(lhal::v2::runtime::millis()) - static_cast<uint32_t>(t0);
     double rtt   = count > 0 ? static_cast<double>(elapsed) / count : 0.0;
     ::printf("\n--- Ping ---\n");
     ::printf("  ping %d/%d  (avg RTT %.2f ms)\n", ok, count, rtt);
@@ -877,7 +877,7 @@ void testSpiRepeat(MuxHostEndpoint& host, size_t xfer_size, size_t max_rounds)
     m5hal::spi::MasterAccessor accessor{bus, cfg};
 
     size_t ok = 0;
-    auto t0   = m5::utility::millis();
+    auto t0   = lhal::v2::runtime::millis();
     for (size_t round = 0; round < max_rounds; ++round) {
         m5hal::data::MemorySource src{tx_buf, xfer_size};
         m5hal::data::MemorySink dst{rx_buf, xfer_size};
@@ -891,7 +891,7 @@ void testSpiRepeat(MuxHostEndpoint& host, size_t xfer_size, size_t max_rounds)
             ++ok;
         }
     }
-    auto elapsed = static_cast<uint32_t>(m5::utility::millis()) - static_cast<uint32_t>(t0);
+    auto elapsed = static_cast<uint32_t>(lhal::v2::runtime::millis()) - static_cast<uint32_t>(t0);
     ::printf("  %zu/%zu rounds OK (%u ms total)\n", ok, max_rounds, elapsed);
 }
 

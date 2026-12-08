@@ -101,7 +101,7 @@ backend capabilityで決まる**:
 **未送出TXの残り方**: backendは「実際にwireへ出た」と証明できたTX byteだけをqueueからpopする。
 証明手段がFIFO占有の観測しかないbackendでは、取引終端でshifterに残った可能性のある最後の1 byteを
 未送出として保守的にqueueへ戻す (ESP-IDF I2C slaveのアルゴリズム正本 =
-[`slave_tx_ledger.hpp`](../../src/m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp)
+[`slave_tx_ledger.hpp`](../../src/lhal/v2/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp)
 の`SlaveTxLedger` doc comment)。したがって**masterが全byteを受け取った直後でも、read取引1件につき
 最大1 byteがqueueに残って見える**ことがある。これは欠落ではなく、次のreadでこのbyteから再送される。
 

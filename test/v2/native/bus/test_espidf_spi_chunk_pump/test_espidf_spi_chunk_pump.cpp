@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <m5_hal/variants/frameworks/espidf/hal/spi/chunk_pump.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/spi/chunk_pump.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -16,11 +16,11 @@
 
 namespace {
 
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-namespace pump  = m5::hal::v2::spi::espidf_detail;
-using m5::hal::v2::result_t;
+namespace bus   = lhal::v2::bus;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+namespace pump  = lhal::v2::spi::espidf_detail;
+using lhal::v2::result_t;
 
 constexpr size_t kMax = 64;
 
@@ -165,7 +165,7 @@ public:
     }
     result_t<void> commit(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     bool closed() const override
     {
@@ -180,7 +180,7 @@ class FailingReserveSink : public data::Sink {
 public:
     result_t<data::DataSpan> reserve(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     result_t<void> commit(size_t) override
     {
@@ -440,6 +440,6 @@ TEST(EspidfSpiChunkPump, CompleteAccountsTxOnly)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

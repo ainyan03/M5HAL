@@ -91,7 +91,7 @@ static bool audio_ready = false;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +139,7 @@ static bool initAmplifier(const m5hal::i2c::BusHandle& i2c)
     for (const auto& setting : settings) {
         auto written = aw88298.writeRegister16BE(setting.address, setting.value);
         if (!written.has_value()) {
-            M5HAL_LOGE("app", "AW88298 register 0x%02X write failed: %s", static_cast<unsigned>(setting.address),
+            LHAL_LOGE("app", "AW88298 register 0x%02X write failed: %s", static_cast<unsigned>(setting.address),
                        m5hal::error::toString(written.error()));
             return false;
         }

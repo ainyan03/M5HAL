@@ -9,7 +9,7 @@
 #include "support/gtest_watchdog.hpp"
 #include "support/bus_handle_peek.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/remote/runner_access.hpp>
+#include <lhal/v2/hal/remote/runner_access.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -24,7 +24,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace m5::hal::v2::bus {
+namespace lhal::v2::bus {
 struct GlobalBusRegistryTestAccess {
     static std::unique_ptr<GlobalBusRegistry> makeIsolated(void)
     {
@@ -70,15 +70,15 @@ struct GlobalBusRegistryTestAccess {
         registry._slots[token.slot].inflight_count = count;
     }
 };
-}  // namespace m5::hal::v2::bus
+}  // namespace lhal::v2::bus
 
 namespace {
 
-namespace v2    = m5::hal::v2;
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-namespace i2c   = m5::hal::v2::i2c;
+namespace v2    = lhal::v2;
+namespace bus   = lhal::v2::bus;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+namespace i2c   = lhal::v2::i2c;
 using bus::BusHandleToken;
 using bus::BusRole;
 using bus::GlobalBusRegistry;
@@ -145,12 +145,12 @@ protected:
     }
     result_t<void> releaseAccessLock(bus::IAccessor& owner) override
     {
-        if (fail_unlock) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        if (fail_unlock) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         return i2c::IBus::releaseAccessLock(owner);
     }
     result_t<void> beginOperationBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override
     {
-        if (fail_begin) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        if (fail_begin) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         if (on_begin) on_begin();
         return i2c::IBus::beginOperationBackend(context);
     }
@@ -172,7 +172,7 @@ private:
 };
 
 // Tests that need more than one slot at a time skip on smaller builds of
-// M5HAL_CONFIG_BUS_REGISTRY_CAPACITY (the minimum is 1).
+// LHAL_CONFIG_BUS_REGISTRY_CAPACITY (the minimum is 1).
 #define REQUIRE_REGISTRY_SLOTS(n)                                                                              \
     do {                                                                                                       \
         if (GlobalBusRegistry::kCapacity < (n)) {                                                              \
@@ -344,7 +344,7 @@ TEST(GlobalBusRegistry, HitChecksRoleBindingAndValidator)
 
     auto refused = registry.acquireOrFind(
         1, bus_kind_t::I2C, BusRole::Master, key, bus::BindingDescriptor{},
-        [](bus::IBus&) -> result_t<void> { return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT); },
+        [](bus::IBus&) -> result_t<void> { return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT); },
         [] { return result_t<std::unique_ptr<bus::IBus>>{std::unique_ptr<bus::IBus>(new FakeI2cBus())}; });
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), error::error_t::INVALID_ARGUMENT);
@@ -359,7 +359,7 @@ TEST(GlobalBusRegistry, FailedOrMismatchedMakeLeavesSlotEmpty)
     const auto key = i2cKey(1, 2);
 
     auto failed = registry.acquireOrFind(1, bus_kind_t::I2C, BusRole::Master, key, []() {
-        return result_t<std::unique_ptr<bus::IBus>>{m5::stl::make_unexpected(error::error_t::IO_ERROR)};
+        return result_t<std::unique_ptr<bus::IBus>>{lhal::v2::make_unexpected(error::error_t::IO_ERROR)};
     });
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), error::error_t::IO_ERROR);
@@ -548,7 +548,7 @@ TEST(BusHandleAccessor, WaitingAccessBlocksCloseUntilItFinishes)
     ASSERT_TRUE(holder.beginAccess(bus::WaitFor::ms(0)).has_value());
 
     std::atomic<bool> waiter_done{false};
-    result_t<uint8_t> waiter_read = m5::stl::make_unexpected(error::error_t::UNKNOWN_ERROR);
+    result_t<uint8_t> waiter_read = lhal::v2::make_unexpected(error::error_t::UNKNOWN_ERROR);
     std::thread waiter([&] {
         i2c::MasterAccessor accessor{handle, deviceConfig()};
         auto begun = accessor.beginAccess(bus::WaitFor::ms(10000));
@@ -556,7 +556,7 @@ TEST(BusHandleAccessor, WaitingAccessBlocksCloseUntilItFinishes)
             waiter_read = accessor.readRegister8(0x04);
             (void)accessor.endAccess();
         } else {
-            waiter_read = m5::stl::make_unexpected(begun.error());
+            waiter_read = lhal::v2::make_unexpected(begun.error());
         }
         waiter_done = true;
     });
@@ -1155,9 +1155,9 @@ TEST(GlobalBusRegistry, AcquireForAClosingDomainIsBusy)
     FakeI2cBus* made = nullptr;
     ASSERT_TRUE(acquireFake(registry, 1, i2cKey(1, 2), &made).has_value());
 
-    result_t<BusHandleToken> same_domain  = m5::stl::make_unexpected(error::error_t::UNKNOWN_ERROR);
-    result_t<BusHandleToken> other_domain = m5::stl::make_unexpected(error::error_t::UNKNOWN_ERROR);
-    result_t<void> nested_close           = m5::stl::make_unexpected(error::error_t::UNKNOWN_ERROR);
+    result_t<BusHandleToken> same_domain  = lhal::v2::make_unexpected(error::error_t::UNKNOWN_ERROR);
+    result_t<BusHandleToken> other_domain = lhal::v2::make_unexpected(error::error_t::UNKNOWN_ERROR);
+    result_t<void> nested_close           = lhal::v2::make_unexpected(error::error_t::UNKNOWN_ERROR);
     made->on_close                        = [&] {
         same_domain  = acquireFake(registry, 1, i2cKey(3, 4));
         other_domain = acquireFake(registry, 2, i2cKey(3, 4));
@@ -1281,10 +1281,10 @@ TEST(GlobalBusRegistry, ExceptionsDoNotStrandSlots)
 //--------------------------------------------------------------------------
 // SPI / UART / I2S / PDM accessors through handles
 
-namespace i2s  = m5::hal::v2::i2s;
-namespace pdm  = m5::hal::v2::pdm;
-namespace spi  = m5::hal::v2::spi;
-namespace uart = m5::hal::v2::uart;
+namespace i2s  = lhal::v2::i2s;
+namespace pdm  = lhal::v2::pdm;
+namespace spi  = lhal::v2::spi;
+namespace uart = lhal::v2::uart;
 
 class FakeSpiBus : public spi::IBus {
 public:
@@ -1314,7 +1314,7 @@ protected:
     }
     result_t<void> releaseAccessLock(bus::IAccessor& owner) override
     {
-        if (fail_unlock) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        if (fail_unlock) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         return spi::IBus::releaseAccessLock(owner);
     }
     result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
@@ -1355,12 +1355,12 @@ protected:
     }
     result_t<void> lockChannel(bus::IAccessor& owner, Channel ch, uint32_t timeout_ms) override
     {
-        if (fail_tx_lock && ch == Channel::Tx) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        if (fail_tx_lock && ch == Channel::Tx) return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
         return Base::lockChannel(owner, ch, timeout_ms);
     }
     result_t<void> unlockChannel(bus::IAccessor& owner, Channel ch) override
     {
-        if (fail_rx_unlock && ch == Channel::Rx) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        if (fail_rx_unlock && ch == Channel::Rx) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         return Base::unlockChannel(owner, ch);
     }
     result_t<void> endOperationBackend(bus::OperationContext<Config>& context) override
@@ -1372,12 +1372,12 @@ protected:
     {
         if (dst == nullptr || len == 0) return size_t{0};
         auto span = dst->reserve(len);
-        if (!span.has_value()) return m5::stl::make_unexpected(span.error());
+        if (!span.has_value()) return lhal::v2::make_unexpected(span.error());
         for (size_t i = 0; i < span->size; ++i) {
             span->data[i] = kFakeRxByte;
         }
         auto committed = dst->commit(span->size);
-        if (!committed.has_value()) return m5::stl::make_unexpected(committed.error());
+        if (!committed.has_value()) return lhal::v2::make_unexpected(committed.error());
         return span->size;
     }
 };
@@ -2148,7 +2148,7 @@ TEST(GlobalBusRegistryDomains, CloseInDomainOfAnotherDomainIsRefusedWhileTheBusI
     ASSERT_TRUE(found);
     EXPECT_EQ(foreign, error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(own, error::error_t::BUSY);
-    EXPECT_NE(m5hal_test_support::peekBus(i2c::BusHandle{acquired.value()}), nullptr);
+    EXPECT_NE(lhal_test_support::peekBus(i2c::BusHandle{acquired.value()}), nullptr);
 }
 
 TEST(GlobalBusRegistryDomains, CloseDomainBestEffortClosesIdleBusesAndLeavesBusyOnes)
@@ -2175,7 +2175,7 @@ TEST(GlobalBusRegistryDomains, CloseDomainBestEffortClosesIdleBusesAndLeavesBusy
     // Best effort: the idle bus and the quarantined one go, the busy one stays usable.
     EXPECT_EQ(errorOf(registry.closeDomainBestEffort(82)), error::error_t::BUSY);
     EXPECT_EQ(registry.occupiedCount(82), 1u);
-    EXPECT_EQ(m5hal_test_support::peekBus(idle), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(idle), nullptr);
     EXPECT_EQ(inflightOf(busy.token()), 1u);
     uint8_t byte = 0;
     EXPECT_TRUE(dev.read(data::DataSpan{&byte, 1}).has_value());
@@ -2486,7 +2486,7 @@ TEST(GlobalBusRegistryNative, ClaimIsHeldUntilTheSlotIsEmpty)
     auto failed = registry.acquireOrFind(
         92, bus_kind_t::I2C, BusRole::Master, i2cKey(104, 105), nativeBinding(claim.token(), 1), claim,
         [](bus::IBus&) -> result_t<void> { return {}; },
-        []() -> result_t<std::unique_ptr<bus::IBus>> { return m5::stl::make_unexpected(error::error_t::IO_ERROR); });
+        []() -> result_t<std::unique_ptr<bus::IBus>> { return lhal::v2::make_unexpected(error::error_t::IO_ERROR); });
     EXPECT_EQ(errorOf(failed), error::error_t::IO_ERROR);
     EXPECT_FALSE(claim.valid());
     EXPECT_FALSE(table.held(9));
@@ -2792,7 +2792,7 @@ TEST(BusViewHandle, AcquireBindCloseLeavesTheDormantAccessorClosed)
 
     // A bound but dormant accessor does not hold the bus open.
     ASSERT_TRUE(hal.I2C.close(handle).has_value());
-    EXPECT_EQ(m5hal_test_support::peekBus(handle), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(handle), nullptr);
     auto reopened = dev.beginAccess(bus::WaitFor::ms(0));
     ASSERT_FALSE(reopened.has_value());
     EXPECT_EQ(reopened.error(), error::error_t::CLOSED);
@@ -2821,9 +2821,9 @@ TEST(BusViewHandle, AnotherHalCannotCloseTheBusAndKeepsItsOwnBus)
     EXPECT_NE(mine.value(), theirs.value());
 
     EXPECT_EQ(errorOf(second.I2C.close(mine.value())), error::error_t::INVALID_ARGUMENT);
-    EXPECT_NE(m5hal_test_support::peekBus(mine.value()), nullptr);
+    EXPECT_NE(lhal_test_support::peekBus(mine.value()), nullptr);
     ASSERT_TRUE(second.I2C.close(theirs.value()).has_value());
-    EXPECT_NE(m5hal_test_support::peekBus(mine.value()), nullptr);
+    EXPECT_NE(lhal_test_support::peekBus(mine.value()), nullptr);
     ASSERT_TRUE(first.I2C.close(mine.value()).has_value());
 }
 
@@ -2836,7 +2836,7 @@ TEST(BusViewHandle, InvalidAndWrongKindHandlesAreRejectedWithoutTouchingTheRegis
     auto acquired = hal.I2C.acquire(halI2cConfig(22, 21));
     ASSERT_TRUE(acquired.has_value());
     EXPECT_EQ(errorOf(unconnected.close(acquired.value())), error::error_t::NOT_CONNECTED);
-    EXPECT_NE(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_NE(lhal_test_support::peekBus(acquired.value()), nullptr);
     ASSERT_TRUE(hal.I2C.close(acquired.value()).has_value());
 }
 
@@ -3221,7 +3221,7 @@ TEST(BusViewHandle, BackendWithoutADomainIdNeverTouchesDirectUsersBuses)
         const int closes = g_close_calls.load();
         EXPECT_EQ(errorOf(starved.I2C.close(direct)), error::error_t::OUT_OF_RESOURCE);
         EXPECT_EQ(g_close_calls.load(), closes);
-        EXPECT_NE(m5hal_test_support::peekBus(direct), nullptr);
+        EXPECT_NE(lhal_test_support::peekBus(direct), nullptr);
         auto acquired = starved.I2C.acquire(halI2cConfig(22, 21));
         ASSERT_FALSE(acquired.has_value());
         EXPECT_EQ(acquired.error(), error::error_t::OUT_OF_RESOURCE);
@@ -3232,7 +3232,7 @@ TEST(BusViewHandle, BackendWithoutADomainIdNeverTouchesDirectUsersBuses)
             EXPECT_EQ(committed.error(), error::error_t::OUT_OF_RESOURCE);
         }
         EXPECT_EQ(inflightOf(direct.token()), 0u);
-        EXPECT_NE(m5hal_test_support::peekBus(direct), nullptr);
+        EXPECT_NE(lhal_test_support::peekBus(direct), nullptr);
     }
     for (auto id : ids) {
         registry.releaseDomainId(id);
@@ -3329,8 +3329,8 @@ TEST(BytecodeRunnerHandleBinding, RefusedRegistrationAndRunnerDestructionRelease
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

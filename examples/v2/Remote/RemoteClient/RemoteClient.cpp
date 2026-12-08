@@ -27,13 +27,13 @@
 
 #include <M5HAL_v2_remote.hpp>
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 
 #include <stdio.h>
 #include <stdlib.h>
 
 namespace m5hal      = m5::hal::v2;
-namespace posix_uart = m5::variants::frameworks::posix::hal::v2::uart;
+namespace posix_uart = m5::variants::v2::frameworks::posix::hal::uart;
 
 // ---------------------------------------------------------------------------
 // Auto-discover: pick the best USB serial candidate by name heuristic.
@@ -229,4 +229,4 @@ int main(int argc, char* argv[])
     return 0;
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_POSIX
+#endif  // LHAL_FRAMEWORK_HAS_POSIX

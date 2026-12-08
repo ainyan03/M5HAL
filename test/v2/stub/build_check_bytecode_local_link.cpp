@@ -3,7 +3,7 @@
 // cleanly without compiling M5HAL_v2_remote.cpp.
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
+#include <lhal/v2/hal/bytecode/bytecode_constexpr.hpp>
 
 int main()
 {

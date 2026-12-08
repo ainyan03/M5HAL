@@ -55,19 +55,14 @@ esac
 mkdir -p "$build_dir/artifacts"
 
 common_sources=(
-    "$repo_dir/src/M5HAL_v2.cpp"
-    "$repo_dir/src/M5HAL_v2_peripherals.cpp"
-    "$repo_dir/src/M5HAL_v2_bytecode.cpp"
-    "$repo_dir/src/M5HAL_v2_remote.cpp"
-    "$utility_dir/src/m5_utility/button_status.cpp"
-    "$utility_dir/src/m5_utility/base64.cpp"
-    "$utility_dir/src/m5_utility/string.cpp"
-    "$utility_dir/src/m5_utility/murmurhash3.cpp"
-    "$utility_dir/src/m5_utility/compatibility_feature.cpp"
+    "$repo_dir/src/m5_hal/v2/core.cpp"
+    "$repo_dir/src/m5_hal/v2/peripherals.cpp"
+    "$repo_dir/src/m5_hal/v2/bytecode.cpp"
+    "$repo_dir/src/m5_hal/v2/remote.cpp"
 )
 common_flags=(
     -std=c++17 -O1 -g -fno-omit-frame-pointer
-    -I"$repo_dir/src" -I"$utility_dir/src"
+    -I"$repo_dir/src" -I"$repo_dir/impl"
 )
 
 if [[ "$fuzzer_mode" == 0 ]]; then

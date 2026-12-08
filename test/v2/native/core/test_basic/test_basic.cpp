@@ -11,24 +11,24 @@ namespace {
 #define EXPECT_SERVICE_OK(expression)                                                            \
     do {                                                                                         \
         const auto result_ = (expression);                                                       \
-        EXPECT_TRUE(m5hal_test_support::resultCompleted(result_))                                \
-            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
+        EXPECT_TRUE(lhal_test_support::resultCompleted(result_))                                \
+            << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_SERVICE_RUN(expression, expected_progress)                                            \
     do {                                                                                             \
         const auto result_ = (expression);                                                           \
-        ASSERT_TRUE(result_.has_value()) << "err=" << m5::hal::v2::error::toString(result_.error()); \
+        ASSERT_TRUE(result_.has_value()) << "err=" << lhal::v2::error::toString(result_.error()); \
         EXPECT_EQ(result_.value(), (expected_progress));                                             \
     } while (false)
 
-class CountingService : public m5::hal::v2::service::IService {
+class CountingService : public lhal::v2::service::IService {
 public:
-    explicit CountingService(m5::hal::v2::service::ServiceResult result) : _result(result)
+    explicit CountingService(lhal::v2::service::ServiceResult result) : _result(result)
     {
     }
 
-    m5::hal::v2::service::ServicePoll serviceImpl(const m5::hal::v2::service::ServiceContext& ctx) override
+    lhal::v2::service::ServicePoll serviceImpl(const lhal::v2::service::ServiceContext& ctx) override
     {
         ++count;
         last_elapsed = ctx.elapsed;
@@ -36,16 +36,16 @@ public:
     }
 
     int count                                      = 0;
-    m5::hal::v2::service::fast_tick_t last_elapsed = 0;
+    lhal::v2::service::fast_tick_t last_elapsed = 0;
 
 private:
-    m5::hal::v2::service::ServiceResult _result;
+    lhal::v2::service::ServiceResult _result;
 };
 
 TEST(ErrorToString, ReturnsTheEnumeratorSpelling)
 {
-    using m5::hal::v2::error::error_t;
-    using m5::hal::v2::error::toString;
+    using lhal::v2::error::error_t;
+    using lhal::v2::error::toString;
 
     EXPECT_STREQ(toString(error_t::OK), "OK");
     EXPECT_STREQ(toString(error_t::I2C_NO_ACK), "I2C_NO_ACK");
@@ -56,8 +56,8 @@ TEST(ErrorToString, ReturnsTheEnumeratorSpelling)
 
 TEST(ErrorToString, UnknownWireValuesDoNotCrash)
 {
-    using m5::hal::v2::error::error_t;
-    using m5::hal::v2::error::toString;
+    using lhal::v2::error::error_t;
+    using lhal::v2::error::toString;
 
     // A wire-decoded byte from a newer peer may not be in this build's
     // enum; the name lookup must stay total.
@@ -66,23 +66,23 @@ TEST(ErrorToString, UnknownWireValuesDoNotCrash)
 
 TEST(ErrorCodes, DeviceMismatchStaysInsideTheWireRange)
 {
-    using m5::hal::v2::error::error_t;
+    using lhal::v2::error::error_t;
     // int8_t wire constraint (spec/design/errors.md).
     EXPECT_EQ(static_cast<int8_t>(error_t::DEVICE_MISMATCH), -19);
 }
 
 TEST(ErrorCodes, WouldBlockExtendsTheContiguousWireRange)
 {
-    using m5::hal::v2::error::error_t;
+    using lhal::v2::error::error_t;
     EXPECT_EQ(static_cast<int8_t>(error_t::WOULD_BLOCK), -22);
-    EXPECT_EQ(m5::hal::v2::remote::mapRemoteError(-22), error_t::WOULD_BLOCK);
-    EXPECT_EQ(m5::hal::v2::remote::mapRemoteError(-23), error_t::REMOTE_FAULT);
+    EXPECT_EQ(lhal::v2::remote::mapRemoteError(-22), error_t::WOULD_BLOCK);
+    EXPECT_EQ(lhal::v2::remote::mapRemoteError(-23), error_t::REMOTE_FAULT);
 }
 
 TEST(OperationRuntime, UsesWrapSafeRemainingBudgetAndNonzeroGeneration)
 {
-    namespace bus   = m5::hal::v2::bus;
-    namespace types = m5::hal::v2::types;
+    namespace bus   = lhal::v2::bus;
+    namespace types = lhal::v2::types;
 
     bus::OperationRuntime runtime;
     runtime.generation = UINT32_MAX;
@@ -101,8 +101,8 @@ TEST(OperationRuntime, UsesWrapSafeRemainingBudgetAndNonzeroGeneration)
 // state-mutex waits, call it directly).
 TEST(OperationRuntime, RawRemainingBudgetClampsWrapsAndPassesForever)
 {
-    namespace bus   = m5::hal::v2::bus;
-    namespace types = m5::hal::v2::types;
+    namespace bus   = lhal::v2::bus;
+    namespace types = lhal::v2::types;
 
     EXPECT_EQ(bus::remainingTimeout(100u, 10u, 109u), 1u);
     // Exact expiry yields zero, never a fresh window.
@@ -118,10 +118,10 @@ TEST(OperationRuntime, RawRemainingBudgetClampsWrapsAndPassesForever)
 
 TEST(TransferStatus, ZeroIdIsTheUninitializedSentinel)
 {
-    m5::hal::v2::bus::TransferStatus status;
+    lhal::v2::bus::TransferStatus status;
     EXPECT_EQ(status.transfer_id, 0u);
-    EXPECT_EQ(status.error, m5::hal::v2::error::error_t::OK);
-    EXPECT_EQ(status.completion, m5::hal::v2::bus::CompletionLevel::None);
+    EXPECT_EQ(status.error, lhal::v2::error::error_t::OK);
+    EXPECT_EQ(status.completion, lhal::v2::bus::CompletionLevel::None);
 }
 
 TEST(NativeEnvironment, GoogleTestRuns)
@@ -131,7 +131,7 @@ TEST(NativeEnvironment, GoogleTestRuns)
 
 TEST(ErrorCode, ClassifiesExtendedFailures)
 {
-    namespace error = m5::hal::v2::error;
+    namespace error = lhal::v2::error;
 
     EXPECT_FALSE(error::isError(error::error_t::OK));
     EXPECT_FALSE(error::isError(error::error_t::ASYNC_RUNNING));
@@ -150,9 +150,9 @@ TEST(ErrorCode, ClassifiesExtendedFailures)
 
 TEST(ServiceRunner, RunsRegisteredServicesInOrder)
 {
-    using m5::hal::v2::service::ServiceResult;
+    using lhal::v2::service::ServiceResult;
 
-    m5::hal::v2::service::ServiceRunner runner;
+    lhal::v2::service::ServiceRunner runner;
     CountingService idle{ServiceResult::Idle};
     CountingService progress{ServiceResult::Progress};
 
@@ -160,10 +160,10 @@ TEST(ServiceRunner, RunsRegisteredServicesInOrder)
     EXPECT_SERVICE_OK(runner.add(progress));
     const auto duplicate = runner.add(idle);
     ASSERT_FALSE(duplicate.has_value());
-    EXPECT_EQ(duplicate.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(duplicate.error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(runner.size(), size_t{2});
 
-    EXPECT_SERVICE_RUN(runner.runOnce(m5::hal::v2::service::ServiceContext{1234, 0}), true);
+    EXPECT_SERVICE_RUN(runner.runOnce(lhal::v2::service::ServiceContext{1234, 0}), true);
     EXPECT_EQ(idle.count, 1);
     EXPECT_EQ(progress.count, 1);
     EXPECT_EQ(idle.last_elapsed, 1234u);
@@ -173,7 +173,7 @@ TEST(ServiceRunner, RunsRegisteredServicesInOrder)
     EXPECT_SERVICE_OK(runner.remove(idle));
     EXPECT_EQ(runner.size(), size_t{1});
 
-    EXPECT_SERVICE_RUN(runner.runOnce(m5::hal::v2::service::ServiceContext{4444, 0}), true);
+    EXPECT_SERVICE_RUN(runner.runOnce(lhal::v2::service::ServiceContext{4444, 0}), true);
     EXPECT_EQ(idle.count, 1);
     EXPECT_EQ(progress.count, 2);
     EXPECT_EQ(progress.last_elapsed, 4444u);
@@ -181,7 +181,7 @@ TEST(ServiceRunner, RunsRegisteredServicesInOrder)
 
 TEST(ServiceTiming, WrapAwareElapsedAndReached)
 {
-    using namespace m5::hal::v2::service;
+    using namespace lhal::v2::service;
 
     EXPECT_EQ(elapsedTicks(10, 3), 7u);
     EXPECT_EQ(elapsedTicks(3, 0xFFFFFFFEu), 5u);
@@ -194,7 +194,7 @@ TEST(ServiceTiming, WrapAwareElapsedAndReached)
 
 TEST(ServiceTiming, ConvertsFastTickToNsec)
 {
-    using namespace m5::hal::v2::service;
+    using namespace lhal::v2::service;
 
     EXPECT_NEAR(fastTickToNsec(240, 240000000), 1000u, 1u);
     EXPECT_NEAR(fastTickToNsec(80, 80000000), 1000u, 1u);
@@ -204,7 +204,7 @@ TEST(ServiceTiming, ConvertsFastTickToNsec)
 
 TEST(ServiceTiming, ConvertsNsecToFastTick)
 {
-    using namespace m5::hal::v2::service;
+    using namespace lhal::v2::service;
 
     EXPECT_EQ(nsecToFastTickCeil(1000, 240000000), 240u);
     EXPECT_EQ(nsecToFastTickCeil(1000, 80000000), 80u);
@@ -213,16 +213,16 @@ TEST(ServiceTiming, ConvertsNsecToFastTick)
     EXPECT_EQ(nsecToFastTickCeil(123, 0), 123u);
 }
 
-TEST(M5HALCore, OwnsGlobalServiceRunner)
+TEST(HalCore, OwnsGlobalServiceRunner)
 {
-    using m5::hal::v2::service::ServiceResult;
+    using lhal::v2::service::ServiceResult;
 
-    auto& runner = m5::hal::v2::M5_Hal.Services;
+    auto& runner = lhal::v2::M5_Hal.Services;
     EXPECT_SERVICE_OK(runner.clear());
 
     CountingService service{ServiceResult::Progress};
     EXPECT_SERVICE_OK(runner.add(service));
-    EXPECT_SERVICE_RUN(m5::hal::v2::getM5_Hal().Services.runOnce(m5::hal::v2::service::ServiceContext{1000, 0}), true);
+    EXPECT_SERVICE_RUN(lhal::v2::getM5_Hal().Services.runOnce(lhal::v2::service::ServiceContext{1000, 0}), true);
     EXPECT_EQ(service.count, 1);
 
     EXPECT_SERVICE_OK(runner.remove(service));
@@ -237,6 +237,6 @@ TEST(M5HALCore, OwnsGlobalServiceRunner)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

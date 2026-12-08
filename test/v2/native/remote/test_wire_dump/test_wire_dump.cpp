@@ -9,12 +9,12 @@
 // covered on their own in test_stream_tap.cpp. WireDump::fromEnv() is a
 // process-wide singleton keyed off getenv() at first use, which makes it
 // order-dependent across the whole test binary; it is exercised manually
-// (M5HAL_WIRE_DUMP=<path> against a real connection), not in gtest.
+// (LHAL_WIRE_DUMP=<path> against a real connection), not in gtest.
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/variants/frameworks/posix/hal/remote/wire_dump.hpp>
+#include <lhal/v2/variants/frameworks/posix/hal/remote/wire_dump.hpp>
 
 #include <cstdio>
 #include <cstdlib>
@@ -26,8 +26,8 @@
 
 namespace {
 
-namespace data         = ::m5::hal::v2::data;
-namespace posix_remote = ::m5::variants::frameworks::posix::hal::v2::remote;
+namespace data         = ::lhal::v2::data;
+namespace posix_remote = ::lhal::v2::variants::frameworks::posix::hal::remote;
 using posix_remote::WireDump;
 using posix_remote::WireDumpWriter;
 
@@ -145,6 +145,6 @@ TEST(WireDumpWriterNullDump, WriteIsNoOpAndReportsFullSize)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

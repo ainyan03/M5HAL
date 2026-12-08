@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
-#include "m5_hal/hal/v2/diag.hpp"
+#include "lhal/v2/hal/diag.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -19,25 +19,25 @@
 #define CONFIG_SOC_USB_SERIAL_JTAG_SUPPORTED 1
 #define SOC_USB_OTG_SUPPORTED                1
 #define CONFIG_TINYUSB_CDC_ENABLED           1
-#include "m5_hal/variants/frameworks/espidf/hal/uart/uart.inl"
-#include "m5_hal/variants/frameworks/espidf/hal/uart/usb_jtag.inl"
-#include "m5_hal/variants/frameworks/espidf/hal/uart/usb_cdc.inl"
-#include "m5_hal/variants/frameworks/freertos/hal/runtime/mutex.hpp"
+#include "lhal/v2/variants/frameworks/espidf/hal/uart/uart.inl"
+#include "lhal/v2/variants/frameworks/espidf/hal/uart/usb_jtag.inl"
+#include "lhal/v2/variants/frameworks/espidf/hal/uart/usb_cdc.inl"
+#include "lhal/v2/variants/frameworks/freertos/hal/runtime/mutex.hpp"
 #undef ESP_PLATFORM
 
 namespace {
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
+namespace bus   = lhal::v2::bus;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
 template <class Usb>
 void checkUsbSingleIo()
 {
     Usb backend;
     auto initialized = backend.init();
     ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::TxAccessor tx{backend, cfg};
-    m5::hal::v2::uart::RxAccessor rx{backend, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::TxAccessor tx{backend, cfg};
+    lhal::v2::uart::RxAccessor rx{backend, cfg};
     const uint8_t byte[] = {0x17};
     auto written         = tx.write(data::ConstDataSpan{byte, sizeof(byte)});
     ASSERT_TRUE(written.has_value()) << error::toString(written.error());
@@ -50,11 +50,11 @@ void checkUsbSingleIo()
 }
 TEST(UsbUartEnding, JtagSingleWriteAndReadSucceed)
 {
-    checkUsbSingleIo<m5::hal::v2::uart::Bus_espidf_usb_jtag>();
+    checkUsbSingleIo<lhal::v2::uart::Bus_espidf_usb_jtag>();
 }
 TEST(UsbUartEnding, CdcSingleWriteAndReadSucceed)
 {
-    checkUsbSingleIo<m5::hal::v2::uart::Bus_espidf_usb_cdc>();
+    checkUsbSingleIo<lhal::v2::uart::Bus_espidf_usb_cdc>();
 }
 template <class Usb>
 void checkUsbCloseDrain(esp_err_t& drain_error, error::error_t expected)
@@ -62,7 +62,7 @@ void checkUsbCloseDrain(esp_err_t& drain_error, error::error_t expected)
     Usb backend;
     auto initialized = backend.init();
     ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
-    m5::hal::v2::uart::TxAccessor tx{backend, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor tx{backend, lhal::v2::uart::AccessConfig{}};
     auto begun = tx.beginAccess();
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     const uint8_t byte = 0x12;
@@ -71,21 +71,21 @@ void checkUsbCloseDrain(esp_err_t& drain_error, error::error_t expected)
     drain_error = ESP_ERR_TIMEOUT;
     auto ended  = tx.endAccess();
     drain_error = ESP_OK;
-    EXPECT_EQ(m5hal_test_support::resultOperation(ended), expected) << m5hal_test_support::resultDescription(ended);
+    EXPECT_EQ(lhal_test_support::resultOperation(ended), expected) << lhal_test_support::resultDescription(ended);
 }
 TEST(UsbUartEnding, JtagCloseDoesNotInvokeDrain)
 {
-    checkUsbCloseDrain<m5::hal::v2::uart::Bus_espidf_usb_jtag>(m5hal_fake_usb_drain_error, error::error_t::OK);
+    checkUsbCloseDrain<lhal::v2::uart::Bus_espidf_usb_jtag>(m5hal_fake_usb_drain_error, error::error_t::OK);
 }
 TEST(UsbUartEnding, CdcCloseReportsDrainAfterAcceptedWrite)
 {
-    checkUsbCloseDrain<m5::hal::v2::uart::Bus_espidf_usb_cdc>(m5hal_fake_cdc_drain_error,
+    checkUsbCloseDrain<lhal::v2::uart::Bus_espidf_usb_cdc>(m5hal_fake_cdc_drain_error,
                                                               error::error_t::TIMEOUT_ERROR);
 }
 
 TEST(UsbUartEnding, CdcEmptyAccessDoesNotRepeatPreviousDrainFailure)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     uart::Bus_espidf_usb_cdc backend;
     auto initialized = backend.init();
     ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
@@ -110,7 +110,7 @@ TEST(UsbUartEnding, CdcEmptyAccessDoesNotRepeatPreviousDrainFailure)
 template <class Backend>
 void rejectUartReconfigure(Backend& backend)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     uart::RxAccessor rx{backend, uart::AccessConfig{}};
     uart::TxAccessor tx{backend, uart::AccessConfig{}.setBaudRate(9600)};
     auto read = rx.beginAccess(bus::WaitFor::ms(0));
@@ -134,8 +134,8 @@ UartDiagnosticObservation* uart_diagnostic = nullptr;
 template <class Backend>
 void checkUartDiagnostic(Backend& backend)
 {
-    using namespace m5::hal::v2;
-    static_assert(M5HAL_CONFIG_DIAG == 1, "The real diagnostic call must be enabled");
+    using namespace lhal::v2;
+    static_assert(LHAL_CONFIG_DIAG == 1, "The real diagnostic call must be enabled");
     UartDiagnosticObservation observed{
         &backend, [](void* bus) { return static_cast<Backend*>(bus)->reconfigSkips(); }, 0, 0, {}};
     uart_diagnostic = &observed;
@@ -156,7 +156,7 @@ void checkUartDiagnostic(Backend& backend)
 
 TEST(EspIdfUart, ReconfigureDiagnosticCanReadTheNonzeroCounter)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     uart::Bus_espidf backend;
     auto initialized = backend.init(uart::BusConfig{});
     ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
@@ -165,7 +165,7 @@ TEST(EspIdfUart, ReconfigureDiagnosticCanReadTheNonzeroCounter)
 
 TEST(PosixUart, ReconfigureDiagnosticCanReadTheNonzeroCounter)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     struct Terminal {
         int master = ::posix_openpt(O_RDWR | O_NOCTTY);
         ~Terminal()
@@ -186,7 +186,7 @@ TEST(PosixUart, ReconfigureDiagnosticCanReadTheNonzeroCounter)
 
 TEST(EspIdfUart, InstallErrorHandlerCanReadDiagnostics)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     uart::Bus_espidf backend;
     auto first = backend.init(uart::BusConfig{});
     ASSERT_TRUE(first.has_value()) << error::toString(first.error());
@@ -210,9 +210,9 @@ TEST(EspIdfUart, InstallErrorHandlerCanReadDiagnostics)
             observation.skips    = observation.bus->reconfigSkips();
         },
         &observed);
-    m5hal_hostharness::uartInstallStatus = ESP_ERR_NO_MEM;
+    lhal_hostharness::uartInstallStatus = ESP_ERR_NO_MEM;
     auto initialized                     = backend.init(uart::BusConfig{});
-    m5hal_hostharness::uartInstallStatus = ESP_OK;
+    lhal_hostharness::uartInstallStatus = ESP_OK;
     log::setRecordHandler(nullptr);
     log::setLevel(previous);
     console::end();
@@ -225,7 +225,7 @@ TEST(EspIdfUart, InstallErrorHandlerCanReadDiagnostics)
 
 TEST(FreeRtosMutexWait, AddsTickPhaseMarginToFiniteWait)
 {
-    namespace rt = m5::variants::frameworks::freertos::hal::v2::runtime;
+    namespace rt = lhal::v2::variants::frameworks::freertos::hal::runtime;
     for (auto item : {std::make_pair(0u, 0u), std::make_pair(1u, 2u), std::make_pair(10u, 2u), std::make_pair(11u, 3u),
                       std::make_pair(UINT32_MAX, static_cast<uint32_t>(portMAX_DELAY))}) {
         rt::Mutex mutex;
@@ -240,23 +240,23 @@ TEST(FreeRtosMutexWait, AddsTickPhaseMarginToFiniteWait)
 }  // namespace
 TEST(FreeRtosTimeoutWait, MillisecondVendorBudgetCoversRoundingAndPhase)
 {
-    namespace detail = m5::hal::v2::detail;
+    namespace detail = lhal::v2::detail;
     static_assert(configTICK_RATE_HZ == 100);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(1), 20u);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(10), 20u);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(11), 30u);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(0), 0u);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(UINT32_MAX), UINT32_MAX);
-    EXPECT_EQ(detail::timeoutMsWithTickPhase(UINT32_MAX - 1).error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+    EXPECT_EQ(detail::timeoutMsWithTickPhase(UINT32_MAX - 1).error(), lhal::v2::error::error_t::UNSUPPORTED);
 }
 
 TEST(FreeRtosTimeoutWait, RemainingIntervalCoversRoundingAndCurrentTickPhase)
 {
-    namespace detail = m5::hal::v2::detail;
+    namespace detail = lhal::v2::detail;
     static_assert(configTICK_RATE_HZ == 100);
     for (auto value : {1u, 5u, 9u, 10u}) {
         auto ticks = detail::timeoutMsToTicks(value);
-        ASSERT_TRUE(ticks.has_value()) << m5::hal::v2::error::toString(ticks.error());
+        ASSERT_TRUE(ticks.has_value()) << lhal::v2::error::toString(ticks.error());
         EXPECT_EQ(*ticks, 2u);
     }
     EXPECT_EQ(*detail::timeoutMsToTicks(11), 3u);
@@ -268,26 +268,26 @@ TEST(FreeRtosTimeoutWait, RemainingIntervalCoversRoundingAndCurrentTickPhase)
 // The same translation unit carries the real ESP-IDF UART backend, so the
 // port policy is exercised here against the fake driver.
 namespace {
-namespace uart   = m5::hal::v2::uart;
-namespace native = m5::hal::v2::native;
-using m5hal_hostharness::uartInstallCalls;
-using m5hal_hostharness::uartInstalled;
+namespace uart   = lhal::v2::uart;
+namespace native = lhal::v2::native;
+using lhal_hostharness::uartInstallCalls;
+using lhal_hostharness::uartInstalled;
 
 struct PortFixture {
-    m5::hal::v2::ResourceDomain domain;
-    m5hal_test_support::LocallyBoundDomain bound{domain};
+    lhal::v2::ResourceDomain domain;
+    lhal_test_support::LocallyBoundDomain bound{domain};
     bus::LocalBackend local{domain};
     uart::BusView view{&local};
 
     PortFixture()
     {
         uartInstallCalls                     = 0;
-        m5hal_hostharness::uartInstallStatus = ESP_OK;
+        lhal_hostharness::uartInstallStatus = ESP_OK;
     }
     ~PortFixture()
     {
-        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
-        m5hal_hostharness::uartInstallStatus = ESP_OK;
+        lhal_test_support::closeDomainBuses(local.ownerDomainId());
+        lhal_hostharness::uartInstallStatus = ESP_OK;
     }
     size_t occupied() const
     {
@@ -311,13 +311,13 @@ struct PortFixture {
 uart::BusConfig uartWiring(int tx, int rx)
 {
     uart::BusConfig cfg;
-    cfg.pin_tx = static_cast<m5::hal::v2::types::gpio_number_t>(tx);
-    cfg.pin_rx = static_cast<m5::hal::v2::types::gpio_number_t>(rx);
+    cfg.pin_tx = static_cast<lhal::v2::types::gpio_number_t>(tx);
+    cfg.pin_rx = static_cast<lhal::v2::types::gpio_number_t>(rx);
     return cfg;
 }
 
 template <class T>
-error::error_t errorOf(const m5::hal::v2::result_t<T>& result)
+error::error_t errorOf(const lhal::v2::result_t<T>& result)
 {
     return result.has_value() ? error::error_t::OK : result.error();
 }
@@ -331,7 +331,7 @@ TEST(EspidfUartPort, ManagedPortInstallsTheDriverOnTheNamedController)
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
     EXPECT_TRUE(uartInstalled[UART_NUM_1]);
     EXPECT_FALSE(uartInstalled[UART_NUM_0]);
-    uart::IBus* facade = m5hal_test_support::peekBus(acquired.value());
+    uart::IBus* facade = lhal_test_support::peekBus(acquired.value());
     ASSERT_NE(facade, nullptr);
     EXPECT_EQ(facade->controllerId(), static_cast<int8_t>(UART_NUM_1));
     EXPECT_TRUE(f.portIdentityHeld(UART_NUM_1));
@@ -433,14 +433,14 @@ TEST(EspidfUartPort, ManagedPortWithoutPinsIsKeyedByTheController)
 TEST(EspidfUartPort, FailedInstallLeavesNoBusAndNoIdentity)
 {
     PortFixture f;
-    m5hal_hostharness::uartInstallStatus = ESP_ERR_NO_MEM;
+    lhal_hostharness::uartInstallStatus = ESP_ERR_NO_MEM;
     auto failed = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(f.occupied(), 0u);
     EXPECT_FALSE(uartInstalled[UART_NUM_1]);
     EXPECT_FALSE(f.portIdentityHeld(UART_NUM_1));
 
-    m5hal_hostharness::uartInstallStatus = ESP_OK;
+    lhal_hostharness::uartInstallStatus = ESP_OK;
     auto acquired = f.view.acquire(uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
 }
@@ -460,8 +460,8 @@ bus::NativeIdentity portZeroIdentity(const uart::IBusConfig& cfg)
 
 struct PortablePortFixture {
     bus::LocalPortableProvider<uart::BusTraits> espidf{&uart::makePortableBackend_espidf, &portZeroIdentity};
-    m5::hal::v2::ResourceDomain domain;
-    m5hal_test_support::LocallyBoundDomain bound{domain};
+    lhal::v2::ResourceDomain domain;
+    lhal_test_support::LocallyBoundDomain bound{domain};
     bus::LocalBackend local{domain};
     uart::BusView view{&local};
 
@@ -469,11 +469,11 @@ struct PortablePortFixture {
     {
         local.registerPortableProvider(espidf);
         uartInstallCalls                     = 0;
-        m5hal_hostharness::uartInstallStatus = ESP_OK;
+        lhal_hostharness::uartInstallStatus = ESP_OK;
     }
     ~PortablePortFixture()
     {
-        m5hal_test_support::closeDomainBuses(local.ownerDomainId());
+        lhal_test_support::closeDomainBuses(local.ownerDomainId());
     }
     size_t occupied() const
     {
@@ -490,7 +490,7 @@ TEST(EspidfUartPort, PortZeroBelongsToOneBusWhicheverPathComesFirst)
     auto portable = f.view.acquire(uartWiring(1, 3));
     ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
     EXPECT_TRUE(uartInstalled[UART_NUM_0]);
-    EXPECT_EQ(m5hal_test_support::peekBus(portable.value())->controllerId(), static_cast<int8_t>(UART_NUM_0));
+    EXPECT_EQ(lhal_test_support::peekBus(portable.value())->controllerId(), static_cast<int8_t>(UART_NUM_0));
     EXPECT_EQ(uartInstallCalls, 1u);
 
     // The port policy on UART0: other pins, no pins, the same pins.
@@ -546,7 +546,7 @@ TEST(EspidfUartPort, PinBelowMinusOneIsRejectedBeforeTheDriver)
 TEST(EspidfUartPort, BackendWithoutALocalDomainIsUnsupported)
 {
     uartInstallCalls = 0;
-    m5hal_test_support::NoLocalDomainBackend remote_like;
+    lhal_test_support::NoLocalDomainBackend remote_like;
     auto acquired = uart::NativeProvider<native::Managed<uart::NativePort>>::acquire(
         remote_like, uartWiring(17, 16), native::managed(uart::NativePort{UART_NUM_1}));
     EXPECT_EQ(errorOf(acquired), error::error_t::UNSUPPORTED);
@@ -558,8 +558,8 @@ TEST(EspidfUartPort, BackendWithoutALocalDomainIsUnsupported)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

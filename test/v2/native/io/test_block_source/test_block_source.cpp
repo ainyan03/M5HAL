@@ -14,9 +14,9 @@
 
 namespace {
 
-namespace data  = m5::hal::v2::data;
-namespace mem   = m5::hal::v2::memory;
-namespace frame = m5::hal::v2::frame;
+namespace data  = lhal::v2::data;
+namespace mem   = lhal::v2::memory;
+namespace frame = lhal::v2::frame;
 
 // ============================================================================
 // Basic BlockSource
@@ -403,13 +403,13 @@ TEST_F(BlockRunPack, LeasedRunTakesNoAppendsAndReleaseKeepsTheOrder)
     data::detail::SourceZeroCopy::releaseDmaLease(*blocks, lease, false);
     EXPECT_FALSE(data::detail::SourceReadiness::awaitsRefill(*blocks));
     auto peeked = blocks->peek(16);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     ASSERT_EQ(peeked->size, sizeof(first));
     EXPECT_EQ(lease.ptr, peeked->data);
     EXPECT_EQ(::memcmp(peeked->data, first, sizeof(first)), 0);
     ASSERT_TRUE(blocks->advance(sizeof(first)).has_value());
     peeked = blocks->peek(16);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     ASSERT_EQ(peeked->size, sizeof(second));
     EXPECT_EQ(reinterpret_cast<uintptr_t>(peeked->data) % 64u, 0u);
     EXPECT_EQ(::memcmp(peeked->data, second, sizeof(second)), 0);
@@ -476,7 +476,7 @@ TEST_F(BlockRunPack, AdvanceIsRejectedWhileTheFrontIsOnLoan)
     EXPECT_EQ(peeked->size, 0u);
     auto advanced = blocks->advance(1);
     ASSERT_FALSE(advanced.has_value());
-    EXPECT_EQ(advanced.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(advanced.error(), lhal::v2::error::error_t::INVALID_STATE);
     ASSERT_TRUE(blocks->advance(0).has_value());
     EXPECT_EQ(blocks->totalBuffered(), 2u);
 
@@ -535,7 +535,7 @@ TEST_F(BlockRunPack, ReleaseAllDropsLentBytesReturnedUnused)
     EXPECT_EQ(blocks->blockCount(), 0u);
     EXPECT_EQ(alloc.usedBlocks(), 0u);
     auto peeked = blocks->peek(16);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     EXPECT_EQ(peeked->size, 0u);
 }
 
@@ -557,7 +557,7 @@ TEST_F(BlockRunPack, ReleaseAllDropsOnlyTheLatestLeaseReturnedUnused)
 
     data::detail::SourceZeroCopy::releaseDmaLease(*blocks, older, true);
     auto peeked = blocks->peek(16);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     EXPECT_EQ(peeked->size, 0u);
     EXPECT_EQ(blocks->blockCount(), 0u);
     EXPECT_EQ(alloc.usedBlocks(), 0u);
@@ -616,7 +616,7 @@ TEST_F(BlockRunPack, DetachKeepsTheUnlentTailReadable)
     EXPECT_EQ(blocks->totalBuffered(), 700u);
     EXPECT_FALSE(blocks->eof());
     auto peeked = blocks->peek(1000);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     ASSERT_EQ(peeked->size, 700u);
     EXPECT_EQ(::memcmp(peeked->data, bytes + 300, 700), 0);
     // DMA may still read the detached run, so it is a separate allocation.
@@ -733,7 +733,7 @@ TEST_F(BlockRunNoMemory, SharedRunReturnsToThePoolOnceBothSidesAreDone)
     ASSERT_NE(storage.shared, nullptr);
     EXPECT_EQ(storage.base, lease.ptr);
     auto peeked = queue->peek(1000);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     ASSERT_EQ(peeked->size, 700u);
     EXPECT_EQ(peeked->data, lease.ptr + 300);
     EXPECT_EQ(::memcmp(peeked->data, bytes + 300, 700), 0);
@@ -834,7 +834,7 @@ TEST(BlockRunGrowth, PeekedSpanSurvivesTheNextPayload)
 
     ASSERT_TRUE(push(1, 0x11));
     auto peeked = a->peek(200);
-    ASSERT_TRUE(peeked.has_value()) << "err=" << m5::hal::v2::error::toString(peeked.error());
+    ASSERT_TRUE(peeked.has_value()) << "err=" << lhal::v2::error::toString(peeked.error());
     ASSERT_EQ(peeked->size, 200u);
     const auto* span = peeked->data;
     ASSERT_EQ(span, base);
@@ -867,13 +867,13 @@ class FirstRecordSource : public data::BlockSource {
 public:
     using BlockSource::BlockSource;
 
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
     {
         const size_t left = kRecord - _read;
         return BlockSource::peek(max_len < left ? max_len : left);
     }
 
-    m5::hal::v2::result_t<void> advance(size_t n) override
+    lhal::v2::result_t<void> advance(size_t n) override
     {
         auto advanced = BlockSource::advance(n);
         if (advanced.has_value()) _read += n;
@@ -948,7 +948,7 @@ TEST(BlockRunCredit, TwoStreamsShareTheLastTwoPoolBlocks)
     used += frame::encodeData({wire + used, sizeof(wire) - used}, 2, {payload, sizeof(payload)}).value();
     data::MemorySource input{wire, used};
     auto pumped = decoder.pump(input);
-    ASSERT_TRUE(pumped.has_value()) << "err=" << m5::hal::v2::error::toString(pumped.error());
+    ASSERT_TRUE(pumped.has_value()) << "err=" << lhal::v2::error::toString(pumped.error());
     EXPECT_EQ(pumped.value(), 2u);
     EXPECT_EQ(first->totalBuffered(), sizeof(payload));
     EXPECT_EQ(second->totalBuffered(), sizeof(payload));
@@ -1018,6 +1018,6 @@ TEST_F(BlockRunPack, PoolExhaustionRecoversWithoutLosingThePayload)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

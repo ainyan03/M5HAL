@@ -18,7 +18,7 @@ TEST(RemoteServerStreamTransfer, I2SWriteReachesRegisteredBusAndCompletes)
     cfg.sample_rate_hz  = 16000;
     cfg.bits_per_sample = 16;
     cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(100);
     RecordingI2SBus bus{37};
     i2s::TxAccessor tx{bus, cfg};
     auto reg = server.registerI2S(0, tx);
@@ -88,9 +88,9 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingChunkPreservesSplitConfigInsideBo
 
     const uint8_t payload[] = {1, 2, 3, 4};
     size_t actual_tx        = 0;
-    auto written = remote::detail::RunnerAccess::i2sWriteNonBlockingChunk(runner, 0, {payload, sizeof(payload)},
-                                                                          actual_tx);
-    auto ended              = accessor.endAccess();
+    auto written =
+        remote::detail::RunnerAccess::i2sWriteNonBlockingChunk(runner, 0, {payload, sizeof(payload)}, actual_tx);
+    auto ended = accessor.endAccess();
 
     ASSERT_TRUE(written.has_value()) << "err=" << error::toString(written.error());
     ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(ended.error());
@@ -116,13 +116,13 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingChunkReportsPartialTimeoutAndEndi
             if (!context.config.write_timeout.forever() && context.config.write_timeout.microseconds() == 0) {
                 const size_t accepted = std::min<size_t>(3, len);
                 auto bytes_in         = src->peek(accepted);
-                if (!bytes_in.has_value()) return m5::stl::make_unexpected(bytes_in.error());
+                if (!bytes_in.has_value()) return lhal::v2::make_unexpected(bytes_in.error());
                 bytes.insert(bytes.end(), bytes_in->data, bytes_in->data + bytes_in->size);
                 auto advanced = src->advance(bytes_in->size);
-                if (!advanced.has_value()) return m5::stl::make_unexpected(advanced.error());
+                if (!advanced.has_value()) return lhal::v2::make_unexpected(advanced.error());
                 context.runtime.transfer_progress = bytes_in->size;
                 failed_non_blocking               = true;
-                return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
             }
             return RecordingI2SBus::writeBackend(context, src, len);
         }
@@ -132,7 +132,7 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingChunkReportsPartialTimeoutAndEndi
             if (failed_non_blocking) {
                 context.runtime.ending       = bus::EndState::Stuck;
                 context.runtime.ending_error = error::error_t::IO_ERROR;
-                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             }
             return RecordingI2SBus::endOperationBackend(context);
         }
@@ -189,7 +189,7 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingChunkReportsPartialTimeoutAndEndi
     remote::ResponseDecoder response;
     auto decoded = remote::detail::decodeResponseStatus(
         {responses.frames[0].payload.data(), responses.frames[0].payload.size()}, &response);
-    EXPECT_EQ(m5hal_test_support::resultError(decoded), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(decoded), error::error_t::TIMEOUT_ERROR);
     ASSERT_TRUE(response.outcomeReported());
     EXPECT_EQ(response.reportedOutcome().operation(), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(response.reportedOutcome().ending(), bus::EndState::Stuck);
@@ -219,13 +219,13 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingDmaStallUsesWriteTimeoutAfterLast
                 if (non_blocking_calls == 2) {
                     const size_t accepted = std::min<size_t>(2, len);
                     auto bytes_in         = src->peek(accepted);
-                    if (!bytes_in.has_value()) return m5::stl::make_unexpected(bytes_in.error());
+                    if (!bytes_in.has_value()) return lhal::v2::make_unexpected(bytes_in.error());
                     bytes.insert(bytes.end(), bytes_in->data, bytes_in->data + bytes_in->size);
                     auto advanced = src->advance(bytes_in->size);
-                    if (!advanced.has_value()) return m5::stl::make_unexpected(advanced.error());
+                    if (!advanced.has_value()) return lhal::v2::make_unexpected(advanced.error());
                     context.runtime.transfer_progress = bytes_in->size;
                 }
-                return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
             }
             return RecordingI2SBus::writeBackend(context, src, len);
         }
@@ -298,7 +298,7 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingDmaStallUsesWriteTimeoutAfterLast
     remote::ResponseDecoder response;
     auto decoded = remote::detail::decodeResponseStatus(
         {responses.frames[0].payload.data(), responses.frames[0].payload.size()}, &response);
-    EXPECT_EQ(m5hal_test_support::resultError(decoded), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(decoded), error::error_t::TIMEOUT_ERROR);
     const auto totals = response.storedData(remote::kDefaultStoreId);
     ASSERT_EQ(totals.size, 8u);
     EXPECT_EQ(totals.data[0], 2u);
@@ -326,7 +326,7 @@ TEST(RemoteServerStreamTransfer, I2SNonBlockingDmaStallUsesWriteTimeoutAfterLast
                                   [](const auto& frame) { return frame.seq == 33; });
         ASSERT_NE(reply, responses.frames.end());
         auto status = remote::detail::decodeResponseStatus({reply->payload.data(), reply->payload.size()});
-        EXPECT_EQ(m5hal_test_support::resultError(status), error::error_t::TIMEOUT_ERROR);
+        EXPECT_EQ(lhal_test_support::resultError(status), error::error_t::TIMEOUT_ERROR);
         server.abortPendingStream();
     };
     check_stall_limit(bus::WaitFor::ms(0), 0);
@@ -346,7 +346,7 @@ TEST(RemoteTransferWire, OverlongSourceIsCappedAtRequestedTxLen)
     cfg.sample_rate_hz  = 16000;
     cfg.bits_per_sample = 16;
     cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(100);
     RecordingI2SBus device_bus{64};
     i2s::TxAccessor tx{device_bus, cfg};
     auto reg = server.registerI2S(0, tx);
@@ -432,9 +432,9 @@ TEST(RemoteTransferWire, UARTHostTransferRoundtripThroughServer)
 
     uart::AccessConfig cfg{};
     cfg.baud_rate          = 921600;
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
-    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(100);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(20);
+    cfg.write_timeout      = lhal::v2::bus::WaitFor::ms(100);
     EchoUARTBus device_bus;
     uart::Accessor acc{device_bus, cfg};
     auto reg = server.registerUART(0, acc);
@@ -491,7 +491,7 @@ TEST(RemoteTransferWire, UARTHostTransferRoundtripThroughServer)
     ASSERT_TRUE(one_shot.has_value()) << error::toString(one_shot.error());
     EXPECT_EQ(*one_shot, sizeof(tx));
     bus::ScopedAccess scope{host_accessor.tx(), bus::WaitFor::ms(0)};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     auto written = host_accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
     ASSERT_TRUE(written.has_value()) << error::toString(written.error());
     auto ended = scope.finish();
@@ -513,8 +513,8 @@ TEST(RemoteTransferWire, UARTReadTimeoutReturnsActualShortLengthThroughServer)
     remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
 
     uart::AccessConfig cfg{};
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(30);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(5);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(30);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(5);
     EchoUARTBus device_bus;
     device_bus.rx_queue = {0x31, 0x32, 0x33};
     uart::Accessor device_acc{device_bus, cfg};
@@ -546,8 +546,8 @@ TEST(RemoteTransferWire, UARTLargeReadUsesInterByteTimeoutForContinuationChunk)
     remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
 
     uart::AccessConfig cfg{};
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(100);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(20);
     EchoUARTBus device_bus;
     device_bus.rx_queue.resize(frame::kMaxDataPayload + 8, 0x5A);
     uart::Accessor device_acc{device_bus, cfg};
@@ -628,15 +628,15 @@ TEST(RemoteAtomicTransfer, OversizeI2CReadIsRejectedBeforeWireActivity)
     i2c::Bus_remote host_bus{session, 0, bus_cfg};
     i2c::MasterAccessConfig cfg{};
     cfg.address     = 0x42;
-    cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.stall_limit = ::lhal::v2::bus::WaitFor::ms(100);
     i2c::MasterAccessor host_acc{host_bus, cfg};
 
     std::array<uint8_t, remote::kMaxTransferRx + 1> rx{};
     data::MemorySink dst{rx.data(), rx.size()};
 
     auto read = host_acc.read(dst, rx.size());
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(read));
-    EXPECT_EQ(m5hal_test_support::resultOperation(read), error::error_t::UNSUPPORTED);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(read));
+    EXPECT_EQ(lhal_test_support::resultOperation(read), error::error_t::UNSUPPORTED);
     EXPECT_EQ(dst.written(), 0u);
     EXPECT_EQ(device_bus.transfer_calls, 0u);
 }
@@ -709,13 +709,13 @@ TEST(RemoteServer, ManualUartChecksRxWriteTimeoutUsedByCoalescedFlush)
     uart::IBus backend;
     uart::Accessor acc{backend, uart::AccessConfig{}};
     auto rx_cfg          = acc.rx().getConfig();
-    rx_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1001);
+    rx_cfg.write_timeout = lhal::v2::bus::WaitFor::ms(1001);
     auto changed         = acc.rx().setConfig(rx_cfg);
     ASSERT_TRUE(changed.has_value()) << error::toString(changed.error());
     auto rejected = server.registerUART(0, acc);
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), error::error_t::INVALID_ARGUMENT);
-    rx_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1000);
+    rx_cfg.write_timeout = lhal::v2::bus::WaitFor::ms(1000);
     changed              = acc.rx().setConfig(rx_cfg);
     ASSERT_TRUE(changed.has_value()) << error::toString(changed.error());
     auto accepted = server.registerUART(0, acc);
@@ -831,8 +831,8 @@ TEST(RemoteAtomicTransfer, SpiEndReportsLocalTransportAndPeerTimeouts)
             device_bus.end_error = error::error_t::TIMEOUT_ERROR;
         }
         auto ended = host.endAccess();
-        EXPECT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::TIMEOUT_ERROR);
-        EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
+        EXPECT_EQ(lhal_test_support::resultOperation(ended), error::error_t::TIMEOUT_ERROR);
+        EXPECT_EQ(lhal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
         if (local_transport_timeout) {
             EXPECT_TRUE(device_acc.inAccess());
             attachRealServer(session, adapter, handler, server);
@@ -855,7 +855,7 @@ TEST(RemoteAtomicTransfer, EmptySourceDistinguishesWouldBlockFromFinalUnderflow)
     spi::MasterAccessConfig cfg{};
     spi::TransferDesc desc;
     spi::MasterAccessor accessor{bus, cfg};
-    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
+    auto begun = accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
     peer.requests.clear();
 
@@ -871,8 +871,8 @@ TEST(RemoteAtomicTransfer, EmptySourceDistinguishesWouldBlockFromFinalUnderflow)
     EXPECT_EQ(drained.error(), error::error_t::BUFFER_UNDERFLOW);
     EXPECT_TRUE(peer.requests.empty());
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
-        << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(ended))
+        << "err=" << error::toString(lhal_test_support::resultOperation(ended));
 }
 
 TEST(RemoteAtomicTransfer, PartialChunkThenEmptySourceReturnsUnderflowNotWouldBlock)
@@ -910,7 +910,7 @@ TEST(RemoteAtomicTransfer, PartialChunkThenEmptySourceReturnsUnderflowNotWouldBl
     spi::MasterAccessConfig cfg{};
     spi::TransferDesc desc;
     spi::MasterAccessor accessor{bus, cfg};
-    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
+    auto begun = accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
     peer.requests.clear();
 
@@ -921,8 +921,8 @@ TEST(RemoteAtomicTransfer, PartialChunkThenEmptySourceReturnsUnderflowNotWouldBl
     EXPECT_TRUE(peer.requests.empty());
 
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
-        << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(ended))
+        << "err=" << error::toString(lhal_test_support::resultOperation(ended));
 }
 
 TEST(RemoteServerStreamTransfer, SPIProxySelectsInlineAndStreamsAFullDisplayUnderOneAccess)
@@ -970,7 +970,7 @@ TEST(RemoteServerStreamTransfer, SPIProxySelectsInlineAndStreamsAFullDisplayUnde
         EXPECT_TRUE(device.inAccess());
     }
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
     EXPECT_FALSE(device.inAccess());
     EXPECT_TRUE(device_bus.tx_bytes == tx);
     ASSERT_EQ(device_bus.commands.size(), 3u);
@@ -1028,7 +1028,7 @@ TEST(RemoteServerStreamTransfer, SPILineWidthOverrideReachesTheDeviceOnBothPaths
         ASSERT_TRUE(result.has_value()) << error::toString(result.error());
     }
     auto ended = accessor.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
     ASSERT_EQ(device_bus.commands.size(), 3u);
     EXPECT_EQ(device_bus.stream_calls, 1u);
     for (size_t i = 0; i < 2; ++i) {
@@ -1097,16 +1097,16 @@ TEST(RemoteTransferWire, ZeroLengthI2CProbeReachesRemoteBus)
 
     i2c::Bus_remote host_bus{session, 0, i2c::IBusConfig{}};
 
-    auto ack = host_bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50), 100000);
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ack))
-        << "err=" << error::toString(m5hal_test_support::resultError(ack));
+    auto ack = host_bus.probe(0x42, ::lhal::v2::bus::WaitFor::ms(50), 100000);
+    ASSERT_TRUE(lhal_test_support::resultCompleted(ack))
+        << "err=" << error::toString(lhal_test_support::resultError(ack));
     EXPECT_EQ(device_bus.probe_calls, 1u);
     EXPECT_EQ(device_bus.last_addr, 0x42u);
 
-    auto nack = host_bus.probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50), 100000);
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(nack));
-    EXPECT_EQ(m5hal_test_support::resultError(nack), error::error_t::I2C_NO_ACK)
-        << "err=" << error::toString(m5hal_test_support::resultError(nack));
+    auto nack = host_bus.probe(0x21, ::lhal::v2::bus::WaitFor::ms(50), 100000);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(nack));
+    EXPECT_EQ(lhal_test_support::resultError(nack), error::error_t::I2C_NO_ACK)
+        << "err=" << error::toString(lhal_test_support::resultError(nack));
     EXPECT_EQ(device_bus.last_addr, 0x21u);
 }
 
@@ -1158,7 +1158,7 @@ TEST(RemoteServerStreamTransfer, HelloAbortsPendingStream)
     cfg.sample_rate_hz  = 16000;
     cfg.bits_per_sample = 16;
     cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(100);
     RecordingI2SBus bus{37};
     i2s::TxAccessor tx{bus, cfg};
     auto reg = server.registerI2S(0, tx);
@@ -1209,7 +1209,7 @@ TEST(RemoteServerStreamTransfer, PendingStreamStallTimesOut)
     cfg.sample_rate_hz  = 16000;
     cfg.bits_per_sample = 16;
     cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(100);
     RecordingI2SBus bus{37};
     i2s::TxAccessor tx{bus, cfg};
     auto reg = server.registerI2S(0, tx);
@@ -1386,7 +1386,7 @@ public:
         EXPECT_EQ(frame.seq, _seq);
         remote::ResponseDecoder response;
         auto status = remote::detail::decodeResponseStatus({frame.payload.data(), frame.payload.size()}, &response);
-        EXPECT_EQ(m5hal_test_support::resultError(status), expected);
+        EXPECT_EQ(lhal_test_support::resultError(status), expected);
         if (ending.has_value()) {
             ASSERT_TRUE(response.outcomeReported());
             EXPECT_EQ(response.reportedOutcome().operation(), expected);
@@ -1452,7 +1452,7 @@ TEST(RemoteServerStreamTransfer, WorkerPollKeepsPendingStreamAliveAfterBusyBusRe
     remote::ResponseDecoder response;
     auto status = remote::detail::decodeResponseStatus(
         {rig.responses.frames[0].payload.data(), rig.responses.frames[0].payload.size()}, &response);
-    EXPECT_EQ(m5hal_test_support::resultError(status), error::error_t::OK);
+    EXPECT_EQ(lhal_test_support::resultError(status), error::error_t::OK);
     EXPECT_FALSE(rig.server.hasPendingStreams());
     EXPECT_EQ(device.tx_bytes, std::vector<uint8_t>(std::begin(payload), std::end(payload)));
     rig.handler.stopWorkers();
@@ -1561,10 +1561,10 @@ TEST(RemoteServerStreamTransfer, DirectRunnerBusReleaseKeepsPendingStreamAndRetu
 
     rig.server.setBusCreateHandler(nullptr, nullptr);
     auto released = rig.server.runner().run({script_buf, script.written()});
-    EXPECT_EQ(m5hal_test_support::resultError(released), error::error_t::BUSY);
+    EXPECT_EQ(lhal_test_support::resultError(released), error::error_t::BUSY);
     rig.server.setBusCreateHandler(&ReleaseProbe::handle, &probe);
     released = rig.server.runner().run({script_buf, script.written()});
-    EXPECT_EQ(m5hal_test_support::resultError(released), error::error_t::BUSY);
+    EXPECT_EQ(lhal_test_support::resultError(released), error::error_t::BUSY);
     EXPECT_EQ(probe.release_count, 0u);
     EXPECT_TRUE(rig.server.hasPendingStreams());
 }
@@ -1779,17 +1779,17 @@ TEST(RemoteServerStreamTransfer, SPIProxyRequiresNewAccessAfterPeerRelease)
     const std::array<uint8_t, 300> prefix{};
     data::MemorySource source{prefix.data(), prefix.size()};
     const auto failed = host.transfer(spi::TransferDesc{}, &source, 1000, nullptr, 0);
-    EXPECT_EQ(m5hal_test_support::resultError(failed), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(failed), error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(device.inAccess());
     EXPECT_EQ(device_bus.tx_bytes.size(), prefix.size());
 
     const uint8_t small[10]{};
     const auto calls    = device_bus.transfer_calls;
     const auto rejected = host.transfer(spi::TransferDesc{}, {small, sizeof(small)}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
+    EXPECT_EQ(lhal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
     EXPECT_EQ(device_bus.transfer_calls, calls);
     auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
 
     device_bus.events.clear();
     const auto again = host.beginAccess(bus::WaitFor::ms(1000));
@@ -1801,7 +1801,7 @@ TEST(RemoteServerStreamTransfer, SPIProxyRequiresNewAccessAfterPeerRelease)
         EXPECT_TRUE(device.inAccess());
     }
     ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
     EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::Begin), 1);
     EXPECT_EQ(std::count(device_bus.events.begin(), device_bus.events.end(), PacedSPIBus::Event::End), 1);
 }
@@ -1867,24 +1867,24 @@ TEST(RemoteServerStreamTransfer, SPIProxyFencesDataWhenTerminalResponseIsLost)
     peer.drop            = true;
     const auto timed_out = host.transfer(spi::TransferDesc{}, &source, 1000, nullptr, 0);
     peer.drop            = false;
-    EXPECT_EQ(m5hal_test_support::resultError(timed_out), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(timed_out), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(peer.dropped_responses, 1u);
     EXPECT_FALSE(device.inAccess());
     EXPECT_EQ(device_bus.tx_bytes, (std::vector<uint8_t>{1, 2, 3}));
 
     const auto requests = peer.requests;
     const auto rejected = host.transfer(spi::TransferDesc{}, {prefix, 1}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
+    EXPECT_EQ(lhal_test_support::resultError(rejected), error::error_t::INVALID_STATE);
     EXPECT_EQ(peer.requests, requests);
     EXPECT_EQ(device_bus.transfer_calls, 1u);
     const auto released = host.endAccess();
-    EXPECT_EQ(m5hal_test_support::resultError(released), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(released), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(peer.requests, requests + 1);
     EXPECT_FALSE(host.inAccess());
     const auto again = host.beginAccess(bus::WaitFor::ms(1000));
     ASSERT_TRUE(again.has_value()) << error::toString(again.error());
     const auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
 }
 
 TEST(RemoteServerStreamTransfer, SPIProxyKeepsAccessAfterLocalAndUnsupportedStreamFailures)
@@ -1913,17 +1913,17 @@ TEST(RemoteServerStreamTransfer, SPIProxyKeepsAccessAfterLocalAndUnsupportedStre
         ASSERT_NE(id, 0xff);
     }
     const auto no_slot = host.transfer(spi::TransferDesc{}, {bytes.data(), bytes.size()}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(no_slot), error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(lhal_test_support::resultError(no_slot), error::error_t::OUT_OF_RESOURCE);
     for (auto id : slots) session.detachStream(id);
     const auto unsupported = host.transfer(spi::TransferDesc{}, {bytes.data(), bytes.size()}, {});
-    EXPECT_EQ(m5hal_test_support::resultError(unsupported), error::error_t::UNSUPPORTED);
+    EXPECT_EQ(lhal_test_support::resultError(unsupported), error::error_t::UNSUPPORTED);
     EXPECT_TRUE(device.inAccess());
     const auto sent = host.transfer(spi::TransferDesc{}, {bytes.data(), 1}, {});
     ASSERT_TRUE(sent.has_value()) << error::toString(sent.error());
     EXPECT_EQ(sent->tx, 1u);
     EXPECT_TRUE(device.inAccess());
     const auto ended = host.endAccess();
-    ASSERT_TRUE(ended.has_value()) << error::toString(m5hal_test_support::resultError(ended));
+    ASSERT_TRUE(ended.has_value()) << error::toString(lhal_test_support::resultError(ended));
     EXPECT_FALSE(device.inAccess());
     EXPECT_EQ(device_bus.events, (std::vector<PacedSPIBus::Event>{PacedSPIBus::Event::Begin, PacedSPIBus::Event::Start,
                                                                   PacedSPIBus::Event::End}));
@@ -1938,7 +1938,7 @@ TEST(RemoteServerStreamTransfer, SPIRejectsAnAccessorRegisteredUnderAnotherBusId
     ASSERT_TRUE(registered.has_value()) << error::toString(registered.error());
     const auto started = rig.start(12);
     ASSERT_TRUE(started.has_value()) << error::toString(started.error());
-    EXPECT_EQ(m5hal_test_support::resultError(rig.server.registerSPI(1, accessor)), error::error_t::INVALID_STATE);
+    EXPECT_EQ(lhal_test_support::resultError(rig.server.registerSPI(1, accessor)), error::error_t::INVALID_STATE);
     EXPECT_FALSE(remote::detail::RunnerAccess::hasBinding(rig.server.runner(), types::bus_kind_t::SPI, 1));
     EXPECT_EQ(device.transfer_calls, 1u);
 }
@@ -2300,7 +2300,7 @@ TEST(RemoteServerStreamTransfer, StreamTransferMustBeTerminal)
     cfg.sample_rate_hz  = 16000;
     cfg.bits_per_sample = 16;
     cfg.channels        = 1;
-    cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(100);
+    cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(100);
     RecordingI2SBus bus{37};
     i2s::TxAccessor tx{bus, cfg};
     auto reg = server.registerI2S(0, tx);
@@ -2550,11 +2550,11 @@ class AlwaysFailingSource : public data::Source {
 public:
     result_t<data::ConstDataSpan> peek(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     result_t<void> advance(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     bool eof() const override
     {
@@ -2566,11 +2566,11 @@ class AlwaysFailingSink : public data::Sink {
 public:
     result_t<data::DataSpan> reserve(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     result_t<void> commit(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     bool closed() const override
     {

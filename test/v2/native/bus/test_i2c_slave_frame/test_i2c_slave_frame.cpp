@@ -1,6 +1,6 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
-#include <m5_hal/hal/v2/i2c/slave_frame.hpp>
+#include <lhal/v2/hal/i2c/slave_frame.hpp>
 
 #include <gtest/gtest.h>
 
@@ -12,15 +12,15 @@
 
 namespace {
 
-using namespace m5::hal::v2;
-using namespace m5::hal::v2::i2c;
+using namespace lhal::v2;
+using namespace lhal::v2::i2c;
 using error::error_t;
 
 #define ASSERT_OK(expression)                                                    \
     do {                                                                         \
         auto segment_result = (expression);                                      \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(segment_result))         \
-            << error::toString(m5hal_test_support::resultError(segment_result)); \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(segment_result))         \
+            << error::toString(lhal_test_support::resultError(segment_result)); \
     } while (false)
 
 TEST(I2cSlaveFrame, ExactSegmentTypeAndFlagsRemainPlain)
@@ -132,6 +132,6 @@ TEST(I2cSlaveFrame, GenerationChangePreservesPublishedSegmentsAndResetInvalidate
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

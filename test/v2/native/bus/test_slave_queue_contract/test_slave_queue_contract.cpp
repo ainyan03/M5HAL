@@ -1,7 +1,7 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
-#include <m5_hal/hal/v2/slave/queue.hpp>
-#include <m5_hal/hal/v2/slave/event.hpp>
+#include <lhal/v2/hal/slave/queue.hpp>
+#include <lhal/v2/hal/slave/event.hpp>
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -52,7 +52,7 @@ void operator delete[](void* ptr) noexcept
 
 namespace {
 
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 using data::ConstDataSpan;
 using data::DataSpan;
 using error::error_t;
@@ -61,8 +61,8 @@ using namespace slave;
 #define ASSERT_OK(expression)                                                         \
     do {                                                                              \
         auto queue_result = (expression);                                             \
-        if (!m5hal_test_support::resultCompleted(queue_result)) {                     \
-            FAIL() << error::toString(m5hal_test_support::resultError(queue_result)); \
+        if (!lhal_test_support::resultCompleted(queue_result)) {                     \
+            FAIL() << error::toString(lhal_test_support::resultError(queue_result)); \
         }                                                                             \
     } while (false)
 
@@ -820,7 +820,7 @@ TEST(SlaveQueueContract, WritableObservedByConsumerNeverExceedsCapacity)
     std::atomic<bool> producer_done{false};
     std::atomic<bool> over_capacity{false};
     std::atomic<size_t> popped{0};
-    constexpr size_t kFrames             = 20000;
+    constexpr size_t kFrames = 20000;
     const std::array<uint8_t, 48> payload{};
 
     std::thread producer{[&] {
@@ -885,7 +885,7 @@ TEST(SlaveQueueContract, WritableNeverOverestimatesAcrossCommit)
     std::atomic<Phase> phase{Phase::Empty};
     std::atomic<bool> producer_done{false};
     std::atomic<bool> overestimated{false};
-    constexpr size_t kFrames              = 50000;
+    constexpr size_t kFrames = 50000;
     const std::array<uint8_t, kPayload> payload{};
 
     std::thread producer{[&] {
@@ -938,6 +938,6 @@ TEST(SlaveQueueContract, WritableNeverOverestimatesAcrossCommit)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

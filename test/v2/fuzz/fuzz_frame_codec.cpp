@@ -7,7 +7,7 @@
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
-    namespace frame = m5::hal::v2::frame;
+    namespace frame = lhal::v2::frame;
     frame::View view;
     const auto decoded = frame::decode({data, size}, view);
 

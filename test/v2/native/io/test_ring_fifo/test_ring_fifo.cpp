@@ -12,15 +12,15 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/ring.hpp>
+#include <lhal/v2/hal/data/ring.hpp>
 
 #include <cstdint>
 #include <cstring>
 
 namespace {
 
-using m5::hal::v2::data::RingFIFO;
-using error_t = m5::hal::v2::error::error_t;
+using lhal::v2::data::RingFIFO;
+using error_t = lhal::v2::error::error_t;
 
 // Push up to `len` bytes through reserve/commit; returns bytes accepted.
 size_t push(RingFIFO& ring, const uint8_t* data, size_t len)
@@ -199,6 +199,6 @@ TEST(RingFIFO, SetBufRebindsAndResetsState)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

@@ -29,17 +29,17 @@
 
 #include <cstring>
 
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION 0
 #endif
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING 0
 #endif
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE 0
 #endif
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION + M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING + \
-        M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE >                                              \
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION + LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING + \
+        LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE >                                              \
     1
 #error "queue fixture opt-in modes are mutually exclusive"
 #endif
@@ -102,14 +102,14 @@ constexpr uint32_t kStreamTimeout = 15000;
 
 // The RX permutation covers all 256 byte values once, so a dropped, duplicated
 // or reordered byte is caught positionally instead of only by count.
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 uint8_t streamRxByte(size_t index)
 {
     return static_cast<uint8_t>(index * 11 + 3);
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION || M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION || LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 uint8_t streamTxByte(size_t index)
 {
     // The odd multiplier permutes all 256 byte values exactly once. Exact
@@ -137,7 +137,7 @@ m5hal::i2c::SlaveBusConfig makeBusConfig()
     return config;
 }
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool awaitRx(size_t expected, uint32_t timeout_ms)
 {
     const uint32_t started = m5hal::runtime::millis();
@@ -230,7 +230,7 @@ bool runPhase(unsigned phase, const uint8_t* tx, size_t tx_size, const uint8_t* 
 
 // Drain and verify RX positionally as it arrives. The payload never fits the
 // queue, so verification cannot be deferred to after Access like phases 1/2.
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool drainStreamRx(size_t& verified)
 {
     while (verified < kStreamLen) {
@@ -265,7 +265,7 @@ bool drainStreamRx(size_t& verified)
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 bool refillStreamTx(size_t& enqueued)
 {
     const size_t remaining = kStreamLen - enqueued;
@@ -416,7 +416,7 @@ bool runTxStreamPhase()
 
 // phase3: receive kStreamLen bytes in one transaction while this loop drains
 // and verifies the RX queue before it fills.
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool runStreamPhase()
 {
     // Start from a known state so the phase measures itself. Phases 1/2 can leave
@@ -434,7 +434,7 @@ bool runStreamPhase()
     (void)slave_accessor.clearTxStatus();
     (void)slave_accessor.clearRxStatus();
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
     uint8_t tx_preload[kQueueBytes];
     for (size_t i = 0; i < kQueueBytes; ++i) {
         tx_preload[i] = streamTxByte(i);
@@ -454,7 +454,7 @@ bool runStreamPhase()
         ESP_LOGE("i2c_queue", "phase3 beginAccess failed (err=%d)", static_cast<int>(begun.error()));
         return false;
     }
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
     ESP_LOGI("i2c_queue", "phase3 mixed-direction: tx=%u then rx=%u (queue=%u fifo=32)",
              static_cast<unsigned>(kQueueBytes), static_cast<unsigned>(kStreamLen), static_cast<unsigned>(kQueueBytes));
 #else
@@ -517,7 +517,7 @@ bool runStreamPhase()
              static_cast<unsigned long>(tx_status.underrun_count), static_cast<unsigned long>(rx_status.dropped_bytes),
              static_cast<unsigned>(slave_accessor.writable()), static_cast<unsigned>(slave_accessor.readable()));
     bool pass = true;
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
     if (tx_status.underrun_count != 0) {
         ESP_LOGE("i2c_queue", "phase3 mixed read underrun: %lu", static_cast<unsigned long>(tx_status.underrun_count));
         pass = false;
@@ -547,7 +547,7 @@ bool runStreamPhase()
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool awaitSclHeldLow(uint32_t timeout_us)
 {
     const uint32_t started = m5hal::runtime::micros();
@@ -704,7 +704,7 @@ extern "C" void app_main(void)
     }
 
     const auto bus_config = makeBusConfig();
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
     auto initialized = slave_bus.init(bus_config);
     if (!initialized.has_value()) {
         ESP_LOGE("i2c_queue", "RX-backpressure init failed (err=%d)", static_cast<int>(initialized.error()));
@@ -720,7 +720,7 @@ extern "C" void app_main(void)
         finish(false);
     }
     finish(true);
-#elif M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#elif LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
     auto stream_config        = bus_config;
     stream_config.tx_underrun = m5hal::i2c::TxUnderrunPolicy::stretchThenFill(m5::hal::v2::bus::WaitFor::ms(1000));
     auto initialized          = slave_bus.init(stream_config);

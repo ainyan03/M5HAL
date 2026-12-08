@@ -8,7 +8,7 @@
 #include <type_traits>
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 
 static_assert(sizeof(v2::bus::NativeIdentity) == 32u);
 static_assert(sizeof(v2::bus::BindingDescriptor) == 32u);
@@ -115,6 +115,6 @@ TEST(ResourceDomain, NativeIdentityStorageIsOwnedAndSharedByTheDomain)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

@@ -5,7 +5,7 @@
 // `i2c_dev_t` here is NOT a register-layout overlay. It is the host
 // harness's I2C fake device MODEL: hal/i2c_ll.h's fake LL functions read and
 // write these fields, and a test scripts a bus transaction by poking them
-// directly before calling m5hal_hostharness::fireLastIsr() (see
+// directly before calling lhal_hostharness::fireLastIsr() (see
 // ../../README.md "How the fake device model works").
 //
 // A few fields are the exception -- `ctr.sda_force_out` / `ctr.scl_force_out`

@@ -5,7 +5,7 @@
 
 inline esp_err_t spi_slave_queue_reset(spi_host_device_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     ++state.reset_count;
     if (!state.active || state.enabled || state.fail_reset) {

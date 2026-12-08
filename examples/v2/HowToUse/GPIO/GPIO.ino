@@ -32,14 +32,14 @@ void setup()
 {
     (void)m5hal::console::begin();
     if (!m5hal::M5_Hal.begin().has_value()) {
-        M5HAL_LOGE("app", "M5_Hal.begin failed");
+        LHAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
 
     auto resolved_out = m5hal::M5_Hal.Gpio.tryGetPin(PIN_OUT);
     auto resolved_in  = m5hal::M5_Hal.Gpio.tryGetPin(PIN_IN);
     if (!resolved_out.has_value() || !resolved_in.has_value()) {
-        M5HAL_LOGE("app", "tryGetPin failed");
+        LHAL_LOGE("app", "tryGetPin failed");
         return;
     }
     out_pin = *resolved_out;
@@ -47,7 +47,7 @@ void setup()
 
     if (!out_pin.setMode(m5hal::types::gpio_mode_t::Output).has_value() ||
         !in_pin.setMode(m5hal::types::gpio_mode_t::Input).has_value()) {
-        M5HAL_LOGE("app", "setMode failed");
+        LHAL_LOGE("app", "setMode failed");
         return;
     }
 

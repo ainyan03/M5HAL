@@ -47,7 +47,7 @@ struct spi_slave_interface_config_t {
     spi_slave_cb_t post_trans_cb;
 };
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 struct FakeSpiSlave {
     std::mutex mutex;
@@ -170,12 +170,12 @@ inline bool fireRetiredCallback()
     return true;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline esp_err_t spi_slave_initialize(spi_host_device_t, const spi_bus_config_t*,
                                       const spi_slave_interface_config_t* config, int)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     ++state.initialize_count;
     if (state.fail_initialize || state.active) {
@@ -189,7 +189,7 @@ inline esp_err_t spi_slave_initialize(spi_host_device_t, const spi_bus_config_t*
 
 inline esp_err_t spi_slave_disable(spi_host_device_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     ++state.disable_count;
     if (!state.active || !state.enabled || state.fail_disable) {
@@ -201,7 +201,7 @@ inline esp_err_t spi_slave_disable(spi_host_device_t)
 
 inline esp_err_t spi_slave_enable(spi_host_device_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.active || state.enabled) {
         return ESP_ERR_INVALID_STATE;
@@ -212,7 +212,7 @@ inline esp_err_t spi_slave_enable(spi_host_device_t)
 
 inline esp_err_t spi_slave_free(spi_host_device_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     ++state.free_count;
     if (!state.active || state.fail_free) {
@@ -233,7 +233,7 @@ inline esp_err_t spi_slave_free(spi_host_device_t)
 
 inline esp_err_t spi_slave_queue_trans(spi_host_device_t, spi_slave_transaction_t* transaction, TickType_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::unique_lock<std::mutex> lock(state.mutex);
     ++state.queue_count;
     state.queue_entered = true;
@@ -257,7 +257,7 @@ inline esp_err_t spi_slave_queue_trans(spi_host_device_t, spi_slave_transaction_
 
 inline esp_err_t spi_slave_get_trans_result(spi_host_device_t, spi_slave_transaction_t** out, TickType_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiSlave();
+    auto& state = lhal_hostharness::fakeSpiSlave();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.completed == nullptr) {
         return ESP_ERR_TIMEOUT;

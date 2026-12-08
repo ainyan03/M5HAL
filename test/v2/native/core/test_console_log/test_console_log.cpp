@@ -3,7 +3,7 @@
 #include "support/gtest_watchdog.hpp"
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/diag.hpp>
+#include <lhal/v2/hal/diag.hpp>
 
 #include <algorithm>
 #include <string>
@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace {
-namespace hal     = m5::hal::v2;
+namespace hal     = lhal::v2;
 namespace console = hal::console;
 namespace log     = hal::log;
 
@@ -28,7 +28,7 @@ TEST(ConsoleDefault, NoOutputUntilEnabledAndStdoutAfterBegin)
     ::testing::internal::CaptureStderr();
     console::printf("hidden");
     console::print("hidden");
-    M5HAL_LOGE("test", "hidden");
+    LHAL_LOGE("test", "hidden");
     hal::detail::diagLog("test.cpp", 1, "test", "hidden");
     EXPECT_EQ(::testing::internal::GetCapturedStdout(), "");
     EXPECT_EQ(::testing::internal::GetCapturedStderr(), "");
@@ -85,11 +85,11 @@ TEST_F(ConsoleLog, RuntimeAndCompileTimeLevelsSuppressEvaluation)
     EXPECT_EQ(log::level(), log::Level::Info);
     log::setLevel(log::Level::Warn);
     int evaluations = 0;
-    M5HAL_LOGI("test", "%d", ++evaluations);
-    M5HAL_LOGW("test", "%d", ++evaluations);
+    LHAL_LOGI("test", "%d", ++evaluations);
+    LHAL_LOGW("test", "%d", ++evaluations);
     log::setLevel(log::Level::Verbose);
-    M5HAL_LOGD("test", "%d", ++evaluations);
-    M5HAL_LOGV("test", "%d", ++evaluations);
+    LHAL_LOGD("test", "%d", ++evaluations);
+    LHAL_LOGV("test", "%d", ++evaluations);
     ASSERT_EQ(output.size(), 1u);
     EXPECT_EQ(output[0], "[W][test] 1\n");
     EXPECT_EQ(evaluations, 1);
@@ -123,7 +123,7 @@ TEST_F(ConsoleLog, RecordHandlerCanWriteAndNullRestoresDefault)
     Recorded recorded;
     console::setOutput(capture, &output);
     log::setRecordHandler(record, &recorded);
-    M5HAL_LOGE("tag", "a%cb", 0);
+    LHAL_LOGE("tag", "a%cb", 0);
     EXPECT_EQ(recorded.level, log::Level::Error);
     EXPECT_EQ(recorded.tag, "tag");
     EXPECT_EQ(recorded.message, std::string("a\0b", 3));
@@ -131,7 +131,7 @@ TEST_F(ConsoleLog, RecordHandlerCanWriteAndNullRestoresDefault)
     EXPECT_EQ(recorded.line, 0);
     EXPECT_EQ(recorded.calls, 1u);
     log::setRecordHandler(nullptr);
-    M5HAL_LOGI("tag", "restored");
+    LHAL_LOGI("tag", "restored");
     ASSERT_EQ(output.size(), 2u);
     EXPECT_EQ(output[0], "handler");
     EXPECT_EQ(output[1], "[I][tag] restored\n");
@@ -153,9 +153,9 @@ TEST_F(ConsoleLog, UserCallbacksCanChangeTheirOwnRegistration)
                 context);
         },
         &output);
-    M5HAL_LOGI("test", "intercepted");
-    M5HAL_LOGI("test", "restored");
-    M5HAL_LOGI("test", "hidden");
+    LHAL_LOGI("test", "intercepted");
+    LHAL_LOGI("test", "restored");
+    LHAL_LOGI("test", "hidden");
     ASSERT_EQ(output.size(), 1u);
     EXPECT_EQ(output[0], "[I][test] restored\n");
 }
@@ -171,13 +171,13 @@ TEST_F(ConsoleLog, EndStopsBytesAndRecords)
     console::printf("hidden");
     const uint8_t byte = 'x';
     console::write(&byte, 1);
-    M5HAL_LOGE("test", "%d", ++evaluations);
+    LHAL_LOGE("test", "%d", ++evaluations);
     hal::detail::diagLog("test.cpp", 1, "test", "hidden");
     EXPECT_TRUE(output.empty());
     EXPECT_EQ(recorded.calls, 0u);
     EXPECT_EQ(evaluations, 0);
     console::setOutput(capture, &output);
-    M5HAL_LOGE("test", "visible");
+    LHAL_LOGE("test", "visible");
     EXPECT_EQ(recorded.calls, 1u);
 }
 
@@ -187,7 +187,7 @@ public:
     {
         if (!accepting) return hal::data::DataSpan{};
         if (reenter) {
-            M5HAL_LOGE("test", "nested log");
+            LHAL_LOGE("test", "nested log");
             hal::detail::diagLog("test.cpp", 2, "test", "nested diagnostic");
             console::printf("nested display");
             console::print("nested text");
@@ -217,7 +217,7 @@ TEST_F(ConsoleLog, SinkDropsSameTaskReentryForAllOutput)
     ChunkSink sink;
     sink.reenter = true;
     console::setOutput(sink);
-    M5HAL_LOGI("test", "normal");
+    LHAL_LOGI("test", "normal");
     EXPECT_EQ(sink.committed, "[I][test] normal\n");
 }
 
@@ -230,12 +230,12 @@ protected:
                                        size_t size) override
     {
         hal::detail::diagLog("uart.cpp", 1, "write", "nested diagnostic");
-        M5HAL_LOGW("uart", "nested warning");
+        LHAL_LOGW("uart", "nested warning");
         auto span = source->peek(size);
-        if (!span.has_value()) return m5::stl::make_unexpected(span.error());
+        if (!span.has_value()) return lhal::v2::make_unexpected(span.error());
         sent.append(reinterpret_cast<const char*>(span->data), span->size);
         auto advanced = source->advance(span->size);
-        if (!advanced.has_value()) return m5::stl::make_unexpected(advanced.error());
+        if (!advanced.has_value()) return lhal::v2::make_unexpected(advanced.error());
         return span->size;
     }
 };
@@ -301,7 +301,7 @@ TEST_F(ConsoleLog, SinkSerializesWholeRecordsAcrossThreads)
     ChunkSink sink;
     console::setOutput(sink);
     const auto write = [](const char* message) {
-        for (int i = 0; i < 20; ++i) M5HAL_LOGI("test", "%s", message);
+        for (int i = 0; i < 20; ++i) LHAL_LOGI("test", "%s", message);
     };
     std::thread first(write, "first");
     std::thread second(write, "second");
@@ -329,7 +329,7 @@ TEST_F(ConsoleLog, PreservesLongTextAndFormatsOneLogLine)
     console::setOutput(capture, &output);
     const std::string message(512, 'x');
     console::printf("%s", message.c_str());
-    M5HAL_LOGW("test", "%s\r\nsecond\n", message.c_str());
+    LHAL_LOGW("test", "%s\r\nsecond\n", message.c_str());
     ASSERT_EQ(output.size(), 2u);
     EXPECT_EQ(output[0], message);
     EXPECT_EQ(output[1], "[W][test] " + message + "  second\n");
@@ -359,6 +359,6 @@ TEST_F(ConsoleLog, DiagnosticUsesConsoleIndependentlyOfLogLevel)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

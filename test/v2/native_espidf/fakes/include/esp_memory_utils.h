@@ -5,17 +5,17 @@
 // internal RAM. Whether DMA may read it in place is a test switch: off by
 // default so drivers keep their copy paths, on to reach a zero-copy path.
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 inline const void* externalMemory = nullptr;
 inline bool dmaCapableMemory      = false;
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline bool esp_ptr_dma_capable(const void* p)
 {
-    return p != nullptr && m5hal_hostharness::dmaCapableMemory;
+    return p != nullptr && lhal_hostharness::dmaCapableMemory;
 }
 
 inline bool esp_ptr_internal(const void* p)
 {
-    return p != nullptr && p != m5hal_hostharness::externalMemory;
+    return p != nullptr && p != lhal_hostharness::externalMemory;
 }

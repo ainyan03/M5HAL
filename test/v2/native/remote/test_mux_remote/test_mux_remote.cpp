@@ -512,9 +512,9 @@ TEST(MuxRemoteServerAdapter, HelloReqUnderExternalPollReadvertisesThroughTheWire
     remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
     adapter.setExternalPoll(true);
     remote::RemoteWireService wire_service{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    m5::hal::v2::service::ServiceRunner runner;
+    lhal::v2::service::ServiceRunner runner;
     ASSERT_TRUE(runner.add(wire_service).has_value());
-    const m5::hal::v2::service::ServiceContext ctx{0, 0};
+    const lhal::v2::service::ServiceContext ctx{0, 0};
     auto run = [&] {
         auto r = runner.runOnce(ctx);
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
@@ -603,11 +603,11 @@ TEST(MuxRemoteSession, ResetLeavesBeforeAFailingStreamSourceIsEncoded)
     public:
         result_t<data::ConstDataSpan> peek(size_t) override
         {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         result_t<void> advance(size_t) override
         {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         bool eof() const override
         {
@@ -842,7 +842,7 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         i2c::Bus_remote bus{session, 0, i2c::IBusConfig{}};
         i2c::MasterAccessConfig cfg{};
         cfg.freq                   = 400000;
-        cfg.stall_limit            = ::m5::hal::v2::bus::WaitFor::ms(33);
+        cfg.stall_limit            = ::lhal::v2::bus::WaitFor::ms(33);
         cfg.address                = 0x52;
         cfg.use_restart            = true;
         cfg.register_address_bytes = 1;
@@ -881,13 +881,13 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         uint8_t tx[]        = {0x01, 0x02};
         uint8_t rx[2]       = {};
         spi::MasterAccessor accessor{bus, cfg};
-        auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
+        auto begun = accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000));
         ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
         auto r = accessor.transfer(desc, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{rx, sizeof(rx)});
         ASSERT_TRUE(r.has_value()) << "err=" << error::toString(r.error());
         auto ended = accessor.endAccess();
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
-            << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+        ASSERT_TRUE(lhal_test_support::resultCompleted(ended))
+            << "err=" << error::toString(lhal_test_support::resultOperation(ended));
         ASSERT_EQ(peer.requests.size(), 3u);
         EXPECT_EQ(peer.requests[0], expectedSpiBeginScript(1, cfg));
         EXPECT_EQ(peer.requests[1], expectedAtomicTransferScript(1, desc, {tx, sizeof(tx)}, sizeof(rx)));
@@ -903,8 +903,8 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         i2s::Bus_remote bus{session, 2};
         i2s::AccessConfig cfg{};
         cfg.sample_rate_hz  = 44100;
-        cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(91);
-        cfg.read_timeout    = m5::hal::v2::bus::WaitFor::ms(92);
+        cfg.write_timeout   = lhal::v2::bus::WaitFor::ms(91);
+        cfg.read_timeout    = lhal::v2::bus::WaitFor::ms(92);
         cfg.bits_per_sample = 16;
         cfg.channels        = 2;
         uint8_t tx[]        = {0x31, 0x32, 0x33, 0x34};
@@ -934,9 +934,9 @@ TEST(RemoteTransferWire, BusRemoteScriptsMatchLegacyOpcodeBytes)
         uart::Bus_remote bus{session, 3, uart::IBusConfig{}};
         uart::AccessConfig cfg{};
         cfg.baud_rate          = 115200;
-        cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(21);
-        cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(22);
-        cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(23);
+        cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(21);
+        cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(22);
+        cfg.write_timeout      = lhal::v2::bus::WaitFor::ms(23);
         cfg.data_bits          = 7;
         cfg.stop_bits          = 2;
         cfg.parity             = uart::parity_t::Even;
@@ -973,7 +973,7 @@ TEST(RemoteTransferWire, SPIAccessKeepsLegacyB4TransferB5Sequence)
     spi::TransferDesc desc;
     const uint8_t tx[] = {0x11, 0x22};
 
-    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000)).has_value());
     auto transferred = accessor.transfer(desc, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{});
     ASSERT_TRUE(transferred.has_value()) << "err=" << error::toString(transferred.error());
     ASSERT_TRUE(accessor.endAccess().has_value());
@@ -1142,7 +1142,7 @@ TEST(RemoteI2cLock, UsesCommonTimedMutexContract)
     std::atomic<bool> holder_ok{false};
 
     std::thread holder{[&] {
-        auto locked = first.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+        auto locked = first.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
         holder_ok.store(locked.has_value(), std::memory_order_release);
         first_locked.store(true, std::memory_order_release);
         while (!release_first.load(std::memory_order_acquire)) {
@@ -1157,7 +1157,7 @@ TEST(RemoteI2cLock, UsesCommonTimedMutexContract)
         std::this_thread::yield();
     }
     EXPECT_TRUE(holder_ok.load(std::memory_order_acquire));
-    auto blocked                 = second.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10));
+    auto blocked                 = second.beginAccess(::lhal::v2::bus::WaitFor::ms(10));
     const bool timed_out         = !blocked.has_value();
     error::error_t blocked_error = timed_out ? blocked.error() : error::error_t::OK;
     if (blocked.has_value()) {
@@ -1169,11 +1169,11 @@ TEST(RemoteI2cLock, UsesCommonTimedMutexContract)
     EXPECT_EQ(blocked_error, error::error_t::TIMEOUT_ERROR);
     ASSERT_TRUE(holder_ok.load(std::memory_order_acquire));
 
-    auto acquired = second.beginAccess(::m5::hal::v2::bus::WaitFor::ms(50));
+    auto acquired = second.beginAccess(::lhal::v2::bus::WaitFor::ms(50));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
     auto unlocked = second.endAccess();
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(unlocked))
-        << "err=" << error::toString(m5hal_test_support::resultOperation(unlocked));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(unlocked))
+        << "err=" << error::toString(lhal_test_support::resultOperation(unlocked));
 }
 
 TEST(RemoteBackend, DomainCloseReleasesPeerBus)
@@ -1183,7 +1183,7 @@ TEST(RemoteBackend, DomainCloseReleasesPeerBus)
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
     ASSERT_EQ(h.peer.create_count, 1u);
     ASSERT_EQ(h.peer.release_count, 0u);
-    const auto legacy_caps = m5hal_test_support::peekBus(acquired.value())->capabilities();
+    const auto legacy_caps = lhal_test_support::peekBus(acquired.value())->capabilities();
     EXPECT_FALSE(legacy_caps.supports(bus::BusFeature::MasterTransfer));
     EXPECT_GT(legacy_caps.generation(), 0u);
 
@@ -1191,7 +1191,7 @@ TEST(RemoteBackend, DomainCloseReleasesPeerBus)
     // the backend's destructor does) releases the peer bus.
     ASSERT_TRUE(bus::GlobalBusRegistry::instance().closeDomain(h.backend.ownerDomainId()).has_value());
     EXPECT_EQ(h.peer.release_count, 1u);
-    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(acquired.value()), nullptr);
 }
 
 TEST(RemoteBackend, LegacyDiscardBusCreateGetsNoCapabilityStoreFromNewRunner)
@@ -1210,7 +1210,7 @@ TEST(RemoteBackend, CurrentServerMayAdvertiseEmptyInstanceCapabilities)
     RemoteConfigCompatHarness h;
     auto acquired = h.hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
-    const auto caps = m5hal_test_support::peekBus(acquired.value())->capabilities();
+    const auto caps = lhal_test_support::peekBus(acquired.value())->capabilities();
     EXPECT_FALSE(caps.supports(bus::BusFeature::MasterTransfer));
     EXPECT_FALSE(caps.limit(bus::BusLimit::MaxFrequencyHz).has_value());
     // With no provider Receive feature, the host leaves the RX limit unknown
@@ -1249,22 +1249,22 @@ protected:
         ctx.runtime.stage = ending == bus::EndState::Stuck ? bus::TransferStage::Recover : bus::TransferStage::Data;
         _totals.clear();
         if (on_wire) on_wire();
-        if (error::isError(operation)) return m5::stl::make_unexpected(operation);
+        if (error::isError(operation)) return lhal::v2::make_unexpected(operation);
         while (src && _totals.tx < tx_len) {
             auto span = src->peek(tx_len - _totals.tx);
-            if (!span.has_value()) return m5::stl::make_unexpected(span.error());
+            if (!span.has_value()) return lhal::v2::make_unexpected(span.error());
             if (span->size == 0) break;
             auto advanced = src->advance(span->size);
-            if (!advanced.has_value()) return m5::stl::make_unexpected(advanced.error());
+            if (!advanced.has_value()) return lhal::v2::make_unexpected(advanced.error());
             _totals.tx += span->size;
         }
         if (dst && rx_len != 0) {
             auto span = dst->reserve(rx_len);
-            if (!span.has_value()) return m5::stl::make_unexpected(span.error());
+            if (!span.has_value()) return lhal::v2::make_unexpected(span.error());
             const auto count = std::min(rx_len, span->size);
             std::memset(span->data, 0x5a, count);
             auto committed = dst->commit(count);
-            if (!committed.has_value()) return m5::stl::make_unexpected(committed.error());
+            if (!committed.has_value()) return lhal::v2::make_unexpected(committed.error());
             _totals.rx = count;
         }
         return {};
@@ -1300,7 +1300,7 @@ struct RemoteIntervalHarness {
         server.setBusCreateHandler(
             [](void* ctx, bool create, types::bus_kind_t kind, uint8_t id, data::ConstDataSpan) -> result_t<void> {
                 auto& h = *static_cast<RemoteIntervalHarness*>(ctx);
-                if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+                if (kind != types::bus_kind_t::I2C) return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
                 if (create) return h.server.runner().registerI2C(id, h.physical_accessor);
                 h.server.runner().unregisterI2C(id);
                 return {};
@@ -1380,14 +1380,14 @@ TEST(RemoteInterval, PeerAdmissionAndHostCompletionHaveSeparateBudgets)
         h.physical.on_wire        = [&] { response_timeout = h.session.getConfig().response_timeout_ms; };
         uint8_t received[2]{};
         auto result = accessor.read(received, sizeof(received));
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result)) << m5hal_test_support::resultDescription(result);
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result)) << lhal_test_support::resultDescription(result);
         EXPECT_EQ(h.physical.calls, 1u);
         EXPECT_FALSE(h.physical.last_wait.forever());
         EXPECT_LE(h.physical.last_wait.microseconds(), 20000u);
         ASSERT_TRUE(h.physical.last_stall.has_value());
         EXPECT_EQ(h.physical.last_stall->microseconds(), 100003u);
         EXPECT_GT(response_timeout, 270u);
-        EXPECT_LT(response_timeout, m5::hal::v2::types::TIMEOUT_FOREVER);
+        EXPECT_LT(response_timeout, lhal::v2::types::TIMEOUT_FOREVER);
         EXPECT_EQ(received[0], 0x5a);
     }
 }
@@ -1406,12 +1406,12 @@ TEST(RemoteInterval, PreservesAuthoritativeEndingAndUsableDataWhenOnlyEndingFail
         ASSERT_TRUE(access.has_value()) << error::toString(access.error());
         uint8_t received[2]{};
         auto result = accessor.read(received, sizeof(received));
-        EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::OK);
+        EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::OK);
         auto ended = access.finish();
-        EXPECT_EQ(m5hal_test_support::resultError(ended), h.physical.ending_error);
-        ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr)
-            << m5hal_test_support::resultDescription(result);
-        EXPECT_EQ(*m5hal_test_support::resultValuePointer(result), 2u);
+        EXPECT_EQ(lhal_test_support::resultError(ended), h.physical.ending_error);
+        ASSERT_NE(lhal_test_support::resultValuePointer(result), nullptr)
+            << lhal_test_support::resultDescription(result);
+        EXPECT_EQ(*lhal_test_support::resultValuePointer(result), 2u);
         EXPECT_EQ(received[1], 0x5a);
     }
 }
@@ -1435,7 +1435,7 @@ TEST(RemoteInterval, ConfigurationRoundTripConsumesBudgetBeforeExecutionRequest)
         },
         &state);
     auto result = accessor.write(data::ConstDataSpan{});
-    EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(accessor.context().runtime.ending, bus::EndState::NotRun);
     EXPECT_EQ(h.physical.calls, 0u);
     EXPECT_TRUE(accessor.endAccess().has_value());
@@ -1453,10 +1453,10 @@ TEST(RemoteInterval, CachedConfigurationStillSendsCurrentRemainder)
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     accessor.context().runtime.budget = bus::WaitFor::ms(1000);
     auto first                        = accessor.write(data::ConstDataSpan{});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(first)) << m5hal_test_support::resultDescription(first);
+    ASSERT_TRUE(lhal_test_support::resultCompleted(first)) << lhal_test_support::resultDescription(first);
     accessor.context().runtime.started_us -= 500000;
     auto second = accessor.write(data::ConstDataSpan{});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(second)) << m5hal_test_support::resultDescription(second);
+    ASSERT_TRUE(lhal_test_support::resultCompleted(second)) << lhal_test_support::resultDescription(second);
     EXPECT_EQ(h.physical.calls, 2u);
     EXPECT_LE(h.physical.last_wait.microseconds(), 500000u);
     EXPECT_TRUE(accessor.endAccess().has_value());
@@ -1509,7 +1509,7 @@ TEST(RemoteBackend, RealServerCarriesWideI2cStallLimitToAcquiredBus)
     server.setBusCreateHandler(
         [](void* ctx, bool create, types::bus_kind_t kind, uint8_t id, data::ConstDataSpan) -> result_t<void> {
             auto& r = *static_cast<Registration*>(ctx);
-            if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            if (kind != types::bus_kind_t::I2C) return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
             if (create) return r.server->runner().registerI2C(id, *r.accessor);
             r.server->runner().unregisterI2C(id);
             return {};
@@ -1521,15 +1521,15 @@ TEST(RemoteBackend, RealServerCarriesWideI2cStallLimitToAcquiredBus)
     RemoteTestHal hal{&backend};
     auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
-    auto maximum = m5hal_test_support::peekBus(acquired.value())->maxStallLimit();
+    auto maximum = lhal_test_support::peekBus(acquired.value())->maxStallLimit();
     ASSERT_TRUE(maximum.has_value()) << error::toString(maximum.error());
     EXPECT_EQ(maximum->microseconds(), uint64_t{1} << 40);
-    EXPECT_TRUE(m5hal_test_support::peekBus(acquired.value())
+    EXPECT_TRUE(lhal_test_support::peekBus(acquired.value())
                     ->capabilities()
                     .supports(bus::BusFeature::MasterStallLimitConfigurable));
 }
 
-#if M5HAL_FRAMEWORK_HAS_POSIX && M5HAL_CONFIG_POSIX_UART
+#if LHAL_FRAMEWORK_HAS_POSIX && LHAL_CONFIG_POSIX_UART
 // A native resource belongs to this process; the peer cannot adopt it. The
 // policy is refused before the session is asked to send anything.
 TEST(RemoteBackend, NativePolicyIsUnsupportedBeforeAnyWireIo)
@@ -1541,17 +1541,16 @@ TEST(RemoteBackend, NativePolicyIsUnsupportedBeforeAnyWireIo)
     remote::RemoteBackend backend{session};
     RemoteTestHal hal{&backend};
 
-    auto by_path = hal.UART.acquire(uart::BusConfig{}, m5::hal::v2::native::managed(uart::NativePath{"/dev/null"}));
+    auto by_path = hal.UART.acquire(uart::BusConfig{}, lhal::v2::native::managed(uart::NativePath{"/dev/null"}));
     ASSERT_FALSE(by_path.has_value());
     EXPECT_EQ(by_path.error(), error::error_t::UNSUPPORTED);
     uart::NativeFd not_open{-1};
-    auto by_fd = hal.UART.acquire(uart::BusConfig{}, m5::hal::v2::native::borrowed(not_open));
+    auto by_fd = hal.UART.acquire(uart::BusConfig{}, lhal::v2::native::borrowed(not_open));
     ASSERT_FALSE(by_fd.has_value());
     EXPECT_EQ(by_fd.error(), error::error_t::UNSUPPORTED);
     // A native type no framework of this build accepts takes the same answer.
     int not_a_bus = 0;
-    auto unknown =
-        hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21), m5::hal::v2::native::borrowed(not_a_bus));
+    auto unknown = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21), lhal::v2::native::borrowed(not_a_bus));
     ASSERT_FALSE(unknown.has_value());
     EXPECT_EQ(unknown.error(), error::error_t::UNSUPPORTED);
 
@@ -1588,7 +1587,7 @@ TEST(RemoteBackend, DynamicBusCreateBindsInstanceCapabilityToSessionAndTransport
     auto reused              = hal.I2C.acquire(portable);
     ASSERT_TRUE(reused.has_value()) << error::toString(reused.error());
     EXPECT_EQ(acquired.value(), reused.value());
-    const auto snapshot            = m5hal_test_support::peekBus(acquired.value())->capabilities();
+    const auto snapshot            = lhal_test_support::peekBus(acquired.value())->capabilities();
     const auto snapshot_generation = snapshot.generation();
     EXPECT_TRUE(snapshot.supports(bus::BusFeature::MasterTransfer));
     EXPECT_TRUE(snapshot.supports(bus::BusFeature::Transmit));
@@ -1674,13 +1673,13 @@ TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
         auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
         ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
         old_bus      = acquired.value();
-        old_snapshot = m5hal_test_support::peekBus(old_bus)->capabilities();
+        old_snapshot = lhal_test_support::peekBus(old_bus)->capabilities();
         ASSERT_TRUE(session.sharedHandle()->close().has_value());
     }
     // The backend's destructor closed its domain. With the session already
     // gone there was no peer bus to release, so the proxy closed locally and
     // freed its registry slot.
-    EXPECT_EQ(m5hal_test_support::peekBus(old_bus), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(old_bus), nullptr);
 
     auto old_frequency = old_snapshot.limit(bus::BusLimit::MaxFrequencyHz);
     ASSERT_TRUE(old_frequency.has_value());
@@ -1701,7 +1700,7 @@ TEST(RemoteBackend, ReconnectPublishesNewGenerationAndKeepsOldSnapshotImmutable)
 
     auto acquired = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(acquired.has_value()) << "err=" << error::toString(acquired.error());
-    const auto new_snapshot = m5hal_test_support::peekBus(acquired.value())->capabilities();
+    const auto new_snapshot = lhal_test_support::peekBus(acquired.value())->capabilities();
     auto new_frequency      = new_snapshot.limit(bus::BusLimit::MaxFrequencyHz);
     ASSERT_TRUE(new_frequency.has_value());
     EXPECT_EQ(new_frequency.value(), 100000u);
@@ -1758,7 +1757,7 @@ TEST(RemoteBackend, ExplicitCloseHidesTheProxyFromHandlesDuringAndAfterRelease)
     const i2c::BusHandle copy = acquired.value();
     i2c::MasterAccessor dormant{copy, i2c::MasterAccessConfig{}};
     bool seen_during_release = true;
-    h.peer.release_hook      = [&]() { seen_during_release = m5hal_test_support::peekBus(copy) != nullptr; };
+    h.peer.release_hook      = [&]() { seen_during_release = lhal_test_support::peekBus(copy) != nullptr; };
     auto closed              = h.hal.I2C.close(acquired.value());
     ASSERT_TRUE(closed.has_value()) << "err=" << error::toString(closed.error());
     EXPECT_FALSE(seen_during_release);
@@ -1785,7 +1784,7 @@ TEST(RemoteBackend, ExplicitClosePeerErrorQuarantinesTheProxyAndCanRetry)
     auto failed         = h.hal.I2C.close(acquired.value());
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), error::error_t::IO_ERROR);
-    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(acquired.value()), nullptr);
     EXPECT_EQ(registry.occupiedCount(domain), 1u);
     auto blocked = h.hal.I2C.acquire(cfg);
     ASSERT_FALSE(blocked.has_value());
@@ -1846,7 +1845,7 @@ TEST(RemoteBackend, ExplicitCloseTimeoutAfterTheRequestWasSentQuarantinesTheProx
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), error::error_t::TIMEOUT_ERROR);
     EXPECT_TRUE(h.session.lastRequestEnqueued());
-    EXPECT_EQ(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(acquired.value()), nullptr);
     EXPECT_EQ(registry.occupiedCount(domain), 1u);
 
     h.session.setConfig(original);
@@ -1877,7 +1876,7 @@ TEST(RemoteBackend, ExplicitCloseThatCouldNotBeSentLeavesTheProxyUsable)
     auto failed = h.hal.I2C.close(acquired.value());
     ASSERT_FALSE(failed.has_value());
     EXPECT_FALSE(h.session.lastRequestEnqueued());
-    EXPECT_NE(m5hal_test_support::peekBus(acquired.value()), nullptr);
+    EXPECT_NE(lhal_test_support::peekBus(acquired.value()), nullptr);
     EXPECT_EQ(registry.occupiedCount(domain), 1u);
     EXPECT_EQ(h.peer.release_count, 0u);
 
@@ -1942,7 +1941,7 @@ TEST(RemoteBackend, DestroyingTheBackendInsideASessionLeaseDoesNotDeadlockAndFre
         h.backend.reset();
     }
     EXPECT_EQ(h.peer.release_count, 0u);
-    EXPECT_EQ(m5hal_test_support::peekBus(handle), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(handle), nullptr);
     EXPECT_EQ(registry.occupiedCount(h.domain), 0u);
     EXPECT_FALSE(registry.domainIdAllocated(h.domain));
 }
@@ -1961,7 +1960,7 @@ TEST(RemoteBackend, DestroyingTheBackendReleasesIdleProxiesWhileAnotherIsInAnAcc
 
     h.backend.reset();
     EXPECT_EQ(h.peer.release_count, 1u);
-    EXPECT_EQ(m5hal_test_support::peekBus(idle), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(idle), nullptr);
     EXPECT_EQ(registry.occupiedCount(h.domain), 1u);
     // The id stays reserved for as long as a bus of the domain exists.
     EXPECT_TRUE(registry.domainIdAllocated(h.domain));
@@ -1986,7 +1985,7 @@ TEST(RemoteBackend, DestroyingTheBackendDropsAProxyWhoseReleaseFails)
     h.peer.fail_release = true;
     h.backend.reset();
     EXPECT_EQ(h.peer.release_count, 0u);
-    EXPECT_EQ(m5hal_test_support::peekBus(handle), nullptr);
+    EXPECT_EQ(lhal_test_support::peekBus(handle), nullptr);
     EXPECT_EQ(registry.occupiedCount(h.domain), 0u);
     EXPECT_FALSE(registry.domainIdAllocated(h.domain));
 }
@@ -2205,7 +2204,7 @@ TEST(RemoteTransferWire, ConcurrentStreamFailureInvalidatesConfigurationDuringLo
         result_t<size_t> writeBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Source* src,
                                       size_t len) override
         {
-            if (fail) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            if (fail) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             return RecordingI2SBus::writeBackend(context, src, len);
         }
     } device{64};
@@ -2573,7 +2572,7 @@ TEST(MuxRemoteServerAdapter, LatchesFirstHandlerErrorAndRecoversOnNextPump)
             auto* h = static_cast<HandlerCtx*>(ctx);
             ++h->calls;
             if (h->fail) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+                return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
             return {};
         },
@@ -3186,8 +3185,8 @@ TEST(RemoteTransferWire, UartShortSourceStillReads)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

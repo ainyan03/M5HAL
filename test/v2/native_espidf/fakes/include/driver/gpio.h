@@ -44,21 +44,21 @@ struct gpio_config_t {
     gpio_int_type_t intr_type    = GPIO_INTR_DISABLE;
 };
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 inline int gpioFailLevelPin        = -1;
 inline int gpioFailLevel           = -1;
 inline uint64_t gpioConfiguredMask = 0;
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 inline esp_err_t gpio_config(const gpio_config_t* cfg)
 {
     if (cfg == nullptr) return ESP_ERR_INVALID_ARG;
-    m5hal_hostharness::gpioConfiguredMask |= cfg->pin_bit_mask;
+    lhal_hostharness::gpioConfiguredMask |= cfg->pin_bit_mask;
     return ESP_OK;
 }
 inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
 {
-    if (static_cast<int>(pin) == m5hal_hostharness::gpioFailLevelPin &&
-        static_cast<int>(level) == m5hal_hostharness::gpioFailLevel)
+    if (static_cast<int>(pin) == lhal_hostharness::gpioFailLevelPin &&
+        static_cast<int>(level) == lhal_hostharness::gpioFailLevel)
         return ESP_ERR_INVALID_ARG;
     return ESP_OK;
 }
@@ -75,22 +75,22 @@ inline esp_err_t gpio_reset_pin(gpio_num_t)
     return ESP_OK;
 }
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
-namespace m5hal_hostharness {
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+namespace lhal_hostharness {
 inline int spiCsLevel = 1;
 }
 inline int gpio_get_level(gpio_num_t)
 {
-    return m5hal_hostharness::spiCsLevel;
+    return lhal_hostharness::spiCsLevel;
 }
 #endif
 
-#if !defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) && !defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
-namespace m5hal_hostharness {
+#if !defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) && !defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+namespace lhal_hostharness {
 inline int i2cLineLevel = 1;
 }
 inline int gpio_get_level(gpio_num_t)
 {
-    return m5hal_hostharness::i2cLineLevel;
+    return lhal_hostharness::i2cLineLevel;
 }
 #endif

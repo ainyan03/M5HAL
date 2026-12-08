@@ -12,24 +12,24 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/tap.hpp>
+#include <lhal/v2/hal/data/tap.hpp>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
-using ::m5::hal::v2::result_t;
+using ::lhal::v2::result_t;
 
 namespace {
 
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
-using m5::hal::v2::data::StreamReader;
-using m5::hal::v2::data::StreamWriter;
-using m5::hal::v2::data::TapReader;
-using m5::hal::v2::data::TapWriter;
-using error_t = m5::hal::v2::error::error_t;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
+using lhal::v2::data::StreamReader;
+using lhal::v2::data::StreamWriter;
+using lhal::v2::data::TapReader;
+using lhal::v2::data::TapWriter;
+using error_t = lhal::v2::error::error_t;
 
 // Scripted pull stream: `feed` makes bytes "arrive"; `read` consumes what
 // is available and returns 0 when nothing is pending (the way a real
@@ -51,7 +51,7 @@ public:
     {
         if (_has_error) {
             _has_error = false;
-            return m5::stl::make_unexpected(_armed_error);
+            return lhal::v2::make_unexpected(_armed_error);
         }
         const size_t n = std::min(dst.size, _pending.size());
         std::memcpy(dst.data, _pending.data(), n);
@@ -79,7 +79,7 @@ public:
             _has_error     = false;
             _last_accepted = std::min(src.size, accepted_before_error);
             written.insert(written.end(), src.data, src.data + _last_accepted);
-            return m5::stl::make_unexpected(_armed_error);
+            return lhal::v2::make_unexpected(_armed_error);
         }
         _last_accepted = 0;
         const size_t n = std::min(src.size, accept_limit);
@@ -117,7 +117,7 @@ public:
         calls.emplace_back(src.data, src.data + src.size);
         if (_has_error) {
             _has_error = false;
-            return m5::stl::make_unexpected(_armed_error);
+            return lhal::v2::make_unexpected(_armed_error);
         }
         const size_t n = std::min(src.size, accept_limit);
         return n;
@@ -364,6 +364,6 @@ TEST(TapWriter, NullMirrorIsPurePassThrough)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

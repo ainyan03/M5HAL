@@ -83,7 +83,7 @@ public:
 }
 ```
 
-- `result_t<T>` = `m5::stl::expected<T, error::error_t>` の alias ([`hal/v2/error.hpp`](../../src/m5_hal/hal/v2/error.hpp)、 規約は [coding_style.md](../style/coding_style.md) §型選択)
+- `result_t<T>` = `m5::stl::expected<T, error::error_t>` の alias ([`hal/v2/error.hpp`](../../src/lhal/v2/hal/error.hpp)、 規約は [coding_style.md](../style/coding_style.md) §型選択)
 - **`peek(max_len)`**: cursor 位置から最大 `max_len` bytes を借用 Span として返す。 連続呼び出し (advance を挟まない) では **monotonic non-decreasing** — 前回返した先頭部分のバイト列は不変、 size は減少せず末尾に追加されることがある。 pointer は同一とは限らないが、 内容の整合性は保証
 - **借用 Span の lifetime**: 次の `peek` または `advance` 呼び出しまで有効
 - **空 Span = 現時点の no progress**: `peek` で size 0 の Span が返っても、 それだけでは終端を意味しない。 ringbuffer が空、 stream が idle、 skip 予約の消化待ち、有限 Source の終端などを同じ値で表す。 caller は `eof()` / `closed()` で「今後増えない」かを別途判定する

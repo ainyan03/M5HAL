@@ -3,8 +3,8 @@
 #include "support/gtest_watchdog.hpp"
 
 #include <gtest/gtest.h>
-#include <m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_queue_bridge.hpp>
-#include <m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/i2c/detail/slave_queue_bridge.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp>
 
 #include <array>
 #include <cstdint>
@@ -13,7 +13,7 @@
 
 namespace {
 
-namespace detail = m5::hal::v2::i2c::detail;
+namespace detail = lhal::v2::i2c::detail;
 using Bridge     = detail::SlaveQueueBridge<8, 8, 8>;
 using Result     = detail::SlaveQueueBridgeResult;
 
@@ -609,6 +609,6 @@ TEST(I2cSlaveQueueBridge, AbandonDiscardsStoppedProducerLeaseAndResetsCleanly)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

@@ -7,7 +7,7 @@
 #include <array>
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 using v2::bus::WaitFor;
 using v2::bus::WaitForever;
 using v2::bus::WireCodec;
@@ -377,6 +377,6 @@ TEST(WireCodec, PdmBusCreate)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

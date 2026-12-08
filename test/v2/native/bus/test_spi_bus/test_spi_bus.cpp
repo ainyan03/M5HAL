@@ -15,7 +15,7 @@
 // interning by (CLK, MOSI, MISO).
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 }
 
 // ---- spi::Bus facade -------------------------------------------
@@ -160,7 +160,7 @@ TEST(SpiBusView, AcquiredBusReturnsKindSPI)
 
     auto r = hal.SPI.acquire(cfg);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getBusKind(), v2::types::bus_kind_t::SPI);
+    EXPECT_EQ(lhal_test_support::peekBus(r.value())->getBusKind(), v2::types::bus_kind_t::SPI);
 }
 
 // A MasterAccessor built from the acquire temporary keeps only the handle;
@@ -187,8 +187,8 @@ TEST(SpiBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

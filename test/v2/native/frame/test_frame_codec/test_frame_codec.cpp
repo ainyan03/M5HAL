@@ -16,20 +16,20 @@
 #include <cstring>
 #include <vector>
 
-using ::m5::hal::v2::result_t;
+using ::lhal::v2::result_t;
 
 namespace {
 
-namespace frame = m5::hal::v2::frame;
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
-using m5::hal::v2::data::MemorySink;
-using m5::hal::v2::data::MemorySource;
-using m5::hal::v2::data::StreamReader;
-using m5::hal::v2::data::StreamSink;
-using m5::hal::v2::data::StreamSource;
-using m5::hal::v2::data::StreamWriter;
-using error_t = m5::hal::v2::error::error_t;
+namespace frame = lhal::v2::frame;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
+using lhal::v2::data::MemorySink;
+using lhal::v2::data::MemorySource;
+using lhal::v2::data::StreamReader;
+using lhal::v2::data::StreamSink;
+using lhal::v2::data::StreamSource;
+using lhal::v2::data::StreamWriter;
+using error_t = lhal::v2::error::error_t;
 
 class FakeStreamReader : public StreamReader {
 public:
@@ -70,7 +70,7 @@ public:
     std::vector<uint8_t> written;
 };
 
-class ErrorAfterPeekSource : public m5::hal::v2::data::Source {
+class ErrorAfterPeekSource : public lhal::v2::data::Source {
 public:
     result_t<ConstDataSpan> peek(size_t max_len) override
     {
@@ -81,7 +81,7 @@ public:
     result_t<void> advance(size_t N) override
     {
         (void)N;
-        return m5::stl::make_unexpected(error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error_t::IO_ERROR);
     }
 
     bool eof() const override
@@ -625,10 +625,10 @@ TEST(FrameReader, RejectsOversizeLengthBeforeFinalDelimiter)
     frame::FrameReader reader{source};
     frame::View view;
     auto result = reader.next(view);
-    ASSERT_TRUE(result.has_value()) << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result->status, frame::DecodeStatus::InvalidSize);
     result = reader.next(view);
-    ASSERT_TRUE(result.has_value()) << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result->status, frame::DecodeStatus::Delimiter);
 }
 
@@ -818,6 +818,6 @@ TEST(FrameWriter, SinkTooSmallIsBufferOverflow)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

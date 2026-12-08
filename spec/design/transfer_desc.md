@@ -113,7 +113,7 @@ struct TransferDesc : public bus::ITransferDesc {
 
 公開 I2C API に型駆動の register sugar (`readRegister<TReg>` 等) は存在しない。 register
 address の幅は `MasterAccessConfig::register_address_bytes` (`0`/`1` = 1 byte、 `2` = 2 byte)
-が唯一の決定源で、 呼び出し引数の C++ 型は幅に影響しない ([i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) の `makeLiteralRegisterDesc` を参照)。
+が唯一の決定源で、 呼び出し引数の C++ 型は幅に影響しない ([i2c.hpp](../../src/lhal/v2/hal/i2c/i2c.hpp) の `makeLiteralRegisterDesc` を参照)。
 
 | API | 制約 | 用途 |
 |---|---|---|
@@ -126,7 +126,7 @@ address の幅は `MasterAccessConfig::register_address_bytes` (`0`/`1` = 1 byte
 transfer する。
 
 sugar 仕様は [i2c.md](i2c.md) §register sugar、 公開シグネチャは
-[i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) の `MasterAccessor` を参照。
+[i2c.hpp](../../src/lhal/v2/hal/i2c/i2c.hpp) の `MasterAccessor` を参照。
 
 ## byte order の規約
 

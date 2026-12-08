@@ -8,9 +8,9 @@
 #include "support/gtest_watchdog.hpp"
 #include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/remote/server_adapter.hpp>
-#include <m5_hal/hal/v2/remote/server_bus_pool.hpp>
-#include <m5_hal/hal/v2/remote/server_handler.hpp>
+#include <lhal/v2/hal/remote/server_adapter.hpp>
+#include <lhal/v2/hal/remote/server_bus_pool.hpp>
+#include <lhal/v2/hal/remote/server_handler.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -26,8 +26,8 @@
 
 namespace {
 
-using namespace m5::hal::v2;
-using m5hal_test_support::resultError;
+using namespace lhal::v2;
+using lhal_test_support::resultError;
 
 template <typename R>
 void expectError(const R& r, error::error_t expected)
@@ -236,23 +236,23 @@ TEST(HalBinding, UnboundHalReportsNotConnected)
 
     expectError(hal.I2C.acquire(localWiring()), error::error_t::NOT_CONNECTED);
     expectError(hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21)), error::error_t::NOT_CONNECTED);
-    expectError(hal.I2C.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2C.commitBuses(lhal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(hal.SPI.acquire(spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19)),
                 error::error_t::NOT_CONNECTED);
     expectError(hal.SPI.acquire(spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.SPI.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
+    expectError(hal.SPI.commitBuses(lhal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(hal.UART.acquire(uart::BusConfig{}), error::error_t::NOT_CONNECTED);
     expectError(hal.UART.acquire(uart::LogicalBusConfig{}.setPinTx(17).setPinRx(16)), error::error_t::NOT_CONNECTED);
-    expectError(hal.UART.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
+    expectError(hal.UART.commitBuses(lhal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(hal.I2S.acquire(i2s::IBusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2)),
                 error::error_t::NOT_CONNECTED);
     expectError(hal.I2S.acquire(i2s::LogicalBusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.I2S.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2S.commitBuses(lhal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(remote::pump(hal), error::error_t::NOT_CONNECTED);
 
@@ -995,7 +995,7 @@ public:
             return size_t{0};
         }
         if (dst.data == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         std::lock_guard<std::mutex> lk{_mu};
         size_t limit = std::min(dst.size, _buf.size());
@@ -1021,11 +1021,11 @@ public:
             return size_t{0};
         }
         if (src.data == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         std::lock_guard<std::mutex> lk{_mu};
         if (_closed) {
-            return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+            return lhal::v2::make_unexpected(error::error_t::NOT_CONNECTED);
         }
         const size_t n = max_chunk > 0 ? std::min(src.size, max_chunk) : src.size;
         for (size_t i = 0; i < n; ++i) {
@@ -1256,7 +1256,7 @@ TEST(HalBinding, EndBindingRespectsGeneration)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

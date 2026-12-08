@@ -14,16 +14,16 @@
 
 namespace {
 
-namespace data   = m5::hal::v2::data;
-namespace frame  = m5::hal::v2::frame;
-namespace memory = m5::hal::v2::memory;
-using error_t    = m5::hal::v2::error::error_t;
+namespace data   = lhal::v2::data;
+namespace frame  = lhal::v2::frame;
+namespace memory = lhal::v2::memory;
+using error_t    = lhal::v2::error::error_t;
 
 size_t pumpValue(data::MuxFrameEncoder& enc)
 {
     auto r = enc.pump();
     if (!r.has_value()) {
-        ADD_FAILURE() << "MuxFrameEncoder::pump failed: " << m5::hal::v2::error::toString(r.error());
+        ADD_FAILURE() << "MuxFrameEncoder::pump failed: " << lhal::v2::error::toString(r.error());
         return 0;
     }
     return r.value();
@@ -47,7 +47,7 @@ size_t pumpValue(data::MuxFrameDecoder& dec, data::Source& src)
 {
     auto r = dec.pump(src);
     if (!r.has_value()) {
-        ADD_FAILURE() << "MuxFrameDecoder::pump failed: " << m5::hal::v2::error::toString(r.error());
+        ADD_FAILURE() << "MuxFrameDecoder::pump failed: " << lhal::v2::error::toString(r.error());
         return 0;
     }
     return r.value();
@@ -55,13 +55,13 @@ size_t pumpValue(data::MuxFrameDecoder& dec, data::Source& src)
 
 class ErrorOnPeekSource : public data::Source {
 public:
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
     {
         (void)max_len;
-        return m5::stl::make_unexpected(error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error_t::IO_ERROR);
     }
 
-    m5::hal::v2::result_t<void> advance(size_t N) override
+    lhal::v2::result_t<void> advance(size_t N) override
     {
         (void)N;
         return {};
@@ -75,16 +75,16 @@ public:
 
 class ErrorOnAdvanceSource : public data::Source {
 public:
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
     {
         (void)max_len;
         return data::ConstDataSpan{_bytes, sizeof(_bytes)};
     }
 
-    m5::hal::v2::result_t<void> advance(size_t N) override
+    lhal::v2::result_t<void> advance(size_t N) override
     {
         (void)N;
-        return m5::stl::make_unexpected(error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error_t::IO_ERROR);
     }
 
     bool eof() const override
@@ -241,11 +241,11 @@ TEST(MuxFrameEncoder, EmptySourceNoFrames)
 // peek() lends nothing but eof() stays false.
 class IdleOpenSource : public data::Source {
 public:
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t) override
     {
         return data::ConstDataSpan{};
     }
-    m5::hal::v2::result_t<void> advance(size_t) override
+    lhal::v2::result_t<void> advance(size_t) override
     {
         return {};
     }
@@ -935,16 +935,16 @@ public:
     explicit PartialCommitSink(size_t max_accept) : _max_accept{max_accept}
     {
     }
-    m5::hal::v2::result_t<data::DataSpan> reserve(size_t max_len) override
+    lhal::v2::result_t<data::DataSpan> reserve(size_t max_len) override
     {
         return data::DataSpan{_scratch, max_len < sizeof(_scratch) ? max_len : sizeof(_scratch)};
     }
-    m5::hal::v2::result_t<void> commit(size_t N) override
+    lhal::v2::result_t<void> commit(size_t N) override
     {
         _last_accepted = N < _max_accept ? N : _max_accept;
         _bytes.insert(_bytes.end(), _scratch, _scratch + _last_accepted);
         if (_last_accepted != N) {
-            return m5::stl::make_unexpected(m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::TIMEOUT_ERROR);
         }
         return {};
     }
@@ -1018,7 +1018,7 @@ public:
     {
         _chunks.push_back(std::move(chunk));
     }
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
     {
         if (_offset >= _current.size()) {
             if (!_open || _next >= _chunks.size()) {
@@ -1032,13 +1032,13 @@ public:
         const size_t left = _current.size() - _offset;
         return data::ConstDataSpan{_current.data() + _offset, left < max_len ? left : max_len};
     }
-    m5::hal::v2::result_t<void> advance(size_t n) override
+    lhal::v2::result_t<void> advance(size_t n) override
     {
         if (fail_advances_at_delimiter > 0 && _offset < _current.size() &&
             _current[_offset] == static_cast<uint8_t>(frame::Kind::Delimiter)) {
             // Fails without moving, as a transport error the caller retries.
             --fail_advances_at_delimiter;
-            return m5::stl::make_unexpected(error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error_t::IO_ERROR);
         }
         _offset += n;
         return {};
@@ -1341,7 +1341,7 @@ TEST(MuxFrameDecoder, BlockStreamRejectsFallbackDespiteIndependentPoolUsageChang
     uint8_t wire[frame::kMaxFrameSize];
     const uint8_t payload[] = {0x42};
     auto encoded            = frame::encodeData({wire, sizeof(wire)}, 2, {payload, sizeof(payload)});
-    ASSERT_TRUE(encoded.has_value()) << "err=" << m5::hal::v2::error::toString(encoded.error());
+    ASSERT_TRUE(encoded.has_value()) << "err=" << lhal::v2::error::toString(encoded.error());
     const size_t used = encoded.value();
     data::MemorySource wire_src{wire, used};
 
@@ -1494,16 +1494,16 @@ public:
     {
     }
 
-    m5::hal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<data::ConstDataSpan> peek(size_t max_len) override
     {
         return _inner.peek(max_len);
     }
 
-    m5::hal::v2::result_t<void> advance(size_t n) override
+    lhal::v2::result_t<void> advance(size_t n) override
     {
         if (_fail) {
             _fail = false;
-            return m5::stl::make_unexpected(error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error_t::IO_ERROR);
         }
         return _inner.advance(n);
     }
@@ -1542,6 +1542,6 @@ TEST(MuxFrameDecoder, DataLeftOnTheWireByAFailedAdvanceIsCountedOnce)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

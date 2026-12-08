@@ -15,7 +15,7 @@
 #endif
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
+#include <lhal/v2/hal/bytecode/bytecode_constexpr.hpp>
 
 namespace m5hal = m5::hal::v2;
 namespace bc    = m5hal::bytecode;
@@ -39,7 +39,7 @@ void setup()
 {
     (void)m5hal::console::begin();
     if (!m5hal::M5_Hal.begin().has_value()) {
-        M5HAL_LOGE("app", "M5_Hal.begin failed");
+        LHAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
     runner.setGPIOGroup(m5hal::M5_Hal.Gpio);
@@ -58,7 +58,7 @@ void loop()
     if (res.has_value()) {
         m5hal::console::printf("Bytecode ran %u bytes\n", static_cast<unsigned>(res.value()));
     } else {
-        M5HAL_LOGE("app", "Bytecode failed (%s) at offset %u", m5hal::error::toString(res.error()),
+        LHAL_LOGE("app", "Bytecode failed (%s) at offset %u", m5hal::error::toString(res.error()),
                    static_cast<unsigned>(runner.lastOffset()));
     }
     m5hal::runtime::delayMs(1000);

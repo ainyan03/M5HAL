@@ -17,8 +17,8 @@
 
 namespace {
 
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
 
 // ============================================================================
 // ConstDataSpan helpers

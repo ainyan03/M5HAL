@@ -11,13 +11,13 @@
 
 namespace {
 
-class FakeSpiBus : public m5::hal::v2::spi::IBus {};
+class FakeSpiBus : public lhal::v2::spi::IBus {};
 
 }  // namespace
 
 TEST(BusGroup, AddGetRemoveRoundTrip)
 {
-    m5::hal::v2::spi::BusGroup group;
+    lhal::v2::spi::BusGroup group;
     FakeSpiBus bus;
 
     EXPECT_FALSE(group.hasBus(1));
@@ -36,7 +36,7 @@ TEST(BusGroup, AliasingTheSameBusInSeveralSlots)
 {
     // "slot 1 = SD, slot 2 = LCD, both are one physical bus": register
     // the same pointer twice.
-    m5::hal::v2::spi::BusGroup group;
+    lhal::v2::spi::BusGroup group;
     FakeSpiBus bus;
 
     ASSERT_TRUE(group.addBus(&bus, 1).has_value());
@@ -50,21 +50,21 @@ TEST(BusGroup, AliasingTheSameBusInSeveralSlots)
 
 TEST(BusGroup, RejectsNullOutOfRangeAndOccupiedSlots)
 {
-    m5::hal::v2::spi::BusGroup group;
+    lhal::v2::spi::BusGroup group;
     FakeSpiBus bus_a;
     FakeSpiBus bus_b;
 
     EXPECT_FALSE(group.addBus(nullptr, 0).has_value());
-    EXPECT_FALSE(group.addBus(&bus_a, m5::hal::v2::spi::BusGroup::kSlotCount).has_value());
+    EXPECT_FALSE(group.addBus(&bus_a, lhal::v2::spi::BusGroup::kSlotCount).has_value());
 
     ASSERT_TRUE(group.addBus(&bus_a, 0).has_value());
     auto r = group.addBus(&bus_b, 0);  // occupied
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(group.getBus(0), &bus_a);  // unchanged
 
     EXPECT_FALSE(group.removeBus(5).has_value());                              // empty slot
-    EXPECT_EQ(group.getBus(m5::hal::v2::spi::BusGroup::kSlotCount), nullptr);  // out of range = nullptr, not UB
+    EXPECT_EQ(group.getBus(lhal::v2::spi::BusGroup::kSlotCount), nullptr);  // out of range = nullptr, not UB
 }
 
 // (The former LivesPerKindOnM5Hal case is gone: no M5_Hal.<KIND> is a BusGroup
@@ -75,6 +75,6 @@ TEST(BusGroup, RejectsNullOutOfRangeAndOccupiedSlots)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

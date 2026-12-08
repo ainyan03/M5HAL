@@ -14,13 +14,13 @@
 
 namespace {
 
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 
 #define ASSERT_OK(expression)                                                   \
     do {                                                                        \
         auto result = (expression);                                             \
-        if (!m5hal_test_support::resultCompleted(result)) {                     \
-            FAIL() << error::toString(m5hal_test_support::resultError(result)); \
+        if (!lhal_test_support::resultCompleted(result)) {                     \
+            FAIL() << error::toString(lhal_test_support::resultError(result)); \
         }                                                                       \
     } while (false)
 
@@ -58,7 +58,7 @@ protected:
     result_t<void> releaseAccessLock(bus::IAccessor& accessor) override
     {
         if (fail_unlock) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         return i2c::ISlaveBus::releaseAccessLock(accessor);
     }
@@ -75,7 +75,7 @@ protected:
         ++begin_backend_calls;
         captured_context = &context;
         if (fail_begin) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         auto& accessor = operationOwner(context);
         active         = true;
@@ -109,13 +109,13 @@ public:
                                  uint32_t wire_bytes, bool exact = true)
     {
         if (!active || owner == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
         auto& accessor = static_cast<i2c::SlaveAccessor&>(*owner);
         auto writer    = accessor.backendRxFrames();
         auto frame     = writer.beginFrame();
         if (!frame.has_value()) {
-            return m5::stl::make_unexpected(frame.error());
+            return lhal::v2::make_unexpected(frame.error());
         }
 
         size_t stored = 0;
@@ -124,7 +124,7 @@ public:
             stored = *appended;
         } else if (appended.error() != error::error_t::WOULD_BLOCK) {
             (void)writer.cancelFrame(*frame);
-            return m5::stl::make_unexpected(appended.error());
+            return lhal::v2::make_unexpected(appended.error());
         }
         if (exact) {
             for (const auto& segment : segments) {
@@ -162,13 +162,13 @@ public:
     result_t<void> leaveObservedFrameOpen()
     {
         if (!active || owner == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
         auto& accessor = static_cast<i2c::SlaveAccessor&>(*owner);
         leaked_writer  = accessor.backendRxFrames();
         auto frame     = leaked_writer.beginFrame();
         if (!frame.has_value()) {
-            return m5::stl::make_unexpected(frame.error());
+            return lhal::v2::make_unexpected(frame.error());
         }
         leaked_frame = std::move(*frame);
         return {};
@@ -259,23 +259,23 @@ TEST(I2cSlaveAccessor, AccessLifecycleIsNonNestedAndBeginFailureUnlocks)
     EXPECT_TRUE(first.accessor.isListening());
     EXPECT_EQ(first.accessor.startListening().error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(second.accessor.startListening().error(), error::error_t::INVALID_STATE);
-    ASSERT_OK(first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     EXPECT_FALSE(first.accessor.isListening());
 
     bus.fail_begin = true;
     EXPECT_EQ(first.accessor.startListening().error(), error::error_t::IO_ERROR);
     bus.fail_begin = false;
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     bus.fail_end = true;
     ASSERT_OK(first.accessor.startListening());
-    auto failed_end = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto failed_end = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(failed_end.operation(), error::error_t::IO_ERROR);
     EXPECT_EQ(failed_end.ending(), bus::EndState::Released);
     bus.fail_end = false;
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, SeparateEndBudgetNeverChangesTheAccessOrigin)
@@ -285,7 +285,7 @@ TEST(I2cSlaveAccessor, SeparateEndBudgetNeverChangesTheAccessOrigin)
     ASSERT_TRUE(fixture.accessor.startListening().has_value());
     auto& runtime     = backend.capturedContext().runtime;
     const auto origin = runtime.started_us;
-    ASSERT_TRUE(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(37)).completed());
+    ASSERT_TRUE(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(37)).completed());
     EXPECT_EQ(backend.observed_close_budget_us, 37000u);
     EXPECT_EQ(runtime.started_us, origin);
     EXPECT_TRUE(runtime.budget.forever());
@@ -293,7 +293,7 @@ TEST(I2cSlaveAccessor, SeparateEndBudgetNeverChangesTheAccessOrigin)
     ASSERT_TRUE(fixture.accessor.startListening().has_value());
     const auto second_origin = runtime.started_us;
     backend.fail_end         = true;
-    const auto ended         = fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(29));
+    const auto ended         = fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(29));
     ASSERT_FALSE(ended.completed());
     EXPECT_EQ(ended.operation(), error::error_t::IO_ERROR);
     EXPECT_EQ(ended.ending(), bus::EndState::Released);
@@ -325,7 +325,7 @@ TEST(I2cSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(wrong_bus.completed());
     EXPECT_EQ(wrong_bus.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(second_bus.end_backend_calls, 0u);
-    ASSERT_OK(first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     const size_t end_calls = first_bus.end_backend_calls;
     auto ended             = first_bus.endOperation(context, context.runtime);
@@ -333,7 +333,7 @@ TEST(I2cSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(first_bus.end_backend_calls, end_calls);
 
-    context.runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), bus::OperationMode::Slave);
+    context.runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::Slave);
     ASSERT_OK(first_bus.lockFor(second.accessor));
     const size_t begin_calls = first_bus.begin_backend_calls;
     auto wrong_accessor      = first_bus.beginOperation(context);
@@ -356,7 +356,7 @@ TEST(I2cSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     ++context.runtime.generation;
     context.runtime.mode = bus::OperationMode::Tx;
 
-    auto ended = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto ended = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.completed());
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls + 1);
@@ -366,7 +366,7 @@ TEST(I2cSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     EXPECT_FALSE(first.accessor.isListening());
 
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLock)
@@ -390,14 +390,14 @@ TEST(I2cSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLo
     ASSERT_OK(bus.unlockFor(second.accessor));
     ASSERT_OK(bus.lockFor(first.accessor));
 
-    auto ended = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto ended = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.completed());
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls);
     EXPECT_FALSE(first.accessor.isListening());
 
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, BeginRollbackUnlockFailureMarksBusBroken)
@@ -420,7 +420,7 @@ TEST(I2cSlaveAccessor, EndUnlockFailureMarksBusBrokenAfterCleanup)
     AccessorFixture<2, 2, 0, 1, 1> second{bus};
     ASSERT_OK(first.accessor.startListening());
     bus.fail_unlock  = true;
-    auto unlock_fail = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto unlock_fail = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(unlock_fail.operation(), error::error_t::OK);
     EXPECT_EQ(unlock_fail.ending(), bus::EndState::Stuck);
     EXPECT_EQ(unlock_fail.endingError(), error::error_t::INVALID_ARGUMENT);
@@ -442,7 +442,7 @@ TEST(I2cSlaveAccessor, ExactRepeatedStartDetailsAndPayloadPopTogether)
         {2, 3, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::RepeatedStart, 0},
     };
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, segments, 99));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -477,7 +477,7 @@ TEST(I2cSlaveAccessor, ExactWriterRejectsNonContiguousOrMisflaggedSegments)
     EXPECT_EQ(writer.appendSegment(*frame, {1, 1, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::None, 0}).error(),
               error::error_t::INVALID_ARGUMENT);
     ASSERT_OK(writer.cancelFrame(*frame));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, SegmentDetailsMayBeUnavailableWithoutFabrication)
@@ -487,7 +487,7 @@ TEST(I2cSlaveAccessor, SegmentDetailsMayBeUnavailableWithoutFabrication)
     ASSERT_OK(fixture.accessor.startListening());
     const uint8_t received = 7;
     ASSERT_OK(bus.simulateFrame({&received, 1}, {}, 1, false));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
     EXPECT_EQ(frame->frame.metadata.segment_count, 0u);
@@ -505,7 +505,7 @@ TEST(I2cSlaveAccessor, SegmentExhaustionDropsOnlyDetailAndPreservesCommonFrame)
         {2, 3, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::RepeatedStart, 0},
     };
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, segments, 5));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
     EXPECT_EQ(frame->frame.metadata.wire_bytes, 5u);
@@ -524,7 +524,7 @@ TEST(I2cSlaveAccessor, PreloadedTxAndCompletedRxPersistAcrossAccessBoundary)
     ASSERT_OK(fixture.accessor.startListening());
     const uint8_t received[] = {1, 2};
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, {}, 2, false));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     EXPECT_EQ(fixture.accessor.writable(), 2u);
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -546,7 +546,7 @@ TEST(I2cSlaveAccessor, ReservationsCannotCrossAccessBoundary)
 
     auto leaked = fixture.accessor.txFrames().reserveFrame(1);
     ASSERT_TRUE(leaked.has_value()) << error::toString(leaked.error());
-    auto leaked_tx_end = fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto leaked_tx_end = fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(leaked_tx_end.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(leaked_tx_end.ending(), bus::EndState::Released);
     EXPECT_FALSE(fixture.accessor.isListening());
@@ -559,12 +559,12 @@ TEST(I2cSlaveAccessor, BackendReservationLeakIsCancelledDuringEnd)
     AccessorFixture<4, 4, 0, 1, 1> fixture{bus, framedRxConfig()};
     ASSERT_OK(fixture.accessor.startListening());
     ASSERT_OK(bus.leaveObservedFrameOpen());
-    auto leaked_be_end = fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto leaked_be_end = fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(leaked_be_end.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(leaked_be_end.ending(), bus::EndState::Released);
     EXPECT_FALSE(fixture.accessor.isListening());
     ASSERT_OK(fixture.accessor.startListening());
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, FrameAndOverflowEventsRemainLevelObservable)
@@ -582,7 +582,7 @@ TEST(I2cSlaveAccessor, FrameAndOverflowEventsRemainLevelObservable)
     EXPECT_TRUE(slave::any(observation.last.events & slave::SlaveEvent::Overflow));
     EXPECT_EQ(fixture.accessor.rxStatus().dropped_bytes, 1u);
     ASSERT_OK(fixture.accessor.acknowledgeEvents(observation.last.events));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, ExplicitClearIsInactiveOnlyAndKeepsRingsAligned)
@@ -594,17 +594,17 @@ TEST(I2cSlaveAccessor, ExplicitClearIsInactiveOnlyAndKeepsRingsAligned)
     ASSERT_OK(
         bus.simulateFrame({&received, 1}, {{0, 1, i2c::I2cFrameDirection::Write, i2c::I2cSegmentFlags::None, 0}}, 1));
     EXPECT_EQ(fixture.accessor.clearRx().error(), error::error_t::INVALID_STATE);
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     ASSERT_OK(fixture.accessor.clearRx());
     EXPECT_EQ(fixture.accessor.rxFrames().readableFrames(), 0u);
     ASSERT_OK(fixture.accessor.startListening());
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }
 
@@ -619,7 +619,7 @@ TEST(I2cSlaveWait, OmittedBeginWaitReturnsBusyOnContention)
         result_t<void> acquireAccessLock(bus::IAccessor&, uint32_t timeout_ms) override
         {
             observed_wait_ms = timeout_ms;
-            return m5::stl::make_unexpected(lock_error);
+            return lhal::v2::make_unexpected(lock_error);
         }
     } backend;
     AccessorFixture<4, 4, 0, 0, 0> fixture{backend};
@@ -726,7 +726,7 @@ TEST(I2cSlaveHandleLifecycle, AcquireSlaveRoleCollisionAndUnbindWhileListening)
                 [&]() -> result_t<std::unique_ptr<bus::IBus>> {
                     auto bus = std::make_unique<FakeSlaveBus>();
                     auto r   = bus->init(cfg);
-                    if (!r.has_value()) return m5::stl::make_unexpected(r.error());
+                    if (!r.has_value()) return lhal::v2::make_unexpected(r.error());
                     return std::unique_ptr<bus::IBus>{std::move(bus)};
                 });
         }

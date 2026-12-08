@@ -8,10 +8,10 @@
 
 namespace {
 
-namespace bus   = m5::hal::v2::bus;
-namespace error = m5::hal::v2::error;
-namespace i2c   = m5::hal::v2::i2c;
-using m5::hal::v2::result_t;
+namespace bus   = lhal::v2::bus;
+namespace error = lhal::v2::error;
+namespace i2c   = lhal::v2::i2c;
+using lhal::v2::result_t;
 
 // Direct (non-registry) bus with a working access lifecycle and the same
 // init gate concrete backends use (initializationAllowed +
@@ -23,7 +23,7 @@ public:
     result_t<void> init(void)
     {
         if (!initializationAllowed(false)) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
         return markInitializationSucceeded(false);
     }
@@ -59,7 +59,7 @@ protected:
     {
         auto result = [&]() -> result_t<void> { return {}; }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
 
@@ -144,6 +144,6 @@ TEST(BusReuseContract, ClosedBusStaysClosedUntilReinit)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

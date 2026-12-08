@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5HAL_TEST_SPI_WIRE_CAPTURE_HPP
-#define M5HAL_TEST_SPI_WIRE_CAPTURE_HPP
+#ifndef LHAL_TEST_SPI_WIRE_CAPTURE_HPP
+#define LHAL_TEST_SPI_WIRE_CAPTURE_HPP
 
 // Shared GPIO self-capture rig for the SPI wire self-tests
 // (test_software_spi_wire / test_espidf_spi_wire). A FreeRTOS task on
@@ -225,4 +225,4 @@ inline void assertClockNeverFasterThanConfigured(uint32_t freq_hz)
 
 }  // namespace wire_capture
 
-#endif  // M5HAL_TEST_SPI_WIRE_CAPTURE_HPP
+#endif  // LHAL_TEST_SPI_WIRE_CAPTURE_HPP

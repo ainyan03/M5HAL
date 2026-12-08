@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
-#include "m5_hal/hal/v2/uart/bus_console.hpp"
+#include "lhal/v2/hal/uart/bus_console.hpp"
 #include "support/gtest_watchdog.hpp"
 
-#if M5HAL_FRAMEWORK_HAS_POSIX && !defined(_WIN32)
+#if LHAL_FRAMEWORK_HAS_POSIX && !defined(_WIN32)
 
 #include <unistd.h>
 
@@ -13,7 +13,7 @@
 
 namespace {
 
-namespace uart = ::m5::hal::v2::uart;
+namespace uart = ::lhal::v2::uart;
 
 struct ConsoleFiles {
     FILE* input  = nullptr;
@@ -59,11 +59,11 @@ TEST(BusConsolePosix, InjectedOutputReceivesAccessorWrites)
     uart::Bus_console bus;
     ASSERT_TRUE(bus.init(files.input, files.output).has_value());
     const auto caps = bus.capabilities();
-    EXPECT_EQ(bus.backendKind(), ::m5::hal::v2::types::backend_kind_t::Hardware);
-    EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::HardwareBackend));
-    EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::Transmit));
-    EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::Receive));
-    EXPECT_TRUE(caps.supports(::m5::hal::v2::bus::BusFeature::FullDuplex));
+    EXPECT_EQ(bus.backendKind(), ::lhal::v2::types::backend_kind_t::Hardware);
+    EXPECT_TRUE(caps.supports(::lhal::v2::bus::BusFeature::HardwareBackend));
+    EXPECT_TRUE(caps.supports(::lhal::v2::bus::BusFeature::Transmit));
+    EXPECT_TRUE(caps.supports(::lhal::v2::bus::BusFeature::Receive));
+    EXPECT_TRUE(caps.supports(::lhal::v2::bus::BusFeature::FullDuplex));
     uart::TxAccessor tx{bus, uart::AccessConfig{}};
 
     constexpr std::array<uint8_t, 5> payload = {0x4D, 0x35, 0x48, 0x41, 0x4C};
@@ -85,8 +85,8 @@ TEST(BusConsolePosix, InjectedPipeSupportsReadableBytesAndAccessorReads)
     uart::Bus_console bus;
     ASSERT_TRUE(bus.init(files.input, files.output).has_value());
     uart::AccessConfig config{};
-    config.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(10);
-    config.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+    config.first_byte_timeout = lhal::v2::bus::WaitFor::ms(10);
+    config.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(0);
     uart::RxAccessor rx{bus, config};
 
     constexpr std::array<uint8_t, 4> payload = {0x10, 0x20, 0x30, 0x40};
@@ -115,13 +115,13 @@ TEST(BusConsolePosix, InitRejectsNullStreamsWithoutBecomingUsable)
     uart::Bus_console bus;
     auto invalid = bus.init(nullptr, files.output);
     ASSERT_FALSE(invalid.has_value());
-    EXPECT_EQ(invalid.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(invalid.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 
     uart::TxAccessor tx{bus, uart::AccessConfig{}};
     const uint8_t byte = 0x55;
     auto written       = tx.write(&byte, 1);
     ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(written.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 }  // namespace
@@ -131,6 +131,6 @@ TEST(BusConsolePosix, InitRejectsNullStreamsWithoutBecomingUsable)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

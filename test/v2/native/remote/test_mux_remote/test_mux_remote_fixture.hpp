@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5_HAL_TEST_MUX_REMOTE_FIXTURE_HPP_
-#define M5_HAL_TEST_MUX_REMOTE_FIXTURE_HPP_
+#ifndef LHAL_TEST_MUX_REMOTE_FIXTURE_HPP_
+#define LHAL_TEST_MUX_REMOTE_FIXTURE_HPP_
 
 #include "support/transfer_result_assert.hpp"
 // Native gtest for RemoteSession / RemoteServerAdapter (new frame-based API).
@@ -10,11 +10,11 @@
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/variants/frameworks/remote/backend.hpp>
-#include <m5_hal/variants/frameworks/remote/detail_helpers.hpp>
-#include <m5_hal/hal/v2/remote/server_handler.hpp>
-#include <m5_hal/hal/v2/remote/runner_access.hpp>
-#include <m5_hal/hal/v2/remote/server_bus_pool.hpp>
+#include <lhal/v2/variants/frameworks/remote/backend.hpp>
+#include <lhal/v2/variants/frameworks/remote/detail_helpers.hpp>
+#include <lhal/v2/hal/remote/server_handler.hpp>
+#include <lhal/v2/hal/remote/runner_access.hpp>
+#include <lhal/v2/hal/remote/server_bus_pool.hpp>
 
 #include <array>
 #include <deque>
@@ -28,7 +28,7 @@
 
 namespace test_mux_remote {
 
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 namespace mem = memory;
 
 inline size_t pumpValue(data::MuxFrameEncoder& enc)
@@ -57,7 +57,7 @@ inline result_t<bus::TransferTotals> transferI2cThroughAccessor(i2c::MasterAcces
 {
     auto begun = accessor.beginAccess();
     if (!begun.has_value()) {
-        return m5::stl::make_unexpected(begun.error());
+        return lhal::v2::make_unexpected(begun.error());
     }
     auto transferred = accessor.transfer(desc, src, tx_len, dst, rx_len);
     (void)accessor.endAccess();
@@ -80,7 +80,7 @@ inline result_t<bus::TransferTotals> transferI2cThroughAccessor(i2c::IBus& bus, 
     i2c::MasterAccessor accessor{bus, config};
     auto begun = accessor.beginAccess();
     if (!begun.has_value()) {
-        return m5::stl::make_unexpected(begun.error());
+        return lhal::v2::make_unexpected(begun.error());
     }
     auto transferred = accessor.transfer(desc, src, tx_len, dst, rx_len);
     (void)accessor.endAccess();
@@ -150,7 +150,7 @@ protected:
         ++read_pin_calls;
         return (value & pin_mask) != 0;
     }
-    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, types::gpio_mode_t) override
+    lhal::v2::result_t<void> _setPinModeEncoded(uint32_t, types::gpio_mode_t) override
     {
         return {};
     }
@@ -271,7 +271,7 @@ inline result_t<void> pollGpioEventBody(remote::RemoteServerHandler& handler, st
 
     auto poll = remote::RemoteServerHandler::poll(&handler, enc);
     if (!poll.has_value()) {
-        return m5::stl::make_unexpected(poll.error());
+        return lhal::v2::make_unexpected(poll.error());
     }
     pumpValue(enc);
     SessionPair::transfer(enc.output(), frames.sink());
@@ -284,7 +284,7 @@ inline result_t<void> decodeGpioEventBody(const std::vector<uint8_t>& event_body
     remote::EventDecoder decoder;
     auto run = decoder.decode({event_body.data(), event_body.size()}, &GpioEventCapture::onEvent, &capture);
     if (!run.has_value()) {
-        return m5::stl::make_unexpected(run.error());
+        return lhal::v2::make_unexpected(run.error());
     }
     return {};
 }
@@ -329,7 +329,7 @@ public:
         while (done < limit && src != nullptr && !src->eof()) {
             auto p = src->peek(limit - done);
             if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
+                return lhal::v2::make_unexpected(p.error());
             }
             if (p.value().size == 0) {
                 break;
@@ -337,7 +337,7 @@ public:
             bytes.insert(bytes.end(), p.value().data, p.value().data + p.value().size);
             auto adv = src->advance(p.value().size);
             if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
+                return lhal::v2::make_unexpected(adv.error());
             }
             done += p.value().size;
         }
@@ -350,10 +350,10 @@ public:
         const auto count = std::min(len, read_available);
         if (count == 0) return size_t{0};
         auto reserved = dst->reserve(count);
-        if (!reserved.has_value()) return m5::stl::make_unexpected(reserved.error());
+        if (!reserved.has_value()) return lhal::v2::make_unexpected(reserved.error());
         std::memset(reserved->data, 0x39, reserved->size);
         auto committed = dst->commit(reserved->size);
-        if (!committed.has_value()) return m5::stl::make_unexpected(committed.error());
+        if (!committed.has_value()) return lhal::v2::make_unexpected(committed.error());
         return reserved->size;
     }
 
@@ -372,7 +372,7 @@ public:
     result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override
     {
         if (context.runtime.mode == bus::OperationMode::Tx && error::isError(tx_end_error)) {
-            return m5::stl::make_unexpected(tx_end_error);
+            return lhal::v2::make_unexpected(tx_end_error);
         }
         context.runtime.ending = bus::EndState::Released;
         return {};
@@ -392,13 +392,13 @@ public:
     {
         const auto& cfg = context.config;
         last_cfg        = cfg;
-        if (++write_calls > timeout_after_writes) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        if (++write_calls > timeout_after_writes) return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
         const size_t limit = len < max_write_per_call ? len : max_write_per_call;
         size_t done        = 0;
         while (done < limit && src != nullptr && !src->eof()) {
             auto p = src->peek(limit - done);
             if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
+                return lhal::v2::make_unexpected(p.error());
             }
             if (p.value().size == 0) {
                 break;
@@ -406,7 +406,7 @@ public:
             rx_queue.insert(rx_queue.end(), p.value().data, p.value().data + p.value().size);
             auto adv = src->advance(p.value().size);
             if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
+                return lhal::v2::make_unexpected(adv.error());
             }
             done += p.value().size;
         }
@@ -425,7 +425,7 @@ public:
         while (done < limit && dst != nullptr && !dst->closed() && !rx_queue.empty()) {
             auto rsv = dst->reserve(limit - done);
             if (!rsv.has_value()) {
-                return m5::stl::make_unexpected(rsv.error());
+                return lhal::v2::make_unexpected(rsv.error());
             }
             if (rsv.value().size == 0) {
                 break;
@@ -435,7 +435,7 @@ public:
             rx_queue.erase(rx_queue.begin(), rx_queue.begin() + static_cast<std::vector<uint8_t>::difference_type>(n));
             auto commit = dst->commit(n);
             if (!commit.has_value()) {
-                return m5::stl::make_unexpected(commit.error());
+                return lhal::v2::make_unexpected(commit.error());
             }
             done += n;
         }
@@ -507,7 +507,7 @@ public:
     {
         context.runtime.ending = end_error == error::error_t::OK ? bus::EndState::Released : bus::EndState::Unknown;
         if (end_error != error::error_t::OK) {
-            return m5::stl::make_unexpected(end_error);
+            return lhal::v2::make_unexpected(end_error);
         }
         return {};
     }
@@ -529,7 +529,7 @@ protected:
         while (consumed < tx_len && src != nullptr && !src->eof()) {
             auto p = src->peek(tx_len - consumed);
             if (!p.has_value()) {
-                return m5::stl::make_unexpected(p.error());
+                return lhal::v2::make_unexpected(p.error());
             }
             if (p.value().size == 0) {
                 break;
@@ -537,7 +537,7 @@ protected:
             tx_bytes.insert(tx_bytes.end(), p.value().data, p.value().data + p.value().size);
             auto adv = src->advance(p.value().size);
             if (!adv.has_value()) {
-                return m5::stl::make_unexpected(adv.error());
+                return lhal::v2::make_unexpected(adv.error());
             }
             consumed += p.value().size;
         }
@@ -547,7 +547,7 @@ protected:
         if (rx_step != 0 && dst != nullptr) {
             auto rsv = dst->reserve(rx_step);
             if (!rsv.has_value()) {
-                return m5::stl::make_unexpected(rsv.error());
+                return lhal::v2::make_unexpected(rsv.error());
             }
             const size_t n = rsv.value().size < rx_step ? rsv.value().size : rx_step;
             for (size_t i = 0; i < n; ++i) {
@@ -555,7 +555,7 @@ protected:
             }
             auto commit = dst->commit(n);
             if (!commit.has_value()) {
-                return m5::stl::make_unexpected(commit.error());
+                return lhal::v2::make_unexpected(commit.error());
             }
             rx_cursor += n;
             totals.rx = n;
@@ -635,7 +635,7 @@ protected:
         if (error::isError(begin_error)) {
             context.runtime.ending       = bus::EndState::Stuck;
             context.runtime.ending_error = error::error_t::INVALID_ARGUMENT;
-            return m5::stl::make_unexpected(begin_error);
+            return lhal::v2::make_unexpected(begin_error);
         }
         return {};
     }
@@ -652,7 +652,7 @@ protected:
         ++stream_calls;
         ++transfer_calls;
         EXPECT_EQ(rx_len, 0u);
-        if (error::isError(start_error)) return m5::stl::make_unexpected(start_error);
+        if (error::isError(start_error)) return lhal::v2::make_unexpected(start_error);
         _source    = src;
         _remaining = tx_len;
         return {};
@@ -695,7 +695,7 @@ protected:
     {
         if (error::isError(reap_error)) {
             _source = nullptr;
-            return m5::stl::make_unexpected(reap_error);
+            return lhal::v2::make_unexpected(reap_error);
         }
         return !transferBusyBackend(context);
     }
@@ -712,7 +712,7 @@ protected:
         drainChunk();
         _source                = nullptr;
         const auto transferred = std::exchange(_transferred, 0);
-        if (error::isError(_error)) return m5::stl::make_unexpected(std::exchange(_error, error::error_t::OK));
+        if (error::isError(_error)) return lhal::v2::make_unexpected(std::exchange(_error, error::error_t::OK));
         return bus::TransferTotals{transferred, 0};
     }
 
@@ -733,8 +733,8 @@ protected:
     result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override
     {
         ++recoveries;
-        if (error::isError(reap_error)) return m5::stl::make_unexpected(reap_error);
-        if (end_stuck) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        if (error::isError(reap_error)) return lhal::v2::make_unexpected(reap_error);
+        if (end_stuck) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         drainChunk();
         return {};
     }
@@ -798,7 +798,7 @@ protected:
             last_addr = cfg.address;
 
             if (cfg.address != ack_addr) {
-                return m5::stl::make_unexpected(error::error_t::I2C_NO_ACK);
+                return lhal::v2::make_unexpected(error::error_t::I2C_NO_ACK);
             }
             if (desc.prefix_len == 0 && tx_len == 0 && rx_len == 0) {
                 ++probe_calls;
@@ -809,7 +809,7 @@ protected:
             while (consumed < tx_len && src != nullptr && !src->eof()) {
                 auto p = src->peek(tx_len - consumed);
                 if (!p.has_value()) {
-                    return m5::stl::make_unexpected(p.error());
+                    return lhal::v2::make_unexpected(p.error());
                 }
                 if (p.value().size == 0) {
                     break;
@@ -817,7 +817,7 @@ protected:
                 tx_bytes.insert(tx_bytes.end(), p.value().data, p.value().data + p.value().size);
                 auto adv = src->advance(p.value().size);
                 if (!adv.has_value()) {
-                    return m5::stl::make_unexpected(adv.error());
+                    return lhal::v2::make_unexpected(adv.error());
                 }
                 consumed += p.value().size;
             }
@@ -827,7 +827,7 @@ protected:
             while (produced < rx_step && dst != nullptr && !dst->closed()) {
                 auto rsv = dst->reserve(rx_step - produced);
                 if (!rsv.has_value()) {
-                    return m5::stl::make_unexpected(rsv.error());
+                    return lhal::v2::make_unexpected(rsv.error());
                 }
                 if (rsv.value().size == 0) {
                     break;
@@ -841,7 +841,7 @@ protected:
                 }
                 auto commit = dst->commit(n);
                 if (!commit.has_value()) {
-                    return m5::stl::make_unexpected(commit.error());
+                    return lhal::v2::make_unexpected(commit.error());
                 }
                 produced += n;
             }
@@ -850,7 +850,7 @@ protected:
             return {};
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
 
@@ -862,7 +862,7 @@ protected:
             return out;
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
 
@@ -1002,12 +1002,12 @@ private:
         auto& p       = *static_cast<DynamicBusCreatePeer*>(ctx);
         p.last_kind   = kind;
         p.last_bus_id = id;
-        if (!create && p.fail_release) return m5::stl::make_unexpected(p.release_error);
+        if (!create && p.fail_release) return lhal::v2::make_unexpected(p.release_error);
         if (create) {
             ++p.create_count;
             p.last_pin_config.assign(pins.data, pins.data + pins.size);
             if (id >= 4) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+                return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
             switch (kind) {
                 case types::bus_kind_t::I2C:
@@ -1019,7 +1019,7 @@ private:
                 case types::bus_kind_t::I2S:
                     return p._server.runner().registerI2S(id, p._i2s_accs[id]);
                 default:
-                    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+                    return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
             }
         }
         if (p.release_hook) p.release_hook();
@@ -1093,9 +1093,9 @@ public:
         const uint8_t pins[] = {22, 0, 21, 0};
         auto e = encoder.busCreate(types::bus_kind_t::I2C, id, bytecode::kDiscardStoreId, {pins, sizeof(pins)});
         if (e.has_value()) e = encoder.end();
-        if (!e.has_value()) return m5::stl::make_unexpected(e.error());
+        if (!e.has_value()) return lhal::v2::make_unexpected(e.error());
         auto ran = _server.runner().run({bytes, script.written()});
-        if (!ran.has_value()) return m5::stl::make_unexpected(ran.error());
+        if (!ran.has_value()) return lhal::v2::make_unexpected(ran.error());
         return _server.runner().storedCount();
     }
 
@@ -1109,7 +1109,7 @@ private:
     static result_t<void> onBusCreate(void* ctx, bool create, types::bus_kind_t kind, uint8_t id, data::ConstDataSpan)
     {
         auto& p = *static_cast<CapabilityBusCreatePeer*>(ctx);
-        if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        if (kind != types::bus_kind_t::I2C) return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
         if (create) return p._server.runner().registerI2C(id, p._accessor);
         p._server.runner().unregisterI2C(id);
         return {};
@@ -1389,7 +1389,7 @@ inline result_t<void> handleScript(remote::RemoteServerHandler& handler, uint8_t
     uint8_t request[remote::kMaxScriptSize + 5]{};
     const size_t envelope_size = wait_us.has_value() ? 5u : 1u;
     if (script.size > sizeof(request) - envelope_size || (script.size != 0 && script.data == nullptr)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     if (wait_us.has_value()) {
         request[0] = remote::kReqFlagHasWait;
@@ -1509,4 +1509,4 @@ inline bool scriptContainsOpcode(const std::vector<uint8_t>& script, bytecode::O
 
 }  // namespace test_mux_remote
 
-#endif  // M5_HAL_TEST_MUX_REMOTE_FIXTURE_HPP_
+#endif  // LHAL_TEST_MUX_REMOTE_FIXTURE_HPP_

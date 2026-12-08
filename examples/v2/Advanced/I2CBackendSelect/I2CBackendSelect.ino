@@ -11,7 +11,7 @@
 
 #include <memory>
 
-#if defined(ARDUINO_ARCH_ESP32) && M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
+#if defined(ARDUINO_ARCH_ESP32) && LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
 #include <Wire.h>
 #endif
 
@@ -78,7 +78,7 @@ void setup()
     switch (SELECTION) {
         case Selection::Portable: {
             // Use the provider selected when compiling M5HAL (normally Arduino on Arduino-ESP32).
-            // -DM5HAL_CONFIG_VARIANT_I2C=M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE
+            // -DM5HAL_CONFIG_VARIANT_I2C=LHAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE
             // selects software for portable acquisition and changes which native
             // policies are offered. Logical allocation and direct construction
             // can still use the ESP-IDF controller.
@@ -111,7 +111,7 @@ void setup()
             return;
         }
         case Selection::BorrowedWire: {
-#if defined(ARDUINO_ARCH_ESP32) && M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
+#if defined(ARDUINO_ARCH_ESP32) && LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
             // The Arduino provider uses this Wire object. The sketch starts and owns it.
             if (!Wire.begin(PIN_SDA, PIN_SCL)) {
                 reportFailure(m5hal::error::error_t::IO_ERROR);
@@ -129,7 +129,7 @@ void setup()
             return;
         }
         case Selection::DirectEspIdf: {
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_I2C_HAS_MASTER
             // Create the ESP-IDF hardware implementation directly.
             std::unique_ptr<m5hal::i2c::Bus_espidf> bus{new m5hal::i2c::Bus_espidf()};
             auto initialized = bus->init(cfg);
@@ -174,7 +174,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

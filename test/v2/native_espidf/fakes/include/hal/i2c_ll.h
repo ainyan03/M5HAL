@@ -12,7 +12,7 @@
 //     soc/i2c_struct.h). These are the ONLY functions a test's assertions
 //     and setup should reason about; a test scripts an ISR event by writing
 //     directly into the `i2c_dev_t` fields these functions read, then calls
-//     m5hal_hostharness::fireLastIsr() (esp_intr_alloc.h) to run the
+//     lhal_hostharness::fireLastIsr() (esp_intr_alloc.h) to run the
 //     captured handler synchronously. See ../../README.md.
 //
 // I2C_LL_GET_HW(port) returns a pointer to a process-wide singleton per
@@ -48,17 +48,17 @@
 #define I2C_SLAVE_STRETCH_INT_ENA_M  (1u << 3)
 #define I2C_LL_INTR_MASK \
     (I2C_RXFIFO_WM_INT_ENA_M | I2C_TXFIFO_WM_INT_ENA_M | I2C_TRANS_COMPLETE_INT_ENA_M | I2C_SLAVE_STRETCH_INT_ENA_M)
-#if defined(M5HAL_TEST_ESPIDF_I2C_MASTER_GEN4_XTAL)
+#if defined(LHAL_TEST_ESPIDF_I2C_MASTER_GEN4_XTAL)
 #define I2C_LL_MAX_TIMEOUT 31u
-#elif defined(M5HAL_TEST_ESPIDF_I2C_MASTER_GEN4)
+#elif defined(LHAL_TEST_ESPIDF_I2C_MASTER_GEN4)
 #define I2C_LL_MAX_TIMEOUT 0xFFFFFu
-#elif defined(M5HAL_TEST_ESPIDF_I2C_MASTER_GEN5)
+#elif defined(LHAL_TEST_ESPIDF_I2C_MASTER_GEN5)
 #define I2C_LL_MAX_TIMEOUT 31u
 #else
 #define I2C_LL_MAX_TIMEOUT 0xFFFFFFFFu
 #endif
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 enum class I2cClockEvent : uint8_t {
     BusEnable,
@@ -84,23 +84,23 @@ inline i2c_dev_t& i2cDeviceFor(i2c_port_t)
     return device;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
-#define I2C_LL_GET_HW(port) (&::m5hal_hostharness::i2cDeviceFor(port))
+#define I2C_LL_GET_HW(port) (&::lhal_hostharness::i2cDeviceFor(port))
 
 // ---- init-only / config --------------------------------------------------
 inline void i2c_ll_enable_bus_clock(i2c_port_t, bool enable)
 {
-    m5hal_hostharness::i2cClockTrace().push_back(enable ? m5hal_hostharness::I2cClockEvent::BusEnable
-                                                        : m5hal_hostharness::I2cClockEvent::BusDisable);
+    lhal_hostharness::i2cClockTrace().push_back(enable ? lhal_hostharness::I2cClockEvent::BusEnable
+                                                        : lhal_hostharness::I2cClockEvent::BusDisable);
 }
 inline void i2c_ll_reset_register(i2c_port_t)
 {
 }
 inline void i2c_ll_enable_controller_clock(i2c_dev_t*, bool enable)
 {
-    m5hal_hostharness::i2cClockTrace().push_back(enable ? m5hal_hostharness::I2cClockEvent::ControllerEnable
-                                                        : m5hal_hostharness::I2cClockEvent::ControllerDisable);
+    lhal_hostharness::i2cClockTrace().push_back(enable ? lhal_hostharness::I2cClockEvent::ControllerEnable
+                                                        : lhal_hostharness::I2cClockEvent::ControllerDisable);
 }
 inline void i2c_ll_set_source_clk(i2c_dev_t*, i2c_clock_source_t)
 {

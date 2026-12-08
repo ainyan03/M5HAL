@@ -22,7 +22,7 @@ M5HAL v2 は短寿命の作業領域を扱うための memory allocator を持�
 
 配置は`m5::hal::v2::memory`とする。`usage_t`が用途、`Allocator`がpoolとfallbackの選択、
 `TempBuffer`が一時bufferのRAII所有を表す。宣言と既定引数の正本は
-[allocator.hpp](../../src/m5_hal/hal/v2/memory/allocator.hpp)とし、この文書では所有権と再確保の意味論を定める。
+[allocator.hpp](../../src/lhal/v2/hal/memory/allocator.hpp)とし、この文書では所有権と再確保の意味論を定める。
 
 ```cpp
 enum class usage_t : uint8_t {
@@ -95,7 +95,7 @@ block countは最大32なので、bitmapは`uint32_t`一つで持つ。
 
 pool の先頭は 64 byte 境界に揃える（全環境共通）。ESP-IDF では Allocator を含むオブジェクトの配置にかかわらず、pool の領域を DMA 対応の内部 RAM に確保する。block サイズが 64 byte の倍数でない設定で各 run の開始位置を 64 byte 境界に選別するのは ESP_PLATFORM のときだけであり、それ以外では run の整列は保証しない。
 
-実際の型定義 (`FixedBlockPool<BlockSize, BlockCount>`) は [pool.hpp](../../src/m5_hal/hal/v2/memory/pool.hpp) を正本とする。
+実際の型定義 (`FixedBlockPool<BlockSize, BlockCount>`) は [pool.hpp](../../src/lhal/v2/hal/memory/pool.hpp) を正本とする。
 `bitmap_` は 1 bit = 1 block。`block_counts_[head]` は、その head block から何 blocks を確保したかを持つ。head 以外の `block_counts_` は 0 のまま。
 
 解放時は pointer が pool 範囲内かつ block boundary 上にあることを確認し、`block_counts_[index]` の値から該当 bit 範囲を clear する。pool 外 pointer は `false` を返し、`Allocator` 側が fallback free へ回す。

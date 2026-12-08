@@ -9,8 +9,8 @@
 #include <Wire.h>
 
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/remote/server_connection_wiring.hpp>
-#include <m5_hal/hal/v2/remote/server_handler.hpp>
+#include <lhal/v2/hal/remote/server_connection_wiring.hpp>
+#include <lhal/v2/hal/remote/server_handler.hpp>
 
 namespace m5hal = m5::hal::v2;
 

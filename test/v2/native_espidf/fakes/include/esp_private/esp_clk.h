@@ -3,9 +3,9 @@
 #include <i2c_master_trace.hpp>
 inline int esp_clk_apb_freq()
 {
-    return static_cast<int>(m5hal_hostharness::i2cMaster.apb_hz);
+    return static_cast<int>(lhal_hostharness::i2cMaster.apb_hz);
 }
 inline int esp_clk_xtal_freq()
 {
-    return static_cast<int>(m5hal_hostharness::i2cMaster.source_hz);
+    return static_cast<int>(lhal_hostharness::i2cMaster.source_hz);
 }

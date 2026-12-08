@@ -6,13 +6,13 @@
 
 // pool header is not yet wired into the M5_Hal umbrella (that lands
 // with the BusView in a later commit); include it directly for this unit.
-#include <m5_hal/hal/v2/bus/hw_pool.hpp>
+#include <lhal/v2/hal/bus/hw_pool.hpp>
 
 // bus::HwControllerPool — the per-kind silicon budget.
 // Pure lease bookkeeping over a bitmask; no hardware or I/O involved.
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 }  // namespace
 
 TEST(HwControllerPool, AcquireUntilFullThenNone)
@@ -192,7 +192,7 @@ TEST(HwControllerPool, ClaimExternalOutOfRangeFails)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

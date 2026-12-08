@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5HAL_TEST_V2_BUILD_CHECK_BUILD_CHECK_HPP_
-#define M5HAL_TEST_V2_BUILD_CHECK_BUILD_CHECK_HPP_
+#ifndef LHAL_TEST_V2_BUILD_CHECK_BUILD_CHECK_HPP_
+#define LHAL_TEST_V2_BUILD_CHECK_BUILD_CHECK_HPP_
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/limited.hpp>
-#include <m5_hal/hal/v2/data/ring.hpp>
+#include <lhal/v2/hal/data/limited.hpp>
+#include <lhal/v2/hal/data/ring.hpp>
 #include <m5_hal/hal/v0/build_support.hpp>
 
 #if defined(ARDUINO)
@@ -14,7 +14,7 @@
 #endif
 
 #if defined(ESP_PLATFORM)
-#include <m5_hal/variants/frameworks/espidf/detail/espidf_version.hpp>
+#include <lhal/v2/variants/frameworks/espidf/detail/espidf_version.hpp>
 #endif
 
 #include <cstddef>
@@ -143,7 +143,7 @@ protected:
             while (tx != nullptr && !tx->eof()) {
                 auto span = tx->peek(16);
                 if (!span.has_value()) {
-                    return ::m5::stl::make_unexpected(span.error());
+                    return ::lhal::v2::make_unexpected(span.error());
                 }
                 if (span->size == 0) {
                     break;
@@ -151,13 +151,13 @@ protected:
                 done += span->size;
                 auto advanced = tx->advance(span->size);
                 if (!advanced.has_value()) {
-                    return ::m5::stl::make_unexpected(advanced.error());
+                    return ::lhal::v2::make_unexpected(advanced.error());
                 }
             }
             while (rx != nullptr && !rx->closed()) {
                 auto span = rx->reserve(16);
                 if (!span.has_value()) {
-                    return ::m5::stl::make_unexpected(span.error());
+                    return ::lhal::v2::make_unexpected(span.error());
                 }
                 if (span->size == 0) {
                     break;
@@ -165,7 +165,7 @@ protected:
                 done += span->size;
                 auto committed = rx->commit(span->size);
                 if (!committed.has_value()) {
-                    return ::m5::stl::make_unexpected(committed.error());
+                    return ::lhal::v2::make_unexpected(committed.error());
                 }
             }
             (void)done;
@@ -219,7 +219,7 @@ protected:
         while (tx != nullptr && !tx->eof()) {
             auto span = tx->peek(16);
             if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
+                return ::lhal::v2::make_unexpected(span.error());
             }
             if (span->size == 0) {
                 break;
@@ -227,13 +227,13 @@ protected:
             done += span->size;
             auto advanced = tx->advance(span->size);
             if (!advanced.has_value()) {
-                return ::m5::stl::make_unexpected(advanced.error());
+                return ::lhal::v2::make_unexpected(advanced.error());
             }
         }
         while (rx != nullptr && !rx->closed()) {
             auto span = rx->reserve(16);
             if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
+                return ::lhal::v2::make_unexpected(span.error());
             }
             if (span->size == 0) {
                 break;
@@ -241,7 +241,7 @@ protected:
             done += span->size;
             auto committed = rx->commit(span->size);
             if (!committed.has_value()) {
-                return ::m5::stl::make_unexpected(committed.error());
+                return ::lhal::v2::make_unexpected(committed.error());
             }
         }
         (void)done;
@@ -271,7 +271,7 @@ protected:
         while (tx != nullptr && !tx->eof() && done < len) {
             auto span = tx->peek(len - done);
             if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
+                return ::lhal::v2::make_unexpected(span.error());
             }
             if (span->size == 0) {
                 break;
@@ -279,7 +279,7 @@ protected:
             done += span->size;
             auto advanced = tx->advance(span->size);
             if (!advanced.has_value()) {
-                return ::m5::stl::make_unexpected(advanced.error());
+                return ::lhal::v2::make_unexpected(advanced.error());
             }
         }
         return done;
@@ -293,7 +293,7 @@ protected:
         while (rx != nullptr && !rx->closed() && done < len) {
             auto span = rx->reserve(len - done);
             if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
+                return ::lhal::v2::make_unexpected(span.error());
             }
             if (span->size == 0) {
                 break;
@@ -301,7 +301,7 @@ protected:
             done += span->size;
             auto committed = rx->commit(span->size);
             if (!committed.has_value()) {
-                return ::m5::stl::make_unexpected(committed.error());
+                return ::lhal::v2::make_unexpected(committed.error());
             }
         }
         return done;
@@ -357,7 +357,7 @@ static_assert(std::is_same<::m5::hal::v2::spi::BusConfig, ::m5::hal::v2::spi::IB
 static_assert(std::is_same<::m5::hal::v2::uart::BusConfig, ::m5::hal::v2::uart::IBusConfig>::value);
 static_assert(std::is_same<::m5::hal::v2::i2s::BusConfig, ::m5::hal::v2::i2s::IBusConfig>::value);
 static_assert(std::is_same<::m5::hal::v2::pdm::BusConfig, ::m5::hal::v2::pdm::IBusConfig>::value);
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2C != M5HAL_V2_VARIANT_ID_NONE, "some variant must provide I2C");
+static_assert(LHAL_V2_SELECTED_VARIANT_I2C != LHAL_V2_VARIANT_ID_NONE, "some variant must provide I2C");
 // BusView::acquire returns a handle; the process-wide bus registry owns the bus.
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::i2c::BusConfig&>())),
@@ -369,32 +369,32 @@ static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::uart::BusView&>(
                                std::declval<::m5::hal::v2::uart::BusHandle>())),
                            ::m5::hal::v2::result_t<void>>::value);
 #if defined(ARDUINO)
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins the I2C BusConfig alias when present");
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::i2c::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::TwoWire&>()))),
                            ::m5::hal::v2::result_t<::m5::hal::v2::i2c::BusHandle>>::value);
-#elif defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+#elif defined(ESP_PLATFORM) && LHAL_ESPIDF_I2C_HAS_MASTER
+static_assert(LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins the I2C BusConfig alias on a plain IDF build");
 #elif !defined(ESP_PLATFORM)
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE,
+static_assert(LHAL_V2_SELECTED_VARIANT_I2C == LHAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE,
               "scan order: software provides I2C on a plain host build");
 #endif
 
 #if defined(ARDUINO)
-static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins SPI when present");
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::spi::BusView&>().acquire(
                                std::declval<const ::m5::hal::v2::spi::BusConfig&>(),
                                ::m5::hal::v2::native::borrowed(std::declval<::SPIClass&>()))),
                            ::m5::hal::v2::result_t<::m5::hal::v2::spi::BusHandle>>::value);
-#elif defined(ESP_PLATFORM) && M5HAL_ESPIDF_SPI_HAS_MASTER
-static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+#elif defined(ESP_PLATFORM) && LHAL_ESPIDF_SPI_HAS_MASTER
+static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins SPI on a plain IDF build");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_SPI == M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE,
+static_assert(LHAL_V2_SELECTED_VARIANT_SPI == LHAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE,
               "scan order: software provides the SPI fallback");
 #endif
 
@@ -421,7 +421,7 @@ static_assert(detail::IsNativeProviderSpecialized<
               "Arduino must specialize the UART NativeProvider for a borrowed Stream");
 #endif
 
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_I2C_HAS_MASTER_GEN5
 static_assert(::m5::hal::v2::i2c::detail_espidf_i2c::kPortableControllerAuto == -1,
               "gen5 portable I2C must retain ESP-IDF HP-controller auto selection");
 static_assert(std::is_same<decltype(std::declval<::m5::hal::v2::i2c::BusView&>().acquire(
@@ -449,48 +449,48 @@ static_assert(
     "ESP-IDF must specialize the UART NativeProvider for a managed NativePort");
 #endif
 
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2S_HAS_STD
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2S == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_I2S_HAS_STD
+static_assert(LHAL_V2_SELECTED_VARIANT_I2S == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf provides I2S when supported by this IDF target");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_I2S == M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_I2S == LHAL_V2_VARIANT_ID_NONE,
               "standard builds without an ESP-IDF I2S provider leave I2S unselected");
 #endif
 
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_PDM_HAS_RX_PCM
-static_assert(M5HAL_V2_SELECTED_VARIANT_PDM == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_PDM_HAS_RX_PCM
+static_assert(LHAL_V2_SELECTED_VARIANT_PDM == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf provides PDM when supported by this IDF target");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_PDM == M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_PDM == LHAL_V2_VARIANT_ID_NONE,
               "standard builds without an ESP-IDF PDM provider leave PDM unselected");
 #endif
 
 #if defined(ARDUINO)
-static_assert(M5HAL_V2_SELECTED_VARIANT_UART == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_UART == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins UART when present");
 #elif defined(ESP_PLATFORM)
-static_assert(M5HAL_V2_SELECTED_VARIANT_UART == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+static_assert(LHAL_V2_SELECTED_VARIANT_UART == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins UART on a plain IDF build");
-#elif M5HAL_FRAMEWORK_HAS_POSIX && M5HAL_CONFIG_POSIX_UART
-static_assert(M5HAL_V2_SELECTED_VARIANT_UART == M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
+#elif LHAL_FRAMEWORK_HAS_POSIX && LHAL_CONFIG_POSIX_UART
+static_assert(LHAL_V2_SELECTED_VARIANT_UART == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
               "scan order: posix provides UART on a plain host build");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_UART == M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_UART == LHAL_V2_VARIANT_ID_NONE,
               "a standard build without a UART offer must report NONE");
 #endif
 
 #if defined(ESP_PLATFORM)
-static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_VARIANT_ID_PLATFORM_ESP32,
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_PLATFORM_ESP32,
               "scan order: the platform variant wins GPIO on the ESP32 family");
 // Detection and selection share one id registry, so the cross
 // comparison is direct: the detected platform's variant wins GPIO.
-static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID,
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_DETECTED_PLATFORM_VARIANT_ID,
               "the detected platform's variant should win GPIO on ESP32");
 #elif defined(ARDUINO)
-static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino provides GPIO on non-ESP Arduino targets");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_GPIO == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: the stub fallback provides GPIO on a plain host build");
 #endif
 
@@ -498,13 +498,13 @@ static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_VARIANT_ID_FRAMEWORK_ST
 // runtime resolves in the EARLY scan (hal/v2/runtime/runtime.hpp) and can
 // never be NONE — the stub fallback always offers it; the expectations
 // below pin the per-environment winner and the flat/alias identity.
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME != M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME != LHAL_V2_VARIANT_ID_NONE,
               "some variant must provide runtime (time functions)");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX != M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX != LHAL_V2_VARIANT_ID_NONE,
               "some variant must provide runtime::Mutex (bus::IBus embeds it)");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK != M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK != LHAL_V2_VARIANT_ID_NONE,
               "some variant must provide runtime::Task");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT != M5HAL_V2_VARIANT_ID_NONE,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT != LHAL_V2_VARIANT_ID_NONE,
               "some variant must provide runtime::Event (the ServiceRunner idle wait blocks on it)");
 using selected_runtime_task_t = ::m5::hal::v2::runtime::Task;
 static_assert(std::is_same<decltype(std::declval<selected_runtime_task_t&>().start(nullptr, nullptr)),
@@ -515,91 +515,91 @@ static_assert(std::is_same<decltype(std::declval<selected_runtime_task_t&>().joi
 static_assert(std::is_same<decltype(std::declval<const selected_runtime_task_t&>().joinable()), bool>::value,
               "runtime::Task::joinable remains a plain state query");
 #if defined(ARDUINO) && defined(ESP_PLATFORM)
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins the runtime time injection when present");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Mutex on arduino (FreeRTOS-hosted)");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Task on arduino (FreeRTOS-hosted)");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::frameworks::freertos::hal::v2::runtime::Mutex>::value,
+    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::v2::frameworks::freertos::hal::runtime::Mutex>::value,
     "the unsuffixed name and the freertos variant type must be the same entity");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Event on arduino (a stub win here would turn the "
               "idle runner into a busy loop)");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::frameworks::freertos::hal::v2::runtime::Event>::value,
+    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::v2::frameworks::freertos::hal::runtime::Event>::value,
     "the unsuffixed name and the freertos variant type must be the same entity");
 #elif defined(ARDUINO)
 // Allowlisted non-ESP32 Arduino core (see _checker.hpp): no detected FreeRTOS
 // or <thread> — arduino still wins the time
 // injection, but Mutex/Event fall through to the stub fallback (single-task
 // fakes; see stub/hal/runtime/runtime.hpp).
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO,
               "scan order: arduino wins the runtime time injection when present");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: no freertos/posix here, so the stub fake backs runtime::Mutex");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: no freertos/posix here, so the stub fake backs runtime::Task");
 static_assert(M5HAL_DETAIL_V0_IMPLEMENTATION_SUPPORTED_ == 0,
               "the installed library must compile v0 as an empty TU on non-ESP Arduino cores");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::frameworks::stub::hal::v2::runtime::Mutex>::value,
+    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::v2::frameworks::stub::hal::runtime::Mutex>::value,
     "the unsuffixed name and the stub variant type must be the same entity");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: no freertos/posix here, so the stub fake backs runtime::Event");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::frameworks::stub::hal::v2::runtime::Event>::value,
+    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::v2::frameworks::stub::hal::runtime::Event>::value,
     "the unsuffixed name and the stub variant type must be the same entity");
 #elif defined(ESP_PLATFORM)
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME == M5HAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_ESPIDF,
               "scan order: espidf wins the runtime time injection on a plain IDF build");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Mutex on espidf (FreeRTOS-hosted)");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Task on espidf (FreeRTOS-hosted)");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::frameworks::freertos::hal::v2::runtime::Mutex>::value,
+    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::v2::frameworks::freertos::hal::runtime::Mutex>::value,
     "the unsuffixed name and the freertos variant type must be the same entity");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS,
               "scan order: freertos wins runtime::Event on espidf (a stub win here would turn the "
               "idle runner into a busy loop)");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::frameworks::freertos::hal::v2::runtime::Event>::value,
+    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::v2::frameworks::freertos::hal::runtime::Event>::value,
     "the unsuffixed name and the freertos variant type must be the same entity");
-#elif M5HAL_FRAMEWORK_HAS_POSIX
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME == M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
+#elif LHAL_FRAMEWORK_HAS_POSIX
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
               "scan order: posix provides runtime on a plain host build");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
               "scan order: posix provides runtime::Mutex on a plain host build");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK == M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
               "scan order: posix provides runtime::Task on a plain host build");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::frameworks::posix::hal::v2::runtime::Mutex>::value,
+    std::is_same<::m5::hal::v2::runtime::Mutex, ::m5::variants::v2::frameworks::posix::hal::runtime::Mutex>::value,
     "the unsuffixed name and the posix variant type must be the same entity");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX,
               "scan order: posix provides runtime::Event on a plain host build");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::frameworks::posix::hal::v2::runtime::Event>::value,
+    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::v2::frameworks::posix::hal::runtime::Event>::value,
     "the unsuffixed name and the posix variant type must be the same entity");
 #else
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: the stub fake backs runtime when no other variant offers it");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: the stub fake backs runtime::Mutex when no other variant offers it");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: the stub fake backs runtime::Task when no other variant offers it");
-static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+static_assert(LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT == LHAL_V2_VARIANT_ID_FRAMEWORK_STUB,
               "scan order: the stub fake backs runtime::Event when no other variant offers it");
 static_assert(
-    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::frameworks::stub::hal::v2::runtime::Event>::value,
+    std::is_same<::m5::hal::v2::runtime::Event, ::m5::variants::v2::frameworks::stub::hal::runtime::Event>::value,
     "the unsuffixed name and the stub variant type must be the same entity");
 #endif
 
 // ---- Typed registry mirror ------------------------------------
 // The enum and name table derive from the ids.hpp X-macro list; pin the
 // PP face and the typed face to the same values / spellings.
-static_assert(static_cast<uint16_t>(::m5::hal::v2::variant_id_t::PLATFORM_ESP32) == M5HAL_V2_VARIANT_ID_PLATFORM_ESP32,
+static_assert(static_cast<uint16_t>(::m5::hal::v2::variant_id_t::PLATFORM_ESP32) == LHAL_V2_VARIANT_ID_PLATFORM_ESP32,
               "variant_id_t must mirror the PP registry values");
 static_assert(::m5::hal::v2::variantIdName(::m5::hal::v2::variant_id_t::FRAMEWORK_ARDUINO)[0] == 'F',
               "variantIdName must resolve registry names");
@@ -934,7 +934,7 @@ inline void compileArduinoApiSurface(void)
 #if defined(ESP_PLATFORM)
 inline void compileEspidfApiSurface(void)
 {
-#if M5HAL_ESPIDF_I2C_HAS_MASTER
+#if LHAL_ESPIDF_I2C_HAS_MASTER
     ::m5::hal::v2::i2c::BusConfig i2c_cfg;
     i2c_cfg.pin_scl = 22;
     i2c_cfg.pin_sda = 21;
@@ -946,7 +946,7 @@ inline void compileEspidfApiSurface(void)
     detail::useResult(i2c_pin_cfg);
 #endif
 
-#if M5HAL_ESPIDF_I2C_SLAVE_LL || M5HAL_ESPIDF_I2C_SLAVE_LL_BE
+#if LHAL_ESPIDF_I2C_SLAVE_LL || LHAL_ESPIDF_I2C_SLAVE_LL_BE
     // Keep the direct ISR backend linked into the official component-build ELF
     // so the post-link IRAM audit verifies every target instead of accepting a
     // backend discarded by section GC.
@@ -958,7 +958,7 @@ inline void compileEspidfApiSurface(void)
     detail::useResult(slave_bus.close());
 #endif
 
-#if M5HAL_ESPIDF_SPI_HAS_MASTER
+#if LHAL_ESPIDF_SPI_HAS_MASTER
     ::m5::hal::v2::spi::BusConfig spi_cfg;
     static_assert(sizeof(::m5::hal::v2::spi::Bus_espidf) > 0, "ESP-IDF SPI Bus type must be visible");
     detail::useResult(spi_cfg);
@@ -971,7 +971,7 @@ inline void compileEspidfApiSurface(void)
     // Linked on every ESP build, Arduino-ESP32 included (see compileArduinoApiSurface).
     detail::linkFunction(
         &::m5::hal::v2::uart::NativeProvider<::m5::hal::v2::native::Managed<::m5::hal::v2::uart::NativePort>>::acquire);
-#if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+#if LHAL_ESPIDF_I2C_HAS_MASTER_GEN5
     detail::linkFunction(&::m5::hal::v2::i2c::NativeProvider<
                          ::m5::hal::v2::native::Borrowed<::m5::hal::v2::i2c::NativeMasterBus>>::acquire);
 #endif
@@ -1013,7 +1013,7 @@ inline void compileGpioCapabilityApiSurface(void)
 }
 #endif
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 // Host POSIX UART variant surface. On a plain POSIX host build posix is the
 // flat-injected UART provider; this references its suffixed variant type to
 // keep CI honest about the exposure. Compile/surface only: it never opens a
@@ -1083,7 +1083,7 @@ inline void compileApiSurface(void)
     compileEspidfApiSurface();
     compileGpioCapabilityApiSurface();
 #endif
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
     compilePosixApiSurface();
 #endif
 }

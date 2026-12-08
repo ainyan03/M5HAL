@@ -91,7 +91,7 @@ struct spi_transaction_ext_t {
 struct spi_device_t {};
 using spi_device_handle_t = spi_device_t*;
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 struct FakeSpiMaster {
     bool bus_initialized                      = false;
@@ -156,11 +156,11 @@ inline void captureSpiMasterData(FakeSpiMaster& state, const spi_transaction_t& 
     }
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline esp_err_t spi_bus_initialize(spi_host_device_t, const spi_bus_config_t* config, int)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (state.bus_initialized) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -172,7 +172,7 @@ inline esp_err_t spi_bus_initialize(spi_host_device_t, const spi_bus_config_t* c
 
 inline esp_err_t spi_bus_free(spi_host_device_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (!state.bus_initialized || state.device_added) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -185,7 +185,7 @@ inline esp_err_t spi_bus_add_device(spi_host_device_t, const spi_device_interfac
                                     spi_device_handle_t* out_handle)
 {
     static spi_device_t device;
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (!state.bus_initialized || state.device_added || out_handle == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -200,7 +200,7 @@ inline esp_err_t spi_bus_add_device(spi_host_device_t, const spi_device_interfac
 
 inline esp_err_t spi_bus_remove_device(spi_device_handle_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (!state.device_added || state.bus_acquired || !state.queued.empty()) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -211,7 +211,7 @@ inline esp_err_t spi_bus_remove_device(spi_device_handle_t)
 
 inline esp_err_t spi_device_acquire_bus(spi_device_handle_t device, TickType_t wait)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (device == nullptr || !state.device_added || state.bus_acquired || !state.queued.empty() ||
         wait != portMAX_DELAY) {
         return ESP_ERR_INVALID_ARG;
@@ -223,14 +223,14 @@ inline esp_err_t spi_device_acquire_bus(spi_device_handle_t device, TickType_t w
 
 inline void spi_device_release_bus(spi_device_handle_t)
 {
-    auto& state        = m5hal_hostharness::fakeSpiMaster();
+    auto& state        = lhal_hostharness::fakeSpiMaster();
     state.bus_acquired = false;
     state.call_order.emplace_back("spi_device_release_bus");
 }
 
 inline esp_err_t spi_bus_get_max_transaction_len(spi_host_device_t, size_t* max_bytes)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (!state.device_added || max_bytes == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -240,7 +240,7 @@ inline esp_err_t spi_bus_get_max_transaction_len(spi_host_device_t, size_t* max_
 
 inline esp_err_t spi_device_get_actual_freq(spi_device_handle_t device, int* freq_khz)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (device == nullptr || !state.device_added || freq_khz == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -250,9 +250,9 @@ inline esp_err_t spi_device_get_actual_freq(spi_device_handle_t device, int* fre
 
 inline esp_err_t spi_device_queue_trans(spi_device_handle_t device, spi_transaction_t* transaction, TickType_t)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (device == nullptr || !state.device_added || transaction == nullptr ||
-        !m5hal_hostharness::validSpiMasterLengths(state, *transaction)) {
+        !lhal_hostharness::validSpiMasterLengths(state, *transaction)) {
         return ESP_ERR_INVALID_ARG;
     }
     ++state.queue_attempts;
@@ -273,7 +273,7 @@ inline esp_err_t spi_device_queue_trans(spi_device_handle_t device, spi_transact
 
 inline esp_err_t spi_device_get_trans_result(spi_device_handle_t device, spi_transaction_t** out, TickType_t wait)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (device == nullptr || !state.device_added || out == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -291,7 +291,7 @@ inline esp_err_t spi_device_get_trans_result(spi_device_handle_t device, spi_tra
     state.queued.erase(state.queued.begin());
     // Inspect the TX buffer at completion, while the driver still owns its
     // descriptor. Premature slot reuse must corrupt the captured byte stream.
-    m5hal_hostharness::captureSpiMasterData(state, *completed);
+    lhal_hostharness::captureSpiMasterData(state, *completed);
     *out = completed;
     state.call_order.emplace_back("complete");
     return std::exchange(state.next_result_error, ESP_OK);
@@ -299,11 +299,11 @@ inline esp_err_t spi_device_get_trans_result(spi_device_handle_t device, spi_tra
 
 inline esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transaction_t* transaction)
 {
-    auto& state = m5hal_hostharness::fakeSpiMaster();
+    auto& state = lhal_hostharness::fakeSpiMaster();
     if (device == nullptr || !state.device_added || transaction == nullptr || !state.queued.empty()) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!m5hal_hostharness::validSpiMasterLengths(state, *transaction)) {
+    if (!lhal_hostharness::validSpiMasterLengths(state, *transaction)) {
         return ESP_ERR_INVALID_ARG;
     }
     state.call_order.emplace_back("polling_transmit");
@@ -319,7 +319,7 @@ inline esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_tra
             state.next_poll_data_error = ESP_OK;
             return err;
         }
-        m5hal_hostharness::captureSpiMasterData(state, *transaction);
+        lhal_hostharness::captureSpiMasterData(state, *transaction);
     }
     return ESP_OK;
 }

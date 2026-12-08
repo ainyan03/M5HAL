@@ -10,14 +10,14 @@
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <m5_hal/variants/frameworks/espidf/hal/i2s/chunk_policy.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/i2s/chunk_policy.hpp>
 
 #include <cstdint>
 #include <cstring>
 
 namespace {
 
-namespace policy = m5::hal::v2::i2s::detail_espidf_i2s;
+namespace policy = lhal::v2::i2s::detail_espidf_i2s;
 using policy::ChunkIoStatus;
 
 // -------------------------------------------------------------------------
@@ -383,6 +383,6 @@ TEST(AccumulateSaturating, ExtremeAddsDoNotWrapBeforeClamping)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

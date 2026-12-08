@@ -31,13 +31,13 @@ void setup()
 {
     (void)m5hal::console::begin();
     if (!m5hal::M5_Hal.begin().has_value()) {
-        M5HAL_LOGE("app", "M5_Hal.begin failed");
+        LHAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
 
     auto bus = m5hal::M5_Hal.I2C.acquire(m5hal::i2c::BusConfig{}.setPinSda(PIN_SDA).setPinScl(PIN_SCL));
     if (!bus.has_value()) {
-        M5HAL_LOGE("app", "I2C.acquire failed: %s", m5hal::error::toString(bus.error()));
+        LHAL_LOGE("app", "I2C.acquire failed: %s", m5hal::error::toString(bus.error()));
         return;
     }
     i2c_bus = *bus;
@@ -62,7 +62,7 @@ void setup()
     if (reg.has_value()) {
         m5hal::console::printf("0x%02X reg[0x00] = 0x%02X\n", found, reg.value());
     } else {
-        M5HAL_LOGE("app", "readRegister8 failed: %s", m5hal::error::toString(reg.error()));
+        LHAL_LOGE("app", "readRegister8 failed: %s", m5hal::error::toString(reg.error()));
     }
 }
 

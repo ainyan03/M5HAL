@@ -14,7 +14,7 @@
 //   - first_byte vs inter_byte read timeout selection is progress-driven
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/uart/bus_streaming.hpp>
+#include <lhal/v2/hal/uart/bus_streaming.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
@@ -23,20 +23,20 @@
 #include <vector>
 
 namespace {
-namespace v2    = m5::hal::v2;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-using m5::hal::v2::result_t;
+namespace v2    = lhal::v2;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+using lhal::v2::result_t;
 
 // Bus_streaming subclass whose raw I/O follows a per-call script. Each
 // rawWrite/rawRead consumes one step {accept, err}; an exhausted script
 // accepts everything (so tests only script the interesting prefix).
 class ScriptedStreamBus : public v2::uart::Bus_streaming {
 public:
-    ::m5::hal::v2::result_t<void> endOperationBackend(
-        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    ::lhal::v2::result_t<void> endOperationBackend(
+        ::lhal::v2::bus::OperationContext<::lhal::v2::uart::AccessConfig>& context) override
     {
-        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        context.runtime.ending = ::lhal::v2::bus::EndState::Released;
         return {};
     }
 
@@ -64,7 +64,7 @@ protected:
         write_spans.push_back(len);
         const Step step = takeStep(write_steps);
         if (error::isError(step.err)) {
-            return m5::stl::make_unexpected(step.err);
+            return lhal::v2::make_unexpected(step.err);
         }
         return (overreport_write || step.overreport) ? len + 1 : std::min(step.accept, len);
     }
@@ -73,7 +73,7 @@ protected:
         read_timeouts.push_back(timeout_ms);
         const Step step = takeStep(read_steps);
         if (error::isError(step.err)) {
-            return m5::stl::make_unexpected(step.err);
+            return lhal::v2::make_unexpected(step.err);
         }
         const size_t n = std::min(step.accept, len);
         for (size_t i = 0; i < n; ++i) {
@@ -148,7 +148,7 @@ public:
     result_t<void> advance(size_t n) override
     {
         if (_advances == fail_advance_after) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         ++_advances;
         _pos = std::min(_len, _pos + n);
@@ -229,7 +229,7 @@ public:
         _partial        = std::min(step.accept, n);
         accepted.insert(accepted.end(), _scratch, _scratch + _partial);
         if (error::isError(step.error)) {
-            return m5::stl::make_unexpected(step.error);
+            return lhal::v2::make_unexpected(step.error);
         }
         return {};
     }
@@ -263,9 +263,9 @@ private:
 v2::uart::AccessConfig accessConfig()
 {
     v2::uart::AccessConfig cfg{};
-    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(10);
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(111);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(22);
+    cfg.write_timeout      = lhal::v2::bus::WaitFor::ms(10);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(111);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(22);
     return cfg;
 }
 
@@ -584,6 +584,6 @@ TEST(StreamingDrainPolicy, TransportResetDropsPendingFromOldStream)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

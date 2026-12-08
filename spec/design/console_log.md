@@ -99,7 +99,7 @@ Debug ログの `[D][tag] message` と診断の `[D][file:line] func(): msg` は
 `diag::setSink` は診断イベントを受ける関数用で、バイト列を扱う `data::Sink` は `console::setOutput` に渡す。
 debug ビルドのアサーションはログレベルや出力の有効状態に関係なく stderr へ出力し、プログラムを停止する。
 `NDEBUG` を定義したビルドではアサーションは無効。
-POSIX の `M5HAL_WIRE_DUMP` は利用者が明示する調査機能で、キャプチャを開けない場合は stderr に通知する。
+POSIX の `LHAL_WIRE_DUMP` は利用者が明示する調査機能で、キャプチャを開けない場合は stderr に通知する。
 
 ## 以前のログ・診断からの移行
 

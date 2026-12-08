@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Skeleton tests for the Pin / Port abstraction (encoded-value
 // hiding + assert-based contracts). The stub variant's Port
-// (`m5::hal::v2::gpio::Port_stub`) drives
+// (`lhal::v2::gpio::Port_stub`) drives
 // these native gtests, covering:
 //   - Direct Port operations (write / read / setMode).
 //   - Pin operations (write / read / setMode / getLocalPin).
@@ -21,8 +21,8 @@
 
 namespace {
 
-using ::m5::hal::v2::types::gpio_mode_t;
-using StubPort = ::m5::hal::v2::gpio::Port_stub;
+using ::lhal::v2::types::gpio_mode_t;
+using StubPort = ::lhal::v2::gpio::Port_stub;
 
 TEST(PortSkeleton, PortDirectWriteRead)
 {
@@ -86,7 +86,7 @@ TEST(PortSkeleton, MultiplePortsWithDifferentBase)
 
 TEST(PortSkeleton, DefaultPinIsInvalid)
 {
-    ::m5::hal::v2::gpio::Pin pin{};
+    ::lhal::v2::gpio::Pin pin{};
     EXPECT_FALSE(pin.isValid());
     EXPECT_EQ(pin.getPort(), nullptr);
 }
@@ -95,7 +95,7 @@ TEST(PortSkeleton, DefaultPinIsInvalid)
 
 TEST(PortSkeletonDeathTest, DefaultPinWriteAsserts)
 {
-    ::m5::hal::v2::gpio::Pin pin{};
+    ::lhal::v2::gpio::Pin pin{};
     EXPECT_DEATH({ pin.write(true); }, "Pin is invalid");
 }
 
@@ -107,16 +107,16 @@ TEST(PortSkeleton, AllBitsIndependent)
     // (sanity check on the encoded-value layout).
     StubPort port{32, 0};
     for (uint8_t i = 0; i < 32; ++i) {
-        port.write(static_cast<::m5::hal::v2::types::gpio_local_pin_t>(i), true);
+        port.write(static_cast<::lhal::v2::types::gpio_local_pin_t>(i), true);
     }
     for (uint8_t i = 0; i < 32; ++i) {
-        EXPECT_TRUE(port.read(static_cast<::m5::hal::v2::types::gpio_local_pin_t>(i))) << "bit " << static_cast<int>(i);
+        EXPECT_TRUE(port.read(static_cast<::lhal::v2::types::gpio_local_pin_t>(i))) << "bit " << static_cast<int>(i);
     }
     for (uint8_t i = 0; i < 32; ++i) {
-        port.write(static_cast<::m5::hal::v2::types::gpio_local_pin_t>(i), false);
+        port.write(static_cast<::lhal::v2::types::gpio_local_pin_t>(i), false);
     }
     for (uint8_t i = 0; i < 32; ++i) {
-        EXPECT_FALSE(port.read(static_cast<::m5::hal::v2::types::gpio_local_pin_t>(i)))
+        EXPECT_FALSE(port.read(static_cast<::lhal::v2::types::gpio_local_pin_t>(i)))
             << "bit " << static_cast<int>(i);
     }
 }
@@ -126,6 +126,6 @@ TEST(PortSkeleton, AllBitsIndependent)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

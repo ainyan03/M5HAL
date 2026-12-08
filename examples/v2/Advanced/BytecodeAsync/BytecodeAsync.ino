@@ -63,7 +63,7 @@ struct Button {
     {
         auto resolved = gpio.tryGetPin(number);
         if (!resolved.has_value()) {
-            return m5::stl::make_unexpected(resolved.error());
+            return lhal::v2::make_unexpected(resolved.error());
         }
         pin = *resolved;
         return pin.setMode(m5hal::types::gpio_mode_t::Input);
@@ -84,7 +84,7 @@ Button btn_c{PIN_BTN_C, {}};
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 // A generic lambda rather than a function template: the Arduino IDE
@@ -100,7 +100,7 @@ const auto runScript = [](const char* label, auto build) -> bool {
     }
     auto result = runner.run({script, sink.written()});
     if (!result.has_value()) {
-        M5HAL_LOGE("app", "%s: error %d at offset %u", label, static_cast<int>(result.error()),
+        LHAL_LOGE("app", "%s: error %d at offset %u", label, static_cast<int>(result.error()),
                    static_cast<unsigned>(runner.lastOffset()));
         return false;
     }
@@ -209,7 +209,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

@@ -4,7 +4,7 @@
 #define ARDUINO 10800
 #define ARDUINO_ARCH_RP2040
 
-#if defined(M5HAL_TEST_V0_COMPATIBILITY_SHIM)
+#if defined(LHAL_TEST_V0_COMPATIBILITY_SHIM)
 #include <M5HAL.hpp>
 #else
 #include <M5HAL_v0.hpp>

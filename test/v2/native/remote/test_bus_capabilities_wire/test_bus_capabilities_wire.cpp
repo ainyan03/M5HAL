@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
-#include <m5_hal/hal/v2/remote/bus_capabilities_wire.hpp>
+#include <lhal/v2/hal/remote/bus_capabilities_wire.hpp>
 
 #include <array>
 #include <cstddef>
@@ -11,10 +11,10 @@
 
 namespace {
 
-namespace bus    = m5::hal::v2::bus;
-namespace data   = m5::hal::v2::data;
-namespace error  = m5::hal::v2::error;
-namespace remote = m5::hal::v2::remote;
+namespace bus    = lhal::v2::bus;
+namespace data   = lhal::v2::data;
+namespace error  = lhal::v2::error;
+namespace remote = lhal::v2::remote;
 
 using remote::detail::decodeBusCapabilitiesWire;
 using remote::detail::encodeBusCapabilitiesWire;
@@ -294,6 +294,6 @@ TEST(BusCapabilitiesWire, EncoderReportsCapacityAndNullStorageErrorsWithoutWriti
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

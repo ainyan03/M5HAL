@@ -5,7 +5,7 @@
 // that the console backend does not return a permanent zero.
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/uart/bus_console.hpp>
+#include <lhal/v2/hal/uart/bus_console.hpp>
 
 namespace m5hal = m5::hal::v2;
 

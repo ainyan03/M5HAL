@@ -6,12 +6,12 @@
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 
-namespace m5::hal::v2::test::bus_contract {
+namespace lhal::v2::test::bus_contract {
 
 template <class View>
 void expectStaticCommitSurface(View& view)
 {
-    EXPECT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
+    EXPECT_TRUE(view.commitBuses(lhal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(view.hardwareInUse(), 0u);
 }
 
@@ -53,6 +53,6 @@ void expectStaticLogicalAcquireContract(View& view, LogicalConfig valid_req, Log
     EXPECT_EQ(invalid_intent_result.error(), error::error_t::INVALID_ARGUMENT);
 }
 
-}  // namespace m5::hal::v2::test::bus_contract
+}  // namespace lhal::v2::test::bus_contract
 
 #endif  // TEST_V2_NATIVE_BUS_STATIC_BUS_VIEW_CONTRACT_HPP_

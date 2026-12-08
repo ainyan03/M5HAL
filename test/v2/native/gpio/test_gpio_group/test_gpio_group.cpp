@@ -22,31 +22,31 @@
 
 namespace {
 
-using ::m5::hal::v2::types::extractLocalPin;
-using ::m5::hal::v2::types::extractSlot;
-using ::m5::hal::v2::types::gpio_local_pin_t;
-using ::m5::hal::v2::types::gpio_mode_t;
-using ::m5::hal::v2::types::gpio_number_t;
-using ::m5::hal::v2::types::gpio_slot_t;
-using ::m5::hal::v2::types::makeGpioNumber;
-using StubPort = ::m5::hal::v2::gpio::Port_stub;
+using ::lhal::v2::types::extractLocalPin;
+using ::lhal::v2::types::extractSlot;
+using ::lhal::v2::types::gpio_local_pin_t;
+using ::lhal::v2::types::gpio_mode_t;
+using ::lhal::v2::types::gpio_number_t;
+using ::lhal::v2::types::gpio_slot_t;
+using ::lhal::v2::types::makeGpioNumber;
+using StubPort = ::lhal::v2::gpio::Port_stub;
 
 // Minimal concrete `IGPIO` for tests: wraps a single `stub::Port`
 // and takes its width from the ctor. The internal local pin space
 // is fixed at `0..(width-1)` (Port._base = 0). The caller manages
 // slot assignment by calling `g.addGPIO(this, slot)`. Native-test
 // helper only.
-struct TinyGPIO : public ::m5::hal::v2::gpio::IGPIO {
+struct TinyGPIO : public ::lhal::v2::gpio::IGPIO {
     explicit TinyGPIO(uint8_t width) : _port(width, 0), _width(width)
     {
     }
 
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t local_pin) const override
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t local_pin) const override
     {
         (void)local_pin;
         return &_port;
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t port_index) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t port_index) const override
     {
         (void)port_index;
         return &_port;
@@ -64,7 +64,7 @@ struct TinyGPIO : public ::m5::hal::v2::gpio::IGPIO {
     uint8_t _width;
 };
 
-class ReorderedPort : public ::m5::hal::v2::gpio::IPort {
+class ReorderedPort : public ::lhal::v2::gpio::IPort {
 protected:
     void _writePinEncoded(uint32_t encoded_num, bool value) override
     {
@@ -75,7 +75,7 @@ protected:
     {
         return (_state & (1u << encoded_num)) != 0;
     }
-    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, gpio_mode_t) override
+    lhal::v2::result_t<void> _setPinModeEncoded(uint32_t, gpio_mode_t) override
     {
         return {};
     }
@@ -103,12 +103,12 @@ private:
 // Deliberately maps local pin 0 to port ordinal 1 and local pin 1 to
 // ordinal 0.  This catches code that mistakes a 32-pin bank number for
 // the IGPIO-defined port ordinal.
-struct ReorderedGPIO : public ::m5::hal::v2::gpio::IGPIO {
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t local_pin) const override
+struct ReorderedGPIO : public ::lhal::v2::gpio::IGPIO {
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t local_pin) const override
     {
         return &_ports[local_pin == 0 ? 1 : 0];
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t port_index) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t port_index) const override
     {
         return &_ports[port_index];
     }
@@ -126,12 +126,12 @@ struct ReorderedGPIO : public ::m5::hal::v2::gpio::IGPIO {
 
 // Models framework GPIOs whose pin operations share one stateless IPort
 // while deny/watch masks still use two logical 32-bit port ordinals.
-struct SharedPortGPIO : public ::m5::hal::v2::gpio::IGPIO {
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+struct SharedPortGPIO : public ::lhal::v2::gpio::IGPIO {
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
     {
         return &_port;
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
     {
         return &_port;
     }
@@ -151,12 +151,12 @@ struct SharedPortGPIO : public ::m5::hal::v2::gpio::IGPIO {
     mutable ReorderedPort _port;
 };
 
-struct NullPortGPIO : public ::m5::hal::v2::gpio::IGPIO {
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+struct NullPortGPIO : public ::lhal::v2::gpio::IGPIO {
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
     {
         return nullptr;
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
     {
         return nullptr;
     }
@@ -203,7 +203,7 @@ TEST(MakeGpioNumber, MaxValidSlot127MaxLocal255)
 
 TEST(GPIOGroup, PinAndPortRejectUnknownModeBits)
 {
-    auto* gpio = ::m5::hal::v2::M5_Hal.Gpio.getGPIO(0);
+    auto* gpio = ::lhal::v2::M5_Hal.Gpio.getGPIO(0);
     ASSERT_NE(gpio, nullptr);
     auto* port = gpio->getPort(0);
     ASSERT_NE(port, nullptr);
@@ -211,15 +211,15 @@ TEST(GPIOGroup, PinAndPortRejectUnknownModeBits)
     const auto invalid = static_cast<gpio_mode_t>(0x80);
     auto from_pin      = pin.setMode(invalid);
     ASSERT_FALSE(from_pin.has_value());
-    EXPECT_EQ(from_pin.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(from_pin.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
     auto from_port = port->setMode(0, invalid);
     ASSERT_FALSE(from_port.has_value());
-    EXPECT_EQ(from_port.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(from_port.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, DefaultCtorIsEmpty)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     for (gpio_slot_t s = 0; s < 128; ++s) {
         EXPECT_FALSE(g.hasGPIO(s)) << "slot " << static_cast<int>(s) << " should be empty";
     }
@@ -230,7 +230,7 @@ TEST(GPIOGroup, DefaultCtorIsEmpty)
 TEST(GPIOGroup, CtorWithMcuLoadsSlot0)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     EXPECT_TRUE(g.hasGPIO(0));
     EXPECT_EQ(g.getGPIO(0), &mcu);
     // MCU local pins 0-31 are visible through `isValid`.
@@ -243,7 +243,7 @@ TEST(GPIOGroup, AddGPIOAtNonZeroSlot)
 {
     TinyGPIO mcu{32};
     TinyGPIO expander_a{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     auto r = g.addGPIO(&expander_a, 1);
     ASSERT_TRUE(r.has_value());
@@ -259,32 +259,32 @@ TEST(GPIOGroup, AddGPIOAtNonZeroSlot)
 
 TEST(GPIOGroup, AddGPIORejectsNullptr)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     auto r = g.addGPIO(nullptr, 1);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, AddGPIORejectsSlotOutOfRange)
 {
     TinyGPIO expander{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     // slot 128 is out of the valid range (0-127).
     auto r = g.addGPIO(&expander, 128);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, AddGPIORejectsZeroPinCount)
 {
     // An `IGPIO` with `pin_count == 0` is meaningless (no pin can be
     // represented), so registration is rejected with INVALID_ARGUMENT.
-    struct EmptyGPIO : public ::m5::hal::v2::gpio::IGPIO {
-        ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+    struct EmptyGPIO : public ::lhal::v2::gpio::IGPIO {
+        ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
         {
             return nullptr;
         }
-        ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+        ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
         {
             return nullptr;
         }
@@ -297,10 +297,10 @@ TEST(GPIOGroup, AddGPIORejectsZeroPinCount)
             return 0;
         }
     } empty;
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     auto r = g.addGPIO(&empty, 1);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, AddGPIORejectsTooManyPins)
@@ -308,12 +308,12 @@ TEST(GPIOGroup, AddGPIORejectsTooManyPins)
     // pin_count > 256 (beyond the `gpio_local_pin_t = uint8_t`
     // range) cannot be addressed through `makeGpioNumber`, so the
     // group rejects it. Verified with a 257-pin IGPIO.
-    struct TooLargeGPIO : public ::m5::hal::v2::gpio::IGPIO {
-        ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+    struct TooLargeGPIO : public ::lhal::v2::gpio::IGPIO {
+        ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
         {
             return nullptr;
         }
-        ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+        ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
         {
             return nullptr;
         }
@@ -326,23 +326,23 @@ TEST(GPIOGroup, AddGPIORejectsTooManyPins)
             return 0;
         }
     } too_large;
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     auto r = g.addGPIO(&too_large, 1);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, AddGPIORejectsOccupiedSlot)
 {
     TinyGPIO first{8};
     TinyGPIO second{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     ASSERT_TRUE(g.addGPIO(&first, 5).has_value());
 
     // Trying to add a different IGPIO to a slot that's already taken is rejected.
     auto r = g.addGPIO(&second, 5);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(g.getGPIO(5), &first);  // The existing entry is unchanged.
 }
 
@@ -350,7 +350,7 @@ TEST(GPIOGroup, GetPinDispatchesToCorrectSlot)
 {
     TinyGPIO mcu{32};
     TinyGPIO expander_a{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     ASSERT_TRUE(g.addGPIO(&expander_a, 1).has_value());
 
     // slot 0 (MCU)、 local 5 → mcu._port (local 5)
@@ -377,7 +377,7 @@ TEST(GPIOGroup, RemoveGPIOClearsSlot)
 {
     TinyGPIO mcu{32};
     TinyGPIO expander_a{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     ASSERT_TRUE(g.addGPIO(&expander_a, 1).has_value());
     EXPECT_TRUE(g.hasGPIO(1));
 
@@ -391,22 +391,22 @@ TEST(GPIOGroup, RemoveGPIOClearsSlot)
     // Removing the same slot twice fails.
     auto r2 = g.removeGPIO(1);
     EXPECT_FALSE(r2.has_value());
-    EXPECT_EQ(r2.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r2.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, RemoveGPIORejectsSlotOutOfRange)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     // slot 128 is out of the valid range.
     auto r = g.removeGPIO(128);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, TryGetPinReturnsExpected)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     // Valid input -> returns a Pin.
     auto r1 = g.tryGetPin(makeGpioNumber(0, 5));
@@ -416,28 +416,28 @@ TEST(GPIOGroup, TryGetPinReturnsExpected)
     // Invalid input (slot not registered) -> INVALID_ARGUMENT.
     auto r2 = g.tryGetPin(makeGpioNumber(1, 0));
     EXPECT_FALSE(r2.has_value());
-    EXPECT_EQ(r2.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r2.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 
     // Invalid input (negative value = sentinel) -> INVALID_ARGUMENT.
     auto r3 = g.tryGetPin(-1);
     EXPECT_FALSE(r3.has_value());
-    EXPECT_EQ(r3.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r3.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 
     // Invalid input (local pin out of range) -> INVALID_ARGUMENT.
     auto r4 = g.tryGetPin(makeGpioNumber(0, 100));  // The MCU only has 32 pins.
     EXPECT_FALSE(r4.has_value());
-    EXPECT_EQ(r4.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r4.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 // Slot 0 belongs to the device the group talks to. An application registers
 // its expanders in the slots above and can neither fill nor empty slot 0.
 TEST(GPIOGroup, Slot0IsReservedForTheDevice)
 {
-    using ::m5::hal::v2::error::error_t;
+    using ::lhal::v2::error::error_t;
     TinyGPIO mcu{32};
     TinyGPIO expander{8};
 
-    ::m5::hal::v2::gpio::GPIOGroup empty{};
+    ::lhal::v2::gpio::GPIOGroup empty{};
     auto added = empty.addGPIO(&expander, 0);
     ASSERT_FALSE(added.has_value());
     EXPECT_EQ(added.error(), error_t::INVALID_ARGUMENT);
@@ -447,7 +447,7 @@ TEST(GPIOGroup, Slot0IsReservedForTheDevice)
     ASSERT_FALSE(removed_empty.has_value());
     EXPECT_EQ(removed_empty.error(), error_t::INVALID_ARGUMENT);
 
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     auto replaced = g.addGPIO(&expander, 0);
     ASSERT_FALSE(replaced.has_value());
     EXPECT_EQ(replaced.error(), error_t::INVALID_ARGUMENT);
@@ -467,9 +467,9 @@ TEST(GPIOGroup, Slot0IsReservedForTheDevice)
 // the answer is "not connected", which is not the answer for a bad number.
 TEST(GPIOGroup, TryGetPinWithoutADeviceReportsNotConnected)
 {
-    using ::m5::hal::v2::error::error_t;
+    using ::lhal::v2::error::error_t;
     TinyGPIO expander{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     ASSERT_TRUE(g.addGPIO(&expander, 1).has_value());
 
     auto device_pin = g.tryGetPin(5);
@@ -495,7 +495,7 @@ TEST(GPIOGroup, Slot0MCUCompatibility)
     // such as `gpio_number_t{21}` should still resolve to MCU local
     // pin 21 (backward-compatibility check).
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     // gpio_number_t{21} = makeGpioNumber(0, 21)
     EXPECT_EQ(static_cast<gpio_number_t>(21), makeGpioNumber(0, 21));
@@ -518,7 +518,7 @@ TEST(GPIOGroup, SparseSlotNumbersDispatchCorrectly)
     TinyGPIO a{8};
     TinyGPIO b{16};
     TinyGPIO c{4};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};  // slot 0
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};  // slot 0
     ASSERT_TRUE(g.addGPIO(&a, 50).has_value());
     ASSERT_TRUE(g.addGPIO(&b, 99).has_value());
     ASSERT_TRUE(g.addGPIO(&c, 127).has_value());
@@ -550,9 +550,9 @@ TEST(GPIOGroup, AddGPIORejectsWhenFull)
     // focus here is the capacity counter, so we register the same
     // IGPIO under distinct slots (the spec allows that as long as
     // the slots differ).
-    constexpr size_t kMax = ::m5::hal::v2::gpio::GPIOGroup::kMaxEntries;
+    constexpr size_t kMax = ::lhal::v2::gpio::GPIOGroup::kMaxEntries;
     TinyGPIO gpio{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     for (gpio_slot_t s = 1; s <= kMax; ++s) {
         EXPECT_TRUE(g.addGPIO(&gpio, s).has_value()) << "slot " << static_cast<int>(s);
     }
@@ -560,7 +560,7 @@ TEST(GPIOGroup, AddGPIORejectsWhenFull)
     // but past the storage cap) must be rejected.
     auto r = g.addGPIO(&gpio, static_cast<gpio_slot_t>(kMax + 1));
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(r.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, RemoveRestoresCapacity)
@@ -568,10 +568,10 @@ TEST(GPIOGroup, RemoveRestoresCapacity)
     // Removing one entry from a full group frees the slot back up
     // and a subsequent `addGPIO` succeeds again (`_count` must
     // shrink correctly via compaction).
-    constexpr size_t kMax = ::m5::hal::v2::gpio::GPIOGroup::kMaxEntries;
+    constexpr size_t kMax = ::lhal::v2::gpio::GPIOGroup::kMaxEntries;
     TinyGPIO gpio{8};
     TinyGPIO extra{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     for (gpio_slot_t s = 1; s <= kMax; ++s) {
         ASSERT_TRUE(g.addGPIO(&gpio, s).has_value());
     }
@@ -595,7 +595,7 @@ TEST(GPIOGroup, RemoveMiddleKeepsOthersResolvable)
     TinyGPIO a{8};
     TinyGPIO b{8};
     TinyGPIO c{8};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     ASSERT_TRUE(g.addGPIO(&a, 10).has_value());
     ASSERT_TRUE(g.addGPIO(&b, 20).has_value());
     ASSERT_TRUE(g.addGPIO(&c, 30).has_value());
@@ -620,7 +620,7 @@ TEST(GPIOGroup, RemoveMiddleKeepsOthersResolvable)
 // in every build: a release build must not hand out a pin of nothing.
 TEST(GPIOGroupDeathTest, GetPinStopsWithoutADeviceInEveryBuild)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     EXPECT_DEATH({ (void)g.getPin(5); }, "no device is connected");
 }
 
@@ -634,20 +634,20 @@ TEST(GPIOGroupDeathTest, GetPinStopsWithoutADeviceInEveryBuild)
 
 TEST(GPIOGroupDeathTest, GetPinAssertOnNegativeSentinel)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     EXPECT_DEATH({ (void)g.getPin(-1); }, "invalid sentinel");
 }
 
 TEST(GPIOGroupDeathTest, GetPinAssertOnUnregisteredSlot)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     EXPECT_DEATH({ (void)g.getPin(makeGpioNumber(1, 0)); }, "slot unregistered");
 }
 
 TEST(GPIOGroupDeathTest, GetPinAssertOnLocalPinOutOfRange)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     // Slot 0 (MCU) is registered, but the MCU only has 32 pins, so local 100 is out of range.
     EXPECT_DEATH({ (void)g.getPin(makeGpioNumber(0, 100)); }, "local pin out of range");
 }
@@ -659,7 +659,7 @@ TEST(GPIOGroupDeathTest, GetPinAssertOnLocalPinOutOfRange)
 TEST(GPIOGroup, DenyMaskBlocksPin)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     EXPECT_TRUE(g.isValid(makeGpioNumber(0, 6)));
     EXPECT_TRUE(g.isValid(makeGpioNumber(0, 11)));
@@ -675,12 +675,12 @@ TEST(GPIOGroup, DenyMaskBlocksPin)
 
     auto denied = g.tryGetPin(makeGpioNumber(0, 6));
     EXPECT_FALSE(denied.has_value());
-    EXPECT_EQ(denied.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(denied.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 TEST(GPIOGroup, DenyMaskRejectsInvalidSlot)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     auto r = g.setDenyMask(0, 0, 0xFFFFFFFF);
     EXPECT_FALSE(r.has_value());
 }
@@ -688,7 +688,7 @@ TEST(GPIOGroup, DenyMaskRejectsInvalidSlot)
 TEST(GPIOGroup, DenyMaskRejectsInvalidPort)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     EXPECT_FALSE(g.setDenyMask(0, 1, 0xFFFFFFFF).has_value());
     auto r = g.setDenyMask(0, 2, 0xFFFFFFFF);
     EXPECT_FALSE(r.has_value());
@@ -697,29 +697,29 @@ TEST(GPIOGroup, DenyMaskRejectsInvalidPort)
 TEST(GPIOGroup, DenyMaskUsesIGPIOPortOrdinal)
 {
     ReorderedGPIO mcu;
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     const auto pin0_location = mcu.locatePin(0);
     EXPECT_EQ(pin0_location.port_index, 1);
     EXPECT_EQ(pin0_location.bit_index, 0);
 
     auto deny_pin0 = g.setDenyMask(0, 1, 1u << 0);
-    ASSERT_TRUE(deny_pin0.has_value()) << "err=" << ::m5::hal::v2::error::toString(deny_pin0.error());
+    ASSERT_TRUE(deny_pin0.has_value()) << "err=" << ::lhal::v2::error::toString(deny_pin0.error());
     EXPECT_FALSE(g.isValid(makeGpioNumber(0, 0)));
     EXPECT_TRUE(g.isValid(makeGpioNumber(0, 1)));
 
     auto deny_pin1 = g.setDenyMask(0, 0, 1u << 1);
-    ASSERT_TRUE(deny_pin1.has_value()) << "err=" << ::m5::hal::v2::error::toString(deny_pin1.error());
+    ASSERT_TRUE(deny_pin1.has_value()) << "err=" << ::lhal::v2::error::toString(deny_pin1.error());
     EXPECT_FALSE(g.isValid(makeGpioNumber(0, 1)));
 }
 
 TEST(GPIOGroup, DenyMaskUsesLogicalPortAbovePin31)
 {
     SharedPortGPIO mcu;
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     auto deny = g.setDenyMask(0, 1, 1u << 8);
-    ASSERT_TRUE(deny.has_value()) << "err=" << ::m5::hal::v2::error::toString(deny.error());
+    ASSERT_TRUE(deny.has_value()) << "err=" << ::lhal::v2::error::toString(deny.error());
     EXPECT_TRUE(g.isValid(makeGpioNumber(0, 8)));
     EXPECT_FALSE(g.isValid(makeGpioNumber(0, 40)));
 }
@@ -727,7 +727,7 @@ TEST(GPIOGroup, DenyMaskUsesLogicalPortAbovePin31)
 TEST(GPIOGroup, CheckedMappingRejectsNullPort)
 {
     NullPortGPIO mcu;
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     EXPECT_FALSE(g.isValid(makeGpioNumber(0, 0)));
     EXPECT_FALSE(g.tryGetPin(makeGpioNumber(0, 0)).has_value());
@@ -739,7 +739,7 @@ TEST(GPIOGroup, CheckedMappingRejectsNullPort)
 TEST(GPIOGroup, PortReadWriteRoundTrip)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     auto pa = g.getPort(0, 0);
     ASSERT_TRUE(pa.has_value());
@@ -756,7 +756,7 @@ TEST(GPIOGroup, PortReadWriteRoundTrip)
 TEST(GPIOGroup, PortReadMasksDeniedBits)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
 
     mcu._port.writePort(0xFFFFFFFFu, 0);
     ASSERT_TRUE(g.setDenyMask(0, 0, 0x00000FC0u).has_value());
@@ -770,7 +770,7 @@ TEST(GPIOGroup, PortReadMasksDeniedBits)
 
 TEST(GPIOGroup, GetPortRejectsInvalidSlot)
 {
-    ::m5::hal::v2::gpio::GPIOGroup g{};
+    ::lhal::v2::gpio::GPIOGroup g{};
     auto pa = g.getPort(0, 0);
     EXPECT_FALSE(pa.has_value());
 }
@@ -778,7 +778,7 @@ TEST(GPIOGroup, GetPortRejectsInvalidSlot)
 TEST(GPIOGroup, GetPortRejectsInvalidPortIndex)
 {
     TinyGPIO mcu{32};
-    ::m5::hal::v2::gpio::GPIOGroup g{&mcu};
+    ::lhal::v2::gpio::GPIOGroup g{&mcu};
     auto pa = g.getPort(0, 5);
     EXPECT_FALSE(pa.has_value());
 }
@@ -789,38 +789,38 @@ TEST(GPIOGroup, GetPortRejectsInvalidPortIndex)
 // below is [[nodiscard]]-checked (ASSERT_TRUE/EXPECT_FALSE on the
 // result), matching the API contract.
 
-using GPIOGroup     = ::m5::hal::v2::gpio::GPIOGroup;
-using ServiceRunner = ::m5::hal::v2::service::ServiceRunner;
+using GPIOGroup     = ::lhal::v2::gpio::GPIOGroup;
+using ServiceRunner = ::lhal::v2::service::ServiceRunner;
 // Explicit-context pass: {elapsed, local_tick}. The group has no
 // intra-call spins, so a purely virtual local_tick (0) is fine.
-using GroupCtx = ::m5::hal::v2::service::ServiceContext;
+using GroupCtx = ::lhal::v2::service::ServiceContext;
 
 #define ASSERT_SERVICE_OK(expression)                                                              \
     do {                                                                                           \
         const auto result_ = (expression);                                                         \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                                  \
-            << "err=" << ::m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                                  \
+            << "err=" << ::lhal::v2::error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_SERVICE_RUN(expression, expected_progress)                                              \
     do {                                                                                               \
         const auto result_ = (expression);                                                             \
-        ASSERT_TRUE(result_.has_value()) << "err=" << ::m5::hal::v2::error::toString(result_.error()); \
+        ASSERT_TRUE(result_.has_value()) << "err=" << ::lhal::v2::error::toString(result_.error()); \
         EXPECT_EQ(result_.value(), (expected_progress));                                               \
     } while (false)
 
 // IGPIO fake reporting hasPushEvents() == true (models remote GPIO's
 // push-fed pin state): GPIOGroup's poll pass must skip it entirely and
 // state can only reach the sink through notifyPinStateChanged().
-struct PushGPIO : public ::m5::hal::v2::gpio::IGPIO {
+struct PushGPIO : public ::lhal::v2::gpio::IGPIO {
     explicit PushGPIO(uint8_t width) : _port(width, 0), _width(width)
     {
     }
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
     {
         return &_port;
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
     {
         return &_port;
     }
@@ -855,15 +855,15 @@ protected:
     }
 };
 
-struct CountingGPIO : public ::m5::hal::v2::gpio::IGPIO {
+struct CountingGPIO : public ::lhal::v2::gpio::IGPIO {
     explicit CountingGPIO(uint8_t width) : _port(width, 0), _width(width)
     {
     }
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t) const override
     {
         return &_port;
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t) const override
     {
         return &_port;
     }
@@ -935,10 +935,10 @@ TEST(GPIOGroupWatch, PollMapsPortOrdinalBackToLocalPin)
 
     WatchCapture cap;
     auto sink = g.setWatchSink(&captureWatchEvent, &cap, 1000);
-    ASSERT_TRUE(sink.has_value()) << "err=" << ::m5::hal::v2::error::toString(sink.error());
+    ASSERT_TRUE(sink.has_value()) << "err=" << ::lhal::v2::error::toString(sink.error());
     const auto pin = makeGpioNumber(0, 0);  // local 0 belongs to port ordinal 1
     auto watched   = g.watch(pin);
-    ASSERT_TRUE(watched.has_value()) << "err=" << ::m5::hal::v2::error::toString(watched.error());
+    ASSERT_TRUE(watched.has_value()) << "err=" << ::lhal::v2::error::toString(watched.error());
 
     mcu._ports[1].writePort(1u << 0, 0);
     EXPECT_SERVICE_RUN(runner.runOnce(GroupCtx{2000, 0}), true);
@@ -947,7 +947,7 @@ TEST(GPIOGroupWatch, PollMapsPortOrdinalBackToLocalPin)
     EXPECT_TRUE(cap.level);
 
     auto clear = g.setWatchSink(nullptr, nullptr);
-    ASSERT_TRUE(clear.has_value()) << "err=" << ::m5::hal::v2::error::toString(clear.error());
+    ASSERT_TRUE(clear.has_value()) << "err=" << ::lhal::v2::error::toString(clear.error());
 }
 
 // 2. watch() seeds the current level so an unchanged poll reports no
@@ -1019,12 +1019,12 @@ TEST(GPIOGroupWatch, UnwatchStopsFurtherEvents)
 // backing storage: only used to probe watch()'s bounds check, which
 // rejects on port index before ever touching a Port (unlike TinyGPIO,
 // whose single Port_stub caps out at 32 pins).
-struct WideGPIO : public ::m5::hal::v2::gpio::IGPIO {
-    ::m5::hal::v2::gpio::IPort* portForPin(gpio_local_pin_t pin) const override
+struct WideGPIO : public ::lhal::v2::gpio::IGPIO {
+    ::lhal::v2::gpio::IPort* portForPin(gpio_local_pin_t pin) const override
     {
         return getPort(pin >> 5);
     }
-    ::m5::hal::v2::gpio::IPort* getPort(uint8_t port) const override
+    ::lhal::v2::gpio::IPort* getPort(uint8_t port) const override
     {
         return port == 0 ? &_port0 : (port == 1 ? &_port1 : &_port2);
     }
@@ -1053,17 +1053,17 @@ TEST(GPIOGroupWatch, WatchRejectsDeniedPortOutOfRangeAndUnregisteredSlot)
     ASSERT_TRUE(g.setDenyMask(0, 0, 1u << 6).has_value());
     auto denied = g.watch(makeGpioNumber(0, 6));
     EXPECT_FALSE(denied.has_value());
-    EXPECT_EQ(denied.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(denied.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 
     WideGPIO wide{};
     ASSERT_TRUE(g.addGPIO(&wide, 1).has_value());
     auto out_of_port = g.watch(makeGpioNumber(1, 64));
     EXPECT_FALSE(out_of_port.has_value());
-    EXPECT_EQ(out_of_port.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(out_of_port.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 
     auto unregistered = g.watch(makeGpioNumber(5, 0));
     EXPECT_FALSE(unregistered.has_value());
-    EXPECT_EQ(unregistered.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(unregistered.error(), ::lhal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 // 6. notifyPinStateChanged(): immediate dispatch for a watched pin
@@ -1295,11 +1295,11 @@ TEST(GPIOGroupWatch, ReRegisterWithShorterIntervalTakesEffectImmediately)
     ASSERT_TRUE(g.setWatchSink(nullptr, nullptr).has_value());
 }
 
-struct NoOpService : public ::m5::hal::v2::service::IService {
+struct NoOpService : public ::lhal::v2::service::IService {
 protected:
-    ::m5::hal::v2::service::ServicePoll serviceImpl(const ::m5::hal::v2::service::ServiceContext&) override
+    ::lhal::v2::service::ServicePoll serviceImpl(const ::lhal::v2::service::ServiceContext&) override
     {
-        return {::m5::hal::v2::service::ServiceResult::Idle};
+        return {::lhal::v2::service::ServiceResult::Idle};
     }
 };
 
@@ -1323,7 +1323,7 @@ TEST(GPIOGroupWatch, SetWatchSinkFailureLeavesNoSinkNoService)
     ASSERT_TRUE(g.watch(makeGpioNumber(0, 0)).has_value());
     auto r = g.setWatchSink(&captureWatchEvent, &cap, 1000);
     ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(r.error(), lhal::v2::error::error_t::OUT_OF_RESOURCE);
     EXPECT_EQ(runner.size(), ServiceRunner::kMaxServices);  // no poll service registered
 
     // No sink: a push notification for the watched pin goes nowhere.
@@ -1341,7 +1341,7 @@ TEST(GPIOGroupWatch, SetWatchSinkFailureLeavesNoSinkNoService)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

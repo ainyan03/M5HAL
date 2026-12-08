@@ -5,7 +5,7 @@
 #include <type_traits>
 
 namespace {
-namespace hal = m5::hal::v2;
+namespace hal = lhal::v2;
 namespace bus = hal::bus;
 using E       = hal::error::error_t;
 
@@ -37,7 +37,7 @@ struct RejectedAccessor {
 
     hal::result_t<void> beginAccess(bus::Wait)
     {
-        return m5::stl::make_unexpected(failure);
+        return lhal::v2::make_unexpected(failure);
     }
 
     hal::result_t<void> endAccess()
@@ -120,7 +120,7 @@ protected:
     {
         context.runtime.ending       = ending;
         context.runtime.ending_error = ending_error;
-        if (operation != E::OK) return m5::stl::make_unexpected(operation);
+        if (operation != E::OK) return lhal::v2::make_unexpected(operation);
         return {};
     }
 };
@@ -153,7 +153,7 @@ TEST(AccessEndResult, APositiveBackendStatusCannotEscapeThroughPublicFinish)
     auto ended = scope.finish();
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), E::UNKNOWN_ERROR);
-    auto direct = bus::detail::accessEndResult(hal::result_t<void>{m5::stl::make_unexpected(E::ASYNC_RUNNING)});
+    auto direct = bus::detail::accessEndResult(hal::result_t<void>{lhal::v2::make_unexpected(E::ASYNC_RUNNING)});
     ASSERT_FALSE(direct.has_value());
     EXPECT_EQ(direct.error(), E::UNKNOWN_ERROR);
 }
@@ -316,6 +316,6 @@ TEST(AccessEndResult, FinishWithBusyErrorAfterCloseReleasesGuard)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

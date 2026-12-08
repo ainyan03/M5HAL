@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "test_mux_remote_fixture.hpp"
-#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
+#include <lhal/v2/hal/bytecode/bytecode_constexpr.hpp>
 
 #include <algorithm>
 
@@ -28,7 +28,7 @@ result_t<size_t> encodeEmptyAdmissionStream(void*, uint8_t, data::DataSpan out)
     data::MemorySink sink{out.data, out.size};
     bytecode::BytecodeEncoder encoder{sink};
     auto encoded = encoder.end();
-    if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+    if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
     return sink.written();
 }
 
@@ -615,7 +615,7 @@ struct E2EServer {
 
     void handleRequest(uint8_t seq, data::ConstDataSpan payload)
     {
-        result_t<size_t> status = m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        result_t<size_t> status = lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);
         if (payload.size >= 1 && (payload.data[0] & 0xFEu) == 0) {
             size_t envelope_size = 1;
             bool envelope_valid  = true;
@@ -722,11 +722,11 @@ struct E2EServer {
 
         if (desc.tx_len > 0) {
             if (s->pending.active) {
-                return m5::stl::make_unexpected(error::error_t::BUSY);
+                return lhal::v2::make_unexpected(error::error_t::BUSY);
             }
             auto* rx_src = s->dec->createStream(desc.stream_id, 4096);
             if (rx_src == nullptr) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+                return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
             s->pending.active = true;
             s->pending.desc   = desc;
@@ -1002,7 +1002,7 @@ TEST(E2EStreamTransfer, SPIFullDuplexEchoMatches)
     spi::MasterAccessConfig cfg{};
     spi::TransferDesc desc;
     spi::MasterAccessor accessor{bus, cfg};
-    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(1000));
+    auto begun = accessor.beginAccess(::lhal::v2::bus::WaitFor::ms(1000));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
     auto r     = accessor.transfer(desc, &tx_src, sizeof(tx_data), &rx_sink, sizeof(rx_buf));
     auto ended = accessor.endAccess();
@@ -1010,8 +1010,8 @@ TEST(E2EStreamTransfer, SPIFullDuplexEchoMatches)
     srv.join();
 
     ASSERT_TRUE(r.has_value()) << "transfer failed: " << error::toString(r.error());
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended))
-        << "end failed: " << error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(ended))
+        << "end failed: " << error::toString(lhal_test_support::resultOperation(ended));
     EXPECT_TRUE(tx_src.eof());
     ASSERT_EQ(rx_sink.written(), sizeof(rx_buf));
     for (size_t i = 0; i < sizeof(tx_data); ++i) {
@@ -1108,18 +1108,18 @@ static result_t<remote::Capabilities> decodeFrozenV1Hello(data::ConstDataSpan bo
         return caps;
     }
     if (body.size < 3) {
-        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
     caps.proto_ver = body.data[0];
     if (caps.proto_ver != 1) {
-        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        return lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }
     caps.has_gpio            = (body.data[1] & 0x01u) != 0;
     caps.supports_bus_create = (body.data[1] & 0x02u) != 0;
     const size_t count       = body.data[2];
     const size_t prefix_size = 3 + count * 2;
     if (count > remote::Capabilities::kMaxEntries || body.size < prefix_size) {
-        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
     caps.bus_count = count;
     for (size_t i = 0; i < count; ++i) {
@@ -1353,7 +1353,7 @@ TEST(RemoteAtomicTransfer, SpiEndUsesTheSamePublicProjectionAsThePeer)
         {
             context.runtime.ending       = ending;
             context.runtime.ending_error = ending_error;
-            if (operation != error::error_t::OK) return m5::stl::make_unexpected(operation);
+            if (operation != error::error_t::OK) return lhal::v2::make_unexpected(operation);
             return {};
         }
     };
@@ -1446,18 +1446,18 @@ protected:
             const auto err         = next_error;
             next_error             = error::error_t::OK;
             context.runtime.ending = bus::EndState::Released;
-            return m5::stl::make_unexpected(err);
+            return lhal::v2::make_unexpected(err);
         }
         if (src != nullptr && tx_len > 0) {
             size_t got = 0;
             while (got < tx_len) {
                 auto p = src->peek(tx_len - got);
-                if (!p.has_value()) return m5::stl::make_unexpected(p.error());
-                if (p->size == 0) return m5::stl::make_unexpected(error::error_t::BUFFER_UNDERFLOW);
+                if (!p.has_value()) return lhal::v2::make_unexpected(p.error());
+                if (p->size == 0) return lhal::v2::make_unexpected(error::error_t::BUFFER_UNDERFLOW);
                 const size_t n = std::min(p->size, tx_len - got);
                 last_tx.insert(last_tx.end(), p->data, p->data + n);
                 auto adv = src->advance(n);
-                if (!adv.has_value()) return m5::stl::make_unexpected(adv.error());
+                if (!adv.has_value()) return lhal::v2::make_unexpected(adv.error());
                 got += n;
             }
         }

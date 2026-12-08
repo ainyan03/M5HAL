@@ -20,17 +20,17 @@
 #include <cstring>
 #include <vector>
 
-using ::m5::hal::v2::result_t;
+using ::lhal::v2::result_t;
 
 namespace {
 
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
-using m5::hal::v2::data::StreamReader;
-using m5::hal::v2::data::StreamSink;
-using m5::hal::v2::data::StreamSource;
-using m5::hal::v2::data::StreamWriter;
-using error_t = m5::hal::v2::error::error_t;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
+using lhal::v2::data::StreamReader;
+using lhal::v2::data::StreamSink;
+using lhal::v2::data::StreamSource;
+using lhal::v2::data::StreamWriter;
+using error_t = lhal::v2::error::error_t;
 
 // Scripted pull stream: `feed` makes bytes "arrive"; `read` consumes
 // what is available and returns 0 when nothing is pending (the way a
@@ -58,7 +58,7 @@ public:
         ++read_calls;
         if (_has_error) {
             _has_error = false;
-            return m5::stl::make_unexpected(_armed_error);
+            return lhal::v2::make_unexpected(_armed_error);
         }
         const size_t n = std::min(dst.size, _pending.size());
         std::memcpy(dst.data, _pending.data(), n);
@@ -89,7 +89,7 @@ public:
             const size_t n = std::min(src.size, accepted_before_error);
             written.insert(written.end(), src.data, src.data + n);
             _last_accepted = n;
-            return m5::stl::make_unexpected(_armed_error);
+            return lhal::v2::make_unexpected(_armed_error);
         }
         _last_accepted = 0;
         const size_t n = std::min(src.size, accept_limit);
@@ -145,7 +145,7 @@ public:
             return src.size;
         }
         if (_mode == Mode::PartialError) {
-            return m5::stl::make_unexpected(error_t::CLOSED);
+            return lhal::v2::make_unexpected(error_t::CLOSED);
         }
         return src.size + 1u;
     }
@@ -595,6 +595,6 @@ TEST(StreamSink, PartialWriteOverreportReturnsIoErrorAndFaultsAdapter)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

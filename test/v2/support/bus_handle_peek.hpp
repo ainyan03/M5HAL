@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5_HAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP
-#define M5_HAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP
+#ifndef LHAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP
+#define LHAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP
 
 // Test helpers for buses that the process-wide bus registry owns.
 //
@@ -17,36 +17,36 @@
 // a test that leaves such a bus on purpose must settle it before it returns.
 //
 // Usage (after InitGoogleTest, before RUN_ALL_TESTS):
-//     m5hal_test_support::installBusRegistryCleanup();
+//     lhal_test_support::installBusRegistryCleanup();
 
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
 
 #include <cstdio>
 
-namespace m5hal_test_support {
+namespace lhal_test_support {
 
-template <::m5::hal::v2::types::bus_kind_t Kind>
+template <::lhal::v2::types::bus_kind_t Kind>
 struct KindBusOf;
 template <>
-struct KindBusOf<::m5::hal::v2::types::bus_kind_t::I2C> {
-    using type = ::m5::hal::v2::i2c::IBus;
+struct KindBusOf<::lhal::v2::types::bus_kind_t::I2C> {
+    using type = ::lhal::v2::i2c::IBus;
 };
 template <>
-struct KindBusOf<::m5::hal::v2::types::bus_kind_t::SPI> {
-    using type = ::m5::hal::v2::spi::IBus;
+struct KindBusOf<::lhal::v2::types::bus_kind_t::SPI> {
+    using type = ::lhal::v2::spi::IBus;
 };
 template <>
-struct KindBusOf<::m5::hal::v2::types::bus_kind_t::UART> {
-    using type = ::m5::hal::v2::uart::IBus;
+struct KindBusOf<::lhal::v2::types::bus_kind_t::UART> {
+    using type = ::lhal::v2::uart::IBus;
 };
 template <>
-struct KindBusOf<::m5::hal::v2::types::bus_kind_t::I2S> {
-    using type = ::m5::hal::v2::i2s::IBus;
+struct KindBusOf<::lhal::v2::types::bus_kind_t::I2S> {
+    using type = ::lhal::v2::i2s::IBus;
 };
 template <>
-struct KindBusOf<::m5::hal::v2::types::bus_kind_t::PDM> {
-    using type = ::m5::hal::v2::pdm::IBus;
+struct KindBusOf<::lhal::v2::types::bus_kind_t::PDM> {
+    using type = ::lhal::v2::pdm::IBus;
 };
 
 // The bus a handle names, or nullptr when it is closed. Test-only: library
@@ -55,7 +55,7 @@ template <class Handle>
 typename KindBusOf<Handle::kKind>::type* peekBus(const Handle& handle)
 {
     using Bus      = typename KindBusOf<Handle::kKind>::type;
-    auto& registry = ::m5::hal::v2::bus::GlobalBusRegistry::instance();
+    auto& registry = ::lhal::v2::bus::GlobalBusRegistry::instance();
     auto entered   = registry.enterAccess(handle.token(), Handle::kKind, Handle::kRole);
     if (!entered.has_value()) {
         return nullptr;
@@ -71,14 +71,14 @@ typename KindBusOf<Handle::kKind>::type* peekBus(const Handle& handle)
 inline void closeDomainBuses(uint8_t domain)
 {
     if (domain != 0) {
-        (void)::m5::hal::v2::bus::GlobalBusRegistry::instance().closeDomain(domain);
+        (void)::lhal::v2::bus::GlobalBusRegistry::instance().closeDomain(domain);
     }
 }
 
 // Closes every bus of every owner domain. Returns the number of slots left.
 inline size_t closeAllRegistryBuses(void)
 {
-    auto& registry = ::m5::hal::v2::bus::GlobalBusRegistry::instance();
+    auto& registry = ::lhal::v2::bus::GlobalBusRegistry::instance();
     for (unsigned domain = 0; domain < 256u; ++domain) {
         if (registry.occupiedCount(static_cast<uint8_t>(domain)) != 0) {
             (void)registry.closeDomain(static_cast<uint8_t>(domain));
@@ -106,6 +106,6 @@ inline void installBusRegistryCleanup(void)
     ::testing::UnitTest::GetInstance()->listeners().Append(new BusRegistryCleanup());
 }
 
-}  // namespace m5hal_test_support
+}  // namespace lhal_test_support
 
-#endif  // M5_HAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP
+#endif  // LHAL_TEST_V2_SUPPORT_BUS_HANDLE_PEEK_HPP

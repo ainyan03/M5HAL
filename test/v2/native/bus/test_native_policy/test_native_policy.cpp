@@ -13,7 +13,7 @@
 
 namespace {
 
-namespace native = m5::hal::v2::native;
+namespace native = lhal::v2::native;
 
 TEST(NativePolicy, BorrowedIsPointerSizedAndPreservesExactResource)
 {
@@ -43,7 +43,7 @@ TEST(NativePolicy, ManagedOwnsDecayedArguments)
 // provider serves the portable acquire.
 TEST(NativePolicy, AcquireUsesTheSameNameAndRejectsANativeTypeNoFrameworkAccepts)
 {
-    namespace v2 = m5::hal::v2;
+    namespace v2 = lhal::v2;
     auto& hal    = v2::getM5_Hal();
     v2::i2c::BusConfig i2c_config;
     i2c_config.pin_scl = 22;
@@ -65,15 +65,15 @@ TEST(NativePolicy, AcquireUsesTheSameNameAndRejectsANativeTypeNoFrameworkAccepts
     EXPECT_EQ(hal.PDM.acquire(v2::pdm::BusConfig{}, native::managed(7)).error(), v2::error::error_t::UNSUPPORTED);
 }
 
-#if M5HAL_FRAMEWORK_HAS_POSIX && M5HAL_CONFIG_POSIX_UART
+#if LHAL_FRAMEWORK_HAS_POSIX && LHAL_CONFIG_POSIX_UART
 // A backend without a local domain (a remote one) cannot open or adopt a
 // device of this host: the POSIX policies are refused before the backend is
 // asked for anything and before the device is touched.
 TEST(NativePolicy, PosixUartPoliciesAreUnsupportedOnABackendWithoutALocalDomain)
 {
-    namespace v2   = m5::hal::v2;
-    namespace uart = m5::hal::v2::uart;
-    m5hal_test_support::NoLocalDomainBackend remote_like;
+    namespace v2   = lhal::v2;
+    namespace uart = lhal::v2::uart;
+    lhal_test_support::NoLocalDomainBackend remote_like;
     const uart::BusConfig config;
 
     auto by_path = uart::NativeProvider<native::Managed<uart::NativePath>>::acquire(
@@ -100,8 +100,8 @@ TEST(NativePolicy, PosixUartPoliciesAreUnsupportedOnABackendWithoutALocalDomain)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

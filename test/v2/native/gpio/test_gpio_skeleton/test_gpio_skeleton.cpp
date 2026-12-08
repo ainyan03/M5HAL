@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Skeleton tests for the `m5::hal::v2::gpio::GPIO` abstract and the
+// Skeleton tests for the `lhal::v2::gpio::GPIO` abstract and the
 // `stub::GPIO` concrete. By design, `GPIO` focuses on Port
 // management and exposes no pin operations (`write` / `read` /
 // `setMode` etc.); callers reach a Port via `GPIO::portForPin` or
@@ -19,8 +19,8 @@
 
 namespace {
 
-using ::m5::hal::v2::types::gpio_mode_t;
-using StubGPIO = ::m5::hal::v2::gpio::GPIO_stub;
+using ::lhal::v2::types::gpio_mode_t;
+using StubGPIO = ::lhal::v2::gpio::GPIO_stub;
 
 TEST(GpioSkeleton, GetPinReturnsValidPin)
 {
@@ -68,8 +68,8 @@ TEST(GpioSkeleton, PortDirectAndPinViewsAreConsistent)
 
 TEST(GpioSkeleton, StubGetGPIOReturnsStaticInstance)
 {
-    auto* a = ::m5::hal::v2::gpio::getGPIO_stub();
-    auto* b = ::m5::hal::v2::gpio::getGPIO_stub();
+    auto* a = ::lhal::v2::gpio::getGPIO_stub();
+    auto* b = ::lhal::v2::gpio::getGPIO_stub();
     EXPECT_EQ(a, b);
     EXPECT_NE(a, nullptr);
 }
@@ -80,12 +80,12 @@ TEST(GpioSkeleton, StubGetGPIOReturnsStaticInstance)
 // injection works alongside the `I`-prefixed abstract base name.
 TEST(GpioSkeleton, FlatInjectExposesConcreteAsM5HalGpioGPIO)
 {
-    // Flat injection makes `m5::hal::v2::gpio::GPIO` an alias for
+    // Flat injection makes `lhal::v2::gpio::GPIO` an alias for
     // `stub::GPIO` when the stub variant is active. In native tests,
     // the stub (with `HAS_HAL_GPIO_`) is the last to be scanned, so
-    // `m5::hal::v2::gpio::GPIO` can construct the concrete directly.
-    ::m5::hal::v2::gpio::GPIO concrete;
-    ::m5::hal::v2::gpio::IGPIO* abstract_ptr = &concrete;
+    // `lhal::v2::gpio::GPIO` can construct the concrete directly.
+    ::lhal::v2::gpio::GPIO concrete;
+    ::lhal::v2::gpio::IGPIO* abstract_ptr = &concrete;
     EXPECT_NE(abstract_ptr, nullptr);
 
     auto pin = abstract_ptr->getPin(5);
@@ -112,6 +112,6 @@ TEST(GpioSkeleton, BitfieldModeIsAcceptedViaPin)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

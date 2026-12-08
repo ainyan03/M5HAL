@@ -10,7 +10,8 @@ cmake_minimum_required(VERSION 3.16.0)
 #
 # Upstream m5stack/M5HAL supports only the former path. We keep the project
 # bootstrap path as well, because local v0/v2 development relies heavily on
-# build_check + HIL fixtures via PlatformIO espidf.
+# build_check + HIL fixtures via PlatformIO espidf. A non-IDF host CMake build
+# is not supported.
 
 if(COMMAND idf_component_register)
     # ESP-IDF component manifest for M5HAL.
@@ -30,17 +31,17 @@ if(COMMAND idf_component_register)
     # esp32 build). The v5.3 threshold also matches upstream m5stack/M5HAL's
     # esp_driver_gpio fix (commit 67e314f).
     if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "5.3")
-        set(m5hal_gpio_req esp_driver_gpio)
-        set(m5hal_spi_req esp_driver_spi)
-        set(m5hal_uart_req esp_driver_uart)
-        set(m5hal_i2s_req esp_driver_i2s)
-        set(m5hal_i2c_req esp_driver_i2c driver)
+        set(lhal_gpio_req esp_driver_gpio)
+        set(lhal_spi_req esp_driver_spi)
+        set(lhal_uart_req esp_driver_uart)
+        set(lhal_i2s_req esp_driver_i2s)
+        set(lhal_i2c_req esp_driver_i2c driver)
     else()
-        set(m5hal_gpio_req driver)
-        set(m5hal_i2c_req driver)
-        set(m5hal_spi_req driver)
-        set(m5hal_uart_req driver)
-        set(m5hal_i2s_req driver)
+        set(lhal_gpio_req driver)
+        set(lhal_i2c_req driver)
+        set(lhal_spi_req driver)
+        set(lhal_uart_req driver)
+        set(lhal_i2s_req driver)
     endif()
 
     # Arduino as an IDF component: when the arduino-esp32 core is part of the
@@ -52,57 +53,67 @@ if(COMMAND idf_component_register)
     # propagates its public ARDUINO defines into M5HAL's own TUs. The core may
     # appear under its registry name (espressif__arduino-esp32) or as a plain
     # local component (arduino / arduino-esp32).
-    idf_build_get_property(m5hal_component_targets __COMPONENT_TARGETS)
-    if("___idf_espressif__arduino-esp32" IN_LIST m5hal_component_targets)
-        set(m5hal_arduino_req espressif__arduino-esp32)
-    elseif("___idf_arduino-esp32" IN_LIST m5hal_component_targets)
-        set(m5hal_arduino_req arduino-esp32)
-    elseif("___idf_arduino" IN_LIST m5hal_component_targets)
-        set(m5hal_arduino_req arduino)
+    idf_build_get_property(lhal_component_targets __COMPONENT_TARGETS)
+    if("___idf_espressif__arduino-esp32" IN_LIST lhal_component_targets)
+        set(lhal_arduino_req espressif__arduino-esp32)
+    elseif("___idf_arduino-esp32" IN_LIST lhal_component_targets)
+        set(lhal_arduino_req arduino-esp32)
+    elseif("___idf_arduino" IN_LIST lhal_component_targets)
+        set(lhal_arduino_req arduino)
     else()
-        set(m5hal_arduino_req "")
+        set(lhal_arduino_req "")
     endif()
 
     # I2C is special on IDF v5.3+: the default backend uses esp_driver_i2c
-    # (driver/i2c_master.h), while M5HAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER=1 switches the
+    # (driver/i2c_master.h), while M5HAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER=1
+    # (bridged to LHAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER) switches the
     # C++ headers to driver/i2c.h. That config is usually a compiler definition,
     # not a CMake variable visible while REQUIRES is computed, so the component
     # declares both public dependencies. The C++ feature selection still compiles
     # exactly one backend.
     #
-    # v0/v2 coexistence: each generation keeps its own implementation TU
-    # (M5HAL_v0.cpp / M5HAL_v2.cpp), registered separately.
+    # v0/v2 coexistence: each generation keeps its own implementation TUs
+    # (src/M5HAL_v0.cpp / src/m5_hal/v2/*.cpp), registered separately.
     # See spec/design/v0_v2_coexistence.md for the public design rationale.
-    # esp_timer backs the v2 runtime kind (millis/micros, S7) and is included
+    # esp_timer backs the v2 runtime kind (millis/micros) and is included
     # from a public header, so the dependency must be public. It is NOT one of
     # ESP-IDF's implicit common components (unlike esp_rom / freertos, which
     # the runtime kind also uses).
     # USB OTG CDC (TinyUSB): when the esp_tinyusb component is present in the
     # build, add it to REQUIRES so Bus_espidf_usb_cdc can include its headers.
     # Projects without TinyUSB simply compile the class out (header guard).
-    if("___idf_espressif__esp_tinyusb" IN_LIST m5hal_component_targets)
-        set(m5hal_tinyusb_req espressif__esp_tinyusb)
-    elseif("___idf_esp_tinyusb" IN_LIST m5hal_component_targets)
-        set(m5hal_tinyusb_req esp_tinyusb)
+    if("___idf_espressif__esp_tinyusb" IN_LIST lhal_component_targets)
+        set(lhal_tinyusb_req espressif__esp_tinyusb)
+    elseif("___idf_esp_tinyusb" IN_LIST lhal_component_targets)
+        set(lhal_tinyusb_req esp_tinyusb)
     else()
-        set(m5hal_tinyusb_req "")
+        set(lhal_tinyusb_req "")
     endif()
 
     # USB Serial/JTAG: split out of 'driver' in IDF v5.3+ as
     # esp_driver_usb_serial_jtag. Only chips with USB-JTAG have this
     # component; detect its presence to avoid REQUIRES failures on
     # chips without it (ESP32, ESP32-S2, ESP32-C2).
-    if("___idf_esp_driver_usb_serial_jtag" IN_LIST m5hal_component_targets)
-        set(m5hal_usb_jtag_req esp_driver_usb_serial_jtag)
+    if("___idf_esp_driver_usb_serial_jtag" IN_LIST lhal_component_targets)
+        set(lhal_usb_jtag_req esp_driver_usb_serial_jtag)
     else()
-        set(m5hal_usb_jtag_req "")
+        set(lhal_usb_jtag_req "")
     endif()
 
     idf_component_register(
-        SRCS "src/M5HAL_v0.cpp" "src/M5HAL_v2.cpp" "src/M5HAL_v2_peripherals.cpp" "src/M5HAL_v2_bytecode.cpp" "src/M5HAL_v2_remote.cpp"
+        SRCS
+            "src/M5HAL_v0.cpp"
+            "src/m5_hal/v2/core.cpp"
+            "src/m5_hal/v2/peripherals.cpp"
+            "src/m5_hal/v2/bytecode.cpp"
+            "src/m5_hal/v2/remote.cpp"
         INCLUDE_DIRS "src"
-        REQUIRES M5Utility esp_timer ${m5hal_gpio_req} ${m5hal_i2c_req} ${m5hal_spi_req} ${m5hal_uart_req} ${m5hal_i2s_req} ${m5hal_arduino_req} ${m5hal_tinyusb_req} ${m5hal_usb_jtag_req}
+        # impl/ holds the .inl implementation bodies included only by the
+        # TUs above; it is private so consumers never see it on their path.
+        PRIV_INCLUDE_DIRS "impl"
+        REQUIRES M5Utility esp_timer ${lhal_gpio_req} ${lhal_i2c_req} ${lhal_spi_req} ${lhal_uart_req} ${lhal_i2s_req} ${lhal_arduino_req} ${lhal_tinyusb_req} ${lhal_usb_jtag_req}
     )
+    target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
 else()
     # PlatformIO espidf standalone build path.
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)

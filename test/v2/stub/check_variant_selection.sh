@@ -33,15 +33,15 @@ expect_rejected() {
     local log="$tmp_dir/${kind}_${case_name}.log"
 
     if "$CXX" "${common_flags[@]}" \
-        "-DM5HAL_TEST_VARIANT_KIND_${kind}=1" \
-        "-DM5HAL_TEST_VARIANT_ID=${variant_id}" \
+        "-DLHAL_TEST_VARIANT_KIND_${kind}=1" \
+        "-DLHAL_TEST_VARIANT_ID=${variant_id}" \
         "$rejected_source" >"$log" 2>&1; then
         echo "variant selection check: $kind $case_name unexpectedly compiled" >&2
         exit 1
     fi
 
     if ! grep -Fq \
-        "M5HAL_CONFIG_VARIANT_${kind} selects an unavailable variant or one that does not offer" \
+        "LHAL_CONFIG_VARIANT_${kind} selects an unavailable variant or one that does not offer" \
         "$log"; then
         echo "variant selection check: $kind $case_name reported the wrong diagnostic" >&2
         tail -20 "$log" >&2
@@ -51,12 +51,12 @@ expect_rejected() {
 
 expect_typo_rejected() {
     local kind="$1"
-    local typo_id=M5HAL_V2_VARIANT_ID_FRAMEWROK_SOFTWARE
+    local typo_id=LHAL_V2_VARIANT_ID_FRAMEWROK_SOFTWARE
     local log="$tmp_dir/${kind}_typo.log"
 
     if "$CXX" "${common_flags[@]}" \
-        "-DM5HAL_TEST_VARIANT_KIND_${kind}=1" \
-        "-DM5HAL_TEST_VARIANT_ID=${typo_id}" \
+        "-DLHAL_TEST_VARIANT_KIND_${kind}=1" \
+        "-DLHAL_TEST_VARIANT_ID=${typo_id}" \
         "$rejected_source" >"$log" 2>&1; then
         echo "variant selection check: $kind typo unexpectedly compiled" >&2
         exit 1
@@ -74,26 +74,26 @@ for kind in RUNTIME RUNTIME_MUTEX RUNTIME_TASK RUNTIME_EVENT GPIO I2C SPI I2S PD
     expect_rejected "$kind" 65535 unknown
     case "$kind" in
         I2C|SPI)
-            nonoffer_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_POSIX
+            nonoffer_id=LHAL_V2_VARIANT_ID_FRAMEWORK_POSIX
             ;;
         *)
-            nonoffer_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE
+            nonoffer_id=LHAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE
             ;;
     esac
     expect_rejected "$kind" "$nonoffer_id" nonoffer
 
     case "$kind" in
         RUNTIME)
-            unavailable_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
+            unavailable_id=LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
             ;;
         RUNTIME_MUTEX|RUNTIME_TASK|RUNTIME_EVENT)
-            unavailable_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS
+            unavailable_id=LHAL_V2_VARIANT_ID_FRAMEWORK_FREERTOS
             ;;
         GPIO)
-            unavailable_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
+            unavailable_id=LHAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
             ;;
         *)
-            unavailable_id=M5HAL_V2_VARIANT_ID_FRAMEWORK_REMOTE
+            unavailable_id=LHAL_V2_VARIANT_ID_FRAMEWORK_REMOTE
             ;;
     esac
     expect_rejected "$kind" "$unavailable_id" unavailable

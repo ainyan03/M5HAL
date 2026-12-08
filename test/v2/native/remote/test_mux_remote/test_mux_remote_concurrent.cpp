@@ -140,7 +140,7 @@ TEST(MuxRemote, ExclusiveWaitLetsAdmittedWorkerPublishRecoveryAndRetire)
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             while (!release.load(std::memory_order_acquire)) {
                 if (std::chrono::steady_clock::now() >= deadline) {
-                    return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+                    return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
                 }
                 std::this_thread::yield();
             }
@@ -841,7 +841,7 @@ TEST(MuxRemote, ConcurrentStreamQueueDeadlineExpiresBeforeSlotRelease)
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     EXPECT_FALSE(result.has_value());
-    EXPECT_EQ(m5hal_test_support::resultError(result), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(result), error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(interval.request_enqueued);
     EXPECT_LT(elapsed.count(), 1500);
     EXPECT_EQ(peer.requests.load(std::memory_order_acquire), 2u);
@@ -874,7 +874,7 @@ TEST(MuxRemote, ConcurrentLivenessUsesEachCallTimeout)
         data::MemorySink sink{out.data, out.size};
         bytecode::BytecodeEncoder response{sink};
         auto encoded = response.end();
-        if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+        if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
         return sink.written();
     };
     auto run = [&](uint32_t timeout_ms, std::atomic<bool>& done, error::error_t& out_error) {
@@ -934,7 +934,7 @@ TEST(MuxRemote, ConcurrentSilenceIgnoresLargeCallTimeout)
         data::MemorySink sink{out.data, out.size};
         bytecode::BytecodeEncoder response{sink};
         auto encoded = response.end();
-        if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+        if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
         return sink.written();
     };
     std::atomic<bool> done{false};
@@ -1013,7 +1013,7 @@ static result_t<size_t> encodeEmptyConcurrentStream(void*, uint8_t, data::DataSp
     data::MemorySink sink{out.data, out.size};
     bytecode::BytecodeEncoder enc{sink};
     auto encoded = enc.end();
-    if (!encoded.has_value()) return m5::stl::make_unexpected(encoded.error());
+    if (!encoded.has_value()) return lhal::v2::make_unexpected(encoded.error());
     return sink.written();
 }
 
@@ -1076,8 +1076,8 @@ TEST(MuxRemote, ConcurrentI2sTxRxSameTargetBothSucceed)
     std::vector<uint8_t> tx(2048);
     std::vector<uint8_t> rx(2048);
     for (size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
-    result_t<size_t> tx_result = m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    result_t<size_t> rx_result = m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    result_t<size_t> tx_result = lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+    result_t<size_t> rx_result = lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     std::thread tx_thread([&] { tx_result = accessor.tx().write(tx.data(), tx.size()); });
     const bool tx_started =
         waitForRemoteCondition([&] { return device.write_started.load(std::memory_order_acquire); }, 100);
@@ -1118,12 +1118,12 @@ TEST(MuxRemote, ConcurrentLivenessRetriesLostPingAndIgnoresLateOldPong)
     session.setConfig(config);
     ASSERT_TRUE(session.hello().has_value());
 
-    result_t<size_t> first_result = m5::stl::make_unexpected(error::error_t::IO_ERROR);
-    result_t<size_t> other_result = m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    result_t<size_t> first_result = lhal::v2::make_unexpected(error::error_t::IO_ERROR);
+    result_t<size_t> other_result = lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     auto run                      = [&](types::bus_kind_t kind, result_t<size_t>& result) {
         remote::RemoteSessionHandle::ConcurrentLease lease{*session.sharedHandle()};
         if (!lease) {
-            result = m5::stl::make_unexpected(lease.error());
+            result = lhal::v2::make_unexpected(lease.error());
             return;
         }
         uint8_t response[frame::kMaxPayload];
@@ -1637,7 +1637,7 @@ TEST(MuxRemote, Stage3ConcurrentI2sNonBlockingYieldsWhenDmaFull)
                 // Simulate DMA full (0 bytes accepted + TIMEOUT_ERROR) on every
                 // other non-blocking poll to exercise yield-without-stalling.
                 if ((non_blocking_calls % 2u) == 1u) {
-                    return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+                    return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
                 }
             }
             return RecordingI2SBus::writeBackend(context, src, len);
@@ -2326,7 +2326,7 @@ inline std::vector<uint8_t> makeTransferScript(types::bus_kind_t kind, uint8_t b
     if (kind == types::bus_kind_t::SPI) {
         encoded = enc.transfer(bus_id, spi::TransferDesc{}, {}, 0);
     } else {
-        encoded = m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        encoded = lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     }
     EXPECT_TRUE(encoded.has_value());
     EXPECT_TRUE(enc.end().has_value());
@@ -2504,9 +2504,9 @@ TEST(MuxRemote, ExternalPollHandlerErrorSurfacesAndRecoversViaService)
     remote::RemoteServerAdapter adapter{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
     adapter.setExternalPoll(true);
     remote::RemoteWireService wire_service{pair.enc_b, pair.dec_b, pair.wire_ab.source(), pair.wire_ba.sink()};
-    m5::hal::v2::service::ServiceRunner runner;
+    lhal::v2::service::ServiceRunner runner;
     ASSERT_TRUE(runner.add(wire_service).has_value());
-    const m5::hal::v2::service::ServiceContext ctx{0, 0};
+    const lhal::v2::service::ServiceContext ctx{0, 0};
 
     struct HandlerCtx {
         size_t calls = 0;
@@ -2518,7 +2518,7 @@ TEST(MuxRemote, ExternalPollHandlerErrorSurfacesAndRecoversViaService)
             auto* h = static_cast<HandlerCtx*>(ctx);
             ++h->calls;
             if (h->fail) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+                return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
             return {};
         },
@@ -2902,7 +2902,7 @@ TEST(MuxRemote, PastExclusiveTerminalDoesNotReleaseCurrentStreamQuarantine)
         }
         result_t<data::DataSpan> reserve(size_t max_len) override
         {
-            if (fail) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            if (fail) return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             return inner.reserve(max_len);
         }
         result_t<void> commit(size_t n) override
@@ -3108,7 +3108,7 @@ TEST(MuxRemote, I2sStreamErrorChunkPartialsReachTotals)
                     (void)src->advance(half);
                 }
                 context.runtime.transfer_progress = half;
-                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             }
             return RecordingI2SBus::writeBackend(context, src, len);
         }
@@ -3155,12 +3155,12 @@ TEST(MuxRemote, I2sRxOnlyErrorChunkPartialsReachTotals)
         {
             const size_t partial = std::min<size_t>(7, len);
             auto reserved        = dst->reserve(partial);
-            if (!reserved.has_value()) return m5::stl::make_unexpected(reserved.error());
+            if (!reserved.has_value()) return lhal::v2::make_unexpected(reserved.error());
             std::memset(reserved->data, 0x6A, reserved->size);
             auto committed = dst->commit(reserved->size);
-            if (!committed.has_value()) return m5::stl::make_unexpected(committed.error());
+            if (!committed.has_value()) return lhal::v2::make_unexpected(committed.error());
             context.runtime.transfer_progress = reserved->size;
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
     } device{64};
     i2s::AccessConfig cfg{};

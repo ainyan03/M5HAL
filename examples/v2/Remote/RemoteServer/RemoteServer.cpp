@@ -13,9 +13,9 @@
 // =============================================================================
 
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/remote/server_bus_pool.hpp>
+#include <lhal/v2/hal/remote/server_bus_pool.hpp>
 
-#if !M5HAL_FRAMEWORK_HAS_ARDUINO
+#if !LHAL_FRAMEWORK_HAS_ARDUINO
 #include <driver/uart.h>
 #include <esp_log.h>
 #include <esp_system.h>
@@ -23,20 +23,20 @@
 #include <freertos/task.h>
 #endif
 
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#if LHAL_FRAMEWORK_HAS_ARDUINO
 #include <Arduino.h>
 #include <SPI.h>
 #include <Wire.h>
 #endif
 
-#include <m5_hal/hal/v2/remote/server_connection_wiring.hpp>
-#include <m5_hal/hal/v2/remote/server_handler.hpp>
+#include <lhal/v2/hal/remote/server_connection_wiring.hpp>
+#include <lhal/v2/hal/remote/server_handler.hpp>
 
 // ---------------------------------------------------------------------------
 // Defaults
 // ---------------------------------------------------------------------------
 #ifndef M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#if LHAL_FRAMEWORK_HAS_ARDUINO
 #define M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE 115200
 #else
 #define M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE 3000000
@@ -174,7 +174,7 @@ static void initBuses()
 // UART transport + mux endpoint
 // ===========================================================================
 
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#if LHAL_FRAMEWORK_HAS_ARDUINO
 
 // ---- arduino ----
 static m5hal::uart::BusHandle uart_bus;
@@ -346,4 +346,4 @@ extern "C" void app_main(void)
     }
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_ARDUINO
+#endif  // LHAL_FRAMEWORK_HAS_ARDUINO

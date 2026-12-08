@@ -3,11 +3,11 @@
 #include "support/gtest_watchdog.hpp"
 
 #include <gtest/gtest.h>
-#include <m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp>
 
 namespace {
 
-namespace detail = m5::hal::v2::i2c::detail;
+namespace detail = lhal::v2::i2c::detail;
 
 TEST(I2cSlaveTxLedger, PartialDrainKeepsOneByteUnconfirmed)
 {
@@ -132,14 +132,14 @@ TEST(I2cSlaveTxLedger, RejectsOverflowAndInvalidObservations)
 {
     detail::SlaveTxLedger<2> ledger;
     EXPECT_EQ(ledger.load(static_cast<detail::SlaveTxProvenance>(0xFF)).error(),
-              m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+              lhal::v2::error::error_t::INVALID_ARGUMENT);
     ASSERT_TRUE(ledger.load(detail::SlaveTxProvenance::Real, 2).has_value());
-    EXPECT_EQ(ledger.load(detail::SlaveTxProvenance::Fill).error(), m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
-    EXPECT_EQ(ledger.observeFifoOccupancy(3).error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(ledger.load(detail::SlaveTxProvenance::Fill).error(), lhal::v2::error::error_t::OUT_OF_RESOURCE);
+    EXPECT_EQ(ledger.observeFifoOccupancy(3).error(), lhal::v2::error::error_t::INVALID_ARGUMENT);
     ASSERT_TRUE(ledger.observeFifoOccupancy(1).has_value());
-    EXPECT_EQ(ledger.observeFifoOccupancy(2).error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(ledger.observeFifoOccupancy(2).error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(ledger.confirmBoundaryAndDiscard(2, detail::SlaveTxBoundaryEvidence::ShifterAmbiguous).error(),
-              m5::hal::v2::error::error_t::INVALID_STATE);
+              lhal::v2::error::error_t::INVALID_STATE);
 }
 
 TEST(I2cSlaveTxLedger, ResetClearsOutstandingAndTotals)
@@ -160,6 +160,6 @@ TEST(I2cSlaveTxLedger, ResetClearsOutstandingAndTotals)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

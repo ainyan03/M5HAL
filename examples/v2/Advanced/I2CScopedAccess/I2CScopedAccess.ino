@@ -48,7 +48,7 @@ m5hal::i2c::BusHandle i2c_bus;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 static uint16_t scanFirst(const m5hal::i2c::BusHandle& bus)
@@ -212,7 +212,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

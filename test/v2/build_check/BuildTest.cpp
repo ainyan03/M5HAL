@@ -14,8 +14,8 @@
 // =============================================================================
 
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/data/limited.hpp>
-#include <m5_hal/hal/v2/data/ring.hpp>
+#include <lhal/v2/hal/data/limited.hpp>
+#include <lhal/v2/hal/data/ring.hpp>
 
 #include <type_traits>
 
@@ -53,7 +53,7 @@ static void checkErrorAndResult()
     int deref = *ok_val;
     (void)deref;
 
-    m5hal::result_t<int> err_val = m5::stl::make_unexpected(timeout);
+    m5hal::result_t<int> err_val = lhal::v2::make_unexpected(timeout);
     (void)err_val.has_value();
     (void)err_val.error();
     (void)static_cast<bool>(err_val);
@@ -62,7 +62,7 @@ static void checkErrorAndResult()
     (void)ok_void.has_value();
     (void)static_cast<bool>(ok_void);
 
-    m5hal::result_t<void> err_void = m5::stl::make_unexpected(invalid);
+    m5hal::result_t<void> err_void = lhal::v2::make_unexpected(invalid);
     (void)err_void.has_value();
     (void)err_void.error();
 }
@@ -1286,7 +1286,7 @@ static void checkSlaveTypes()
 
         (void)spi_bus->init(spi_cfg);
 
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_SPI_HAS_MASTER
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_SPI_HAS_MASTER
         m5hal::spi::Bus_espidf direct_bus;
         m5hal::spi::BusConfig direct_cfg;
         (void)direct_bus.init(direct_cfg);

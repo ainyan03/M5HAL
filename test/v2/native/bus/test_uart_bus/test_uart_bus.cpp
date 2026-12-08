@@ -2,7 +2,7 @@
 #include "../static_bus_view_contract.hpp"
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/bus/local_backend.hpp>
+#include <lhal/v2/hal/bus/local_backend.hpp>
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
@@ -18,7 +18,7 @@
 // still exposes INDEPENDENT TX / RX channel locks (the 2-mutex model is
 // inherited from uart::IBus and stays on the facade).
 
-namespace m5::hal::v2::uart {
+namespace lhal::v2::uart {
 
 // Test-only portable provider. No I/O: the lock tests only open access
 // windows (begin/endAccess), which exercise the channel mutexes.
@@ -26,14 +26,14 @@ using FakeBusConfig = IBusConfig;
 
 class FakeBus : public IBus {
 public:
-    ::m5::hal::v2::result_t<void> endOperationBackend(
-        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    ::lhal::v2::result_t<void> endOperationBackend(
+        ::lhal::v2::bus::OperationContext<::lhal::v2::uart::AccessConfig>& context) override
     {
-        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        context.runtime.ending = ::lhal::v2::bus::EndState::Released;
         return {};
     }
 
-    m5::hal::v2::result_t<void> init(const FakeBusConfig& cfg)
+    lhal::v2::result_t<void> init(const FakeBusConfig& cfg)
     {
         _config = cfg;  // slice pins/kind for getConfig()
         return {};
@@ -46,11 +46,11 @@ result_t<std::unique_ptr<IBus>> makeFakeBackend(const bus::LocalResourceContext&
 {
     std::unique_ptr<FakeBus> backend{new (std::nothrow) FakeBus()};
     if (!backend) {
-        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     auto initialized = backend->init(cfg);
     if (!initialized.has_value()) {
-        return m5::stl::make_unexpected(initialized.error());
+        return lhal::v2::make_unexpected(initialized.error());
     }
     return std::unique_ptr<IBus>{std::move(backend)};
 }
@@ -59,7 +59,7 @@ result_t<void> initFakeFacade(Bus& facade, const IBusConfig& cfg)
 {
     auto backend = makeFakeBackend({}, cfg);
     if (!backend.has_value()) {
-        return m5::stl::make_unexpected(backend.error());
+        return lhal::v2::make_unexpected(backend.error());
     }
     return facade.adoptPortableBackend(std::move(backend.value()), cfg);
 }
@@ -75,10 +75,10 @@ struct FakeHal {
     }
 };
 
-}  // namespace m5::hal::v2::uart
+}  // namespace lhal::v2::uart
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 }
 
 // ---- uart::Bus facade ----------------------------------------------
@@ -163,8 +163,8 @@ TEST(UartBusView, UnsetPinRemainsPartOfIdentity)
     cfg.pin_rx = 5;
     auto r     = hal.UART.acquire(cfg);
     ASSERT_TRUE(r.has_value()) << "err=" << v2::error::toString(r.error());
-    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getConfig().pin_tx, -1);
-    EXPECT_EQ(m5hal_test_support::peekBus(r.value())->getConfig().pin_rx, 5);
+    EXPECT_EQ(lhal_test_support::peekBus(r.value())->getConfig().pin_tx, -1);
+    EXPECT_EQ(lhal_test_support::peekBus(r.value())->getConfig().pin_rx, 5);
 }
 
 TEST(UartBusView, StaticPolicyCommitIsNoop)
@@ -238,7 +238,7 @@ TEST(UartBusViewHandle, AccessorBuiltFromTheAcquireTemporaryReachesTheBus)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

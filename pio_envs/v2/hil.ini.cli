@@ -227,4 +227,4 @@ build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="gen5"'
 extends = common_esp32dev_espidf5, common_espidf
 build_src_filter = +<*> +<../test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp>
 build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="gen4"'
-    -DM5HAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER=1
+    -DLHAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER=1

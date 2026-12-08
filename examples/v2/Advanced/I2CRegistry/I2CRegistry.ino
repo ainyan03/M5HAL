@@ -45,7 +45,7 @@ constexpr int EXTRA_SCL = 19, EXTRA_SDA = 18;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 // --- 1. acquire: one wiring, one bus ----------------------------------------
@@ -119,7 +119,7 @@ static void demoIntent()
     // so one must run in software. Declare the wiring and the intent together in
     // one LogicalBusConfig, built with an intent helper: must-be-hardware /
     // hardware-if-free / either.
-#if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER
+#if defined(ESP_PLATFORM) && LHAL_ESPIDF_I2C_HAS_MASTER
     const auto principal_intent = i2c::requireHardware();
 #else
     const auto principal_intent = i2c::software();
@@ -196,7 +196,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

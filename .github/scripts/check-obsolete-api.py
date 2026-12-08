@@ -11,7 +11,7 @@ from typing import Optional
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCAN_PREFIXES = ("src/", "spec/", "examples/", "test/", "pio_envs/")
+SCAN_PREFIXES = ("src/", "impl/", "spec/", "examples/", "test/", "pio_envs/")
 ROOT_DOCS = {"README.md", "README.ja.md", "platformio.ini"}
 # .ini/.cli cover build configuration (pio_envs, platformio.ini): a stale
 # retired-API mention in an env comment misleads exactly like one in a doc.
@@ -89,7 +89,7 @@ ALLOWLIST = {
     ("spec/design/uart.md", "transaction_lifecycle"): frozenset(
         {"borrowし、inactiveなら一時 Access を開閉する。旧 `beginTransaction` / `endTransaction` と"}
     ),
-    ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): frozenset(
+    ("impl/lhal/v2/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): frozenset(
         {"    _spi->beginTransaction(", "        _spi->endTransaction();"}
     ),
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): frozenset(
@@ -115,7 +115,7 @@ ALLOWLIST_COUNTS = {
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
     ("spec/design/bus_accessor.md", "transaction_lifecycle"): 1,
     ("spec/design/uart.md", "transaction_lifecycle"): 1,
-    ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
+    ("impl/lhal/v2/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 4,
 }
 
@@ -133,7 +133,7 @@ ALLOWLIST_TOKEN_COUNTS = {
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
     ("spec/design/bus_accessor.md", "transaction_lifecycle"): 2,
     ("spec/design/uart.md", "transaction_lifecycle"): 2,
-    ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
+    ("impl/lhal/v2/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 5,
 }
 
@@ -206,7 +206,7 @@ def self_test() -> list[str]:
         failures.append("self-test: allowlist count keys do not match allowlist keys")
     if set(ALLOWLIST_TOKEN_COUNTS) != set(ALLOWLIST):
         failures.append("self-test: allowlist token-count keys do not match allowlist keys")
-    allowed_key = ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle")
+    allowed_key = ("impl/lhal/v2/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle")
     allowed_line = "    _spi->beginTransaction("
     if allowed_line not in ALLOWLIST[allowed_key]:
         failures.append("self-test: Arduino native transaction allowlist did not match")
@@ -226,7 +226,7 @@ def self_test() -> list[str]:
                 f"self-test: exact allowlist token count mismatch: {key}: "
                 f"expected {ALLOWLIST_TOKEN_COUNTS[key]}, got {actual_tokens}"
             )
-    wrong_path = ("src/m5_hal/hal/v2/i2c/i2c.inl", "transaction_lifecycle")
+    wrong_path = ("src/lhal/v2/hal/i2c/i2c.inl", "transaction_lifecycle")
     if wrong_path in ALLOWLIST:
         failures.append("self-test: obsolete transaction call is allowlisted outside Arduino SPI")
     return failures

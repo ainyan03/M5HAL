@@ -2,7 +2,7 @@
 #include "../managed_bus_view_contract.hpp"
 
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/bus/local_backend.hpp>
+#include <lhal/v2/hal/bus/local_backend.hpp>
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 
@@ -20,7 +20,7 @@
 // SPI-specific feature filtering is exercised near the end of this file.
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 
 // A fake backend with a fixed kind + controller, no I/O. As hardware it reports
 // its leased controller; as software it has none -- enough for the resolver and
@@ -96,7 +96,7 @@ struct SpiIntentHarness {
     }
     ~SpiIntentHarness()
     {
-        m5hal_test_support::closeDomainBuses(backend.ownerDomainId());
+        lhal_test_support::closeDomainBuses(backend.ownerDomainId());
     }
 };
 
@@ -206,10 +206,10 @@ TEST(SpiBusIntent, ExternalClaimSurvivesCommitAndMasterAutoAvoidsIt)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::automatic()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitForever{});
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), kHw);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->controllerId(), 1);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 1);
 }
 
 TEST(SpiBusIntent, MasterRequireClaimedControllerFailsOutOfResource)
@@ -220,7 +220,7 @@ TEST(SpiBusIntent, MasterRequireClaimedControllerFailsOutOfResource)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireController(0)));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitForever{});
     ASSERT_FALSE(committed.has_value());
     EXPECT_EQ(committed.error(), v2::error::error_t::OUT_OF_RESOURCE);
 }
@@ -235,10 +235,10 @@ TEST(SpiBusIntent, ReleaseClaimedControllerAllowsMasterToUseIt)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireController(0)));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitForever{});
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), kHw);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->controllerId(), 0);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 0);
 }
 
 TEST(SpiBusIntent, MisoLessWiringIsValidIdentity)
@@ -252,9 +252,9 @@ TEST(SpiBusIntent, MisoLessWiringIsValidIdentity)
     auto bus = h.view.acquire(lcd);
     ASSERT_TRUE(bus.has_value());
 
-    ASSERT_TRUE(h.view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), kHw);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->controllerId(), 0);
+    ASSERT_TRUE(h.view.commitBuses(lhal::v2::bus::WaitForever{}).has_value());
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 0);
 }
 
 TEST(SpiFeatureIntent, HelperComposesWithHardwarePreference)
@@ -272,10 +272,10 @@ TEST(SpiFeatureIntent, CapableHardwareIsSelected)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), kHw);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->controllerId(), 0);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), 0);
 }
 
 TEST(SpiFeatureIntent, UnsupportedHardwareFallsBackToSoftware)
@@ -284,10 +284,10 @@ TEST(SpiFeatureIntent, UnsupportedHardwareFallsBackToSoftware)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx(v2::spi::preferHardware())));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->controllerId(), -1);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->controllerId(), -1);
 }
 
 TEST(SpiFeatureIntent, RequiredHardwareDoesNotFallBackWhenFeatureIsUnsupported)
@@ -296,10 +296,10 @@ TEST(SpiFeatureIntent, RequiredHardwareDoesNotFallBackWhenFeatureIsUnsupported)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx(v2::spi::requireHardware())));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
+    auto committed = h.view.commitBuses(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(committed.has_value());
     EXPECT_EQ(committed.error(), v2::error::error_t::OUT_OF_RESOURCE);
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
 }
 
 TEST(SpiFeatureIntent, ReacquireDemotesUnsupportedHardwareBeforeUse)
@@ -307,17 +307,17 @@ TEST(SpiFeatureIntent, ReacquireDemotesUnsupportedHardwareBeforeUse)
     SpiIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/1, topologyWithoutSharedRx()};
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::automatic()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto first_commit = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
+    auto first_commit = h.view.commitBuses(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(first_commit.has_value()) << "err=" << v2::error::toString(first_commit.error());
-    ASSERT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), kHw);
-    const uint32_t hardware_generation = m5hal_test_support::peekBus(bus.value())->backendGeneration();
+    ASSERT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), kHw);
+    const uint32_t hardware_generation = lhal_test_support::peekBus(bus.value())->backendGeneration();
 
     auto retagged = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx()));
     ASSERT_TRUE(retagged.has_value()) << "err=" << v2::error::toString(retagged.error());
     ASSERT_EQ(retagged.value(), bus.value());
-    auto second_commit = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
+    auto second_commit = h.view.commitBuses(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(second_commit.has_value()) << "err=" << v2::error::toString(second_commit.error());
 
-    EXPECT_EQ(m5hal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
-    EXPECT_GT(m5hal_test_support::peekBus(bus.value())->backendGeneration(), hardware_generation);
+    EXPECT_EQ(lhal_test_support::peekBus(bus.value())->backendKind(), v2::types::backend_kind_t::Software);
+    EXPECT_GT(lhal_test_support::peekBus(bus.value())->backendGeneration(), hardware_generation);
 }

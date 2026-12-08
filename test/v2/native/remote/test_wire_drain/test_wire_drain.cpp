@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native gtest for m5::hal::v2::remote::detail::drainToSink()
+// Native gtest for lhal::v2::remote::detail::drainToSink()
 // (hal/v2/remote/wire_drain.hpp).
 //
 // This is the helper RemoteSession::drainTx(), RemoteServerAdapter::drainTx()
@@ -23,7 +23,7 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/remote/wire_drain.hpp>
+#include <lhal/v2/hal/remote/wire_drain.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -33,12 +33,12 @@
 
 namespace {
 
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
-using m5::hal::v2::data::MemorySource;
-using m5::hal::v2::data::Sink;
-using error_t = m5::hal::v2::error::error_t;
-using m5::hal::v2::remote::detail::DrainStop;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
+using lhal::v2::data::MemorySource;
+using lhal::v2::data::Sink;
+using error_t = lhal::v2::error::error_t;
+using lhal::v2::remote::detail::DrainStop;
 
 // A Sink whose commit() never accepts more than `max_accept` bytes in a
 // single call, mimicking a transport write() that always performs a short
@@ -51,19 +51,19 @@ public:
     {
     }
 
-    m5::hal::v2::result_t<DataSpan> reserve(size_t max_len) override
+    lhal::v2::result_t<DataSpan> reserve(size_t max_len) override
     {
         size_t n = std::min(max_len, sizeof(_scratch));
         return DataSpan{_scratch, n};
     }
 
-    m5::hal::v2::result_t<void> commit(size_t N) override
+    lhal::v2::result_t<void> commit(size_t N) override
     {
         const size_t accept = std::min(N, _max_accept);
         captured.insert(captured.end(), _scratch, _scratch + accept);
         _last_accepted = accept;
         if (accept != N) {
-            return m5::stl::make_unexpected(error_t::TIMEOUT_ERROR);
+            return lhal::v2::make_unexpected(error_t::TIMEOUT_ERROR);
         }
         return {};
     }
@@ -90,11 +90,11 @@ private:
 // Models a wire completely backed up (e.g. a full ring buffer downstream).
 class NoRoomSink : public Sink {
 public:
-    m5::hal::v2::result_t<DataSpan> reserve(size_t) override
+    lhal::v2::result_t<DataSpan> reserve(size_t) override
     {
         return DataSpan{};
     }
-    m5::hal::v2::result_t<void> commit(size_t) override
+    lhal::v2::result_t<void> commit(size_t) override
     {
         ADD_FAILURE() << "commit() must not be called when reserve() offered no room";
         return {};
@@ -105,16 +105,16 @@ public:
     }
 };
 
-class ScriptedSource : public m5::hal::v2::data::Source {
+class ScriptedSource : public lhal::v2::data::Source {
 public:
     explicit ScriptedSource(std::vector<uint8_t> bytes = {}) : _bytes{std::move(bytes)}
     {
     }
 
-    m5::hal::v2::result_t<ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<ConstDataSpan> peek(size_t max_len) override
     {
         if (peek_error != error_t::OK) {
-            return m5::stl::make_unexpected(peek_error);
+            return lhal::v2::make_unexpected(peek_error);
         }
         if (force_empty || _cursor >= _bytes.size()) {
             return ConstDataSpan{};
@@ -122,11 +122,11 @@ public:
         return ConstDataSpan{_bytes.data() + _cursor, std::min(max_len, _bytes.size() - _cursor)};
     }
 
-    m5::hal::v2::result_t<void> advance(size_t n) override
+    lhal::v2::result_t<void> advance(size_t n) override
     {
         ++advance_calls;
         if (advance_error != error_t::OK) {
-            return m5::stl::make_unexpected(advance_error);
+            return lhal::v2::make_unexpected(advance_error);
         }
         _cursor += std::min(n, _bytes.size() - _cursor);
         return {};
@@ -160,10 +160,10 @@ private:
 
 class ScriptedSink : public Sink {
 public:
-    m5::hal::v2::result_t<DataSpan> reserve(size_t max_len) override
+    lhal::v2::result_t<DataSpan> reserve(size_t max_len) override
     {
         if (reserve_error != error_t::OK) {
-            return m5::stl::make_unexpected(reserve_error);
+            return lhal::v2::make_unexpected(reserve_error);
         }
         if (no_room) {
             return DataSpan{};
@@ -171,12 +171,12 @@ public:
         return DataSpan{scratch, std::min(max_len, sizeof(scratch))};
     }
 
-    m5::hal::v2::result_t<void> commit(size_t n) override
+    lhal::v2::result_t<void> commit(size_t n) override
     {
         ++commit_calls;
         attempted = n;
         if (commit_error != error_t::OK) {
-            return m5::stl::make_unexpected(commit_error);
+            return lhal::v2::make_unexpected(commit_error);
         }
         return {};
     }
@@ -216,7 +216,7 @@ TEST(WireDrain, FullyAcceptingSinkDrainsEverythingInOneCall)
     MemorySource src{payload.data(), payload.size()};
     ShortWriteSink sink{/*max_accept=*/1024};  // never short
 
-    auto drained = m5::hal::v2::remote::detail::drainToSink(src, sink);
+    auto drained = lhal::v2::remote::detail::drainToSink(src, sink);
 
     ASSERT_TRUE(drained);
     EXPECT_EQ(drained->stop, DrainStop::Drained);
@@ -240,7 +240,7 @@ TEST(WireDrain, ShortWriteSinkAcrossMultiplePumpsHasNoDuplicateNoLoss)
 
     size_t pumps = 0;
     while (!src.eof()) {
-        auto drained = m5::hal::v2::remote::detail::drainToSink(src, sink);
+        auto drained = lhal::v2::remote::detail::drainToSink(src, sink);
         if (!src.eof()) {
             ASSERT_TRUE(drained);
             EXPECT_EQ(drained->stop, DrainStop::WouldBlock);
@@ -268,7 +268,7 @@ TEST(WireDrain, NoRoomSinkMakesNoProgressAndNeverCallsCommit)
     MemorySource src{payload.data(), payload.size()};
     NoRoomSink sink;
 
-    auto drained = m5::hal::v2::remote::detail::drainToSink(src, sink);
+    auto drained = lhal::v2::remote::detail::drainToSink(src, sink);
 
     ASSERT_TRUE(drained);
     EXPECT_EQ(drained->stop, DrainStop::WouldBlock);
@@ -285,13 +285,13 @@ TEST(WireDrain, PropagatesPeekAndReserveErrorsExactly)
     ScriptedSource peek_fails{countingBytes(4)};
     ScriptedSink sink;
     peek_fails.peek_error = error_t::IO_ERROR;
-    auto result           = m5::hal::v2::remote::detail::drainToSink(peek_fails, sink);
+    auto result           = lhal::v2::remote::detail::drainToSink(peek_fails, sink);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::IO_ERROR);
 
     ScriptedSource reserve_source{countingBytes(4)};
     sink.reserve_error = error_t::CLOSED;
-    result             = m5::hal::v2::remote::detail::drainToSink(reserve_source, sink);
+    result             = lhal::v2::remote::detail::drainToSink(reserve_source, sink);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::CLOSED);
     EXPECT_EQ(reserve_source.cursor(), 0u);
@@ -303,12 +303,12 @@ TEST(WireDrain, EmptySourceDistinguishesWouldBlockFromDrained)
     ScriptedSource open;
     open.closed_state = false;
     open.force_empty  = true;
-    auto result       = m5::hal::v2::remote::detail::drainToSink(open, sink);
+    auto result       = lhal::v2::remote::detail::drainToSink(open, sink);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, DrainStop::WouldBlock);
 
     ScriptedSource closed;
-    result = m5::hal::v2::remote::detail::drainToSink(closed, sink);
+    result = lhal::v2::remote::detail::drainToSink(closed, sink);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, DrainStop::Drained);
 }
@@ -318,12 +318,12 @@ TEST(WireDrain, EmptySinkDistinguishesBackpressureFromClosure)
     ScriptedSource source{countingBytes(4)};
     ScriptedSink sink;
     sink.no_room = true;
-    auto result  = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    auto result  = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, DrainStop::WouldBlock);
 
     sink.closed_state = true;
-    result            = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    result            = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::CLOSED);
 }
@@ -334,7 +334,7 @@ TEST(WireDrain, CommitErrorAdvancesOnlyAcceptedPrefixAndPropagatesError)
     ScriptedSink sink;
     sink.commit_error      = error_t::IO_ERROR;
     sink.accepted_on_error = 3;
-    auto result            = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    auto result            = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::IO_ERROR);
     EXPECT_EQ(source.cursor(), 3u);
@@ -347,7 +347,7 @@ TEST(WireDrain, TimeoutCommitIsRetryableBackpressure)
     ScriptedSink sink;
     sink.commit_error      = error_t::TIMEOUT_ERROR;
     sink.accepted_on_error = 3;
-    auto result            = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    auto result            = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, DrainStop::WouldBlock);
     EXPECT_EQ(result->accepted_bytes, 3u);
@@ -360,7 +360,7 @@ TEST(WireDrain, AcceptedPrefixIsClampedToAttemptedSize)
     ScriptedSink sink;
     sink.commit_error      = error_t::TIMEOUT_ERROR;
     sink.accepted_on_error = 100;
-    auto result            = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    auto result            = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, DrainStop::WouldBlock);
     EXPECT_EQ(result->accepted_bytes, 4u);
@@ -374,7 +374,7 @@ TEST(WireDrain, AdvanceErrorTakesPrecedenceAfterCommit)
     ScriptedSink sink;
     sink.commit_error      = error_t::IO_ERROR;
     sink.accepted_on_error = 2;
-    auto result            = m5::hal::v2::remote::detail::drainToSink(source, sink);
+    auto result            = lhal::v2::remote::detail::drainToSink(source, sink);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::PROTOCOL_ERROR);
     EXPECT_EQ(source.cursor(), 0u);
@@ -384,7 +384,7 @@ TEST(WireDrain, ZeroChunkLimitIsInvalidArgument)
 {
     ScriptedSource source{countingBytes(1)};
     ScriptedSink sink;
-    auto result = m5::hal::v2::remote::detail::drainToSink(source, sink, 0);
+    auto result = lhal::v2::remote::detail::drainToSink(source, sink, 0);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), error_t::INVALID_ARGUMENT);
     EXPECT_EQ(sink.commit_calls, 0u);
@@ -395,6 +395,6 @@ TEST(WireDrain, ZeroChunkLimitIsInvalidArgument)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

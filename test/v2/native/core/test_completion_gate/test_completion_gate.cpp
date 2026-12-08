@@ -6,13 +6,13 @@
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include <m5_hal/hal/v2/service/completion_gate.hpp>
+#include <lhal/v2/hal/service/completion_gate.hpp>
 
 #include <thread>
 
 namespace {
 
-namespace service = ::m5::hal::v2::service;
+namespace service = ::lhal::v2::service;
 using service::CompletionGate;
 using service::SpinBackoff;
 using GateState = CompletionGate::State;
@@ -98,6 +98,6 @@ TEST(SpinBackoffSmoke, StepAndResetDoNotCrash)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

@@ -16,7 +16,7 @@
 // the LCD part (e.g. when running on a board without an ILI9342C).
 //
 // BusConfig is portable and uses the provider selected by this build. To force
-// one, define M5HAL_CONFIG_VARIANT_SPI to its M5HAL_V2_VARIANT_ID_* value (see
+// one, define M5HAL_CONFIG_VARIANT_SPI to its LHAL_V2_VARIANT_ID_* value (see
 // spec/design/configuration.md).
 // =============================================================================
 
@@ -68,7 +68,7 @@ m5hal::spi::BusHandle spi_bus;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 static void demoPlainWrite(m5hal::spi::MasterAccessor& dev)
@@ -324,7 +324,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

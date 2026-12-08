@@ -12,8 +12,8 @@
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
-#include <m5_hal/hal/v2/remote/runner_access.hpp>
+#include <lhal/v2/hal/bytecode/bytecode_constexpr.hpp>
+#include <lhal/v2/hal/remote/runner_access.hpp>
 #include "../../../../../examples/v2/Advanced/BytecodeAsync/scripts.hpp"
 
 #include <algorithm>
@@ -26,20 +26,20 @@
 #include <thread>
 #include <chrono>
 
-using ::m5::hal::v2::result_t;
+using ::lhal::v2::result_t;
 
 namespace {
 
-namespace bytecode = ::m5::hal::v2::bytecode;
-namespace bus      = ::m5::hal::v2::bus;
-namespace data     = ::m5::hal::v2::data;
-namespace error    = ::m5::hal::v2::error;
-using RunnerAccess = ::m5::hal::v2::remote::detail::RunnerAccess;
-namespace gpio     = ::m5::hal::v2::gpio;
-namespace i2c      = ::m5::hal::v2::i2c;
-namespace spi      = ::m5::hal::v2::spi;
-namespace types    = ::m5::hal::v2::types;
-namespace uart     = ::m5::hal::v2::uart;
+namespace bytecode = ::lhal::v2::bytecode;
+namespace bus      = ::lhal::v2::bus;
+namespace data     = ::lhal::v2::data;
+namespace error    = ::lhal::v2::error;
+using RunnerAccess = ::lhal::v2::remote::detail::RunnerAccess;
+namespace gpio     = ::lhal::v2::gpio;
+namespace i2c      = ::lhal::v2::i2c;
+namespace spi      = ::lhal::v2::spi;
+namespace types    = ::lhal::v2::types;
+namespace uart     = ::lhal::v2::uart;
 using error_t      = error::error_t;
 
 // ---- capture fakes ----------------------------------------------------------
@@ -53,7 +53,7 @@ result_t<size_t> drainAndFeed(data::Source* tx, data::Sink* rx, Vec& tx_log, con
     while (tx != nullptr && !tx->eof()) {
         auto span = tx->peek(64);
         if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
+            return lhal::v2::make_unexpected(span.error());
         }
         if (span->size == 0) {
             break;
@@ -61,7 +61,7 @@ result_t<size_t> drainAndFeed(data::Source* tx, data::Sink* rx, Vec& tx_log, con
         tx_log.insert(tx_log.end(), span->data, span->data + span->size);
         auto advanced = tx->advance(span->size);
         if (!advanced.has_value()) {
-            return m5::stl::make_unexpected(advanced.error());
+            return lhal::v2::make_unexpected(advanced.error());
         }
         done += span->size;
     }
@@ -69,7 +69,7 @@ result_t<size_t> drainAndFeed(data::Source* tx, data::Sink* rx, Vec& tx_log, con
     while (rx != nullptr && !rx->closed() && fed < rx_script.size()) {
         auto span = rx->reserve(rx_script.size() - fed);
         if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
+            return lhal::v2::make_unexpected(span.error());
         }
         if (span->size == 0) {
             break;
@@ -77,7 +77,7 @@ result_t<size_t> drainAndFeed(data::Source* tx, data::Sink* rx, Vec& tx_log, con
         std::memcpy(span->data, rx_script.data() + fed, span->size);
         auto committed = rx->commit(span->size);
         if (!committed.has_value()) {
-            return m5::stl::make_unexpected(committed.error());
+            return lhal::v2::make_unexpected(committed.error());
         }
         fed += span->size;
         done += span->size;
@@ -121,18 +121,18 @@ protected:
             prefix.assign(desc.prefix, desc.prefix + desc.prefix_len);
             if (nack_remaining != 0) {
                 --nack_remaining;
-                return m5::stl::make_unexpected(error_t::I2C_NO_ACK);
+                return lhal::v2::make_unexpected(error_t::I2C_NO_ACK);
             }
             auto tx_before = tx_bytes.size();
             auto drained   = drainAndFeed(tx, rx, tx_bytes, rx_script);
             if (!drained.has_value()) {
-                return m5::stl::make_unexpected(drained.error());
+                return lhal::v2::make_unexpected(drained.error());
             }
             last_totals.tx = tx_bytes.size() - tx_before;
             last_totals.rx = *drained - last_totals.tx;
             return {};
         }();
-        context.runtime.ending       = result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
+        context.runtime.ending       = result.has_value() ? reported_ending : ::lhal::v2::bus::EndState::Unknown;
         context.runtime.ending_error = reported_ending_error;
         return result;
     }
@@ -146,7 +146,7 @@ protected:
             }
             return totals;
         }();
-        context.runtime.ending       = result.has_value() ? reported_ending : ::m5::hal::v2::bus::EndState::Unknown;
+        context.runtime.ending       = result.has_value() ? reported_ending : ::lhal::v2::bus::EndState::Unknown;
         context.runtime.ending_error = reported_ending_error;
         return result;
     }
@@ -193,7 +193,7 @@ protected:
             return {};
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
     result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>&, const spi::TransferDesc& desc,
@@ -209,7 +209,7 @@ protected:
         auto tx_before = tx_bytes.size();
         auto drained   = drainAndFeed(tx, rx, tx_bytes, rx_script);
         if (!drained.has_value()) {
-            return m5::stl::make_unexpected(drained.error());
+            return lhal::v2::make_unexpected(drained.error());
         }
         last_totals.tx = tx_bytes.size() - tx_before;
         last_totals.rx = *drained - last_totals.tx;
@@ -220,12 +220,12 @@ protected:
         if (auto* source = std::exchange(pending_tx, nullptr)) {
             auto bytes = source->peek(deferred_tx_limit);
             if (!bytes.has_value()) {
-                return m5::stl::make_unexpected(bytes.error());
+                return lhal::v2::make_unexpected(bytes.error());
             }
             tx_bytes.insert(tx_bytes.end(), bytes->data, bytes->data + bytes->size);
             auto advanced = source->advance(bytes->size);
             if (!advanced.has_value()) {
-                return m5::stl::make_unexpected(advanced.error());
+                return lhal::v2::make_unexpected(advanced.error());
             }
             return bus::TransferTotals{bytes->size, 0};
         }
@@ -254,10 +254,10 @@ public:
 
 class CaptureUartBus : public uart::IBus {
 public:
-    ::m5::hal::v2::result_t<void> endOperationBackend(
-        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    ::lhal::v2::result_t<void> endOperationBackend(
+        ::lhal::v2::bus::OperationContext<::lhal::v2::uart::AccessConfig>& context) override
     {
-        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        context.runtime.ending = ::lhal::v2::bus::EndState::Released;
         return {};
     }
 
@@ -268,7 +268,7 @@ public:
         while (done < limit && tx != nullptr && !tx->eof()) {
             auto span = tx->peek(limit - done);
             if (!span.has_value()) {
-                return m5::stl::make_unexpected(span.error());
+                return lhal::v2::make_unexpected(span.error());
             }
             if (span->size == 0) {
                 break;
@@ -277,7 +277,7 @@ public:
             tx_bytes.insert(tx_bytes.end(), span->data, span->data + n);
             auto advanced = tx->advance(n);
             if (!advanced.has_value()) {
-                return m5::stl::make_unexpected(advanced.error());
+                return lhal::v2::make_unexpected(advanced.error());
             }
             done += n;
         }
@@ -321,7 +321,7 @@ protected:
     {
         return levels[num % levels.size()];
     }
-    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t num, types::gpio_mode_t mode) override
+    lhal::v2::result_t<void> _setPinModeEncoded(uint32_t num, types::gpio_mode_t mode) override
     {
         modes.push_back({static_cast<uint8_t>(num), static_cast<uint8_t>(mode)});
         return {};
@@ -551,7 +551,7 @@ TEST(BytecodeExample, RunsTheArduinoSketchScripts)
 
 TEST(BytecodeRunner, I2sConfigurePreservesEachDirectionConfiguredStateAndWait)
 {
-    namespace i2s = ::m5::hal::v2::i2s;
+    namespace i2s = ::lhal::v2::i2s;
     for (bool configure_tx : {true, false}) {
         i2s::IBus backend;
         i2s::Accessor acc;
@@ -725,7 +725,7 @@ TEST(BytecodeRunner, I2CConfigSeparatesWireStallFromRegisteredAccessWait)
     for (bool finite : {false, true}) {
         Rig rig;
         i2c::MasterAccessConfig registered{};
-        registered.bus_kind               = ::m5::hal::v2::types::bus_kind_t::SPI;
+        registered.bus_kind               = ::lhal::v2::types::bus_kind_t::SPI;
         registered.lock_wait              = bus::WaitFor::ms(37);
         registered.freq                   = 321000;
         registered.stall_limit            = bus::WaitFor::ms(98);
@@ -750,7 +750,7 @@ TEST(BytecodeRunner, I2CConfigSeparatesWireStallFromRegisteredAccessWait)
         ASSERT_TRUE(run.has_value()) << error::toString(run.error());
         const auto& cfg = rig.i2c_acc.getConfig();
         EXPECT_TRUE(cfg.configured());
-        EXPECT_EQ(cfg.getBusKind(), ::m5::hal::v2::types::bus_kind_t::I2C);
+        EXPECT_EQ(cfg.getBusKind(), ::lhal::v2::types::bus_kind_t::I2C);
         EXPECT_EQ(cfg.lock_wait.microseconds(), 37000u);
         EXPECT_EQ(cfg.freq, sent.freq);
         EXPECT_EQ(cfg.address, sent.address);
@@ -1204,13 +1204,13 @@ TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPr
         static result_t<void> call(void* ctx, bool create, types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan)
         {
             auto& self = *static_cast<Handler*>(ctx);
-            if (kind != types::bus_kind_t::I2C) return m5::stl::make_unexpected(error_t::UNSUPPORTED);
+            if (kind != types::bus_kind_t::I2C) return lhal::v2::make_unexpected(error_t::UNSUPPORTED);
             if (create) {
                 ++self.creates;
                 return self.runner->registerI2C(bus_id, *self.accessor);
             }
             ++self.releases;
-            if (self.fail_release) return m5::stl::make_unexpected(error_t::IO_ERROR);
+            if (self.fail_release) return lhal::v2::make_unexpected(error_t::IO_ERROR);
             self.runner->unregisterI2C(bus_id);
             return {};
         }
@@ -1219,7 +1219,7 @@ TEST(BytecodeRunner, BusCreateRollsBackWhenCapabilityStoreCannotBeAllocatedAndPr
     RunnerAccess::setBusCapabilitiesEncoder(
         runner,
         [](void*, const bus::BusCapabilities&, data::DataSpan out, std::optional<bus::WaitFor>) -> result_t<size_t> {
-            if (out.size < 4) return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
+            if (out.size < 4) return lhal::v2::make_unexpected(error_t::OUT_OF_RESOURCE);
             out.data[0] = 1;
             out.data[1] = 2;
             out.data[2] = 3;
@@ -1521,8 +1521,8 @@ TEST(BytecodeRunner, RunsFromChunkedStream)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }
 
@@ -1543,12 +1543,12 @@ TEST(BytecodeEncoder, TypedIoWaitsRoundUpAndRejectUnrepresentableFiniteValuesBef
     EXPECT_FALSE(invalid_uart.has_value());
     if (!invalid_uart.has_value()) EXPECT_EQ(invalid_uart.error(), error::error_t::UNSUPPORTED);
     EXPECT_EQ(sink.written(), written);
-    m5::hal::v2::i2s::AccessConfig i2s_cfg{};
+    lhal::v2::i2s::AccessConfig i2s_cfg{};
     i2s_cfg.read_timeout = bus::WaitFor::ms(UINT64_MAX);
     auto invalid_i2s     = encoder.i2sConfig(0, i2s_cfg);
     EXPECT_FALSE(invalid_i2s.has_value());
     if (!invalid_i2s.has_value()) EXPECT_EQ(invalid_i2s.error(), error::error_t::UNSUPPORTED);
-    m5::hal::v2::pdm::AccessConfig pdm_cfg{};
+    lhal::v2::pdm::AccessConfig pdm_cfg{};
     pdm_cfg.read_timeout = bus::WaitFor::ms(uint64_t{UINT32_MAX});
     auto invalid_pdm     = encoder.pdmConfig(0, pdm_cfg);
     EXPECT_FALSE(invalid_pdm.has_value());
@@ -1641,7 +1641,7 @@ TEST(BytecodeRunner, I2cDataSuccessPreservesEndingForTemporaryAndBorrowedAccess)
 
 TEST(BytecodeRunner, PhysicalBusIdentityIsStableWhileDifferentHandleAccessesRun)
 {
-    auto& hal         = m5::hal::v2::getM5_Hal();
+    auto& hal         = lhal::v2::getM5_Hal();
     auto first_handle = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(first_handle.has_value()) << "err=" << error::toString(first_handle.error());
     auto second_handle = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(19).setPinSda(18));
@@ -1708,7 +1708,7 @@ TEST(BytecodeExtension, ExtensionHandlerDispatchesAndFallsBack)
     } state{};
 
     auto handler = [](void* ctx, uint8_t opcode,
-                      data::ConstDataSpan payload) -> m5::hal::v2::result_t<bytecode::BytecodeRunner::ExtensionStatus> {
+                      data::ConstDataSpan payload) -> lhal::v2::result_t<bytecode::BytecodeRunner::ExtensionStatus> {
         auto& s = *static_cast<ExtState*>(ctx);
         if (opcode == 0x7Au) {
             s.last_opcode = opcode;
@@ -1717,7 +1717,7 @@ TEST(BytecodeExtension, ExtensionHandlerDispatchesAndFallsBack)
             return bytecode::BytecodeRunner::ExtensionStatus::Handled;
         }
         if (opcode == 0xFAu) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         return bytecode::BytecodeRunner::ExtensionStatus::Unhandled;
     };
@@ -1784,9 +1784,9 @@ TEST(BytecodeLocalExt, DelayUsAndVariableDelayMs)
 
     // Invalid 0-byte or 5-byte DelayUs payload is rejected.
     const uint8_t bad_empty[] = {0x01, static_cast<uint8_t>(bytecode::OpCode::DelayUs), 0x00};
-    EXPECT_EQ(runner.run({bad_empty, sizeof(bad_empty)}).error(), error_t::PROTOCOL_ERROR);
+    EXPECT_EQ(runner.run({bad_empty, sizeof(bad_empty)}).error(), error::error_t::PROTOCOL_ERROR);
     const uint8_t bad_wide[] = {0x06, static_cast<uint8_t>(bytecode::OpCode::DelayUs), 1, 2, 3, 4, 5, 0x00};
-    EXPECT_EQ(runner.run({bad_wide, sizeof(bad_wide)}).error(), error_t::PROTOCOL_ERROR);
+    EXPECT_EQ(runner.run({bad_wide, sizeof(bad_wide)}).error(), error::error_t::PROTOCOL_ERROR);
 }
 
 TEST(BytecodeLocalExt, I2cMaskedWriteRmw1BAnd2B)
@@ -1819,7 +1819,7 @@ TEST(BytecodeLocalExt, I2cMaskedWriteRmw1BAnd2B)
     // mask == 0 must fail with PROTOCOL_ERROR.
     const uint8_t bad_mask[] = {0x06, static_cast<uint8_t>(bytecode::OpCode::I2cMaskedWrite), 0, 1, 0x10, 0x00, 0xFF,
                                 0x00};
-    EXPECT_EQ(rig.runner.run({bad_mask, sizeof(bad_mask)}).error(), error_t::PROTOCOL_ERROR);
+    EXPECT_EQ(rig.runner.run({bad_mask, sizeof(bad_mask)}).error(), error::error_t::PROTOCOL_ERROR);
 }
 
 TEST(BytecodeLocalExt, I2cWaitReadyStepNonBlockingAndTransactionGuard)
@@ -1862,7 +1862,7 @@ TEST(BytecodeLocalExt, I2cWaitReadyStepNonBlockingAndTransactionGuard)
     EXPECT_EQ(rig.runner.step(exec_to, 0).state, bytecode::StepState::Pending);
     auto st = rig.runner.step(exec_to, 5000);
     ASSERT_EQ(st.state, bytecode::StepState::Error);
-    EXPECT_EQ(st.error, error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(st.error, error::error_t::TIMEOUT_ERROR);
 
     // Pending inside an open SPI protocol transaction is rejected with INVALID_STATE.
     uint8_t tx_buf[32]{};
@@ -1876,7 +1876,7 @@ TEST(BytecodeLocalExt, I2cWaitReadyStepNonBlockingAndTransactionGuard)
     rig.runner.start(exec_cs, {tx_buf, sink.written()});
     auto scs = rig.runner.step(exec_cs, 0);
     ASSERT_EQ(scs.state, bytecode::StepState::Error);
-    EXPECT_EQ(scs.error, error_t::INVALID_STATE);
+    EXPECT_EQ(scs.error, error::error_t::INVALID_STATE);
     // Clean up open transaction left by the aborted script.
     uint8_t end_buf[8]{};
     data::MemorySink end_sink{end_buf, sizeof(end_buf)};

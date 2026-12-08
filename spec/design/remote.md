@@ -131,7 +131,7 @@ POSIX では `PosixRemoteConnectionCore` が `WireDump`/`Tap` 装飾を付加す
 
 host 側の posix transport (UART / TCP) はバイト列キャプチャを持つ
 (`variants/frameworks/posix/hal/remote/wire_dump.hpp`)。ビルドフラグは持たず、環境変数
-`M5HAL_WIRE_DUMP=<path>` のみで有効化する (host 専用コードなので runtime ゲートで十分)。
+`LHAL_WIRE_DUMP=<path>` のみで有効化する (host 専用コードなので runtime ゲートで十分)。
 
 - `path` は追記 (append) モードで開く。書き込み失敗時は該当接続のキャプチャが無効になるだけで、
   接続自体は失敗しない
@@ -139,7 +139,7 @@ host 側の posix transport (UART / TCP) はバイト列キャプチャを持つ
   (`<`=device→host、`>`=host→device)・バイト数・全量 hex ダンプ
 - **全 transport 共通の tap**: `PosixUartConnection` / `PosixTcpConnection` のどちらも汎用の
   `data::TapReader`/`data::TapWriter` ([data_io.md](data_io.md) §Tap 装飾) + `WireDumpWriter`
-  (hex 行整形 StreamWriter) で RX/TX ストリームを包む。未設定時 (`M5HAL_WIRE_DUMP` 未定義)
+  (hex 行整形 StreamWriter) で RX/TX ストリームを包む。未設定時 (`LHAL_WIRE_DUMP` 未定義)
   は仮想呼び出しと null チェックだけの純粋な転送になる
 
 ### arduino ビルドの動的バス生成

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5HAL_TEST_NATIVE_ARDUINO_FAKE_WIRE_H_
-#define M5HAL_TEST_NATIVE_ARDUINO_FAKE_WIRE_H_
+#ifndef LHAL_TEST_NATIVE_ARDUINO_FAKE_WIRE_H_
+#define LHAL_TEST_NATIVE_ARDUINO_FAKE_WIRE_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,7 @@ public:
     bool begin(int sda_pin, int scl_pin, uint32_t frequency = 0);
     bool end();
     bool setClock(uint32_t frequency);
-#if !defined(M5HAL_TEST_NO_WIRE_TIMEOUT)
+#if !defined(LHAL_TEST_NO_WIRE_TIMEOUT)
     void setTimeOut(uint16_t timeout_ms);
     uint16_t getTimeOut() const
     {

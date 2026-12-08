@@ -1,8 +1,8 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/hal/v2/remote/runner_access.hpp>
-#include <m5_hal/hal/v2/bus/local_backend.hpp>
+#include <lhal/v2/hal/remote/runner_access.hpp>
+#include <lhal/v2/hal/bus/local_backend.hpp>
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace m5::hal::v2::pdm {
+namespace lhal::v2::pdm {
 
 using FakeBusConfig = IBusConfig;
 
@@ -19,7 +19,7 @@ public:
     result_t<void> init(const FakeBusConfig& cfg)
     {
         if (cfg.pin_clk < 0 || cfg.pin_din < 0 || cfg.rx_buffer_size == 0) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
         _config = cfg;
         return {};
@@ -52,7 +52,7 @@ public:
             return {};
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
 
@@ -67,13 +67,13 @@ public:
         }
         auto span = dst->reserve(count);
         if (!span.has_value()) {
-            return m5::stl::make_unexpected(span.error());
+            return lhal::v2::make_unexpected(span.error());
         }
         const size_t copied = std::min(count, span->size);
         std::copy_n(samples.begin(), copied, span->data);
         auto committed = dst->commit(copied);
         if (!committed.has_value()) {
-            return m5::stl::make_unexpected(committed.error());
+            return lhal::v2::make_unexpected(committed.error());
         }
         samples.erase(samples.begin(), samples.begin() + static_cast<std::vector<uint8_t>::difference_type>(copied));
         return copied;
@@ -133,25 +133,25 @@ result_t<std::unique_ptr<IBus>> makeFakeBackend(const bus::LocalResourceContext&
 {
     std::unique_ptr<FakeBus> backend{new (std::nothrow) FakeBus()};
     if (!backend) {
-        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        return lhal::v2::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     auto initialized = backend->init(cfg);
     if (!initialized.has_value()) {
-        return m5::stl::make_unexpected(initialized.error());
+        return lhal::v2::make_unexpected(initialized.error());
     }
     return std::unique_ptr<IBus>{std::move(backend)};
 }
 
-}  // namespace m5::hal::v2::pdm
+}  // namespace lhal::v2::pdm
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 
 #define ASSERT_RESULT_OK(expr)                                                                     \
     do {                                                                                           \
         auto result_ok = (expr);                                                                   \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_ok))                                \
-            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_ok)); \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                                \
+            << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_ok)); \
     } while (false)
 
 TEST(PdmContract, AppendsWireKindWithoutRenumberingExistingKinds)
@@ -191,7 +191,7 @@ TEST(PDMCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(inactive_readable.has_value());
     EXPECT_EQ(inactive_readable.error(), v2::error::error_t::INVALID_STATE);
 
-    first.context().runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), v2::bus::OperationMode::Rx);
+    first.context().runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), v2::bus::OperationMode::Rx);
     ASSERT_RESULT_OK(first_bus.lockFor(other));
     auto wrong_accessor = first_bus.beginOperation(first.context());
     ASSERT_FALSE(wrong_accessor.has_value());
@@ -342,7 +342,7 @@ TEST(PdmBytecode, ConfigHasIndependentLayout)
 {
     v2::pdm::AccessConfig cfg{};
     cfg.sample_rate_hz                          = 48000;
-    cfg.read_timeout                            = m5::hal::v2::bus::WaitFor::ms(321);
+    cfg.read_timeout                            = lhal::v2::bus::WaitFor::ms(321);
     uint8_t bytes[v2::bytecode::kPDMConfigSize] = {};
     v2::bus::WireCodec<v2::pdm::AccessConfig>::encode(bytes, cfg);
     EXPECT_EQ(bytes[0], 0x80u);
@@ -389,7 +389,7 @@ TEST(PdmRemote, HasIndependentBusIdPool)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }

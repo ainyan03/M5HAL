@@ -11,17 +11,17 @@
 #include <cstdio>
 #include <cstring>
 
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION 0
 #endif
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING 0
 #endif
-#ifndef M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
-#define M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE 0
+#ifndef LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#define LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE 0
 #endif
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION + M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING + \
-        M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE >                                              \
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION + LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING + \
+        LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE >                                              \
     1
 #error "queue fixture opt-in modes are mutually exclusive"
 #endif
@@ -65,14 +65,14 @@ constexpr size_t kRxBackpressureLen = 64 + 128 + 3;
 // correctness property (every byte, in order), not timing.
 constexpr int kStreamTimeoutMs = 2000;
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 uint8_t streamRxByte(size_t index)
 {
     return static_cast<uint8_t>(index * 11 + 3);
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION || M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION || LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 uint8_t streamTxByte(size_t index)
 {
     // Match the device's full-period permutation. A 128-byte repeated pattern
@@ -81,7 +81,7 @@ uint8_t streamTxByte(size_t index)
 }
 #endif
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 uint8_t stream_buffer[kStreamLen];
 #endif
 
@@ -124,7 +124,7 @@ bool waitForProbe(bool expected, uint32_t timeout_ms)
     }
 }
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool receiveExact(const uint8_t* expected, size_t size)
 {
     uint8_t buffer[32] = {};
@@ -149,7 +149,7 @@ bool receiveExact(const uint8_t* expected, size_t size)
 }
 #endif
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool receiveFill(size_t size)
 {
     uint8_t buffer[8] = {};
@@ -229,7 +229,7 @@ bool runPhase2()
 }
 #endif
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING && !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 void prepareStreamWrite()
 {
     for (size_t i = 0; i < kStreamLen; ++i) {
@@ -249,7 +249,7 @@ bool transmitPreparedStreamWrite()
 
 // One write of kStreamLen bytes. The device verifies positionally as it drains;
 // this side only has to get the whole transaction accepted.
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
 bool streamWrite()
 {
     prepareStreamWrite();
@@ -257,7 +257,7 @@ bool streamWrite()
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
 bool streamRead()
 {
     uint8_t received[64];
@@ -279,7 +279,7 @@ bool streamRead()
 #endif
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
 bool streamRead256()
 {
     uint8_t received[kStreamLen];
@@ -300,7 +300,7 @@ bool streamRead256()
 }
 #endif
 
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool rxBackpressureWrite()
 {
     uint8_t payload[kRxBackpressureLen];
@@ -316,15 +316,15 @@ bool rxBackpressureWrite()
 }
 #endif
 
-#if !M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if !LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
 bool runPhase3()
 {
     bool pass = true;
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
     const bool read = streamRead256();
     check(read, "phase3 stream read 256B");
     pass &= read;
-#elif M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
+#elif LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_MIXED_DIRECTION
     // Keep these as adjacent transactions so phase3 exercises a read STOP
     // followed immediately by a write STOP within the same Access.
     prepareStreamWrite();
@@ -359,7 +359,7 @@ void initMaster()
     device.dev_addr_length     = I2C_ADDR_BIT_LEN_7;
     device.device_address      = kAddress;
     device.scl_speed_hz        = 400000;
-    device.scl_wait_us         = M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE ? 20000 : 10000;
+    device.scl_wait_us         = LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE ? 20000 : 10000;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &device, &dev));
 }
 
@@ -374,7 +374,7 @@ extern "C" void app_main(void)
     initMaster();
 
     bool pass = waitForProbe(true, 5000);
-#if M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
+#if LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_RX_BACKPRESSURE
     check(pass, "RX-backpressure Access visible");
     if (pass) {
         const bool write = rxBackpressureWrite();
@@ -384,7 +384,7 @@ extern "C" void app_main(void)
     const bool inactive = waitForProbe(false, 5000);
     check(inactive, "RX-backpressure inactive");
     pass &= inactive;
-#elif M5HAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
+#elif LHAL_TEST_ESPIDF_I2C_SLAVE_QUEUE_TX_STREAMING
     check(pass, "phase3 Access visible");
     if (pass) {
         pass &= runPhase3();

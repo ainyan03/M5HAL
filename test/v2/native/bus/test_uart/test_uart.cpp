@@ -19,66 +19,66 @@ namespace {
 #define ASSERT_RESULT_OK(expr)                                                                     \
     do {                                                                                           \
         auto result_ok = (expr);                                                                   \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_ok))                                \
-            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_ok)); \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_ok))                                \
+            << "err=" << lhal::v2::error::toString(lhal_test_support::resultError(result_ok)); \
     } while (false)
 
-class RecordingIBus : public m5::hal::v2::uart::IBus {
+class RecordingIBus : public lhal::v2::uart::IBus {
 public:
     // The fake uses the same portable kind config as production providers.
-    m5::hal::v2::result_t<void> init(const m5::hal::v2::uart::IBusConfig& config)
+    lhal::v2::result_t<void> init(const lhal::v2::uart::IBusConfig& config)
     {
         _config = config;
         return {};
     }
 
-    m5::hal::v2::result_t<void> lockFor(m5::hal::v2::bus::IAccessor& owner, m5::hal::v2::uart::Channel channel)
+    lhal::v2::result_t<void> lockFor(lhal::v2::bus::IAccessor& owner, lhal::v2::uart::Channel channel)
     {
         return lockChannel(owner, channel, 0);
     }
 
-    m5::hal::v2::result_t<void> unlockFor(m5::hal::v2::bus::IAccessor& owner, m5::hal::v2::uart::Channel channel)
+    lhal::v2::result_t<void> unlockFor(lhal::v2::bus::IAccessor& owner, lhal::v2::uart::Channel channel)
     {
         return unlockChannel(owner, channel);
     }
 
 protected:
-    m5::hal::v2::bus::CloseOutcome closeBackend(void) override
+    lhal::v2::bus::CloseOutcome closeBackend(void) override
     {
         tx_recorded.clear();
         rx_queue.clear();
-        return m5::hal::v2::bus::CloseOutcome::success();
+        return lhal::v2::bus::CloseOutcome::success();
     }
 
 public:
-    m5::hal::v2::result_t<void> beginOperationBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context) override
+    lhal::v2::result_t<void> beginOperationBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
     {
-        const bool tx = context.runtime.mode == m5::hal::v2::bus::OperationMode::Tx;
+        const bool tx = context.runtime.mode == lhal::v2::bus::OperationMode::Tx;
         lifecycle_order.push_back(tx ? 'T' : 'R');
         if ((tx && fail_begin_tx) || (!tx && fail_begin_rx)) {
-            return m5::stl::make_unexpected(m5::hal::v2::error::error_t::BUSY);
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::BUSY);
         }
         tx ? ++active_tx : ++active_rx;
         return {};
     }
 
-    m5::hal::v2::result_t<void> endOperationBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context) override
+    lhal::v2::result_t<void> endOperationBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
     {
-        auto result = [&]() -> m5::hal::v2::result_t<void> {
-            const bool tx = context.runtime.mode == m5::hal::v2::bus::OperationMode::Tx;
+        auto result = [&]() -> lhal::v2::result_t<void> {
+            const bool tx = context.runtime.mode == lhal::v2::bus::OperationMode::Tx;
             lifecycle_order.push_back(tx ? 't' : 'r');
             tx ? --active_tx : --active_rx;
             return {};
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
 
-    m5::hal::v2::result_t<size_t> writeBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context, m5::hal::v2::data::Source* tx,
+    lhal::v2::result_t<size_t> writeBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context, lhal::v2::data::Source* tx,
         size_t len) override
     {
         last_owner  = operationOwner(context);
@@ -87,7 +87,7 @@ public:
         while (tx != nullptr && !tx->eof() && done < len) {
             auto span = tx->peek(len - done);
             if (!span.has_value()) {
-                return m5::stl::make_unexpected(span.error());
+                return lhal::v2::make_unexpected(span.error());
             }
             if (span.value().size == 0) {
                 break;
@@ -95,7 +95,7 @@ public:
             tx_recorded.insert(tx_recorded.end(), span.value().data, span.value().data + span.value().size);
             auto advanced = tx->advance(span.value().size);
             if (!advanced.has_value()) {
-                return m5::stl::make_unexpected(advanced.error());
+                return lhal::v2::make_unexpected(advanced.error());
             }
             done += span.value().size;
         }
@@ -103,8 +103,8 @@ public:
         return done;
     }
 
-    m5::hal::v2::result_t<size_t> readBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context, m5::hal::v2::data::Sink* rx,
+    lhal::v2::result_t<size_t> readBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context, lhal::v2::data::Sink* rx,
         size_t len) override
     {
         last_owner  = operationOwner(context);
@@ -113,7 +113,7 @@ public:
         while (rx != nullptr && !rx->closed() && done < len && !rx_queue.empty()) {
             auto span = rx->reserve(len - done);
             if (!span.has_value()) {
-                return m5::stl::make_unexpected(span.error());
+                return lhal::v2::make_unexpected(span.error());
             }
             if (span.value().size == 0) {
                 break;
@@ -129,7 +129,7 @@ public:
                            rx_queue.begin() + static_cast<std::vector<uint8_t>::difference_type>(count));
             auto committed = rx->commit(count);
             if (!committed.has_value()) {
-                return m5::stl::make_unexpected(committed.error());
+                return lhal::v2::make_unexpected(committed.error());
             }
             done += count;
         }
@@ -137,8 +137,8 @@ public:
         return done;
     }
 
-    m5::hal::v2::result_t<size_t> readableBytesBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context) override
+    lhal::v2::result_t<size_t> readableBytesBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
     {
         last_owner = operationOwner(context);
         last_cfg   = context.config;
@@ -150,8 +150,8 @@ public:
     std::vector<uint8_t> rx_queue;
     std::vector<char> call_order;
     std::vector<char> lifecycle_order;
-    m5::hal::v2::bus::IAccessor* last_owner = nullptr;
-    m5::hal::v2::uart::AccessConfig last_cfg{};
+    lhal::v2::bus::IAccessor* last_owner = nullptr;
+    lhal::v2::uart::AccessConfig last_cfg{};
     int active_tx         = 0;
     int active_rx         = 0;
     size_t readable_calls = 0;
@@ -159,37 +159,37 @@ public:
     bool fail_begin_rx    = false;
 };
 
-class InspectableUartAccessor : public m5::hal::v2::bus::IAccessor {
+class InspectableUartAccessor : public lhal::v2::bus::IAccessor {
 public:
     InspectableUartAccessor(RecordingIBus& bus,
-                            const m5::hal::v2::uart::AccessConfig& config =
-                                m5::hal::v2::uart::AccessConfig{})
-        : m5::hal::v2::bus::IAccessor{bus}, _typed_bus{bus}, _context{makeOperationContext(config)}
+                            const lhal::v2::uart::AccessConfig& config =
+                                lhal::v2::uart::AccessConfig{})
+        : lhal::v2::bus::IAccessor{bus}, _typed_bus{bus}, _context{makeOperationContext(config)}
     {
     }
 
-    const m5::hal::v2::uart::AccessConfig& getConfig() const override
+    const lhal::v2::uart::AccessConfig& getConfig() const override
     {
         return _context.config;
     }
 
-    m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context()
+    lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context()
     {
         return _context;
     }
 
-    m5::hal::v2::result_t<void> begin(m5::hal::v2::bus::OperationMode mode)
+    lhal::v2::result_t<void> begin(lhal::v2::bus::OperationMode mode)
     {
-        _channel = mode == m5::hal::v2::bus::OperationMode::Tx ? m5::hal::v2::uart::Channel::Tx
-                                                               : m5::hal::v2::uart::Channel::Rx;
+        _channel = mode == lhal::v2::bus::OperationMode::Tx ? lhal::v2::uart::Channel::Tx
+                                                               : lhal::v2::uart::Channel::Rx;
         return _beginOperationAccess(
-            _context, ::m5::hal::v2::bus::WaitFor::us(0), mode,
+            _context, ::lhal::v2::bus::WaitFor::us(0), mode,
             [&](uint32_t) { return _typed_bus.lockFor(*this, _channel); },
             [&] { return _typed_bus.unlockFor(*this, _channel); },
             [&](auto& context) { return _typed_bus.beginOperation(context); });
     }
 
-    m5::hal::v2::result_t<void> end()
+    lhal::v2::result_t<void> end()
     {
         return _endOperationAccess(
             _context, 0, [&](auto& context) { return _typed_bus.endOperation(context); },
@@ -198,40 +198,40 @@ public:
 
 private:
     RecordingIBus& _typed_bus;
-    m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig> _context;
-    m5::hal::v2::uart::Channel _channel = m5::hal::v2::uart::Channel::Tx;
+    lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig> _context;
+    lhal::v2::uart::Channel _channel = lhal::v2::uart::Channel::Tx;
 };
 
-class ScriptedStreamingBus : public m5::hal::v2::uart::Bus_streaming {
+class ScriptedStreamingBus : public lhal::v2::uart::Bus_streaming {
 public:
-    ::m5::hal::v2::result_t<void> endOperationBackend(
-        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    ::lhal::v2::result_t<void> endOperationBackend(
+        ::lhal::v2::bus::OperationContext<::lhal::v2::uart::AccessConfig>& context) override
     {
-        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        context.runtime.ending = ::lhal::v2::bus::EndState::Released;
         return {};
     }
 
     bool fail_first                             = false;
     size_t first_count                          = 3;
-    m5::hal::v2::error::error_t following_error = m5::hal::v2::error::error_t::TIMEOUT_ERROR;
+    lhal::v2::error::error_t following_error = lhal::v2::error::error_t::TIMEOUT_ERROR;
     size_t write_calls                          = 0;
 
 protected:
-    m5::hal::v2::result_t<size_t> rawWrite(const uint8_t*, size_t len, uint32_t) override
+    lhal::v2::result_t<size_t> rawWrite(const uint8_t*, size_t len, uint32_t) override
     {
         ++write_calls;
         if (fail_first || write_calls > 1) {
-            return m5::stl::make_unexpected(following_error);
+            return lhal::v2::make_unexpected(following_error);
         }
         return std::min(first_count, len);
     }
 
-    m5::hal::v2::result_t<size_t> rawRead(uint8_t*, size_t, uint32_t) override
+    lhal::v2::result_t<size_t> rawRead(uint8_t*, size_t, uint32_t) override
     {
         return static_cast<size_t>(0);
     }
 
-    m5::hal::v2::result_t<size_t> rawReadableBytes() override
+    lhal::v2::result_t<size_t> rawReadableBytes() override
     {
         return static_cast<size_t>(0);
     }
@@ -241,9 +241,9 @@ protected:
 
 TEST(UARTCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
 {
-    namespace bus   = m5::hal::v2::bus;
-    namespace error = m5::hal::v2::error;
-    namespace uart  = m5::hal::v2::uart;
+    namespace bus   = lhal::v2::bus;
+    namespace error = lhal::v2::error;
+    namespace uart  = lhal::v2::uart;
 
     RecordingIBus first_bus;
     RecordingIBus second_bus;
@@ -258,7 +258,7 @@ TEST(UARTCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(inactive_read.has_value());
     EXPECT_EQ(inactive_read.error(), error::error_t::INVALID_STATE);
 
-    tx.context().runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), bus::OperationMode::Tx);
+    tx.context().runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::Tx);
     ASSERT_RESULT_OK(first_bus.lockFor(other, uart::Channel::Tx));
     auto wrong_accessor = first_bus.beginOperation(tx.context());
     ASSERT_FALSE(wrong_accessor.has_value());
@@ -285,8 +285,8 @@ TEST(UARTCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
 
 TEST(UARTCheckedFacade, RejectsCorruptRuntimeAndRecoversBothSlotsAndLocks)
 {
-    namespace bus   = m5::hal::v2::bus;
-    namespace error = m5::hal::v2::error;
+    namespace bus   = lhal::v2::bus;
+    namespace error = lhal::v2::error;
 
     RecordingIBus uart_bus;
     InspectableUartAccessor tx{uart_bus};
@@ -329,14 +329,14 @@ TEST(UARTCheckedFacade, RejectsCorruptRuntimeAndRecoversBothSlotsAndLocks)
 TEST(BusStreamingWrite, ErrorBeforeProgressPropagatesAndKeepsSource)
 {
     ScriptedStreamingBus bus;
-    m5::hal::v2::uart::TxAccessor accessor{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor accessor{bus, lhal::v2::uart::AccessConfig{}};
     bus.fail_first          = true;
     const uint8_t payload[] = {1, 2, 3, 4, 5, 6};
-    m5::hal::v2::data::MemorySource src{payload, sizeof(payload)};
+    lhal::v2::data::MemorySource src{payload, sizeof(payload)};
 
     auto result = accessor.write(src, sizeof(payload));
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(result.error(), lhal::v2::error::error_t::TIMEOUT_ERROR);
     auto remaining = src.peek(sizeof(payload));
     ASSERT_TRUE(remaining.has_value());
     EXPECT_EQ(remaining.value().size, sizeof(payload));
@@ -345,9 +345,9 @@ TEST(BusStreamingWrite, ErrorBeforeProgressPropagatesAndKeepsSource)
 TEST(BusStreamingWrite, ErrorAfterProgressReturnsAcceptedPrefix)
 {
     ScriptedStreamingBus bus;
-    m5::hal::v2::uart::TxAccessor accessor{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor accessor{bus, lhal::v2::uart::AccessConfig{}};
     const uint8_t payload[] = {1, 2, 3, 4, 5, 6};
-    m5::hal::v2::data::MemorySource src{payload, sizeof(payload)};
+    lhal::v2::data::MemorySource src{payload, sizeof(payload)};
 
     auto result = accessor.write(src, sizeof(payload));
     ASSERT_TRUE(result.has_value());
@@ -363,31 +363,31 @@ TEST(BusStreamingWrite, FullBufferWithoutProgressReturnsTimeout)
 {
     ScriptedStreamingBus backend;
     backend.first_count = 0;
-    m5::hal::v2::uart::AccessConfig cfg;
-    cfg.lock_wait = m5::hal::v2::bus::WaitFor::ms(0);
-    m5::hal::v2::uart::TxAccessor tx{backend, cfg};
+    lhal::v2::uart::AccessConfig cfg;
+    cfg.lock_wait = lhal::v2::bus::WaitFor::ms(0);
+    lhal::v2::uart::TxAccessor tx{backend, cfg};
     const uint8_t byte = 1;
     auto result = tx.write(&byte, 1);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(result.error(), lhal::v2::error::error_t::TIMEOUT_ERROR);
 }
 
 TEST(IBusConfig, DefaultCtorSetsUARTKind)
 {
-    m5::hal::v2::uart::IBusConfig cfg;
-    EXPECT_EQ(cfg.getBusKind(), m5::hal::v2::types::bus_kind_t::UART);
+    lhal::v2::uart::IBusConfig cfg;
+    EXPECT_EQ(cfg.getBusKind(), lhal::v2::types::bus_kind_t::UART);
     EXPECT_EQ(cfg.pin_tx, -1);
     EXPECT_EQ(cfg.pin_rx, -1);
     EXPECT_EQ(cfg.rx_buffer_size, 256u);
     EXPECT_EQ(cfg.tx_buffer_size, 0u);
 }
 
-static_assert(!std::is_constructible_v<m5::hal::v2::uart::IBusConfig, int, int>);
+static_assert(!std::is_constructible_v<lhal::v2::uart::IBusConfig, int, int>);
 
 TEST(IBusConfig, PinSettersCanChainInEitherOrder)
 {
-    constexpr m5::hal::v2::uart::IBusConfig a = m5::hal::v2::uart::IBusConfig{}.setPinTx(17).setPinRx(16);
-    constexpr m5::hal::v2::uart::IBusConfig b = m5::hal::v2::uart::IBusConfig{}.setPinRx(16).setPinTx(17);
+    constexpr lhal::v2::uart::IBusConfig a = lhal::v2::uart::IBusConfig{}.setPinTx(17).setPinRx(16);
+    constexpr lhal::v2::uart::IBusConfig b = lhal::v2::uart::IBusConfig{}.setPinRx(16).setPinTx(17);
     EXPECT_EQ(a.pin_tx, 17);
     EXPECT_EQ(a.pin_rx, 16);
     EXPECT_EQ(b.pin_tx, 17);
@@ -396,8 +396,8 @@ TEST(IBusConfig, PinSettersCanChainInEitherOrder)
 
 TEST(IBusConfig, PinSettersKeepTheKindAndTheOtherDefaults)
 {
-    constexpr m5::hal::v2::uart::IBusConfig cfg = m5::hal::v2::uart::IBusConfig{}.setPinTx(17).setPinRx(16);
-    EXPECT_EQ(cfg.getBusKind(), m5::hal::v2::types::bus_kind_t::UART);
+    constexpr lhal::v2::uart::IBusConfig cfg = lhal::v2::uart::IBusConfig{}.setPinTx(17).setPinRx(16);
+    EXPECT_EQ(cfg.getBusKind(), lhal::v2::types::bus_kind_t::UART);
     EXPECT_EQ(cfg.pin_rts, -1);
     EXPECT_EQ(cfg.pin_cts, -1);
     EXPECT_EQ(cfg.rx_buffer_size, 256u);
@@ -407,9 +407,9 @@ TEST(IBusConfig, PinSettersKeepTheKindAndTheOtherDefaults)
 TEST(Accessor, WriteConsumesSource)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::AccessConfig cfg{};
     cfg.baud_rate = 921600;
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
     const uint8_t payload[] = {0x11, 0x22, 0x33};
     auto result             = dev.write(payload, sizeof(payload));
@@ -425,12 +425,12 @@ TEST(Accessor, WriteConsumesSource)
 TEST(TxAccessor, ExplicitAccessIsNonNestedAndWritesBorrowIt)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::TxAccessor tx{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor tx{bus, lhal::v2::uart::AccessConfig{}};
 
     ASSERT_RESULT_OK(tx.beginAccess());
     auto nested = tx.beginAccess();
     ASSERT_FALSE(nested.has_value());
-    EXPECT_EQ(nested.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(nested.error(), lhal::v2::error::error_t::INVALID_STATE);
     const uint8_t a[] = {0x01, 0x02};
     const uint8_t b[] = {0x03, 0x04, 0x05};
     ASSERT_RESULT_OK(tx.write(a, sizeof(a)));
@@ -444,11 +444,11 @@ TEST(TxAccessor, ExplicitAccessIsNonNestedAndWritesBorrowIt)
 TEST(TxAccessor, StandaloneWriteSugarStillWorks)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::TxAccessor tx{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor tx{bus, lhal::v2::uart::AccessConfig{}};
 
     const uint8_t payload[] = {0xAA, 0xBB};
     auto result             = tx.write(payload, sizeof(payload));
-    ASSERT_TRUE(result.has_value()) << "err=" << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << "err=" << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result.value(), sizeof(payload));
     EXPECT_FALSE(tx.inAccess());
     ASSERT_EQ(bus.tx_recorded.size(), sizeof(payload));
@@ -456,13 +456,13 @@ TEST(TxAccessor, StandaloneWriteSugarStillWorks)
     auto status = tx.getLastTransferStatus();
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->totals.tx, sizeof(payload));
-    EXPECT_EQ(status->completion, m5::hal::v2::bus::CompletionLevel::Complete);
+    EXPECT_EQ(status->completion, lhal::v2::bus::CompletionLevel::Complete);
 }
 
 TEST(TxAccessor, BeginFailureDoesNotReplacePreviousTransferStatus)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::TxAccessor tx{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::TxAccessor tx{bus, lhal::v2::uart::AccessConfig{}};
     const uint8_t payload[] = {0xAA};
     ASSERT_TRUE(tx.write(payload, sizeof(payload)).has_value());
     auto before = tx.getLastTransferStatus();
@@ -471,7 +471,7 @@ TEST(TxAccessor, BeginFailureDoesNotReplacePreviousTransferStatus)
     bus.fail_begin_tx = true;
     auto failed       = tx.write(payload, sizeof(payload));
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(failed.error(), m5::hal::v2::error::error_t::BUSY);
+    EXPECT_EQ(failed.error(), lhal::v2::error::error_t::BUSY);
     auto after = tx.getLastTransferStatus();
     ASSERT_TRUE(after.has_value());
     EXPECT_EQ(after->transfer_id, before->transfer_id);
@@ -481,8 +481,8 @@ TEST(RxAccessor, ReadUntilIncludesTheDelimiter)
 {
     RecordingIBus bus;
     bus.rx_queue = {'O', 'K', '\r', '\n', 'X'};  // 'X' belongs to the next line
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::RxAccessor rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::RxAccessor rx{bus, cfg};
 
     uint8_t line[16] = {};
     auto r           = rx.readUntil('\n', line, sizeof(line));
@@ -497,15 +497,15 @@ TEST(RxAccessor, ExplicitAccessBorrowsAndLastStatusIsPerRead)
 {
     RecordingIBus bus;
     bus.rx_queue = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4};
-    m5::hal::v2::uart::RxAccessor rx{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::RxAccessor rx{bus, lhal::v2::uart::AccessConfig{}};
 
     ASSERT_RESULT_OK(rx.beginAccess());
     uint8_t first[2]  = {};
     uint8_t second[3] = {};
     auto ra           = rx.read(first, sizeof(first));
-    ASSERT_TRUE(ra.has_value()) << "err=" << m5::hal::v2::error::toString(ra.error());
+    ASSERT_TRUE(ra.has_value()) << "err=" << lhal::v2::error::toString(ra.error());
     auto rb = rx.read(second, sizeof(second));
-    ASSERT_TRUE(rb.has_value()) << "err=" << m5::hal::v2::error::toString(rb.error());
+    ASSERT_TRUE(rb.has_value()) << "err=" << lhal::v2::error::toString(rb.error());
 
     ASSERT_RESULT_OK(rx.endAccess());
     auto status = rx.getLastTransferStatus();
@@ -519,11 +519,11 @@ TEST(RxAccessor, StandaloneReadSugarStillWorks)
 {
     RecordingIBus bus;
     bus.rx_queue = {0x55, 0x66};
-    m5::hal::v2::uart::RxAccessor rx{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::RxAccessor rx{bus, lhal::v2::uart::AccessConfig{}};
 
     uint8_t dst[2] = {};
     auto result    = rx.read(dst, sizeof(dst));
-    ASSERT_TRUE(result.has_value()) << "err=" << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << "err=" << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result.value(), sizeof(dst));
     EXPECT_EQ(dst[0], 0x55);
     EXPECT_EQ(dst[1], 0x66);
@@ -534,8 +534,8 @@ TEST(RxAccessor, ReadUntilReturnsThePartialLineOnTimeout)
 {
     RecordingIBus bus;
     bus.rx_queue = {'$', 'G', 'P'};  // no delimiter arrives
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::RxAccessor rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::RxAccessor rx{bus, cfg};
 
     uint8_t line[16] = {};
     auto r           = rx.readUntil('\n', line, sizeof(line));
@@ -548,8 +548,8 @@ TEST(RxAccessor, ReadUntilStopsAtTheBufferBound)
 {
     RecordingIBus bus;
     bus.rx_queue = {'1', '2', '3', '4', '\n'};
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::RxAccessor rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::RxAccessor rx{bus, cfg};
 
     uint8_t line[3] = {};
     auto r          = rx.readUntil('\n', line, sizeof(line));
@@ -562,8 +562,8 @@ TEST(Accessor, ReadUntilForwardsToTheRxChannel)
 {
     RecordingIBus bus;
     bus.rx_queue = {'A', 'T', '\n'};
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
     uint8_t line[8] = {};
     auto r          = dev.readUntil('\n', line, sizeof(line));
@@ -576,8 +576,8 @@ TEST(Accessor, ReadFillsSink)
 {
     RecordingIBus bus;
     bus.rx_queue = {0xA0, 0xA1, 0xA2};
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
     uint8_t dst[2] = {};
     auto result    = dev.read(dst, sizeof(dst));
@@ -593,16 +593,16 @@ TEST(IBus, DefaultTransferComposesWriteThenRead)
 {
     RecordingIBus bus;
     bus.rx_queue = {0xB0, 0xB1, 0xB2};
-    m5::hal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::AccessConfig cfg{};
     cfg.baud_rate = 460800;
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
     const uint8_t tx[] = {0x10, 0x11, 0x12, 0x13};
     uint8_t rx[3]      = {};
     auto result =
-        dev.transfer(m5::hal::v2::data::ConstDataSpan{tx, sizeof(tx)}, m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
+        dev.transfer(lhal::v2::data::ConstDataSpan{tx, sizeof(tx)}, lhal::v2::data::DataSpan{rx, sizeof(rx)});
 
-    ASSERT_TRUE(result.has_value()) << "err=" << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << "err=" << lhal::v2::error::toString(result.error());
     EXPECT_EQ(result->tx, sizeof(tx));
     EXPECT_EQ(result->rx, sizeof(rx));
     ASSERT_EQ(bus.call_order.size(), 2u);
@@ -616,15 +616,15 @@ TEST(IBus, DefaultTransferComposesWriteThenRead)
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->totals.tx, sizeof(tx));
     EXPECT_EQ(status->totals.rx, sizeof(rx));
-    EXPECT_EQ(status->completion, m5::hal::v2::bus::CompletionLevel::Complete);
+    EXPECT_EQ(status->completion, lhal::v2::bus::CompletionLevel::Complete);
 }
 
 TEST(Accessor, ReadableBytesUsesBus)
 {
     RecordingIBus bus;
     bus.rx_queue = {1, 2, 3, 4};
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
     auto result = dev.readableBytes();
     ASSERT_TRUE(result.has_value());
@@ -634,27 +634,27 @@ TEST(Accessor, ReadableBytesUsesBus)
 TEST(Accessor, SetConfigRejectsInsideAccess)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::Accessor dev{bus, cfg};
 
-    auto locked = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto locked = dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(locked.has_value());
     cfg.baud_rate = 57600;
     auto result   = dev.setConfig(cfg);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(result.error(), lhal::v2::error::error_t::INVALID_STATE);
     ASSERT_TRUE(dev.endAccess().has_value());
 }
 
 TEST(UARTTxRxAccessor, SplitAccessorsUseSeparateChannels)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::TxAccessor tx{bus, cfg};
-    m5::hal::v2::uart::RxAccessor rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::TxAccessor tx{bus, cfg};
+    lhal::v2::uart::RxAccessor rx{bus, cfg};
 
-    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
-    ASSERT_TRUE(rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(rx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
     EXPECT_TRUE(tx.inAccess());
     EXPECT_TRUE(rx.inAccess());
 
@@ -665,17 +665,17 @@ TEST(UARTTxRxAccessor, SplitAccessorsUseSeparateChannels)
 TEST(IBus, SameChannelContentionTimesOut)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::TxAccessor tx1{bus, cfg};
-    m5::hal::v2::uart::TxAccessor tx2{bus, cfg};
-    m5::hal::v2::uart::RxAccessor rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::TxAccessor tx1{bus, cfg};
+    lhal::v2::uart::TxAccessor tx2{bus, cfg};
+    lhal::v2::uart::RxAccessor rx{bus, cfg};
 
-    ASSERT_TRUE(tx1.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
-    auto tx2_result = tx2.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    ASSERT_TRUE(tx1.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
+    auto tx2_result = tx2.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(tx2_result.has_value());
-    EXPECT_EQ(tx2_result.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(tx2_result.error(), lhal::v2::error::error_t::INVALID_STATE);
 
-    auto rx_result = rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto rx_result = rx.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(rx_result.has_value());
     ASSERT_TRUE(rx.endAccess().has_value());
     ASSERT_TRUE(tx1.endAccess().has_value());
@@ -684,26 +684,26 @@ TEST(IBus, SameChannelContentionTimesOut)
 TEST(Accessor, FacadeSessionLocksBothChannels)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::AccessConfig cfg{};
-    m5::hal::v2::uart::Accessor dev{bus, cfg};
-    m5::hal::v2::uart::TxAccessor other_tx{bus, cfg};
-    m5::hal::v2::uart::RxAccessor other_rx{bus, cfg};
+    lhal::v2::uart::AccessConfig cfg{};
+    lhal::v2::uart::Accessor dev{bus, cfg};
+    lhal::v2::uart::TxAccessor other_tx{bus, cfg};
+    lhal::v2::uart::RxAccessor other_rx{bus, cfg};
 
-    ASSERT_TRUE(dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
     EXPECT_TRUE(dev.inAccess());
     EXPECT_EQ(bus.lifecycle_order, std::vector<char>({'T', 'R'}));
 
-    auto nested = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto nested = dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(nested.has_value());
-    EXPECT_EQ(nested.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(nested.error(), lhal::v2::error::error_t::INVALID_STATE);
 
-    auto tx_result = other_tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto tx_result = other_tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(tx_result.has_value());
-    EXPECT_EQ(tx_result.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(tx_result.error(), lhal::v2::error::error_t::INVALID_STATE);
 
-    auto rx_result = other_rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto rx_result = other_rx.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(rx_result.has_value());
-    EXPECT_EQ(rx_result.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(rx_result.error(), lhal::v2::error::error_t::INVALID_STATE);
 
     ASSERT_TRUE(dev.endAccess().has_value());
     EXPECT_FALSE(dev.inAccess());
@@ -713,11 +713,11 @@ TEST(Accessor, FacadeSessionLocksBothChannels)
 TEST(IBus, ConcurrentIndependentChannelEndDoesNotCrossReadSlots)
 {
     for (size_t iteration = 0; iteration < 64; ++iteration) {
-        m5::hal::v2::uart::IBus bus;
-        m5::hal::v2::uart::TxAccessor tx{bus, m5::hal::v2::uart::AccessConfig{}};
-        m5::hal::v2::uart::RxAccessor rx{bus, m5::hal::v2::uart::AccessConfig{}};
-        ASSERT_RESULT_OK(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)));
-        ASSERT_RESULT_OK(rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)));
+        lhal::v2::uart::IBus bus;
+        lhal::v2::uart::TxAccessor tx{bus, lhal::v2::uart::AccessConfig{}};
+        lhal::v2::uart::RxAccessor rx{bus, lhal::v2::uart::AccessConfig{}};
+        ASSERT_RESULT_OK(tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)));
+        ASSERT_RESULT_OK(rx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)));
 
         std::atomic<unsigned> ready{0};
         std::atomic<bool> go{false};
@@ -752,11 +752,11 @@ TEST(Accessor, FacadeBeginRollsBackTxWhenRxBeginFails)
 {
     RecordingIBus bus;
     bus.fail_begin_rx = true;
-    m5::hal::v2::uart::Accessor dev{bus, m5::hal::v2::uart::AccessConfig{}};
+    lhal::v2::uart::Accessor dev{bus, lhal::v2::uart::AccessConfig{}};
 
-    auto begun = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto begun = dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::BUSY);
+    EXPECT_EQ(begun.error(), lhal::v2::error::error_t::BUSY);
     EXPECT_FALSE(dev.inAccess());
     EXPECT_EQ(bus.active_tx, 0);
     EXPECT_EQ(bus.active_rx, 0);
@@ -766,18 +766,18 @@ TEST(Accessor, FacadeBeginRollsBackTxWhenRxBeginFails)
 TEST(Accessor, ChildAccessIsVisibleAndBlocksFacadeMutation)
 {
     RecordingIBus bus;
-    m5::hal::v2::uart::Accessor dev{bus, m5::hal::v2::uart::AccessConfig{}};
-    ASSERT_RESULT_OK(dev.tx().beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)));
+    lhal::v2::uart::Accessor dev{bus, lhal::v2::uart::AccessConfig{}};
+    ASSERT_RESULT_OK(dev.tx().beginAccess(::lhal::v2::bus::WaitFor::ms(0)));
     EXPECT_TRUE(dev.inAccess());
 
-    auto begun = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto begun = dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
-    EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::INVALID_STATE);
-    m5::hal::v2::uart::AccessConfig cfg{};
+    EXPECT_EQ(begun.error(), lhal::v2::error::error_t::INVALID_STATE);
+    lhal::v2::uart::AccessConfig cfg{};
     cfg.baud_rate   = 57600;
     auto configured = dev.setConfig(cfg);
     ASSERT_FALSE(configured.has_value());
-    EXPECT_EQ(configured.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(configured.error(), lhal::v2::error::error_t::INVALID_STATE);
     ASSERT_RESULT_OK(dev.tx().endAccess());
 }
 
@@ -785,7 +785,7 @@ class CompositeBudgetBus : public RecordingIBus {
 public:
     bool rx_wait_forever = false;
     uint64_t tx_start = 0, rx_start = 0;
-    m5::hal::v2::bus::OperationRuntime *tx_runtime = nullptr, *rx_runtime = nullptr;
+    lhal::v2::bus::OperationRuntime *tx_runtime = nullptr, *rx_runtime = nullptr;
     void capture()
     {
         ASSERT_NE(tx_runtime, nullptr);
@@ -794,10 +794,10 @@ public:
         tx_start  = tx_runtime->started_us;
         rx_start  = rx_runtime->started_us;
     }
-    m5::hal::v2::result_t<void> beginOperationBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context) override
+    lhal::v2::result_t<void> beginOperationBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
     {
-        if (context.runtime.mode == m5::hal::v2::bus::OperationMode::Rx)
+        if (context.runtime.mode == lhal::v2::bus::OperationMode::Rx)
             rx_runtime = &context.runtime;
         else
             tx_runtime = &context.runtime;
@@ -807,8 +807,8 @@ public:
 
 TEST(CompositeAccessBudget, TransferDoesNotSpendAnIoBudgetOnChannelAcquisition)
 {
-    namespace bus = m5::hal::v2::bus;
-    namespace io  = m5::hal::v2::uart;
+    namespace bus = lhal::v2::bus;
+    namespace io  = lhal::v2::uart;
     CompositeBudgetBus backend;
     backend.rx_queue = {0x42};
     io::AccessConfig tx_cfg{};
@@ -835,20 +835,20 @@ TEST(CompositeAccessBudget, TransferDoesNotSpendAnIoBudgetOnChannelAcquisition)
     auto transfer = std::async(std::launch::async, [&] {
         const uint8_t byte = 0x12;
         uint8_t received   = 0;
-        m5::hal::v2::data::MemorySource src{m5::hal::v2::data::ConstDataSpan{&byte, 1}};
-        m5::hal::v2::data::MemorySink dst{m5::hal::v2::data::DataSpan{&received, 1}};
+        lhal::v2::data::MemorySource src{lhal::v2::data::ConstDataSpan{&byte, 1}};
+        lhal::v2::data::MemorySink dst{lhal::v2::data::DataSpan{&received, 1}};
         starting.set_value();
         return combined.transfer(src, 1, dst, 1);
     });
     (void)started.wait_for(std::chrono::seconds(1));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const auto released_at = m5::hal::v2::service::sharedNowUs();
+    const auto released_at = lhal::v2::service::sharedNowUs();
     release.set_value();
     const bool holder_ok = holder.get();
     const auto result    = transfer.get();
     EXPECT_TRUE(holder_ready);
     EXPECT_TRUE(holder_ok);
-    ASSERT_TRUE(result.has_value()) << m5::hal::v2::error::toString(result.error());
+    ASSERT_TRUE(result.has_value()) << lhal::v2::error::toString(result.error());
     backend.capture();
     EXPECT_TRUE(backend.rx_wait_forever);
     EXPECT_GE(backend.tx_start, released_at);
@@ -857,8 +857,8 @@ TEST(CompositeAccessBudget, TransferDoesNotSpendAnIoBudgetOnChannelAcquisition)
 
 TEST(CompositeAccessBudget, BothChannelsHaveNoLocalIoDeadline)
 {
-    namespace bus = m5::hal::v2::bus;
-    namespace io  = m5::hal::v2::uart;
+    namespace bus = lhal::v2::bus;
+    namespace io  = lhal::v2::uart;
     CompositeBudgetBus backend;
     io::Accessor accessor{backend, io::AccessConfig{}};
     ASSERT_TRUE(accessor.rx().setConfig(io::AccessConfig{}).has_value());
@@ -875,53 +875,53 @@ public:
     unsigned recovery_attempts = 0;
 
 protected:
-    m5::hal::v2::result_t<void> recoverAccessBackend(const m5::hal::v2::bus::OperationRuntime&) override
+    lhal::v2::result_t<void> recoverAccessBackend(const lhal::v2::bus::OperationRuntime&) override
     {
         ++recovery_attempts;
-        if (stuck) return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
+        if (stuck) return lhal::v2::make_unexpected(lhal::v2::error::error_t::INVALID_STATE);
         return {};
     }
 
 
-    m5::hal::v2::result_t<void> endOperationBackend(
-        m5::hal::v2::bus::OperationContext<m5::hal::v2::uart::AccessConfig>& context) override
+    lhal::v2::result_t<void> endOperationBackend(
+        lhal::v2::bus::OperationContext<lhal::v2::uart::AccessConfig>& context) override
     {
         if (!stuck) return {};
-        context.runtime.ending       = m5::hal::v2::bus::EndState::Stuck;
-        context.runtime.ending_error = m5::hal::v2::error::error_t::IO_ERROR;
+        context.runtime.ending       = lhal::v2::bus::EndState::Stuck;
+        context.runtime.ending_error = lhal::v2::error::error_t::IO_ERROR;
         return {};
     }
 };
 TEST(CompositeAccessBudget, FailedRollbackRetriesRecoveryBeforeReacquiring)
 {
-    namespace bus = m5::hal::v2::bus;
-    namespace io  = m5::hal::v2::uart;
+    namespace bus = lhal::v2::bus;
+    namespace io  = lhal::v2::uart;
     RollbackStuckBus backend;
     backend.fail_begin_rx = true;
     io::AccessConfig cfg{};
     io::Accessor accessor{backend, cfg};
-    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), m5::hal::v2::error::error_t::BUSY);
+    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), lhal::v2::error::error_t::BUSY);
     backend.fail_begin_rx = false;
-    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), m5::hal::v2::error::error_t::INVALID_STATE);
-    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), lhal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(accessor.beginAccess(bus::WaitFor::ms(0)).error(), lhal::v2::error::error_t::INVALID_STATE);
     backend.stuck = false;
     auto recovered = accessor.beginAccess(bus::WaitFor::ms(0));
-    ASSERT_TRUE(recovered.has_value()) << m5::hal::v2::error::toString(recovered.error());
+    ASSERT_TRUE(recovered.has_value()) << lhal::v2::error::toString(recovered.error());
     EXPECT_EQ(backend.recovery_attempts, 3u);
     auto ended = accessor.endAccess();
-    EXPECT_TRUE(ended.has_value()) << m5::hal::v2::error::toString(ended.error());
+    EXPECT_TRUE(ended.has_value()) << lhal::v2::error::toString(ended.error());
 }
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }
 
 TEST(TypedIoWait, UnrepresentableWindowRejectsBeforeBackendAndLockIsReusable)
 {
-    namespace v2 = m5::hal::v2;
+    namespace v2 = lhal::v2;
     RecordingIBus backend;
     v2::uart::AccessConfig cfg{};
     cfg.write_timeout = v2::bus::WaitFor::ms(uint64_t{UINT32_MAX});
@@ -941,14 +941,14 @@ TEST(TypedIoWait, UnrepresentableWindowRejectsBeforeBackendAndLockIsReusable)
 
 TEST(CompositeAccessBudget, OwnRxIsRejectedBeforeWaitingForAnotherTasksTx)
 {
-    namespace bus = m5::hal::v2::bus;
-    namespace io  = m5::hal::v2::uart;
+    namespace bus = lhal::v2::bus;
+    namespace io  = lhal::v2::uart;
     RecordingIBus backend;
     io::AccessConfig cfg{};
     io::RxAccessor own_rx{backend, cfg};
     io::Accessor combined{backend, cfg};
     auto rx = own_rx.beginAccess(bus::WaitFor::ms(0));
-    ASSERT_TRUE(rx.has_value()) << m5::hal::v2::error::toString(rx.error());
+    ASSERT_TRUE(rx.has_value()) << lhal::v2::error::toString(rx.error());
     std::promise<bool> ready;
     auto held = ready.get_future();
     std::promise<void> release;
@@ -970,6 +970,6 @@ TEST(CompositeAccessBudget, OwnRxIsRejectedBeforeWaitingForAnotherTasksTx)
     EXPECT_TRUE(own_rx.endAccess().has_value());
     EXPECT_TRUE(holder_ready);
     EXPECT_FALSE(duplicate.has_value());
-    EXPECT_EQ(duplicate.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_EQ(duplicate.error(), lhal::v2::error::error_t::INVALID_STATE);
     EXPECT_LT(elapsed, std::chrono::milliseconds(100));
 }

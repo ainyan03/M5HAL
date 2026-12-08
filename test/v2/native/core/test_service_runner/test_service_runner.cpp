@@ -26,8 +26,8 @@
 
 namespace {
 
-namespace service = ::m5::hal::v2::service;
-namespace error   = ::m5::hal::v2::error;
+namespace service = ::lhal::v2::service;
+namespace error   = ::lhal::v2::error;
 using service::IService;
 using service::ServiceContext;
 using service::ServicePoll;
@@ -37,30 +37,30 @@ using service::ServiceRunner;
 #define ASSERT_RESULT_OK(expression)                                                \
     do {                                                                            \
         const auto result_ = (expression);                                          \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
-            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_RESULT_OK(expression)                                                \
     do {                                                                            \
         const auto result_ = (expression);                                          \
-        EXPECT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
-            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
+        EXPECT_TRUE(lhal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(lhal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_RESULT_ERROR(expression, expected_error)                        \
     do {                                                                       \
         const auto result_ = (expression);                                     \
-        ASSERT_FALSE(m5hal_test_support::resultCompleted(result_));            \
-        EXPECT_EQ(m5hal_test_support::resultError(result_), (expected_error)); \
+        ASSERT_FALSE(lhal_test_support::resultCompleted(result_));            \
+        EXPECT_EQ(lhal_test_support::resultError(result_), (expected_error)); \
     } while (false)
 
 #define ASSERT_RUN_RESULT(expression, expected_progress)                            \
     do {                                                                            \
         const auto result_ = (expression);                                          \
-        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
-            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
-        EXPECT_EQ(m5hal_test_support::resultValue(result_), (expected_progress));   \
+        ASSERT_TRUE(lhal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(lhal_test_support::resultError(result_)); \
+        EXPECT_EQ(lhal_test_support::resultValue(result_), (expected_progress));   \
     } while (false)
 
 // Appends its id to a shared log on every call and returns a scripted
@@ -123,7 +123,7 @@ TEST(ServiceRunner, AddRejectsDuplicatesAndOverCapacity)
     EXPECT_EQ(runner.size(), ServiceRunner::kMaxServices);
 }
 
-#if defined(M5HAL_TEST_POSIX_MUTEX_FAULTS) && defined(__cpp_exceptions)
+#if defined(LHAL_TEST_POSIX_MUTEX_FAULTS) && defined(__cpp_exceptions)
 TEST(ServiceRunner, UnlockFailureBreaksControlPlaneAndRejectsReuse)
 {
     std::vector<int> log;
@@ -131,7 +131,7 @@ TEST(ServiceRunner, UnlockFailureBreaksControlPlaneAndRejectsReuse)
     ScriptedService first{log, 1, ServiceResult::Idle};
     ScriptedService second{log, 2, ServiceResult::Idle};
 
-    ::m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextMutexUnlockWithIoError();
+    ::lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextMutexUnlockWithIoError();
     auto failed = runner.add(first);
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), error::error_t::IO_ERROR);
@@ -149,7 +149,7 @@ TEST(ServiceRunner, PrimaryCommandErrorWinsWhileUnlockFailureStillBreaksControlP
     ScriptedService second{log, 2, ServiceResult::Idle};
     ASSERT_TRUE(runner.add(first).has_value());
 
-    ::m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextMutexUnlockWithIoError();
+    ::lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextMutexUnlockWithIoError();
     EXPECT_RESULT_ERROR(runner.add(first), error::error_t::INVALID_STATE);
     EXPECT_RESULT_ERROR(runner.add(second), error::error_t::INVALID_STATE);
     EXPECT_EQ(runner.size(), 1u);
@@ -513,7 +513,7 @@ public:
     std::atomic<uint64_t> polls{0};
 };
 
-#if defined(M5HAL_TEST_POSIX_EVENT_FAULTS) && defined(__cpp_exceptions)
+#if defined(LHAL_TEST_POSIX_EVENT_FAULTS) && defined(__cpp_exceptions)
 TEST_F(ServiceRunnerAutoRunTest, WakeBackendErrorBacksOffAndRunnerRemainsUsable)
 {
     CountingService busy;
@@ -526,14 +526,14 @@ TEST_F(ServiceRunnerAutoRunTest, WakeBackendErrorBacksOffAndRunnerRemainsUsable)
     }
     ASSERT_NE(busy.polls.load(std::memory_order_acquire), 0u);
 
-    ::m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextEventWaitWithSystemError();
+    ::lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextEventWaitWithSystemError();
     ASSERT_RESULT_OK(runner_.remove(busy));
     const auto fault_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (::m5::variants::frameworks::posix::hal::v2::runtime::detail::eventWaitSystemErrorPending() &&
+    while (::lhal::v2::variants::frameworks::posix::hal::runtime::detail::eventWaitSystemErrorPending() &&
            std::chrono::steady_clock::now() < fault_deadline) {
         std::this_thread::yield();
     }
-    ASSERT_FALSE(::m5::variants::frameworks::posix::hal::v2::runtime::detail::eventWaitSystemErrorPending());
+    ASSERT_FALSE(::lhal::v2::variants::frameworks::posix::hal::runtime::detail::eventWaitSystemErrorPending());
     EXPECT_TRUE(runner_.autoRunActive());
 
     CountingService after_error;
@@ -1040,6 +1040,6 @@ TEST(ServiceRunnerWake, DestructorJoinsAnIdleWaitingRunnerPromptly)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

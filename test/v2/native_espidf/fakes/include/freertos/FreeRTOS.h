@@ -24,10 +24,10 @@ constexpr TickType_t portMAX_DELAY = 0xFFFFFFFFu;
 // Use the common 100 Hz embedded configuration. A non-1:1 millisecond/tick
 // ratio makes timeout conversion tests capable of detecting truncation in a
 // path that promises to round finite waits up.
-#ifndef M5HAL_TEST_FREERTOS_TICK_RATE_HZ
-#define M5HAL_TEST_FREERTOS_TICK_RATE_HZ 100
+#ifndef LHAL_TEST_FREERTOS_TICK_RATE_HZ
+#define LHAL_TEST_FREERTOS_TICK_RATE_HZ 100
 #endif
-constexpr uint32_t configTICK_RATE_HZ      = M5HAL_TEST_FREERTOS_TICK_RATE_HZ;
+constexpr uint32_t configTICK_RATE_HZ      = LHAL_TEST_FREERTOS_TICK_RATE_HZ;
 constexpr UBaseType_t configMAX_PRIORITIES = 25;
 #define configSUPPORT_STATIC_ALLOCATION 1
 #define INCLUDE_vTaskSuspend            1
@@ -57,11 +57,11 @@ struct portMUX_TYPE {
 };
 inline constexpr portMUX_TYPE portMUX_INITIALIZER_UNLOCKED{};
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 inline std::recursive_mutex& criticalSectionMutex(const portMUX_TYPE* mux)
 {
     static std::mutex table_mtx;
@@ -73,23 +73,23 @@ inline std::recursive_mutex& criticalSectionMutex(const portMUX_TYPE* mux)
     }
     return *entry;
 }
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline void portENTER_CRITICAL_SAFE(portMUX_TYPE* mux)
 {
-    m5hal_hostharness::criticalSectionMutex(mux).lock();
+    lhal_hostharness::criticalSectionMutex(mux).lock();
 }
 inline void portEXIT_CRITICAL_SAFE(portMUX_TYPE* mux)
 {
-    m5hal_hostharness::criticalSectionMutex(mux).unlock();
+    lhal_hostharness::criticalSectionMutex(mux).unlock();
 }
 inline void portENTER_CRITICAL_ISR(portMUX_TYPE* mux)
 {
-    m5hal_hostharness::criticalSectionMutex(mux).lock();
+    lhal_hostharness::criticalSectionMutex(mux).lock();
 }
 inline void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux)
 {
-    m5hal_hostharness::criticalSectionMutex(mux).unlock();
+    lhal_hostharness::criticalSectionMutex(mux).unlock();
 }
 #else
 inline void portENTER_CRITICAL_SAFE(portMUX_TYPE*)
@@ -109,9 +109,9 @@ inline void portYIELD_FROM_ISR()
 {
 }
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 #include <thread>
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 struct TaskYieldHook {
     void (*callback)(void*) = nullptr;
@@ -119,12 +119,12 @@ struct TaskYieldHook {
 };
 inline thread_local TaskYieldHook nextTaskYield{};
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline void taskYIELD()
 {
-    const auto hook                  = m5hal_hostharness::nextTaskYield;
-    m5hal_hostharness::nextTaskYield = {};
+    const auto hook                  = lhal_hostharness::nextTaskYield;
+    lhal_hostharness::nextTaskYield = {};
     if (hook.callback != nullptr) {
         hook.callback(hook.arg);
     }

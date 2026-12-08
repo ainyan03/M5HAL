@@ -10,7 +10,7 @@
 #include <memory>
 
 namespace {
-namespace v2 = m5::hal::v2;
+namespace v2 = lhal::v2;
 
 uint32_t constantHash(const char*, size_t)
 {
@@ -124,6 +124,6 @@ TEST(ResourceDomain, PathStorageIsOptionalAndCoOwnedOnlyWhenInjected)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

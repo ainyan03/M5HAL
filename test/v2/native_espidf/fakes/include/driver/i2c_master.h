@@ -33,7 +33,7 @@ struct i2c_master_transmit_multi_buffer_info_t {
 inline i2c_master_bus_handle_t fakeActiveI2cBus[2]{};
 inline esp_err_t i2c_new_master_bus(const i2c_master_bus_config_t* cfg, i2c_master_bus_handle_t* out)
 {
-    if (m5hal_hostharness::i2cMaster.new_bus_error != ESP_OK) return m5hal_hostharness::i2cMaster.new_bus_error;
+    if (lhal_hostharness::i2cMaster.new_bus_error != ESP_OK) return lhal_hostharness::i2cMaster.new_bus_error;
     if (cfg->scl_io_num > 48 || cfg->sda_io_num > 48) return ESP_ERR_INVALID_ARG;
     if (cfg->i2c_port < 0 || cfg->i2c_port >= 2) return ESP_ERR_INVALID_ARG;
     if (fakeActiveI2cBus[cfg->i2c_port]) return ESP_ERR_INVALID_STATE;
@@ -48,7 +48,7 @@ inline esp_err_t i2c_del_master_bus(i2c_master_bus_handle_t handle)
     }
     return ESP_OK;
 }
-#if !defined(M5HAL_TEST_ESPIDF_I2C_MASTER_NO_QUERY)
+#if !defined(LHAL_TEST_ESPIDF_I2C_MASTER_NO_QUERY)
 inline esp_err_t i2c_master_get_bus_handle(i2c_port_t port, i2c_master_bus_handle_t* out)
 {
     if (port < 0 || port >= 2) return ESP_ERR_INVALID_ARG;
@@ -58,13 +58,13 @@ inline esp_err_t i2c_master_get_bus_handle(i2c_port_t port, i2c_master_bus_handl
 #endif
 inline esp_err_t i2c_master_bus_wait_all_done(i2c_master_bus_handle_t, int)
 {
-    m5hal_hostharness::i2cMaster.calls.emplace_back("wait_all_done");
-    return m5hal_hostharness::i2cMaster.wait_all_done_error;
+    lhal_hostharness::i2cMaster.calls.emplace_back("wait_all_done");
+    return lhal_hostharness::i2cMaster.wait_all_done_error;
 }
 inline esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t, const i2c_device_config_t* cfg,
                                            i2c_master_dev_handle_t* out)
 {
-    m5hal_hostharness::i2cMaster.stall_settings.push_back(cfg->scl_wait_us);
+    lhal_hostharness::i2cMaster.stall_settings.push_back(cfg->scl_wait_us);
     static i2c_master_dev_t dev;
     *out = &dev;
     return ESP_OK;
@@ -75,27 +75,27 @@ inline esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t)
 }
 inline esp_err_t i2c_master_bus_reset(i2c_master_bus_handle_t)
 {
-    m5hal_hostharness::i2cMaster.calls.emplace_back("reset");
-    return m5hal_hostharness::i2cMaster.reset_error;
+    lhal_hostharness::i2cMaster.calls.emplace_back("reset");
+    return lhal_hostharness::i2cMaster.reset_error;
 }
 inline esp_err_t i2c_master_probe(i2c_master_bus_handle_t, uint16_t, int ms)
 {
-    return m5hal_hostharness::completeI2c("probe", ms);
+    return lhal_hostharness::completeI2c("probe", ms);
 }
 inline esp_err_t i2c_master_transmit(i2c_master_dev_handle_t, const uint8_t*, size_t, int ms)
 {
-    return m5hal_hostharness::completeI2c("write", ms);
+    return lhal_hostharness::completeI2c("write", ms);
 }
 inline esp_err_t i2c_master_receive(i2c_master_dev_handle_t, uint8_t*, size_t, int ms)
 {
-    return m5hal_hostharness::completeI2c("read", ms);
+    return lhal_hostharness::completeI2c("read", ms);
 }
 inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint8_t*, size_t, uint8_t*, size_t, int ms)
 {
-    return m5hal_hostharness::completeI2c("restart", ms);
+    return lhal_hostharness::completeI2c("restart", ms);
 }
 inline esp_err_t i2c_master_multi_buffer_transmit(i2c_master_dev_handle_t, i2c_master_transmit_multi_buffer_info_t*,
                                                   size_t, int ms)
 {
-    return m5hal_hostharness::completeI2c("write", ms);
+    return lhal_hostharness::completeI2c("write", ms);
 }

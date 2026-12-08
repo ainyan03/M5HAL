@@ -9,14 +9,14 @@ file_list="$(mktemp "${TMPDIR:-/tmp}/m5hal-resource-domain-files.XXXXXX")"
 root_list="$(mktemp "${TMPDIR:-/tmp}/m5hal-resource-domain-root.XXXXXX")"
 trap 'rm -f "$file_list" "$root_list"' EXIT
 
-fixed_file="$REPO/src/M5HAL_v2.cpp"
+fixed_file="$REPO/src/m5_hal/v2/core.cpp"
 if [ ! -f "$fixed_file" ]; then
     echo "resource-domain global fence: required file is missing: $fixed_file" >&2
     exit 1
 fi
 printf '%s\0' "$fixed_file" > "$file_list"
 
-for root in "$REPO/src/m5_hal/variants" "$REPO/src/m5_hal/hal/v2"; do
+for root in "$REPO/src/lhal/v2/variants" "$REPO/src/lhal/v2/hal" "$REPO/impl/lhal/v2/variants" "$REPO/impl/lhal/v2/hal"; do
     if [ ! -d "$root" ]; then
         echo "resource-domain global fence: required scan root is missing: $root" >&2
         exit 1
@@ -43,21 +43,21 @@ while IFS= read -r -d '' file; do
     allowed='a^'
     expected=0
     case "$relative" in
-        src/M5HAL_v2.cpp)
+        src/m5_hal/v2/core.cpp)
             # defaultAllocator() lives here next to the ESP-IDF Temp fallback
             # (DMA-capable internal RAM) so the default domain and its heap
             # hooks are defined in one translation unit.
-            allowed='^[[:space:]]*(static const LocalResourceContext resources = getM5_Hal\(\)\.resourceDomain\(\)\.localResources\(\);|Hal& M5_Hal = getM5_Hal\(\);|return getM5_Hal\(\)\.Memory;)[[:space:]]*$'
+            allowed='^[[:space:]]*(static const LocalResourceContext resources = getDefaultHal\(\)\.resourceDomain\(\)\.localResources\(\);|Hal& DefaultHal = getDefaultHal\(\);|Hal& M5_Hal[[:space:]]+= getDefaultHal\(\);|return getDefaultHal\(\)\.Memory;|auto r = lhal::v2::DefaultHal\.(begin|end)\(\);)[[:space:]]*$'
+            expected=6
+            ;;
+        src/lhal/v2/hal/hal_core.hpp)
+            allowed='^[[:space:]]*(friend Hal& getDefaultHal\(\);|inline Hal& getDefaultHal\(\)|extern Hal& DefaultHal;)[[:space:]]*$'
             expected=3
             ;;
-        src/m5_hal/hal/v2/m5_hal.hpp)
-            allowed='^[[:space:]]*(friend Hal& getM5_Hal\(\);|inline Hal& getM5_Hal\(\)|extern Hal& M5_Hal;)[[:space:]]*$'
-            expected=3
-            ;;
-        src/m5_hal/hal/v2/remote/server_bus_pool.inl)
+        impl/lhal/v2/hal/remote/server_bus_pool.inl)
             # ServerPhysicalBusPool defaults to the process Hal when no target
             # Hal is injected (tests and multi-domain servers pass one).
-            allowed='^[[:space:]]*ServerPhysicalBusPool::ServerPhysicalBusPool\(Hal\* target\) : hal\{target \? \*target : getM5_Hal\(\)\}[[:space:]]*$'
+            allowed='^[[:space:]]*ServerPhysicalBusPool::ServerPhysicalBusPool\(Hal\* target\) : hal\{target \? \*target : getDefaultHal\(\)\}[[:space:]]*$'
             expected=1
             ;;
     esac
@@ -67,7 +67,7 @@ while IFS= read -r -d '' file; do
         failed=1
         continue
     fi
-    hits=$(printf '%s\n' "$stripped" | grep -E '\b(M5_Hal|getM5_Hal)\b' || true)
+    hits=$(printf '%s\n' "$stripped" | grep -E '\b(M5_Hal|getM5_Hal|DefaultHal|getDefaultHal)\b' || true)
     actual=$(printf '%s\n' "$hits" | awk 'NF { ++count } END { print count + 0 }')
     unexpected=$(printf '%s\n' "$hits" | grep -Ev "^[[:space:]]*$|$allowed" || true)
     if [ "$actual" -ne "$expected" ] || [ -n "$unexpected" ]; then

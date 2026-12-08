@@ -13,7 +13,7 @@
 
 #include <M5HAL_v2.hpp>
 #include <M5HAL_v2_remote.hpp>
-#include <m5_hal/variants/frameworks/posix/hal/uart/write_drain.hpp>
+#include <lhal/v2/variants/frameworks/posix/hal/uart/write_drain.hpp>
 #include <gtest/gtest.h>
 #include "support/bus_handle_peek.hpp"
 #include "support/default_hal.hpp"
@@ -21,7 +21,7 @@
 
 #include <csignal>
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -37,17 +37,17 @@
 #include <type_traits>
 #include <vector>
 
-using ::m5::hal::v2::result_t;
+using ::lhal::v2::result_t;
 
 namespace {
 
-namespace uart         = ::m5::hal::v2::uart;
-namespace data         = ::m5::hal::v2::data;
-namespace error        = ::m5::hal::v2::error;
-namespace remote       = ::m5::hal::v2::remote;
-namespace native       = ::m5::hal::v2::native;
-namespace v2           = ::m5::hal::v2;
-namespace posix_detail = ::m5::hal::v2::uart::posix_detail;
+namespace uart         = ::lhal::v2::uart;
+namespace data         = ::lhal::v2::data;
+namespace error        = ::lhal::v2::error;
+namespace remote       = ::lhal::v2::remote;
+namespace native       = ::lhal::v2::native;
+namespace v2           = ::lhal::v2;
+namespace posix_detail = ::lhal::v2::uart::posix_detail;
 
 error::error_t initBorrowed(uart::Bus_posix& bus, int fd)
 {
@@ -149,9 +149,9 @@ uart::AccessConfig makeConfig()
     // Short timeouts: a pty delivers in microseconds, and StreamSource's
     // peek blocks up to first_byte/inter_byte when a request cannot be
     // fully satisfied - long values only slow the suite down.
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(200);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
-    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(1000);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(200);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(20);
+    cfg.write_timeout      = lhal::v2::bus::WaitFor::ms(1000);
     cfg.data_bits          = 8;
     cfg.stop_bits          = 1;
     cfg.parity             = uart::parity_t::None;
@@ -207,10 +207,10 @@ TEST(PosixUARTClose, RestoresTermiosAndAllowsDirectAttachReuse)
     ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     uart::AccessConfig cfg = makeConfig();
     uart::TxAccessor tx{bus, cfg};
-    auto begun = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto begun = tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
     auto ended = tx.endAccess();
-    ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
+    ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(lhal_test_support::resultOperation(ended));
     auto reclosed = bus.close();
     ASSERT_TRUE(reclosed.has_value()) << "err=" << error::toString(reclosed.error());
 }
@@ -252,7 +252,7 @@ TEST(PosixUARTClose, AmbiguousOwnedFdCloseQuarantinesAndARetryCloses)
     EXPECT_EQ(first.error(), error::error_t::IO_ERROR);
     uart::AccessConfig access_cfg = makeConfig();
     uart::TxAccessor tx{bus, access_cfg};
-    auto rejected = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto rejected = tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), error::error_t::CLOSED);
 
@@ -360,7 +360,7 @@ TEST(PosixUART, ReadTimesOutWhenIdle)
     uart::Bus_posix bus;
     ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg               = makeConfig();
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(50);  // keep the test quick
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(50);  // keep the test quick
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
@@ -381,8 +381,8 @@ TEST(PosixUART, ZeroWaitReadReturnsPendingBytesOrNothingAtOnce)
     uart::Bus_posix bus;
     ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg               = makeConfig();
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
-    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(0);
+    cfg.inter_byte_timeout = lhal::v2::bus::WaitFor::ms(0);
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
@@ -718,7 +718,7 @@ TEST(PosixUART, StreamSourceReturnsEmptyWhenIdle)
     uart::Bus_posix bus;
     ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg               = makeConfig();
-    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(50);  // keep the test quick
+    cfg.first_byte_timeout = lhal::v2::bus::WaitFor::ms(50);  // keep the test quick
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
@@ -767,7 +767,7 @@ TEST(PosixUART, StreamSinkPushesToTxAccessor)
 // frames the master can decode.
 TEST(PosixUART, FrameReaderExtractsFramesFromUART)
 {
-    namespace frame = ::m5::hal::v2::frame;
+    namespace frame = ::lhal::v2::frame;
 
     PtyPair pty;
     ASSERT_TRUE(pty.open());
@@ -807,7 +807,7 @@ TEST(PosixUART, FrameReaderExtractsFramesFromUART)
 
 TEST(PosixUART, FrameWriterTransmitsFramesOverUART)
 {
-    namespace frame = ::m5::hal::v2::frame;
+    namespace frame = ::lhal::v2::frame;
 
     PtyPair pty;
     ASSERT_TRUE(pty.open());
@@ -847,8 +847,8 @@ TEST(PosixUART, FrameWriterTransmitsFramesOverUART)
 // real posix UART, without any mux/transport layer.
 TEST(PosixUART, BytecodeRoundtripOverFramedUART)
 {
-    namespace frame    = ::m5::hal::v2::frame;
-    namespace bytecode = ::m5::hal::v2::bytecode;
+    namespace frame    = ::lhal::v2::frame;
+    namespace bytecode = ::lhal::v2::bytecode;
 
     PtyPair pty;
     ASSERT_TRUE(pty.open());
@@ -926,7 +926,7 @@ TEST(PosixUART, BytecodeRoundtripOverFramedUART)
 // host-dependent, so only the invariants are asserted).
 TEST(PosixUART, SerialPortNameRanking)
 {
-    namespace posix_uart = ::m5::variants::frameworks::posix::hal::v2::uart;
+    namespace posix_uart = ::lhal::v2::variants::frameworks::posix::hal::uart;
 #if defined(__APPLE__)
     EXPECT_EQ(posix_uart::rankSerialPortName("cu.usbserial-1410"), 0);
     EXPECT_EQ(posix_uart::rankSerialPortName("cu.usbmodem401"), 0);
@@ -946,7 +946,7 @@ TEST(PosixUART, SerialPortNameRanking)
 
 TEST(PosixUART, ListSerialPortsSmoke)
 {
-    namespace posix_uart = ::m5::variants::frameworks::posix::hal::v2::uart;
+    namespace posix_uart = ::lhal::v2::variants::frameworks::posix::hal::uart;
     posix_uart::SerialPortInfo ports[8];
     const size_t n = posix_uart::listSerialPorts(ports, sizeof(ports) / sizeof(ports[0]));
     ASSERT_LE(n, sizeof(ports) / sizeof(ports[0]));
@@ -1183,7 +1183,7 @@ TEST(PosixUART, CombinedAccessorRejectsDivergentChildLineConfigs)
     rx_cfg.baud_rate = 9600;
     ASSERT_TRUE(dev.rx().setConfig(rx_cfg).has_value());
 
-    auto begun = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
+    auto begun = dev.beginAccess(::lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), error::error_t::BUSY);
     EXPECT_FALSE(dev.inAccess());
@@ -1393,12 +1393,12 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     ASSERT_EQ(initManaged(bus, path, uart::NativeOptions{64}), error::error_t::OK);
 
     auto cfg      = makeConfig();
-    cfg.lock_wait = m5::hal::v2::bus::WaitFor::ms(0);
+    cfg.lock_wait = lhal::v2::bus::WaitFor::ms(0);
     uart::TxAccessor tx{bus, cfg};
 
-    const auto write_timeout = m5::hal::v2::bus::detail::waitMilliseconds(cfg.write_timeout);
+    const auto write_timeout = lhal::v2::bus::detail::waitMilliseconds(cfg.write_timeout);
     const uint8_t pat[]      = {0x51, 0x52, 0x53};
-    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
     auto written = tx.write(data::ConstDataSpan{pat, sizeof(pat)});
     ASSERT_TRUE(written.has_value());
     EXPECT_TRUE(bus.budgets.empty());  // still coalesced, nothing kernel-facing yet
@@ -1417,7 +1417,7 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     auto accepted        = tx.write(data::ConstDataSpan{tail, sizeof(tail)});
     ASSERT_TRUE(accepted.has_value()) << error::toString(accepted.error());
     EXPECT_EQ(*accepted, sizeof(tail));
-    auto reopened = tx.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
+    auto reopened = tx.beginAccess(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(reopened.has_value()) << error::toString(reopened.error());
     ASSERT_EQ(bus.budgets.size(), 2u);
     EXPECT_EQ(bus.budgets[1], write_timeout);
@@ -1432,11 +1432,11 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     // retained suffix is clamped to the applied write timeout, exactly.
     auto cfg_b      = cfg;
     cfg_b.baud_rate = 9600;
-    cfg_b.lock_wait = m5::hal::v2::bus::WaitForever{};
+    cfg_b.lock_wait = lhal::v2::bus::WaitForever{};
     ASSERT_TRUE(tx.setConfig(cfg_b).has_value());
     ASSERT_TRUE(tx.beginAccess().has_value());
     ASSERT_EQ(bus.budgets.size(), 4u);
-    EXPECT_EQ(bus.budgets[3], m5::hal::v2::bus::detail::waitMilliseconds(cfg.write_timeout));
+    EXPECT_EQ(bus.budgets[3], lhal::v2::bus::detail::waitMilliseconds(cfg.write_timeout));
     ASSERT_TRUE(tx.endAccess().has_value());
     ASSERT_EQ(bus.budgets.size(), 4u);  // nothing pending: no extra kernel write
     ASSERT_TRUE(waitReadable(pty.master, 1000));
@@ -1453,9 +1453,9 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     ASSERT_EQ(bus.budgets.size(), 5u);
     auto cfg_c      = cfg_b;
     cfg_c.baud_rate = 19200;
-    cfg_c.lock_wait = m5::hal::v2::bus::WaitFor::ms(0);
+    cfg_c.lock_wait = lhal::v2::bus::WaitFor::ms(0);
     ASSERT_TRUE(tx.setConfig(cfg_c).has_value());
-    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(tx.beginAccess(::lhal::v2::bus::WaitFor::ms(0)).has_value());
     ASSERT_EQ(bus.budgets.size(), 6u);
     EXPECT_EQ(bus.budgets[5], write_timeout);
     ASSERT_TRUE(tx.endAccess().has_value());
@@ -1484,11 +1484,11 @@ protected:
     result_t<size_t> rawWrite(const uint8_t*, size_t len, uint32_t) override
     {
         if (timeout_data) {
-            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
         }
         entered.set_value();
         if (release.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         return len;
     }
@@ -1529,7 +1529,7 @@ TEST(PosixUART, EndSeparatesInternalStateLockTimeoutFromDataTimeout)
     EXPECT_TRUE(receiver_ok);
     EXPECT_EQ(backend.tx_end_error, error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(ended.has_value());
-    EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
 
     // Recovery retries the retained suffix once the state mutex is free.
     auto recovered = tx.beginAccess(bus::WaitFor::ms(100));
@@ -1540,7 +1540,7 @@ TEST(PosixUART, EndSeparatesInternalStateLockTimeoutFromDataTimeout)
     backend.timeout_data = true;
     auto data_timeout    = tx.endAccess();
     EXPECT_EQ(backend.tx_end_error, error::error_t::TIMEOUT_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultOperation(data_timeout), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultOperation(data_timeout), error::error_t::TIMEOUT_ERROR);
 }
 
 TEST(PosixUART, WriteDrainSharesOneDeadlineAcrossRepeatedWouldBlock)
@@ -1655,14 +1655,14 @@ TEST(PosixUART, WriteDrainPreservesProgressAcrossTransportFailure)
 
 }  // namespace
 
-#else  // M5HAL_FRAMEWORK_HAS_POSIX
+#else  // LHAL_FRAMEWORK_HAS_POSIX
 
 TEST(PosixUART, SkippedWhenDisabled)
 {
-    SUCCEED() << "POSIX UART variant disabled (M5HAL_CONFIG_POSIX_UART=0 or non-POSIX host)";
+    SUCCEED() << "POSIX UART variant disabled (LHAL_CONFIG_POSIX_UART=0 or non-POSIX host)";
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_POSIX
+#endif  // LHAL_FRAMEWORK_HAS_POSIX
 
 int main(int argc, char** argv)
 {
@@ -1670,9 +1670,9 @@ int main(int argc, char** argv)
     // test run is not killed during teardown.
     ::signal(SIGHUP, SIG_IGN);
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }
 

@@ -21,35 +21,35 @@
 
 #include "../spi_wire_capture.hpp"
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_PIN_CLOCK
-#define M5HAL_TEST_ESPIDF_SPI_PIN_CLOCK 18
+#ifndef LHAL_TEST_ESPIDF_SPI_PIN_CLOCK
+#define LHAL_TEST_ESPIDF_SPI_PIN_CLOCK 18
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_PIN_MOSI
-#define M5HAL_TEST_ESPIDF_SPI_PIN_MOSI 23
+#ifndef LHAL_TEST_ESPIDF_SPI_PIN_MOSI
+#define LHAL_TEST_ESPIDF_SPI_PIN_MOSI 23
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_PIN_MISO
-#define M5HAL_TEST_ESPIDF_SPI_PIN_MISO 19
+#ifndef LHAL_TEST_ESPIDF_SPI_PIN_MISO
+#define LHAL_TEST_ESPIDF_SPI_PIN_MISO 19
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_PIN_DC
-#define M5HAL_TEST_ESPIDF_SPI_PIN_DC 2
+#ifndef LHAL_TEST_ESPIDF_SPI_PIN_DC
+#define LHAL_TEST_ESPIDF_SPI_PIN_DC 2
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_PIN_CS
-#define M5HAL_TEST_ESPIDF_SPI_PIN_CS 5
+#ifndef LHAL_TEST_ESPIDF_SPI_PIN_CS
+#define LHAL_TEST_ESPIDF_SPI_PIN_CS 5
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ
-#define M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ 2000
+#ifndef LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ
+#define LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ 2000
 #endif
 
-#ifndef M5HAL_TEST_ESPIDF_SPI_HOST
+#ifndef LHAL_TEST_ESPIDF_SPI_HOST
 #if defined(SPI3_HOST)
-#define M5HAL_TEST_ESPIDF_SPI_HOST SPI3_HOST
+#define LHAL_TEST_ESPIDF_SPI_HOST SPI3_HOST
 #else
-#define M5HAL_TEST_ESPIDF_SPI_HOST SPI2_HOST
+#define LHAL_TEST_ESPIDF_SPI_HOST SPI2_HOST
 #endif
 #endif
 
@@ -68,10 +68,10 @@ EspidfSpiBus& makeBus()
     // first, so re-init doubles as the cleanup path.
     static EspidfSpiBus bus;
     ::m5::hal::v2::spi::BusConfig bus_config;
-    bus_config.pin_clk  = M5HAL_TEST_ESPIDF_SPI_PIN_CLOCK;
-    bus_config.pin_mosi = M5HAL_TEST_ESPIDF_SPI_PIN_MOSI;
-    bus_config.pin_miso = M5HAL_TEST_ESPIDF_SPI_PIN_MISO;
-    bus_config.pin_dc   = M5HAL_TEST_ESPIDF_SPI_PIN_DC;
+    bus_config.pin_clk  = LHAL_TEST_ESPIDF_SPI_PIN_CLOCK;
+    bus_config.pin_mosi = LHAL_TEST_ESPIDF_SPI_PIN_MOSI;
+    bus_config.pin_miso = LHAL_TEST_ESPIDF_SPI_PIN_MISO;
+    bus_config.pin_dc   = LHAL_TEST_ESPIDF_SPI_PIN_DC;
     auto init           = bus.init(bus_config);
     TEST_ASSERT_TRUE_MESSAGE(init.has_value(), "espidf SPI bus init failed");
     return bus;
@@ -80,8 +80,8 @@ EspidfSpiBus& makeBus()
 ::m5::hal::v2::spi::MasterAccessConfig makeAccessConfig(uint8_t mode = 0, uint8_t order = 0)
 {
     ::m5::hal::v2::spi::MasterAccessConfig cfg{};
-    cfg.pin_cs             = M5HAL_TEST_ESPIDF_SPI_PIN_CS;
-    cfg.freq               = M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ;
+    cfg.pin_cs             = LHAL_TEST_ESPIDF_SPI_PIN_CS;
+    cfg.freq               = LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ;
     cfg.spi_mode           = static_cast<m5::hal::v2::spi::Mode>(mode & 0x03);
     cfg.bit_order          = order ? m5::hal::v2::spi::BitOrder::LsbFirst : m5::hal::v2::spi::BitOrder::MsbFirst;
     cfg.command_bits       = 8;
@@ -95,10 +95,10 @@ EspidfSpiBus& makeBus()
 void printWiring()
 {
     Serial.println("espidf SPI wire self-test (capture = output readback):");
-    Serial.printf("  CLK=%d MOSI=%d MISO=%d DC=%d CS=%d host=%d\n", M5HAL_TEST_ESPIDF_SPI_PIN_CLOCK,
-                  M5HAL_TEST_ESPIDF_SPI_PIN_MOSI, M5HAL_TEST_ESPIDF_SPI_PIN_MISO, M5HAL_TEST_ESPIDF_SPI_PIN_DC,
-                  M5HAL_TEST_ESPIDF_SPI_PIN_CS, static_cast<int>(M5HAL_TEST_ESPIDF_SPI_HOST));
-    Serial.printf("  freq=%u Hz\n", static_cast<unsigned>(M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ));
+    Serial.printf("  CLK=%d MOSI=%d MISO=%d DC=%d CS=%d host=%d\n", LHAL_TEST_ESPIDF_SPI_PIN_CLOCK,
+                  LHAL_TEST_ESPIDF_SPI_PIN_MOSI, LHAL_TEST_ESPIDF_SPI_PIN_MISO, LHAL_TEST_ESPIDF_SPI_PIN_DC,
+                  LHAL_TEST_ESPIDF_SPI_PIN_CS, static_cast<int>(LHAL_TEST_ESPIDF_SPI_HOST));
+    Serial.printf("  freq=%u Hz\n", static_cast<unsigned>(LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ));
 }
 
 void testWriteCommandAddressDataWirePhases()
@@ -124,7 +124,7 @@ void testWriteCommandAddressDataWirePhases()
     cap::assertBits(edges, 36, tx, 16);
     cap::assertDcRange(edges, 0, 8, false);
     cap::assertDcRange(edges, 8, 44, true);
-    cap::assertClockNeverFasterThanConfigured(M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
+    cap::assertClockNeverFasterThanConfigured(LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
 }
 
 void testReadCommandAddressDataWirePhases()
@@ -149,7 +149,7 @@ void testReadCommandAddressDataWirePhases()
     cap::assertBits(edges, 0, command_address, 32);
     cap::assertDcRange(edges, 0, 8, false);
     cap::assertDcRange(edges, 8, 64, true);
-    cap::assertClockNeverFasterThanConfigured(M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
+    cap::assertClockNeverFasterThanConfigured(LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
 }
 
 void testWriteUsesLsbFirstBitOrder()
@@ -170,7 +170,7 @@ void testWriteUsesLsbFirstBitOrder()
     const size_t edge_count = cap::collectActiveRisingEdges(edges, sizeof(edges));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(8, edge_count, "unexpected LSB first clock count");
     cap::assertBits(edges, 0, tx, 8, true);
-    cap::assertClockNeverFasterThanConfigured(M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
+    cap::assertClockNeverFasterThanConfigured(LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
 }
 
 void testSpiModesSetExpectedClockEdges()
@@ -203,7 +203,7 @@ void testSpiModesSetExpectedClockEdges()
             TEST_ASSERT_EQUAL_UINT8_MESSAGE(expected_rising ? 1 : 0, rising_edges[i] ? 1 : 0,
                                             "clock edge alternation mismatch");
         }
-        cap::assertClockNeverFasterThanConfigured(M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
+        cap::assertClockNeverFasterThanConfigured(LHAL_TEST_ESPIDF_SPI_FREQUENCY_HZ);
     }
 }
 
@@ -215,8 +215,8 @@ void setup()
     Serial.begin(115200);
     delay(200);
     printWiring();
-    cap::setPins(M5HAL_TEST_ESPIDF_SPI_PIN_CLOCK, M5HAL_TEST_ESPIDF_SPI_PIN_MOSI, M5HAL_TEST_ESPIDF_SPI_PIN_DC,
-                 M5HAL_TEST_ESPIDF_SPI_PIN_CS);
+    cap::setPins(LHAL_TEST_ESPIDF_SPI_PIN_CLOCK, LHAL_TEST_ESPIDF_SPI_PIN_MOSI, LHAL_TEST_ESPIDF_SPI_PIN_DC,
+                 LHAL_TEST_ESPIDF_SPI_PIN_CS);
 
     UNITY_BEGIN();
     RUN_TEST(testWriteCommandAddressDataWirePhases);

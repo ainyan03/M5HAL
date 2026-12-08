@@ -1,7 +1,7 @@
 #include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
-#include <m5_hal/variants/frameworks/espidf/hal/spi/spi.hpp>
+#include <lhal/v2/variants/frameworks/espidf/hal/spi/spi.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
@@ -11,13 +11,13 @@
 
 namespace {
 
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 
 #define ASSERT_OK(expression)                                                   \
     do {                                                                        \
         auto result = (expression);                                             \
-        if (!m5hal_test_support::resultCompleted(result)) {                     \
-            FAIL() << error::toString(m5hal_test_support::resultError(result)); \
+        if (!lhal_test_support::resultCompleted(result)) {                     \
+            FAIL() << error::toString(lhal_test_support::resultError(result)); \
         }                                                                       \
     } while (false)
 
@@ -59,7 +59,7 @@ protected:
         ++begin_backend_calls;
         captured_context = &context;
         if (fail_begin) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         auto& owner = operationOwner(context);
         active      = true;
@@ -92,7 +92,7 @@ public:
     result_t<void> simulateFrame(data::ConstDataSpan master_tx)
     {
         if (!active || last_owner == nullptr) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+            return lhal::v2::make_unexpected(error::error_t::INVALID_STATE);
         }
         auto& accessor = static_cast<spi::SpiSlaveAccessor&>(*last_owner);
         auto& tx       = accessor.backendTxQueue();
@@ -147,7 +147,7 @@ public:
             auto stored = rx.write(master_tx);
             if (!stored.has_value()) {
                 if (stored.error() != error::error_t::WOULD_BLOCK) {
-                    return m5::stl::make_unexpected(stored.error());
+                    return lhal::v2::make_unexpected(stored.error());
                 }
                 rx.recordDroppedFrame(static_cast<uint32_t>(master_tx.size));
             } else if (*stored < master_tx.size) {
@@ -311,9 +311,9 @@ TEST(SpiSlaveAccessor, AccessLifecycleIsNonNestedAndBeginFailureUnlocks)
 
     AccessorFixture<4, 4, 1, 1> contender{bus};
     EXPECT_EQ(contender.accessor.startListening().error(), error::error_t::INVALID_STATE);
-    ASSERT_OK(accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
     EXPECT_FALSE(accessor.isListening());
-    auto not_listening = accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto not_listening = accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(not_listening.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(not_listening.ending(), bus::EndState::NotRun);
 
@@ -321,16 +321,16 @@ TEST(SpiSlaveAccessor, AccessLifecycleIsNonNestedAndBeginFailureUnlocks)
     EXPECT_EQ(accessor.startListening().error(), error::error_t::IO_ERROR);
     bus.fail_begin = false;
     ASSERT_OK(contender.accessor.startListening());
-    ASSERT_OK(contender.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(contender.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     bus.fail_end = true;
     ASSERT_OK(accessor.startListening());
-    auto failed_end = accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto failed_end = accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(failed_end.operation(), error::error_t::IO_ERROR);
     EXPECT_EQ(failed_end.ending(), bus::EndState::Released);
     bus.fail_end = false;
     ASSERT_OK(contender.accessor.startListening());
-    ASSERT_OK(contender.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(contender.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(SpiSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
@@ -356,7 +356,7 @@ TEST(SpiSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(wrong_bus.completed());
     EXPECT_EQ(wrong_bus.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(second_bus.end_backend_calls, 0u);
-    ASSERT_OK(first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     const size_t end_calls = first_bus.end_backend_calls;
     auto ended             = first_bus.endOperation(context, context.runtime);
@@ -364,7 +364,7 @@ TEST(SpiSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(first_bus.end_backend_calls, end_calls);
 
-    context.runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), bus::OperationMode::Slave);
+    context.runtime.begin(0, ::lhal::v2::bus::WaitFor::us(0), bus::OperationMode::Slave);
     ASSERT_OK(first_bus.lockFor(second.accessor));
     const size_t begin_calls = first_bus.begin_backend_calls;
     auto wrong_accessor      = first_bus.beginOperation(context);
@@ -387,7 +387,7 @@ TEST(SpiSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     ++context.runtime.generation;
     context.runtime.mode = bus::OperationMode::Tx;
 
-    auto ended = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto ended = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.completed());
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls + 1);
@@ -397,7 +397,7 @@ TEST(SpiSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     EXPECT_FALSE(first.accessor.isListening());
 
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(SpiSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLock)
@@ -421,14 +421,14 @@ TEST(SpiSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLo
     ASSERT_OK(bus.unlockFor(second.accessor));
     ASSERT_OK(bus.lockFor(first.accessor));
 
-    auto ended = first.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto ended = first.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.completed());
     EXPECT_EQ(ended.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls);
     EXPECT_FALSE(first.accessor.isListening());
 
     ASSERT_OK(second.accessor.startListening());
-    ASSERT_OK(second.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(SpiSlaveAccessor, PreloadedTxAndCompletedRxPersistAcrossAccessBoundary)
@@ -445,7 +445,7 @@ TEST(SpiSlaveAccessor, PreloadedTxAndCompletedRxPersistAcrossAccessBoundary)
     const uint8_t request[] = {1, 2, 3, 4};
     ASSERT_OK(bus.simulateFrame({request, sizeof(request)}));
     EXPECT_EQ(bus.served, (std::vector<uint8_t>{0x10, 0x20, 0x30, 0xEE}));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -470,7 +470,7 @@ TEST(SpiSlaveAccessor, FrameReservationCannotCrossAccessBoundary)
 
     auto leaked = fixture.accessor.txFrames().reserveFrame(2);
     ASSERT_TRUE(leaked.has_value()) << error::toString(leaked.error());
-    auto leaked_end = fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0));
+    auto leaked_end = fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0));
     EXPECT_EQ(leaked_end.operation(), error::error_t::INVALID_STATE);
     EXPECT_EQ(leaked_end.ending(), bus::EndState::Released);
     EXPECT_FALSE(fixture.accessor.isListening());
@@ -498,7 +498,7 @@ TEST(SpiSlaveAccessor, OverflowAndLevelEventsRemainObservable)
     EXPECT_EQ(fixture.accessor.rxStatus().dropped_bytes, 2u);
     ASSERT_OK(fixture.accessor.rxFrames().popFrame());
     ASSERT_OK(fixture.accessor.acknowledgeEvents(observation.last.events));
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(SpiSlaveAccessor, ExplicitClearIsInactiveOnly)
@@ -512,13 +512,13 @@ TEST(SpiSlaveAccessor, ExplicitClearIsInactiveOnly)
     ASSERT_OK(fixture.accessor.startListening());
     EXPECT_EQ(fixture.accessor.clearTx().error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(fixture.accessor.clearRx().error(), error::error_t::INVALID_STATE);
-    ASSERT_OK(fixture.accessor.stopListening(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.stopListening(lhal::v2::bus::WaitFor::ms(0)));
 }
 
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }
 
@@ -533,7 +533,7 @@ TEST(SpiSlaveWait, OmittedBeginWaitReturnsBusyOnContention)
         result_t<void> acquireAccessLock(bus::IAccessor&, uint32_t timeout_ms) override
         {
             observed_wait_ms = timeout_ms;
-            return m5::stl::make_unexpected(lock_error);
+            return lhal::v2::make_unexpected(lock_error);
         }
     } backend;
     AccessorFixture<4, 4, 0, 0> fixture{backend};

@@ -166,19 +166,19 @@ extern "C" void app_main(void)
         }
     }
 
-#if defined(M5HAL_TEST_SLAVE_REINIT_AT_MS)
+#if defined(LHAL_TEST_SLAVE_REINIT_AT_MS)
     bool reinit_done = false;
 #endif
     for (;;) {
-#if defined(M5HAL_TEST_SLAVE_REINIT_AT_MS)
-        // Diag knob (opt-in): once uptime crosses M5HAL_TEST_SLAVE_REINIT_AT_MS,
+#if defined(LHAL_TEST_SLAVE_REINIT_AT_MS)
+        // Diag knob (opt-in): once uptime crosses LHAL_TEST_SLAVE_REINIT_AT_MS,
         // end the Access and close() + init() the slave bus exactly once, then
         // re-arm, without touching reg_file / read_counter / acc. close()
         // includes the backend's symmetric controller/bus clock teardown; init()
         // re-enables and resets the peripheral (and parks the comparator, which
         // is why the Access has to be reopened afterwards).
         // Never define this for ordinary acceptance runs.
-        if (!reinit_done && m5hal::runtime::millis() > M5HAL_TEST_SLAVE_REINIT_AT_MS) {
+        if (!reinit_done && m5hal::runtime::millis() > LHAL_TEST_SLAVE_REINIT_AT_MS) {
             reinit_done = true;
             ESP_LOGI("i2c_slave", "diag reinit: begin (t=%lu ms)",
                      static_cast<unsigned long>(m5hal::runtime::millis()));

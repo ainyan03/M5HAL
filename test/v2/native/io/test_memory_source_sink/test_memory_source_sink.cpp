@@ -11,19 +11,19 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/limited.hpp>
+#include <lhal/v2/hal/data/limited.hpp>
 
 #include <array>
 #include <cstdint>
 
 namespace {
 
-using m5::hal::v2::data::ConstDataSpan;
-using m5::hal::v2::data::DataSpan;
-using m5::hal::v2::data::MemorySink;
-using m5::hal::v2::data::MemorySource;
-using m5::hal::v2::data::Sink;
-using m5::hal::v2::data::Source;
+using lhal::v2::data::ConstDataSpan;
+using lhal::v2::data::DataSpan;
+using lhal::v2::data::MemorySink;
+using lhal::v2::data::MemorySource;
+using lhal::v2::data::Sink;
+using lhal::v2::data::Source;
 
 // ============================================================================
 // MemorySource
@@ -270,8 +270,8 @@ TEST(MemorySink, PostClosedReserveReturnsEmpty)
 // the limit triggers.
 // ============================================================================
 
-using m5::hal::v2::data::LimitedSink;
-using m5::hal::v2::data::LimitedSource;
+using lhal::v2::data::LimitedSink;
+using lhal::v2::data::LimitedSource;
 
 TEST(LimitedSource, LimitBeforeBaseExhausts)
 {
@@ -374,15 +374,15 @@ TEST(LimitedSource, PeekDoesNotConsumeLimit)
 // derivation hitting a transport error.
 class FailingAdvanceSource : public Source {
 public:
-    m5::hal::v2::result_t<ConstDataSpan> peek(size_t max_len) override
+    lhal::v2::result_t<ConstDataSpan> peek(size_t max_len) override
     {
         static const uint8_t bytes[16] = {};
         return ConstDataSpan{bytes, max_len < sizeof(bytes) ? max_len : sizeof(bytes)};
     }
-    m5::hal::v2::result_t<void> advance(size_t) override
+    lhal::v2::result_t<void> advance(size_t) override
     {
         if (fail) {
-            return m5::stl::make_unexpected(m5::hal::v2::error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(lhal::v2::error::error_t::IO_ERROR);
         }
         return {};
     }
@@ -403,7 +403,7 @@ TEST(LimitedSource, AdvanceFailureDoesNotChargeCap)
 
     auto failed = src.advance(4);
     ASSERT_FALSE(failed.has_value());
-    EXPECT_EQ(failed.error(), m5::hal::v2::error::error_t::IO_ERROR);
+    EXPECT_EQ(failed.error(), lhal::v2::error::error_t::IO_ERROR);
     EXPECT_EQ(src.remaining(), 8u);  // nothing was consumed
 
     base.fail = false;
@@ -575,6 +575,6 @@ TEST(MemorySink, RemainingDecreasesAfterCommitCapacityInvariant)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

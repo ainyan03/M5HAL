@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/stdio.hpp>
+#include <lhal/v2/hal/data/stdio.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -18,8 +18,8 @@
 
 namespace {
 
-using m5::hal::v2::data::StdioSink;
-using error_t = m5::hal::v2::error::error_t;
+using lhal::v2::data::StdioSink;
+using error_t = lhal::v2::error::error_t;
 
 TEST(StdioSink, CommitWritesThroughToFile)
 {
@@ -73,6 +73,6 @@ TEST(StdioSink, NullFileCommitIsNoOpAndClosed)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

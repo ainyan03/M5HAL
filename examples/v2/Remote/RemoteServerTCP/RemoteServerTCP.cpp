@@ -17,7 +17,7 @@
 
 #include <M5HAL_v2_remote.hpp>
 
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#if LHAL_FRAMEWORK_HAS_ARDUINO
 #include <Arduino.h>
 #include <WiFi.h>
 #else
@@ -86,7 +86,7 @@ static void setupServerPolicy()
 // dynamic BusCreate handler is installed by the hub for each accepted peer, so
 // applications only need to keep the service loop running.
 
-#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#if LHAL_FRAMEWORK_HAS_ARDUINO
 
 // ---- arduino ----
 static bool connectWiFi()
@@ -159,7 +159,7 @@ static bool checkEsp(esp_err_t err, const char* what)
     if (err == ESP_OK) {
         return true;
     }
-    M5HAL_LOGE(TAG, "%s failed: %s", what, esp_err_to_name(err));
+    LHAL_LOGE(TAG, "%s failed: %s", what, esp_err_to_name(err));
     return false;
 }
 
@@ -189,7 +189,7 @@ static bool connectWiFi(esp_netif_t** out_netif)
 
     esp_netif_t* netif = esp_netif_create_default_wifi_sta();
     if (netif == nullptr) {
-        M5HAL_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
+        LHAL_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
         return false;
     }
 
@@ -225,13 +225,13 @@ static bool connectWiFi(esp_netif_t** out_netif)
     while ((xTaskGetTickCount() - start_tick) < timeout_tick) {
         if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
             *out_netif = netif;
-            M5HAL_LOGI(TAG, "WiFi connected: " IPSTR, IP2STR(&ip_info.ip));
+            LHAL_LOGI(TAG, "WiFi connected: " IPSTR, IP2STR(&ip_info.ip));
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 
-    M5HAL_LOGE(TAG, "WiFi connection failed after 20000 ms; stopping");
+    LHAL_LOGE(TAG, "WiFi connection failed after 20000 ms; stopping");
     return false;
 }
 
@@ -248,7 +248,7 @@ extern "C" void app_main(void)
     setupServerPolicy();
     auto r = g_server.begin(TCP_PORT);
     if (!r.has_value()) {
-        M5HAL_LOGE(TAG, "TCP listen failed: %s (%d)", m5hal::error::toString(r.error()), static_cast<int>(r.error()));
+        LHAL_LOGE(TAG, "TCP listen failed: %s (%d)", m5hal::error::toString(r.error()), static_cast<int>(r.error()));
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
@@ -256,7 +256,7 @@ extern "C" void app_main(void)
 
     esp_netif_ip_info_t ip_info = {};
     (void)esp_netif_get_ip_info(netif, &ip_info);
-    M5HAL_LOGI(TAG, "Remote TCP server listening at " IPSTR ":%u", IP2STR(&ip_info.ip),
+    LHAL_LOGI(TAG, "Remote TCP server listening at " IPSTR ":%u", IP2STR(&ip_info.ip),
                static_cast<unsigned>(g_server.boundPort()));
 
     // Serve from a dedicated task: service() executes bus transfers (I2S DMA
@@ -271,8 +271,8 @@ extern "C" void app_main(void)
         }
     };
     if (::xTaskCreate(serve, "m5hal_srv", 8192, nullptr, 5, nullptr) != pdPASS) {
-        M5HAL_LOGE(TAG, "server task create failed");
+        LHAL_LOGE(TAG, "server task create failed");
     }
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_ARDUINO
+#endif  // LHAL_FRAMEWORK_HAS_ARDUINO

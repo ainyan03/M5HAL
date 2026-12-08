@@ -29,7 +29,7 @@ using intr_handle_t = intr_handle_data_t*;
 #define ESP_INTR_FLAG_IRAM   (1 << 0)
 #define ESP_INTR_FLAG_LEVEL3 (1 << 1)
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 struct CapturedIntr {
     intr_handler_t handler = nullptr;
@@ -42,7 +42,7 @@ inline CapturedIntr& lastCapturedIntr()
     return captured;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline esp_err_t esp_intr_alloc(int /*source*/, int /*flags*/, intr_handler_t handler, void* arg,
                                 intr_handle_t* ret_handle)
@@ -51,7 +51,7 @@ inline esp_err_t esp_intr_alloc(int /*source*/, int /*flags*/, intr_handler_t ha
         return ESP_ERR_INVALID_ARG;
     }
     *ret_handle                           = new intr_handle_data_t{handler, arg};
-    m5hal_hostharness::lastCapturedIntr() = {handler, arg};
+    lhal_hostharness::lastCapturedIntr() = {handler, arg};
     return ESP_OK;
 }
 
@@ -61,7 +61,7 @@ inline esp_err_t esp_intr_free(intr_handle_t handle)
     return ESP_OK;
 }
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 // Test-facing: synchronously invoke the most recently esp_intr_alloc()'d
 // handler, as if the interrupt fired right now. No-op if nothing was ever
@@ -77,4 +77,4 @@ inline void fireLastIsr()
     }
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "test_mux_remote_fixture.hpp"
 
-#include <m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp>
+#include <lhal/v2/hal/bytecode/bytecode_constexpr.hpp>
 
 using namespace test_mux_remote;
 
@@ -25,7 +25,7 @@ protected:
         if (next_error != error::error_t::OK) {
             const auto result = next_error;
             next_error        = error::error_t::OK;
-            return m5::stl::make_unexpected(result);
+            return lhal::v2::make_unexpected(result);
         }
         return SplitRxSPIBus::transferBackend(context, desc, src, tx_len, dst, rx_len);
     }

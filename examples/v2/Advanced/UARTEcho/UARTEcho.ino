@@ -58,7 +58,7 @@ uint32_t echo_total = 0;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
+    LHAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 void setup()
@@ -73,7 +73,7 @@ void setup()
     m5hal::runtime::delayMs(300);
     m5hal::console::print("\n");
     m5hal::console::print("M5HAL HowToUseUARTEcho\n");
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
     m5hal::console::printf("device=%s baud=%u\n", M5HAL_EXAMPLE_UART_DEVICE,
                            static_cast<unsigned>(M5HAL_EXAMPLE_UART_ECHO_BAUD_RATE));
 #else
@@ -83,7 +83,7 @@ void setup()
     m5hal::console::print("Connect an external UART peer; its bytes are echoed back.\n");
 
     m5hal::uart::BusConfig bus_cfg;
-#if !M5HAL_FRAMEWORK_HAS_POSIX
+#if !LHAL_FRAMEWORK_HAS_POSIX
     bus_cfg.setPinTx(PIN_UART_TX).setPinRx(PIN_UART_RX);
 #endif
 
@@ -95,7 +95,7 @@ void setup()
     Serial1.begin(M5HAL_EXAMPLE_UART_ECHO_BAUD_RATE, SERIAL_8N1);
 #endif
     auto acquired = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::borrowed(Serial1));
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
     auto acquired =
         m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::managed(m5hal::uart::NativePath{M5HAL_EXAMPLE_UART_DEVICE}));
 #else
@@ -188,7 +188,7 @@ void app_main()
     }
 }
 }
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
 int main()
 {
     setup();

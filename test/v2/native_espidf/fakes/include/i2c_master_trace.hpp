@@ -9,7 +9,7 @@
 
 // Synchronous SDK edge only: captures timeout arguments and injects completion
 // errors. It does not model the peripheral FSM or claim to measure silicon H.
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 struct I2cMasterTrace {
     std::vector<std::string> calls;
     std::vector<int64_t> waits;
@@ -35,4 +35,4 @@ inline esp_err_t completeI2c(const char* call, int64_t wait)
     }
     return result;
 }
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness

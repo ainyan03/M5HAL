@@ -18,11 +18,11 @@
 
 namespace {
 
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-namespace spi   = m5::hal::v2::spi;
-using m5::hal::v2::result_t;
+namespace bus   = lhal::v2::bus;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+namespace spi   = lhal::v2::spi;
+using lhal::v2::result_t;
 
 //--------------------------------------------------------------------------
 // Fakes
@@ -31,10 +31,10 @@ using m5::hal::v2::result_t;
 // as an event string, with per-hook failure injection.
 class ChunkFakeBus : public spi::IBus {
 public:
-    ::m5::hal::v2::result_t<void> endOperationBackend(
-        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::spi::MasterAccessConfig>& context) override
+    ::lhal::v2::result_t<void> endOperationBackend(
+        ::lhal::v2::bus::OperationContext<::lhal::v2::spi::MasterAccessConfig>& context) override
     {
-        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        context.runtime.ending = ::lhal::v2::bus::EndState::Released;
         return {};
     }
 
@@ -70,7 +70,7 @@ protected:
         begin_tx_total     = tx_total;
         begin_rx_total     = rx_total;
         if (error::isError(fail_begin)) {
-            return m5::stl::make_unexpected(fail_begin);
+            return lhal::v2::make_unexpected(fail_begin);
         }
         return {};
     }
@@ -87,7 +87,7 @@ protected:
         }
         chunks.push_back(std::move(chunk));
         if (error::isError(fail_chunk) && chunks.size() == fail_chunk_at) {
-            return m5::stl::make_unexpected(fail_chunk);
+            return lhal::v2::make_unexpected(fail_chunk);
         }
         return {};
     }
@@ -97,7 +97,7 @@ protected:
         ++end_calls;
         end_aborted = aborted;
         if (error::isError(fail_end)) {
-            return m5::stl::make_unexpected(fail_end);
+            return lhal::v2::make_unexpected(fail_end);
         }
         return {};
     }
@@ -217,7 +217,7 @@ class FailingReserveSink : public data::Sink {
 public:
     result_t<data::DataSpan> reserve(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     result_t<void> commit(size_t) override
     {
@@ -238,7 +238,7 @@ public:
     }
     result_t<void> commit(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     bool closed() const override
     {
@@ -261,7 +261,7 @@ TEST(SpiSeamChunk, FullDuplexPairsChunksByShorterLend)
     ShortLendSink sink{4};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -294,7 +294,7 @@ TEST(SpiSeamChunk, TxRemainderContinuesWithEmptyRxSide)
     ShortLendSink sink{8};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 2);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -398,7 +398,7 @@ TEST(SpiSeamChunk, ZeroLendingSinkDegradesToWriteOnly)
     ChunkedSource source{payload, sizeof(payload), 1};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -517,7 +517,7 @@ TEST(SpiSeamChunk, SinkReserveErrorAbortsBeforeAnyChunk)
     FailingReserveSink sink;
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);
@@ -535,7 +535,7 @@ TEST(SpiSeamChunk, MultipleTransfersInOneAccessBracketIndependently)
     uint8_t buffer[2]      = {};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto written = dev.write(first, sizeof(first));
     ASSERT_TRUE(written.has_value());
     EXPECT_EQ(written.value(), sizeof(first));
@@ -562,7 +562,7 @@ TEST(SpiSeamChunk, FullDuplexCommitErrorStillConsumesTransmittedTx)
     FailingCommitSink sink;
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);
@@ -595,6 +595,6 @@ TEST(SpiSeamChunk, SinkCommitErrorPropagatesAfterChunk)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

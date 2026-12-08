@@ -23,7 +23,7 @@
 
 #include <csignal>
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 
 #include <cstring>
 #include <vector>
@@ -100,14 +100,14 @@ TEST_F(UartEcho, EchoesLargePayloadInOrder)
 
 }  // namespace
 
-#else  // M5HAL_FRAMEWORK_HAS_POSIX
+#else  // LHAL_FRAMEWORK_HAS_POSIX
 
 TEST(UartEcho, SkippedWhenPosixDisabled)
 {
-    SUCCEED() << "POSIX UART variant disabled (M5HAL_CONFIG_POSIX_UART=0 or non-POSIX host)";
+    SUCCEED() << "POSIX UART variant disabled (LHAL_CONFIG_POSIX_UART=0 or non-POSIX host)";
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_POSIX
+#endif  // LHAL_FRAMEWORK_HAS_POSIX
 
 int main(int argc, char** argv)
 {

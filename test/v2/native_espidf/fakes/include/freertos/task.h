@@ -14,7 +14,7 @@
 
 #include <cstdint>
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -27,7 +27,7 @@ using TaskFunction_t         = void (*)(void*);
 using TaskHandle_t           = void*;
 using configSTACK_DEPTH_TYPE = uint32_t;
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 inline bool& failNextPinnedTaskCreateStorage()
 {
@@ -65,11 +65,11 @@ inline bool consumePinnedTaskSynchronousRun()
     return run;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
+#if defined(LHAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(LHAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 struct TaskDeleted final : std::exception {};
 
@@ -98,21 +98,21 @@ inline void deferNextCreatedTaskUntilYield()
     releaseNextTaskOnYield = true;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_DEPTH_TYPE, void* arg, UBaseType_t,
                               TaskHandle_t* out_handle)
 {
-    auto* task = new (std::nothrow) m5hal_hostharness::HostTask;
+    auto* task = new (std::nothrow) lhal_hostharness::HostTask;
     if (task == nullptr) {
         return pdFAIL;
     }
-    task->start_released            = !m5hal_hostharness::holdNewTasks;
-    m5hal_hostharness::holdNewTasks = false;
-    if (m5hal_hostharness::releaseNextTaskOnYield) {
-        m5hal_hostharness::releaseNextTaskOnYield = false;
-        m5hal_hostharness::nextTaskYield          = {[](void* arg) {
-                                                auto* deferred_task = static_cast<m5hal_hostharness::HostTask*>(arg);
+    task->start_released            = !lhal_hostharness::holdNewTasks;
+    lhal_hostharness::holdNewTasks = false;
+    if (lhal_hostharness::releaseNextTaskOnYield) {
+        lhal_hostharness::releaseNextTaskOnYield = false;
+        lhal_hostharness::nextTaskYield          = {[](void* arg) {
+                                                auto* deferred_task = static_cast<lhal_hostharness::HostTask*>(arg);
                                                 {
                                                     std::lock_guard<std::mutex> lock(deferred_task->mutex);
                                                     deferred_task->start_released = true;
@@ -122,19 +122,19 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
                                                      task};
     }
     task->thread = std::thread([task, function, arg] {
-        m5hal_hostharness::currentTask = task;
+        lhal_hostharness::currentTask = task;
         try {
             {
                 std::unique_lock<std::mutex> lock(task->mutex);
                 task->cv.wait(lock, [&] { return task->deleted || task->start_released; });
                 if (task->deleted) {
-                    throw m5hal_hostharness::TaskDeleted{};
+                    throw lhal_hostharness::TaskDeleted{};
                 }
             }
             function(arg);
-        } catch (const m5hal_hostharness::TaskDeleted&) {
+        } catch (const lhal_hostharness::TaskDeleted&) {
         }
-        m5hal_hostharness::currentTask = nullptr;
+        lhal_hostharness::currentTask = nullptr;
     });
     if (out_handle != nullptr) {
         *out_handle = task;
@@ -144,12 +144,12 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
 
 inline void vTaskDelete(TaskHandle_t handle)
 {
-    auto* task = static_cast<m5hal_hostharness::HostTask*>(handle);
+    auto* task = static_cast<lhal_hostharness::HostTask*>(handle);
     if (task == nullptr) {
-        throw m5hal_hostharness::TaskDeleted{};
+        throw lhal_hostharness::TaskDeleted{};
     }
-    if (m5hal_hostharness::nextTaskYield.arg == task) {
-        m5hal_hostharness::nextTaskYield = {};
+    if (lhal_hostharness::nextTaskYield.arg == task) {
+        lhal_hostharness::nextTaskYield = {};
     }
     {
         std::lock_guard<std::mutex> lock(task->mutex);
@@ -182,7 +182,7 @@ inline TickType_t xTaskGetTickCountFromISR()
 
 inline void xTaskNotifyGive(TaskHandle_t handle)
 {
-    auto* task = static_cast<m5hal_hostharness::HostTask*>(handle);
+    auto* task = static_cast<lhal_hostharness::HostTask*>(handle);
     if (task == nullptr) {
         return;
     }
@@ -204,7 +204,7 @@ inline void vTaskNotifyGiveFromISR(TaskHandle_t handle, BaseType_t* higher_prior
 
 inline uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t timeout)
 {
-    auto* task = m5hal_hostharness::currentTask;
+    auto* task = lhal_hostharness::currentTask;
     if (task == nullptr) {
         return 0;
     }
@@ -218,7 +218,7 @@ inline uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t timeout)
         return 0;
     }
     if (task->deleted) {
-        throw m5hal_hostharness::TaskDeleted{};
+        throw lhal_hostharness::TaskDeleted{};
     }
     const uint32_t observed = task->notifications;
     task->notifications     = clear_on_exit == pdTRUE ? 0 : task->notifications - 1;
@@ -235,17 +235,17 @@ inline BaseType_t xTaskCreatePinnedToCore(TaskFunction_t function, const char* n
 
 inline TaskHandle_t xTaskGetCurrentTaskHandle()
 {
-    if (m5hal_hostharness::forceNullTaskIdentity) return nullptr;
-    if (m5hal_hostharness::currentTask != nullptr) return m5hal_hostharness::currentTask;
+    if (lhal_hostharness::forceNullTaskIdentity) return nullptr;
+    if (lhal_hostharness::currentTask != nullptr) return lhal_hostharness::currentTask;
     // Host test threads also call task-context APIs. Match the non-null,
     // per-caller identity guaranteed by FreeRTOS for a running task.
-    static thread_local m5hal_hostharness::HostTask caller;
+    static thread_local lhal_hostharness::HostTask caller;
     return &caller;
 }
 
 #else
 
-namespace m5hal_hostharness {
+namespace lhal_hostharness {
 
 inline void (*onNotifyWait)(TickType_t) = nullptr;
 
@@ -281,7 +281,7 @@ inline void runCreatedTaskOnNextDelay()
     capturedTask().run_on_next_delay = true;
 }
 
-}  // namespace m5hal_hostharness
+}  // namespace lhal_hostharness
 
 // Non-null sentinel: the product code only ever compares this handle against
 // nullptr and passes it back into vTaskDelete / notify calls below, all of
@@ -289,7 +289,7 @@ inline void runCreatedTaskOnNextDelay()
 inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_DEPTH_TYPE, void* arg, UBaseType_t,
                               TaskHandle_t* out_handle)
 {
-    m5hal_hostharness::capturedTask() = {function, arg, false};
+    lhal_hostharness::capturedTask() = {function, arg, false};
     if (out_handle != nullptr) {
         *out_handle = reinterpret_cast<TaskHandle_t>(0x1);
     }
@@ -298,8 +298,8 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
 
 inline void vTaskDelete(TaskHandle_t)
 {
-    ++m5hal_hostharness::deletedTaskCountStorage();
-    m5hal_hostharness::capturedTask() = {};
+    ++lhal_hostharness::deletedTaskCountStorage();
+    lhal_hostharness::capturedTask() = {};
 }
 
 // No-op (not a real sleep): a backend's close() polls a task-stopped flag
@@ -309,7 +309,7 @@ inline void vTaskDelete(TaskHandle_t)
 // bus close() for no determinism benefit. See ../../README.md.
 inline void vTaskDelay(TickType_t)
 {
-    auto& task = m5hal_hostharness::capturedTask();
+    auto& task = lhal_hostharness::capturedTask();
     if (task.run_on_next_delay && task.function != nullptr) {
         task.run_on_next_delay = false;
         task.function(task.arg);
@@ -336,12 +336,12 @@ inline void xTaskNotifyGive(TaskHandle_t)
 }
 inline uint32_t ulTaskNotifyTake(BaseType_t, TickType_t ticks)
 {
-    if (m5hal_hostharness::onNotifyWait) m5hal_hostharness::onNotifyWait(ticks);
+    if (lhal_hostharness::onNotifyWait) lhal_hostharness::onNotifyWait(ticks);
     return 0;
 }
 
 // Pulled in transitively: __has_include(<freertos/FreeRTOS.h>) also flips on
-// M5HAL's own generic `freertos` framework-variant runtime (m5_hal/variants/
+// M5HAL's own generic `freertos` framework-variant runtime (lhal/variants/
 // frameworks/freertos/hal/runtime/{mutex,task}.hpp), independent of the I2C
 // espidf backend under test. Its `Task` class is a plain (non-template)
 // class body, so it is TYPE-CHECKED as soon as that header is included --
@@ -352,13 +352,13 @@ constexpr BaseType_t tskNO_AFFINITY = -1;
 inline BaseType_t xTaskCreatePinnedToCore(TaskFunction_t function, const char*, uint32_t, void* arg, UBaseType_t,
                                           TaskHandle_t* out_handle, BaseType_t)
 {
-    if (m5hal_hostharness::consumePinnedTaskCreateFailure()) {
+    if (lhal_hostharness::consumePinnedTaskCreateFailure()) {
         return pdFAIL;
     }
     if (out_handle != nullptr) {
         *out_handle = reinterpret_cast<TaskHandle_t>(0x1);
     }
-    if (m5hal_hostharness::consumePinnedTaskSynchronousRun()) {
+    if (lhal_hostharness::consumePinnedTaskSynchronousRun()) {
         function(arg);
     }
     return pdPASS;

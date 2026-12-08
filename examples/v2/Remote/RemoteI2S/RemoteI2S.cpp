@@ -30,7 +30,7 @@
 
 #include <M5HAL_v2_remote.hpp>
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 
 #include <errno.h>
 #include <math.h>
@@ -371,4 +371,4 @@ int main(int argc, char** argv)
     return rc;
 }
 
-#endif  // M5HAL_FRAMEWORK_HAS_POSIX
+#endif  // LHAL_FRAMEWORK_HAS_POSIX

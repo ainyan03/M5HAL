@@ -33,19 +33,19 @@ M5HALの物理tree、配置規約、include先の検索台帳を示す。variant
 src/
   M5HAL.hpp
   M5HAL_v0.{hpp,cpp}
-  M5HAL_v2.{hpp,cpp}
-  M5HAL_v2_bytecode.cpp
-  M5HAL_v2_peripherals.cpp
-  M5HAL_v2_remote.{hpp,cpp}
+  M5HAL_v2.hpp
+  M5HAL_v2_remote.hpp
   m5_hal_config.hpp
-  m5_hal/
-    _macro/                         variant勝者binding
-      offer_all.inl
-      offer_kind.inl
-      offer_runtime_only.inl
-    hal/
-      v2/
-        <kind>/<kind>.{hpp,inl}      kindの契約と共通実装
+  lhal_if/v2/                       凍結 C-ABI (common.h, bus/i2c.{h,hpp}, image/{pixel_format_ids,pixel_format,view,display}.{h,hpp})
+  lhal/
+    lhal_config.hpp                 世代共通設定・LHAL_V2_INLINE
+    v2/
+      _macro/                       variant勝者binding
+        offer_all.inl
+        offer_kind.inl
+        offer_runtime_only.inl
+      hal/
+        <kind>/<kind>.hpp           kindの契約
         bus/                        Bus共通基盤
           bus_handle.hpp            種別・役割・世代付きの値型ハンドル
           global_registry.hpp       全domain共通のBus実体の所有・寿命管理
@@ -54,34 +54,45 @@ src/
         memory/                     allocator / pool
         service/                    background service
         resource_domain.hpp         local資源domain
-        {types,error}.hpp           API世代に属する共通型
-        m5_hal.hpp                  HAL object層
+        {types,error,expected}.hpp  API世代に属する共通型
+        hal_core.hpp                HAL object層
+      variants/
+        ids.hpp                     variant ID台帳
+        frameworks/
+          _checker.hpp              framework検出
+          <name>/
+            _offer.hpp              capability申告
+            hal.hpp                 kind別実装hub
+            hal/<kind>/<kind>.hpp
+        platforms/
+          _checker.hpp              platform検出
+          <vendor>/<chip-family>/
+            _offer.hpp              capability申告
+            hal.hpp                 kind別実装hub
+            hal/<kind>/<kind>.hpp
+  m5_hal/
+    hal/v0/                         既存 v0 実装 (freeze 例外)
+    v2/
+      core.cpp                      v2 コア実装 TU + provider anchor
+      peripherals.cpp               v2 ペリフェラル実装 TU
+      bytecode.cpp                  v2 バイトコード実装 TU
+      remote.cpp                    v2 リモート実装 TU
+impl/
+  lhal/v2/                          TU 専用 .inl 実装本体 (src/ 外へ隔離)
+    hal/
     variants/
-      ids.hpp                       variant ID台帳
-      frameworks/
-        _checker.hpp                framework検出
-        <name>/
-          _offer.hpp                capability申告
-          hal.{hpp,inl}             kind別実装hub
-          hal/<kind>/<kind>.{hpp,inl}
-      platforms/
-        _checker.hpp                platform検出
-        <vendor>/<chip-family>/
-          _offer.hpp                capability申告
-          hal.{hpp,inl}             kind別実装hub
-          hal/<kind>/<kind>.{hpp,inl}
 ```
 
 | 探すもの | 正本・入口 |
 |---|---|
-| public umbrellaとscan順 | `src/M5HAL_v2.hpp` / `src/M5HAL_v2.cpp` |
-| build設定macro | `src/m5_hal_config.hpp` |
-| variant ID | `src/m5_hal/variants/ids.hpp` |
-| framework / platform検出 | `src/m5_hal/variants/{frameworks,platforms}/_checker.hpp` |
+| public umbrellaとscan順 | `src/M5HAL_v2.hpp` / `src/m5_hal/v2/core.cpp` |
+| build設定macro | `src/m5_hal_config.hpp` / `src/lhal/lhal_config.hpp` |
+| variant ID | `src/lhal/v2/variants/ids.hpp` |
+| framework / platform検出 | `src/lhal/v2/variants/{frameworks,platforms}/_checker.hpp` |
 | capability申告 | 各variantの`_offer.hpp` |
-| 勝者binding | `src/m5_hal/_macro/offer_all.inl`と`offer_kind.inl` |
-| kind共通契約 | `src/m5_hal/hal/v2/<kind>/` |
-| provider実装 | `src/m5_hal/variants/{frameworks,platforms}/.../hal/<kind>/` |
+| 勝者binding | `src/lhal/v2/_macro/offer_all.inl`と`offer_kind.inl` |
+| kind共通契約 | `src/lhal/v2/hal/<kind>/` |
+| provider実装 | `src/lhal/v2/variants/{frameworks,platforms}/.../hal/<kind>/`・`impl/lhal/v2/` |
 
 ## 規約
 

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // This suite is its own executable; exercise a faster real FreeRTOS tick rate.
-#undef M5HAL_TEST_FREERTOS_TICK_RATE_HZ
-#define M5HAL_TEST_FREERTOS_TICK_RATE_HZ 2000
+#undef LHAL_TEST_FREERTOS_TICK_RATE_HZ
+#define LHAL_TEST_FREERTOS_TICK_RATE_HZ 2000
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
-#include "m5_hal/variants/frameworks/freertos/hal/runtime/time.hpp"
-#include "m5_hal/variants/frameworks/espidf/hal/i2s/sdk_io.hpp"
+#include "lhal/v2/variants/frameworks/freertos/hal/runtime/time.hpp"
+#include "lhal/v2/variants/frameworks/espidf/hal/i2s/sdk_io.hpp"
 TEST(FreeRtosTimeoutBoundary, FiniteOverflowIsRejectedAtTwoKilohertz)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     static_assert(configTICK_RATE_HZ == 2000);
     auto finite = detail::timeoutMsToTicks(2147483646u);
     ASSERT_TRUE(finite.has_value());
@@ -22,14 +22,14 @@ TEST(FreeRtosTimeoutBoundary, FiniteOverflowIsRejectedAtTwoKilohertz)
 }
 TEST(FreeRtosTimeoutBoundary, MillisecondRoundingCannotProduceInfiniteTicks)
 {
-    namespace detail = m5::hal::v2::detail;
+    namespace detail = lhal::v2::detail;
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(1), 2u);
     auto finite = detail::timeoutMsWithTickPhase(2147483646u);
     ASSERT_TRUE(finite.has_value());
     EXPECT_EQ(*finite, 2147483647u);
     auto rejected = detail::timeoutMsWithTickPhase(2147483647u);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+    EXPECT_EQ(rejected.error(), lhal::v2::error::error_t::UNSUPPORTED);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(0), 0u);
     EXPECT_EQ(*detail::timeoutMsWithTickPhase(UINT32_MAX), UINT32_MAX);
 }
@@ -38,7 +38,7 @@ TEST(FreeRtosTimeoutBoundary, MillisecondRoundingCannotProduceInfiniteTicks)
 // fake kernel's widened conversion. Both variants are shipped by the SDK.
 constexpr bool i2sNarrowKernelBoundary(uint32_t rate)
 {
-    using m5::hal::v2::i2s::detail_espidf_i2s::sdkTicksMatch;
+    using lhal::v2::i2s::detail_espidf_i2s::sdkTicksMatch;
     const auto last_ms      = UINT32_MAX / rate;
     const auto narrow_ticks = [rate](uint32_t ms) { return (ms * rate) / 1000u; };
     return sdkTicksMatch(last_ms, rate, narrow_ticks(last_ms)) &&
@@ -50,7 +50,7 @@ static_assert(i2sNarrowKernelBoundary(2000));
 
 TEST(I2sSdkWait, UsesMillisecondArgumentsAndPreservesExplicitInfinity)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     namespace audio = i2s::detail_espidf_i2s;
 
     const auto finite = audio::sdkIoTimeoutMs(bus::WaitFor::ms(100));
@@ -73,6 +73,6 @@ TEST(I2sSdkWait, UsesMillisecondArgumentsAndPreservesExplicitInfinity)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

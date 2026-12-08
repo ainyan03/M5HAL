@@ -20,12 +20,12 @@
 //
 // New HIL host drivers reuse these so each driver stays thin.
 
-#ifndef M5HAL_TEST_V2_HIL_COMMON_HIL_HOST_HPP_
-#define M5HAL_TEST_V2_HIL_COMMON_HIL_HOST_HPP_
+#ifndef LHAL_TEST_V2_HIL_COMMON_HIL_HOST_HPP_
+#define LHAL_TEST_V2_HIL_COMMON_HIL_HOST_HPP_
 
 #include <M5HAL_v2.hpp>
 
-#if M5HAL_FRAMEWORK_HAS_POSIX
+#if LHAL_FRAMEWORK_HAS_POSIX
 
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -148,6 +148,6 @@ inline bool openSynced(uart::Bus_posix& bus, const char* port, uint32_t baud)
 
 }  // namespace hil
 
-#endif  // M5HAL_FRAMEWORK_HAS_POSIX
+#endif  // LHAL_FRAMEWORK_HAS_POSIX
 
 #endif  // M5HAL_EXPERIMENTS_TEST_COMMON_HIL_HOST_HPP_

@@ -33,7 +33,7 @@ void setup()
 {
     (void)m5hal::console::begin();
     if (!m5hal::M5_Hal.begin().has_value()) {
-        M5HAL_LOGE("app", "M5_Hal.begin failed");
+        LHAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
 
@@ -46,21 +46,21 @@ void setup()
     Serial1.begin(115200, SERIAL_8N1);
 #endif
     auto bus = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::borrowed(Serial1));
-#elif M5HAL_FRAMEWORK_HAS_POSIX
+#elif LHAL_FRAMEWORK_HAS_POSIX
     auto bus =
         m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::managed(m5hal::uart::NativePath{M5HAL_EXAMPLE_UART_DEVICE}));
 #else
     auto bus = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::managed(m5hal::uart::NativePort{UART_NUM_1}));
 #endif
     if (!bus.has_value()) {
-        M5HAL_LOGE("app", "UART.acquire failed: %s", m5hal::error::toString(bus.error()));
+        LHAL_LOGE("app", "UART.acquire failed: %s", m5hal::error::toString(bus.error()));
         return;
     }
 
     auto acc_cfg = m5hal::uart::AccessConfig{}.setBaudRate(115200);
     uart.setConfig(acc_cfg);
     if (auto bound = uart.bind(*bus); !bound.has_value()) {
-        M5HAL_LOGE("app", "uart.bind failed: %s", m5hal::error::toString(bound.error()));
+        LHAL_LOGE("app", "uart.bind failed: %s", m5hal::error::toString(bound.error()));
         return;
     }
     uart_ready = true;

@@ -139,7 +139,7 @@ public:
 
 ## backend の構築とコントローラの占有
 
-`SlaveBusConfig` のセッターの全一覧は [slave.hpp](../../src/m5_hal/hal/v2/i2c/slave.hpp) を参照。
+`SlaveBusConfig` のセッターの全一覧は [slave.hpp](../../src/lhal/v2/hal/i2c/slave.hpp) を参照。
 
 **backend の構築**: 実機 (ESP32-S3 系) は `SlaveBus_espidf bus; bus.init(cfg);` で済む
 (`cfg` は `SlaveBusConfig`)。 software / native backend (`SlaveBus_software`) は SCL/SDA を
@@ -395,7 +395,7 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
   LL/BEのqueue経路はISR内でcaller queueを直接操作せず、backend-owned固定staging/event ringからworker taskが
   replayする。FIFO占有からTX byteの実消費 (`Real`/`Fill`) を確定するアルゴリズム (shifter候補の保留基準、
   early NACK時の受入基準を含む) は
-  [slave_tx_ledger.hpp](../../src/m5_hal/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp) の
+  [slave_tx_ledger.hpp](../../src/lhal/v2/variants/frameworks/espidf/hal/i2c/detail/slave_tx_ledger.hpp) の
   `SlaveTxLedger` doc comment (`observeFifoOccupancy()` / `confirmBoundaryAndDiscard()`) を正本とする。
   `startListening/stopListening`で動的にslave addressを切り替えるLL backendは、shadow register書込み後に
   `i2c_ll_update()`を発行してから受付状態を変更する。inactive fenceにはconfigured 7-bit addressと重ならない

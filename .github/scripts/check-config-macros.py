@@ -94,31 +94,35 @@ LEGACY_NAMES = {
 # A removed input is checked by definedness only to emit its migration error.
 # Match the entire guard so other uses of the old input still get flagged.
 LEGACY_INPUT_MIGRATIONS = {
-    "src/m5_hal/hal/v2/i2c/i2c.hpp": (
-        "M5HAL_CONFIG_I2C_SOFTWARE_STALL_LIMIT_DEFAULT_US",
-        "M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US",
+    "src/lhal/v2/hal/i2c/i2c.hpp": (
+        "LHAL_CONFIG_I2C_SOFTWARE_STALL_LIMIT_DEFAULT_US",
+        "LHAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US",
     ),
 }
 
 RESERVED_OUTPUT_GUARDS = {
     "src/M5HAL_v2.hpp": {
-        "M5HAL_V2_SELECTED_VARIANT_GPIO",
-        "M5HAL_V2_SELECTED_VARIANT_I2C",
-        "M5HAL_V2_SELECTED_VARIANT_SPI",
-        "M5HAL_V2_SELECTED_VARIANT_I2S",
-        "M5HAL_V2_SELECTED_VARIANT_PDM",
-        "M5HAL_V2_SELECTED_VARIANT_UART",
-        "M5HAL_V2_SELECTED_VARIANT_RUNTIME",
-        "M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX",
-        "M5HAL_V2_SELECTED_VARIANT_RUNTIME_TASK",
-        "M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT",
-        "M5HAL_V2_TARGET_IS_PC",
+        "LHAL_V2_SELECTED_VARIANT_GPIO",
+        "LHAL_V2_SELECTED_VARIANT_I2C",
+        "LHAL_V2_SELECTED_VARIANT_SPI",
+        "LHAL_V2_SELECTED_VARIANT_I2S",
+        "LHAL_V2_SELECTED_VARIANT_PDM",
+        "LHAL_V2_SELECTED_VARIANT_UART",
+        "LHAL_V2_SELECTED_VARIANT_RUNTIME",
+        "LHAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX",
+        "LHAL_V2_SELECTED_VARIANT_RUNTIME_TASK",
+        "LHAL_V2_SELECTED_VARIANT_RUNTIME_EVENT",
+        "LHAL_V2_TARGET_IS_PC",
     },
-    "src/m5_hal/variants/platforms/_checker.hpp": {
-        "M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID",
-        "M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH",
+    "src/lhal/v2/variants/platforms/_checker.hpp": {
+        "LHAL_V2_DETECTED_PLATFORM_VARIANT_ID",
+        "LHAL_V2_DETECTED_PLATFORM_VARIANT_PATH",
     },
 }
+
+COMPAT_BRIDGE_RE = re.compile(
+    r"^\s*defined\((M5HAL_(?:CONFIG|DEBUG)_[A-Z0-9_]+)\)\s*&&\s*!defined\(LHAL_(?:CONFIG|DEBUG)_[A-Z0-9_]+\)\s*$"
+)
 
 
 def section(text: str, heading: str) -> str:
@@ -191,12 +195,20 @@ def source_defaults() -> tuple[set[str], list[str]]:
                 if directive == "ifdef" and name and INPUT_NAME_RE.fullmatch(name):
                     errors.append(f"{relative}:{line}: {name} must be read by value")
                 elif directive in {"if", "elif"}:
-                    for match in DEFINED_INPUT_RE.finditer(body):
-                        if line == migration_guard and migration and match.group(1) == migration[0]:
-                            continue
-                        errors.append(
-                            f"{relative}:{line}: {match.group(1)} must be read by value"
-                        )
+                    bridge = (
+                        COMPAT_BRIDGE_RE.match(body)
+                        if relative.as_posix() == "src/m5_hal_config.hpp"
+                        else None
+                    )
+                    if bridge:
+                        names.add(bridge.group(1))
+                    else:
+                        for match in DEFINED_INPUT_RE.finditer(body):
+                            if line == migration_guard and migration and match.group(1) == migration[0]:
+                                continue
+                            errors.append(
+                                f"{relative}:{line}: {match.group(1)} must be read by value"
+                            )
 
                 if directive in {"if", "ifdef", "ifndef"}:
                     is_input_guard = bool(

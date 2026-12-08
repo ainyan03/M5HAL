@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#ifndef M5_HAL_TEST_V2_SUPPORT_GTEST_WATCHDOG_HPP
-#define M5_HAL_TEST_V2_SUPPORT_GTEST_WATCHDOG_HPP
+#ifndef LHAL_TEST_V2_SUPPORT_GTEST_WATCHDOG_HPP
+#define LHAL_TEST_V2_SUPPORT_GTEST_WATCHDOG_HPP
 
 // Per-test hang watchdog for the native gtest suites (POSIX only).
 //
@@ -18,10 +18,10 @@
 //
 // Usage (after InitGoogleTest, before RUN_ALL_TESTS):
 //     ::testing::InitGoogleTest(&argc, argv);
-//     m5hal_test_support::installGtestWatchdog();
+//     lhal_test_support::installGtestWatchdog();
 //
 // Budget: 30 s per test (the suites' slowest tests finish in ~1 s), 120 s
-// under ThreadSanitizer. Override with M5HAL_GTEST_WATCHDOG_SEC; 0 disables.
+// under ThreadSanitizer. Override with LHAL_GTEST_WATCHDOG_SEC; 0 disables.
 //
 // Constraints: uses the process-wide alarm(2)/SIGALRM slot, so tests must not
 // use alarm() themselves (none do today). In a multi-threaded test SIGALRM
@@ -37,18 +37,18 @@
 #include <unistd.h>
 
 #if defined(__SANITIZE_THREAD__)
-#define M5HAL_GTEST_WATCHDOG_DEFAULT_SEC 120u
+#define LHAL_GTEST_WATCHDOG_DEFAULT_SEC 120u
 #elif defined(__has_feature)
 #if __has_feature(thread_sanitizer)
-#define M5HAL_GTEST_WATCHDOG_DEFAULT_SEC 120u
+#define LHAL_GTEST_WATCHDOG_DEFAULT_SEC 120u
 #else
-#define M5HAL_GTEST_WATCHDOG_DEFAULT_SEC 30u
+#define LHAL_GTEST_WATCHDOG_DEFAULT_SEC 30u
 #endif
 #else
-#define M5HAL_GTEST_WATCHDOG_DEFAULT_SEC 30u
+#define LHAL_GTEST_WATCHDOG_DEFAULT_SEC 30u
 #endif
 
-namespace m5hal_test_support {
+namespace lhal_test_support {
 
 // Snapshotted at OnTestStart so the SIGALRM handler stays async-signal-safe
 // (write + _exit only; no allocation, no gtest calls).
@@ -60,7 +60,7 @@ inline void watchdogAlarmHandler(int)
     // "Program errored" line is the visible signal there), but stdout shows
     // the attribution under `pio test -v` and stderr under a direct run.
     constexpr char head[] = "\n[gtest-watchdog] per-test time budget exceeded, aborting in: ";
-    constexpr char tail[] = "\n[gtest-watchdog] (M5HAL_GTEST_WATCHDOG_SEC overrides the budget; 0 disables)\n";
+    constexpr char tail[] = "\n[gtest-watchdog] (LHAL_GTEST_WATCHDOG_SEC overrides the budget; 0 disables)\n";
     for (int fd : {STDOUT_FILENO, STDERR_FILENO}) {
         (void)!::write(fd, head, sizeof(head) - 1);
         (void)!::write(fd, g_watchdog_test_name, ::strlen(g_watchdog_test_name));
@@ -90,8 +90,8 @@ private:
 
 inline void installGtestWatchdog()
 {
-    unsigned seconds   = M5HAL_GTEST_WATCHDOG_DEFAULT_SEC;
-    const char* env    = ::getenv("M5HAL_GTEST_WATCHDOG_SEC");
+    unsigned seconds   = LHAL_GTEST_WATCHDOG_DEFAULT_SEC;
+    const char* env    = ::getenv("LHAL_GTEST_WATCHDOG_SEC");
     if (env != nullptr && *env != '\0') {
         seconds = static_cast<unsigned>(::strtoul(env, nullptr, 10));
     }
@@ -109,6 +109,6 @@ inline void installGtestWatchdog()
     ::testing::UnitTest::GetInstance()->listeners().Append(new WatchdogListener(seconds));
 }
 
-}  // namespace m5hal_test_support
+}  // namespace lhal_test_support
 
 #endif

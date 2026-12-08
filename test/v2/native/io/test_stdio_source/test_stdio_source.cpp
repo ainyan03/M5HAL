@@ -11,14 +11,14 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include <m5_hal/hal/v2/data/stdio.hpp>
+#include <lhal/v2/hal/data/stdio.hpp>
 
 #include <cstdint>
 #include <cstdio>
 
 namespace {
 
-using m5::hal::v2::data::StdioSource;
+using lhal::v2::data::StdioSource;
 
 // A FILE* backed by tmpfile() (auto-removed on close) seeded with bytes
 // and rewound so StdioSource reads from the start.
@@ -83,6 +83,6 @@ TEST(StdioSource, AdvancePastUnreadRemainderDoesNotOverrunCursor)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

@@ -72,13 +72,13 @@ TEST(BusLifecycleClose, CommitRejectsConcurrentQuarantine)
     EXPECT_EQ(lifecycle.state(), remote::BusLifecycle::State::Quarantined);
 }
 
-#if defined(M5HAL_TEST_POSIX_MUTEX_FAULTS) && defined(__cpp_exceptions)
+#if defined(LHAL_TEST_POSIX_MUTEX_FAULTS) && defined(__cpp_exceptions)
 TEST(BusLifecycleClose, CommitReportsUnlockFailureAndQuarantines)
 {
     remote::BusLifecycle lifecycle;
     remote::BusLifecycle::Close close{lifecycle, 0};
     ASSERT_TRUE(static_cast<bool>(close)) << "err=" << error::toString(close.error());
-    m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextMutexUnlockWithIoError();
+    lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextMutexUnlockWithIoError();
 
     const auto committed = close.commit();
     ASSERT_FALSE(committed.has_value());
@@ -91,7 +91,7 @@ TEST(BusLifecycleClose, RollbackReportsUnlockFailureAndQuarantines)
     remote::BusLifecycle lifecycle;
     remote::BusLifecycle::Close close{lifecycle, 0};
     ASSERT_TRUE(static_cast<bool>(close)) << "err=" << error::toString(close.error());
-    m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextMutexUnlockWithIoError();
+    lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextMutexUnlockWithIoError();
 
     const auto rolled_back = close.rollback();
     ASSERT_FALSE(rolled_back.has_value());
@@ -100,13 +100,13 @@ TEST(BusLifecycleClose, RollbackReportsUnlockFailureAndQuarantines)
 }
 #endif
 
-#if defined(M5HAL_TEST_POSIX_EVENT_FAULTS) && defined(__cpp_exceptions)
+#if defined(LHAL_TEST_POSIX_EVENT_FAULTS) && defined(__cpp_exceptions)
 TEST(BusLifecycleClose, EventWaitFailureIsReturnedAndRollsBack)
 {
     remote::BusLifecycle lifecycle;
     remote::BusLifecycle::Operation operation{lifecycle, 0};
     ASSERT_TRUE(static_cast<bool>(operation)) << "err=" << error::toString(operation.error());
-    m5::variants::frameworks::posix::hal::v2::runtime::detail::failNextEventWaitWithSystemError();
+    lhal::v2::variants::frameworks::posix::hal::runtime::detail::failNextEventWaitWithSystemError();
 
     std::atomic<error::error_t> close_error{error::error_t::OK};
     std::thread closer{[&] {

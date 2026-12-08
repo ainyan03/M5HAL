@@ -33,8 +33,8 @@ inline esp_err_t i2c_driver_delete(i2c_port_t)
 }
 inline esp_err_t i2c_set_timeout(i2c_port_t, int value)
 {
-    m5hal_hostharness::i2cMaster.stall_register = static_cast<uint32_t>(value);
-    m5hal_hostharness::i2cMaster.stall_settings.push_back(m5hal_hostharness::i2cMaster.stall_register);
+    lhal_hostharness::i2cMaster.stall_register = static_cast<uint32_t>(value);
+    lhal_hostharness::i2cMaster.stall_settings.push_back(lhal_hostharness::i2cMaster.stall_register);
     return ESP_OK;
 }
 inline i2c_cmd_handle_t i2c_cmd_link_create()
@@ -59,20 +59,20 @@ inline esp_err_t i2c_master_write_byte(i2c_cmd_handle_t, uint8_t, bool)
 }
 inline esp_err_t i2c_master_cmd_begin(i2c_port_t, i2c_cmd_handle_t, TickType_t ticks)
 {
-    return m5hal_hostharness::completeI2c("probe", ticks);
+    return lhal_hostharness::completeI2c("probe", ticks);
 }
 inline esp_err_t i2c_master_write_to_device(i2c_port_t, uint8_t, const uint8_t*, size_t, TickType_t ticks)
 {
-    return m5hal_hostharness::completeI2c("write", ticks);
+    return lhal_hostharness::completeI2c("write", ticks);
 }
 inline esp_err_t i2c_master_read_from_device(i2c_port_t, uint8_t, uint8_t*, size_t, TickType_t ticks)
 {
-    return m5hal_hostharness::completeI2c("read", ticks);
+    return lhal_hostharness::completeI2c("read", ticks);
 }
 inline esp_err_t i2c_master_write_read_device(i2c_port_t, uint8_t, const uint8_t*, size_t, uint8_t*, size_t,
                                               TickType_t ticks)
 {
-    return m5hal_hostharness::completeI2c("restart", ticks);
+    return lhal_hostharness::completeI2c("restart", ticks);
 }
 inline esp_err_t i2c_reset_tx_fifo(i2c_port_t)
 {

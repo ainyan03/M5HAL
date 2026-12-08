@@ -16,10 +16,10 @@
 #include <vector>
 
 namespace {
-namespace v2    = m5::hal::v2;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-using m5::hal::v2::result_t;
+namespace v2    = lhal::v2;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+using lhal::v2::result_t;
 
 struct PinEvent {
     uint32_t pin = 0;
@@ -44,7 +44,7 @@ protected:
     {
         return encoded_num < 32 && ((_levels >> encoded_num) & 1u) != 0;
     }
-    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
+    lhal::v2::result_t<void> _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
     {
         return {};
     }
@@ -248,7 +248,7 @@ public:
     }
     result_t<void> commit(size_t) override
     {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
     bool closed() const override
     {
@@ -323,7 +323,7 @@ TEST_F(SoftwareSpiPolicy, HalfDuplexZeroLendSinkDegradesToWriteOnly)
     // The zero-lend degrade fires right at the half-duplex tx->rx phase
     // boundary (enterRxPhase happens inside the same acquireChunk call).
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -343,7 +343,7 @@ TEST_F(SoftwareSpiPolicy, FullDuplexShortLendSinkReceivesAllOverlapBytes)
     ShortLendSink sink{2};
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     // Paired clipping: the short lend re-reserves per chunk, so the sink
@@ -369,7 +369,7 @@ TEST_F(SoftwareSpiPolicy, FullDuplexZeroLendSinkDegradesToWriteOnly)
     ShortLendSink sink{0};
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -389,7 +389,7 @@ TEST_F(SoftwareSpiPolicy, CommitErrorStillAdvancesClockedTx)
     FailingCommitSink sink;
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
+    ASSERT_TRUE(access.has_value()) << lhal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);
@@ -403,7 +403,7 @@ TEST_F(SoftwareSpiPolicy, CommitErrorStillAdvancesClockedTx)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::beginDefaultHal();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::beginDefaultHal();
     return RUN_ALL_TESTS();
 }

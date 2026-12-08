@@ -2,7 +2,7 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include "m5_hal/hal/v2/memory/pool.inl"
+#include "lhal/v2/hal/memory/pool.inl"
 
 #include <algorithm>
 #include <array>
@@ -34,12 +34,12 @@ void* operator new(std::size_t size, const std::nothrow_t&) noexcept
 
 namespace {
 
-using m5::hal::v2::getM5_Hal;
-using m5::hal::v2::memory::Allocator;
-using m5::hal::v2::memory::AllocatorRef;
-using m5::hal::v2::memory::FallbackOps;
-using m5::hal::v2::memory::TempBuffer;
-using m5::hal::v2::memory::usage_t;
+using lhal::v2::getM5_Hal;
+using lhal::v2::memory::Allocator;
+using lhal::v2::memory::AllocatorRef;
+using lhal::v2::memory::FallbackOps;
+using lhal::v2::memory::TempBuffer;
+using lhal::v2::memory::usage_t;
 
 struct FallbackCounters {
     static inline size_t malloc_count               = 0;
@@ -205,9 +205,9 @@ TEST(MemoryAllocator, InvalidFallbackFamilyUsesStandardFamily)
 TEST(ResourceDomain, CopiesShareConstructionTimeAllocator)
 {
     FallbackCounters::reset();
-    m5::hal::v2::ResourceDomain domain{FallbackOps{&FallbackCounters::mallocFn, &FallbackCounters::freeFn}};
+    lhal::v2::ResourceDomain domain{FallbackOps{&FallbackCounters::mallocFn, &FallbackCounters::freeFn}};
     auto copy = domain;
-    m5::hal::v2::Hal hal{domain};
+    lhal::v2::Hal hal{domain};
     EXPECT_TRUE(domain.sharesStateWith(copy));
 
     void* first  = copy.memory().allocate(8, usage_t::Persistent);
@@ -663,7 +663,7 @@ TEST(MemoryAllocator, ReallocateMovesPoolBlockWhenTailIsOccupied)
 
 TEST(MemoryAllocator, OverlappingPoolMovePreservesPayloadAndAdjacentAllocation)
 {
-    m5::hal::v2::memory::detail::FixedBlockPool<64, 4> pool;
+    lhal::v2::memory::detail::FixedBlockPool<64, 4> pool;
     auto* head = static_cast<unsigned char*>(pool.allocate(64));
     auto* tail = static_cast<unsigned char*>(pool.allocate(64));
     auto* src  = static_cast<unsigned char*>(pool.allocate(128));
@@ -786,9 +786,9 @@ TEST(MemoryAllocator, TempBufferReleaseGivesUpOwnership)
     EXPECT_EQ(alloc.usedBlocks(), 0u);
 }
 
-TEST(MemoryAllocator, DefaultAllocatorIsM5HALCoreMemory)
+TEST(MemoryAllocator, DefaultAllocatorIsDefaultHalMemory)
 {
-    EXPECT_EQ(&m5::hal::v2::memory::defaultAllocator(), &getM5_Hal().Memory);
+    EXPECT_EQ(&lhal::v2::memory::defaultAllocator(), &getM5_Hal().Memory);
 }
 
 // Lock-property test for the temp pool: with every thread hammering the
@@ -860,6 +860,6 @@ TEST(MemoryAllocator, ConcurrentTempAllocationsNeverOverlapAndAllFinish)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
+    lhal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
 }

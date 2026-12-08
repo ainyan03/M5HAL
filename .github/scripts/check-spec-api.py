@@ -99,13 +99,13 @@ def main() -> int:
             "memory::usage_t",
             "usage_t",
             "spec/design/memory.md",
-            "src/m5_hal/hal/v2/memory/allocator.hpp",
+            "src/lhal/v2/hal/memory/allocator.hpp",
         ),
         (
             "i2c::TxUnderrun",
             "TxUnderrun",
             "spec/design/i2c_slave.md",
-            "src/m5_hal/hal/v2/i2c/slave.hpp",
+            "src/lhal/v2/hal/i2c/slave.hpp",
         ),
     )
     for label, enum_name, spec_path, header_path in enum_pairs:
@@ -138,12 +138,12 @@ def main() -> int:
         failures,
     )
 
-    server_header = read("src/m5_hal/hal/v2/remote/server.hpp")
+    server_header = read("src/lhal/v2/hal/remote/server.hpp")
     require("CHECK8-verified" in server_header, "remote::Server documentation must name CHECK8", failures)
     require("CHECK16" not in server_header, "remote::Server documentation still names CHECK16", failures)
 
     try:
-        bus_body = class_body(strip_cpp_comments(read("src/m5_hal/hal/v2/bus/bus.hpp")), "IBus")
+        bus_body = class_body(strip_cpp_comments(read("src/lhal/v2/hal/bus/bus.hpp")), "IBus")
     except ValueError as exc:
         failures.append(str(exc))
     else:
@@ -159,7 +159,7 @@ def main() -> int:
     # seam hooks recurred on both I2C and SPI).
     spi_spec = read("spec/design/spi.md")
     try:
-        spi_body = class_body(strip_cpp_comments(read("src/m5_hal/hal/v2/spi/spi.hpp")), "IBus")
+        spi_body = class_body(strip_cpp_comments(read("src/lhal/v2/hal/spi/spi.hpp")), "IBus")
     except ValueError as exc:
         failures.append(f"spi::IBus: {exc}")
     else:
@@ -189,27 +189,27 @@ def main() -> int:
 
     provider_hooks = (
         (
-            "src/m5_hal/variants/frameworks/arduino/hal/i2c/i2c.hpp",
+            "src/lhal/v2/variants/frameworks/arduino/hal/i2c/i2c.hpp",
             "Bus_arduino",
             ("beginTransferBackend", "transferContiguousBackend", "splitPrefixSupportedBackend"),
         ),
         (
-            "src/m5_hal/variants/frameworks/arduino/hal/spi/spi.hpp",
+            "src/lhal/v2/variants/frameworks/arduino/hal/spi/spi.hpp",
             "Bus_arduino",
             ("beginTransferBackend", "transferChunkBackend"),
         ),
         (
-            "src/m5_hal/variants/frameworks/espidf/hal/i2c/i2c.hpp",
+            "src/lhal/v2/variants/frameworks/espidf/hal/i2c/i2c.hpp",
             "Bus_espidf",
             ("transferContiguousBackend", "splitPrefixSupportedBackend"),
         ),
         (
-            "src/m5_hal/variants/frameworks/remote/hal/i2c/i2c.hpp",
+            "src/lhal/v2/variants/frameworks/remote/hal/i2c/i2c.hpp",
             "Bus_remote",
             ("transferBackend", "waitTransferBackend", "transferBusyBackend"),
         ),
         (
-            "src/m5_hal/variants/frameworks/software/hal/i2c/i2c.hpp",
+            "src/lhal/v2/variants/frameworks/software/hal/i2c/i2c.hpp",
             "Bus_software",
             ("transferBackend", "waitTransferBackend", "transferBusyBackend"),
         ),

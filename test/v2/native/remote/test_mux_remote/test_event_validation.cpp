@@ -20,9 +20,9 @@ struct RawEventCapture {
 result_t<void> queuePeerFrame(SessionPair& pair, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload)
 {
     auto queued = pair.enc_b.writeFrame(kind, seq, payload);
-    if (!queued.has_value()) return m5::stl::make_unexpected(queued.error());
+    if (!queued.has_value()) return lhal::v2::make_unexpected(queued.error());
     auto pumped = pair.enc_b.pump();
-    if (!pumped.has_value()) return m5::stl::make_unexpected(pumped.error());
+    if (!pumped.has_value()) return lhal::v2::make_unexpected(pumped.error());
     SessionPair::transfer(pair.enc_b.output(), pair.wire_ba.sink());
     return {};
 }
@@ -54,7 +54,7 @@ TEST(MuxRemoteEventValidation, DecoderReadErrorDoesNotCarryEventErrorIntoNextPol
         {
             if (eof() && !failed) {
                 failed = true;
-                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             }
             return FragmentedMemorySource::peek(max_len);
         }

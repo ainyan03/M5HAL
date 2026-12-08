@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
-#include <m5_hal/hal/v2/remote/remote.hpp>
-#include <m5_hal/hal/v2/remote/runner_access.hpp>
+#include <lhal/v2/hal/remote/remote.hpp>
+#include <lhal/v2/hal/remote/runner_access.hpp>
 #include <algorithm>
 #include <array>
 #include <initializer_list>
 
 namespace {
-using namespace m5::hal::v2;
+using namespace lhal::v2;
 using Error = error::error_t;
 
 TEST(BytecodeGpioAllowlist, DecodesLittleEndianPinNumbersBeforeInvokingHook)
@@ -18,7 +18,7 @@ TEST(BytecodeGpioAllowlist, DecodesLittleEndianPinNumbersBeforeInvokingHook)
         runner,
         [](void* ctx, const types::gpio_number_t* values, size_t count) -> result_t<void> {
             auto& seen = *static_cast<decltype(pins)*>(ctx);
-            if (count != seen.size()) return m5::stl::make_unexpected(Error::INVALID_ARGUMENT);
+            if (count != seen.size()) return lhal::v2::make_unexpected(Error::INVALID_ARGUMENT);
             std::copy_n(values, count, seen.begin());
             return {};
         },

@@ -37,14 +37,14 @@ void setup()
 {
     (void)m5hal::console::begin();
     if (!m5hal::M5_Hal.begin().has_value()) {
-        M5HAL_LOGE("app", "M5_Hal.begin failed");
+        LHAL_LOGE("app", "M5_Hal.begin failed");
         return;
     }
 
     auto bus = m5hal::M5_Hal.SPI.acquire(
         m5hal::spi::BusConfig{}.setPinClk(PIN_SPI_CLK).setPinMosi(PIN_SPI_MOSI).setPinMiso(PIN_SPI_MISO));
     if (!bus.has_value()) {
-        M5HAL_LOGE("app", "SPI.acquire failed: %s", m5hal::error::toString(bus.error()));
+        LHAL_LOGE("app", "SPI.acquire failed: %s", m5hal::error::toString(bus.error()));
         return;
     }
     spi_bus = *bus;
@@ -56,14 +56,14 @@ void setup()
     if (auto r = dev.write(payload, sizeof(payload)); r.has_value()) {
         m5hal::console::printf("SPI write: %u bytes\n", static_cast<unsigned>(r.value()));
     } else {
-        M5HAL_LOGE("app", "SPI write failed: %s", m5hal::error::toString(r.error()));
+        LHAL_LOGE("app", "SPI write failed: %s", m5hal::error::toString(r.error()));
     }
 
     static constexpr uint8_t data[] = {0x11, 0x22, 0x33};
     if (auto r = dev.writeCommandData(0x9F, m5hal::data::ConstDataSpan{data, sizeof(data)}); r.has_value()) {
         m5hal::console::print("SPI command+data: sent\n");
     } else {
-        M5HAL_LOGE("app", "SPI command+data failed: %s", m5hal::error::toString(r.error()));
+        LHAL_LOGE("app", "SPI command+data failed: %s", m5hal::error::toString(r.error()));
     }
 }
 

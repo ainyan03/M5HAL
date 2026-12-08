@@ -6,8 +6,8 @@
 #include "support/bus_handle_peek.hpp"
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
-#include "m5_hal/variants/frameworks/arduino/hal/i2c/begin_result.hpp"
-#include "m5_hal/variants/frameworks/espidf/hal/i2c/master_stall_limit.hpp"
+#include "lhal/v2/variants/frameworks/arduino/hal/i2c/begin_result.hpp"
+#include "lhal/v2/variants/frameworks/espidf/hal/i2c/master_stall_limit.hpp"
 
 #include <cstdint>
 #include <atomic>
@@ -55,22 +55,22 @@ namespace {
 TEST(ArduinoI2CBeginResult, VoidReturnHasNoFailureSignal)
 {
     bool called = false;
-    EXPECT_TRUE(m5::hal::v2::i2c::wire_begin_detail::invokeWireBegin([&] { called = true; }));
+    EXPECT_TRUE(lhal::v2::i2c::wire_begin_detail::invokeWireBegin([&] { called = true; }));
     EXPECT_TRUE(called);
 }
 
 TEST(ArduinoI2CBeginResult, BoolReturnPropagatesSuccessAndFailure)
 {
-    EXPECT_TRUE(m5::hal::v2::i2c::wire_begin_detail::invokeWireBegin([] { return true; }));
-    EXPECT_FALSE(m5::hal::v2::i2c::wire_begin_detail::invokeWireBegin([] { return false; }));
+    EXPECT_TRUE(lhal::v2::i2c::wire_begin_detail::invokeWireBegin([] { return true; }));
+    EXPECT_FALSE(lhal::v2::i2c::wire_begin_detail::invokeWireBegin([] { return false; }));
 }
 
-namespace bus   = m5::hal::v2::bus;
-namespace data  = m5::hal::v2::data;
-namespace error = m5::hal::v2::error;
-namespace i2c   = m5::hal::v2::i2c;
-namespace types = m5::hal::v2::types;
-using m5::hal::v2::result_t;
+namespace bus   = lhal::v2::bus;
+namespace data  = lhal::v2::data;
+namespace error = lhal::v2::error;
+namespace i2c   = lhal::v2::i2c;
+namespace types = lhal::v2::types;
+using lhal::v2::result_t;
 
 class FakeI2cBus : public i2c::IBus {
 public:
@@ -94,26 +94,26 @@ protected:
     {
         auto result = [&]() -> result_t<void> {
             if (fail_transfer) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+                return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
             context.runtime.ending = bus::EndState::Released;
             ++transfer_calls;
             return {};
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override
     {
         auto result = [&]() -> result_t<bus::TransferTotals> {
             if (fail_wait) {
-                return m5::stl::make_unexpected(error::error_t::I2C_NO_ACK);
+                return lhal::v2::make_unexpected(error::error_t::I2C_NO_ACK);
             }
             return totals;
         }();
         context.runtime.ending =
-            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+            result.has_value() ? ::lhal::v2::bus::EndState::Released : ::lhal::v2::bus::EndState::Unknown;
         return result;
     }
     bool transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>&) override
@@ -125,7 +125,7 @@ protected:
         ++begin_calls;
         observed_generation = context.runtime.generation;
         if (fail_begin) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
         }
         return {};
     }
@@ -134,7 +134,7 @@ protected:
         auto result = [&]() -> result_t<void> {
             ++end_calls;
             if (fail_end) {
-                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
             }
             return {};
         }();
@@ -219,8 +219,8 @@ TEST(I2CCheckedFacade, RejectsOldGenerationAndStillRecoversTheSlotAndLock)
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), error::error_t::INVALID_STATE);
     auto ended = accessor.endAccess();
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(ended));
-    EXPECT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::INVALID_STATE);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(ended));
+    EXPECT_EQ(lhal_test_support::resultOperation(ended), error::error_t::INVALID_STATE);
     EXPECT_FALSE(accessor.inAccess());
 
     ASSERT_TRUE(accessor.beginAccess().has_value());
@@ -243,8 +243,8 @@ TEST(I2CCheckedFacade, BeginAndEndFailuresDoNotLeaveReusableFalseAuthority)
     ASSERT_TRUE(accessor.beginAccess().has_value());
     bus.fail_end    = true;
     auto failed_end = accessor.endAccess();
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(failed_end));
-    EXPECT_EQ(m5hal_test_support::resultError(failed_end), error::error_t::IO_ERROR);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(failed_end));
+    EXPECT_EQ(lhal_test_support::resultError(failed_end), error::error_t::IO_ERROR);
     EXPECT_FALSE(accessor.inAccess());
 
     bus.fail_end = false;
@@ -282,7 +282,7 @@ TEST(I2CBusCapabilities, RepeatedSnapshotQueriesDoNotAllocate)
 {
     i2c::Bus bus;
     ASSERT_TRUE(
-        bus.swapBackend(std::unique_ptr<i2c::IBus>{new FakeI2cBus()}, m5::hal::v2::bus::WaitForever{}).has_value());
+        bus.swapBackend(std::unique_ptr<i2c::IBus>{new FakeI2cBus()}, lhal::v2::bus::WaitForever{}).has_value());
     uint32_t observed = 0;
 
     // Warm test/runtime infrastructure before observing global operator new.
@@ -317,8 +317,8 @@ TEST(I2CMasterAccessor, WaitFailureIsPerIoAndTheSameAccessCanContinue)
 
     bus.fail_wait = true;
     auto first    = accessor.transfer(i2c::TransferDesc{}, tx, data::DataSpan{});
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(first));
-    EXPECT_EQ(m5hal_test_support::resultError(first), error::error_t::I2C_NO_ACK);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(first));
+    EXPECT_EQ(lhal_test_support::resultError(first), error::error_t::I2C_NO_ACK);
     EXPECT_EQ(bus.transfer_calls, 1u);
     auto failed_status = accessor.getLastTransferStatus();
     ASSERT_TRUE(failed_status.has_value());
@@ -327,9 +327,9 @@ TEST(I2CMasterAccessor, WaitFailureIsPerIoAndTheSameAccessCanContinue)
 
     bus.fail_wait = false;
     auto second   = accessor.transfer(i2c::TransferDesc{}, tx, data::DataSpan{});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(second));
-    EXPECT_EQ(m5hal_test_support::resultValuePointer(second)->tx, 1u);
-    EXPECT_EQ(m5hal_test_support::resultValuePointer(second)->rx, 2u);
+    ASSERT_TRUE(lhal_test_support::resultCompleted(second));
+    EXPECT_EQ(lhal_test_support::resultValuePointer(second)->tx, 1u);
+    EXPECT_EQ(lhal_test_support::resultValuePointer(second)->rx, 2u);
     EXPECT_EQ(bus.transfer_calls, 2u);
     auto success_status = accessor.getLastTransferStatus();
     ASSERT_TRUE(success_status.has_value());
@@ -351,13 +351,13 @@ TEST(I2CMasterAccessor, PreflightRejectionDoesNotPoisonTheAccess)
     ASSERT_TRUE(accessor.beginAccess().has_value());
     bus.fail_transfer = true;
     auto first        = accessor.transfer(i2c::TransferDesc{}, tx, data::DataSpan{});
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(first));
-    EXPECT_EQ(m5hal_test_support::resultError(first), error::error_t::INVALID_ARGUMENT);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(first));
+    EXPECT_EQ(lhal_test_support::resultError(first), error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(bus.transfer_calls, 0u);
 
     bus.fail_transfer = false;
     auto second       = accessor.transfer(i2c::TransferDesc{}, tx, data::DataSpan{});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(second));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(second));
     EXPECT_EQ(bus.transfer_calls, 1u);
     EXPECT_TRUE(accessor.endAccess().has_value());
 }
@@ -369,8 +369,8 @@ TEST(I2CMasterAccessor, InactiveSugarOpensAndClosesOneOperation)
     const uint8_t byte[] = {0x12};
 
     auto written = accessor.write(data::ConstDataSpan{byte, sizeof(byte)});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
-    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), 1u);
+    ASSERT_TRUE(lhal_test_support::resultCompleted(written));
+    EXPECT_EQ((*lhal_test_support::resultValuePointer(written)), 1u);
     EXPECT_EQ(bus.begin_calls, 1u);
     EXPECT_EQ(bus.end_calls, 1u);
     EXPECT_FALSE(accessor.inAccess());
@@ -383,17 +383,17 @@ TEST(I2CMasterAccessor, ScopedAccessFinishReportsCleanupAndSugarBorrows)
     const uint8_t byte[] = {0x12};
 
     bus::ScopedAccess scope{accessor};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     auto written = accessor.write(data::ConstDataSpan{byte, sizeof(byte)});
-    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    ASSERT_TRUE(lhal_test_support::resultCompleted(written));
     EXPECT_EQ(bus.begin_calls, 1u);
     EXPECT_EQ(bus.end_calls, 0u);
     EXPECT_TRUE(scope.finish().has_value());
     EXPECT_EQ(bus.end_calls, 1u);
     EXPECT_FALSE(scope.has_value());
     auto second_finish = scope.finish();
-    ASSERT_FALSE(m5hal_test_support::resultCompleted(second_finish));
-    EXPECT_EQ(m5hal_test_support::resultOperation(second_finish), error::error_t::INVALID_STATE);
+    ASSERT_FALSE(lhal_test_support::resultCompleted(second_finish));
+    EXPECT_EQ(lhal_test_support::resultOperation(second_finish), error::error_t::INVALID_STATE);
 }
 
 static_assert(!std::is_default_constructible_v<bus::Wait>);
@@ -419,14 +419,14 @@ constexpr bool typedScopeOnly = !std::is_constructible_v<bus::ScopedAccess<Acces
                                 !HasIntegerFinish<bus::ScopedAccess<Accessor>>::value;
 
 static_assert(typedScopeOnly<i2c::MasterAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::spi::MasterAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::uart::TxAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::uart::RxAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::uart::Accessor>);
-static_assert(typedScopeOnly<m5::hal::v2::i2s::TxAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::i2s::RxAccessor>);
-static_assert(typedScopeOnly<m5::hal::v2::i2s::Accessor>);
-static_assert(typedScopeOnly<m5::hal::v2::pdm::RxAccessor>);
+static_assert(typedScopeOnly<lhal::v2::spi::MasterAccessor>);
+static_assert(typedScopeOnly<lhal::v2::uart::TxAccessor>);
+static_assert(typedScopeOnly<lhal::v2::uart::RxAccessor>);
+static_assert(typedScopeOnly<lhal::v2::uart::Accessor>);
+static_assert(typedScopeOnly<lhal::v2::i2s::TxAccessor>);
+static_assert(typedScopeOnly<lhal::v2::i2s::RxAccessor>);
+static_assert(typedScopeOnly<lhal::v2::i2s::Accessor>);
+static_assert(typedScopeOnly<lhal::v2::pdm::RxAccessor>);
 static_assert(!std::is_constructible_v<bus::ScopedAccess<i2c::SlaveAccessor>, i2c::SlaveAccessor&>);
 static_assert(!std::is_constructible_v<bus::ScopedAccess<i2c::SlaveRegMapAccessor>, i2c::SlaveRegMapAccessor&>);
 
@@ -454,14 +454,14 @@ struct HasSingleEndOperation<
     std::void_t<decltype(std::declval<Bus&>().endOperation(std::declval<bus::OperationContext<Config>&>()))>>
     : std::true_type {};
 static_assert(!HasSingleEndOperation<i2c::ISlaveBus, i2c::SlaveAccessConfig>::value);
-static_assert(!HasSingleEndOperation<m5::hal::v2::spi::ISlaveBus, m5::hal::v2::spi::SlaveAccessConfig>::value);
+static_assert(!HasSingleEndOperation<lhal::v2::spi::ISlaveBus, lhal::v2::spi::SlaveAccessConfig>::value);
 template <class Config, class = void>
 struct CanMakeUnconfigured : std::false_type {};
 template <class Config>
 struct CanMakeUnconfigured<Config, std::void_t<decltype(bus::detail::AccessConfigFactory::unconfigured<Config>())>>
     : std::true_type {};
 static_assert(!CanMakeUnconfigured<i2c::MasterAccessConfig>::value);
-static_assert(!CanMakeUnconfigured<m5::hal::v2::uart::AccessConfig>::value);
+static_assert(!CanMakeUnconfigured<lhal::v2::uart::AccessConfig>::value);
 static_assert(!std::is_default_constructible_v<bus::EndResult>);
 static_assert(!std::is_default_constructible_v<bus::TransferResult<void>>);
 static_assert(!std::is_default_constructible_v<bus::TransferResult<size_t>>);
@@ -473,9 +473,9 @@ static_assert(!CanAdapt<bus::EndResult>::value);
 static_assert(CanAdapt<result_t<void>>::value);
 static_assert(!HasWait<i2c::MasterAccessConfig>::value);
 static_assert(!HasWait<i2c::SlaveAccessConfig>::value);
-static_assert(!HasWait<m5::hal::v2::spi::SlaveAccessConfig>::value);
-static_assert(!std::is_constructible_v<bus::ScopedAccess<m5::hal::v2::spi::SpiSlaveAccessor>,
-                                       m5::hal::v2::spi::SpiSlaveAccessor&>);
+static_assert(!HasWait<lhal::v2::spi::SlaveAccessConfig>::value);
+static_assert(!std::is_constructible_v<bus::ScopedAccess<lhal::v2::spi::SpiSlaveAccessor>,
+                                       lhal::v2::spi::SpiSlaveAccessor&>);
 
 TEST(BusEndResult, CombinesIndependentChannelFailures)
 {
@@ -484,14 +484,14 @@ TEST(BusEndResult, CombinesIndependentChannelFailures)
     auto rx = bus::EndResult::failure(E::TIMEOUT_ERROR, bus::EndState::Stuck, E::TIMEOUT_ERROR);
     for (auto pair : {std::make_pair(tx, rx), std::make_pair(rx, tx)}) {
         auto result = bus::detail::combineEndResults(pair.first, pair.second);
-        EXPECT_EQ(m5hal_test_support::resultOperation(result), m5hal_test_support::resultOperation(pair.first));
+        EXPECT_EQ(lhal_test_support::resultOperation(result), lhal_test_support::resultOperation(pair.first));
         EXPECT_EQ(result.ending(), bus::EndState::Stuck);
         EXPECT_EQ(result.endingError(), E::TIMEOUT_ERROR);
     }
     auto result = bus::detail::combineEndResults(bus::EndResult::released(), rx);
     EXPECT_EQ(result.ending(), bus::EndState::Stuck);
     EXPECT_EQ(result.endingError(), E::TIMEOUT_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultDescription(result),
+    EXPECT_EQ(lhal_test_support::resultDescription(result),
               "operation=TIMEOUT_ERROR ending=Stuck endingError=TIMEOUT_ERROR");
     EXPECT_TRUE(bus::EndResult::notRun().completed());
     EXPECT_TRUE(bus::EndResult::released().completed());
@@ -508,13 +508,13 @@ TEST(BusEndResult, TerminationErrorsCannotClaimSuccessfulEnding)
         auto failed =
             bus::TransferResult<void>::failure(E::IO_ERROR, ending, bus::TransferStage::End, E::TIMEOUT_ERROR);
         EXPECT_EQ(end.ending(), bus::EndState::Stuck);
-        EXPECT_FALSE(m5hal_test_support::resultCompleted(end));
-        EXPECT_FALSE(m5hal_test_support::resultCompleted(value));
-        EXPECT_FALSE(m5hal_test_support::resultCompleted(no_value));
-        EXPECT_FALSE(m5hal_test_support::resultCompleted(failed));
-        EXPECT_EQ(m5hal_test_support::resultError(value), E::TIMEOUT_ERROR);
-        EXPECT_EQ(m5hal_test_support::resultError(no_value), E::TIMEOUT_ERROR);
-        EXPECT_EQ(m5hal_test_support::resultError(failed), E::IO_ERROR);
+        EXPECT_FALSE(lhal_test_support::resultCompleted(end));
+        EXPECT_FALSE(lhal_test_support::resultCompleted(value));
+        EXPECT_FALSE(lhal_test_support::resultCompleted(no_value));
+        EXPECT_FALSE(lhal_test_support::resultCompleted(failed));
+        EXPECT_EQ(lhal_test_support::resultError(value), E::TIMEOUT_ERROR);
+        EXPECT_EQ(lhal_test_support::resultError(no_value), E::TIMEOUT_ERROR);
+        EXPECT_EQ(lhal_test_support::resultError(failed), E::IO_ERROR);
     }
 }
 
@@ -523,14 +523,14 @@ TEST(BusTransferResult, CompletionAndValueAreIndependent)
     using E = error::error_t;
     for (auto ending : {bus::EndState::NotRun, bus::EndState::Released, bus::EndState::Unknown, bus::EndState::Stuck}) {
         const auto result = bus::TransferResult<size_t>::success(size_t{7}, ending);
-        EXPECT_EQ(m5hal_test_support::resultCompleted(result),
+        EXPECT_EQ(lhal_test_support::resultCompleted(result),
                   ending == bus::EndState::NotRun || ending == bus::EndState::Released);
-        ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr);
-        EXPECT_EQ(*m5hal_test_support::resultValuePointer(result), 7u);
+        ASSERT_NE(lhal_test_support::resultValuePointer(result), nullptr);
+        EXPECT_EQ(*lhal_test_support::resultValuePointer(result), 7u);
         const auto failure = bus::TransferResult<size_t>::failure(E::I2C_NO_ACK, ending, bus::TransferStage::Address);
-        EXPECT_FALSE(m5hal_test_support::resultCompleted(failure));
-        EXPECT_EQ(m5hal_test_support::resultValuePointer(failure), nullptr);
-        EXPECT_EQ(m5hal_test_support::resultOperation(failure), E::I2C_NO_ACK);
+        EXPECT_FALSE(lhal_test_support::resultCompleted(failure));
+        EXPECT_EQ(lhal_test_support::resultValuePointer(failure), nullptr);
+        EXPECT_EQ(lhal_test_support::resultOperation(failure), E::I2C_NO_ACK);
         EXPECT_EQ(failure.stage(), bus::TransferStage::Address);
     }
 }
@@ -540,14 +540,14 @@ TEST(BusTransferResult, ErrorFoldingPreservesOperationAndTermination)
     using E      = error::error_t;
     auto failure = bus::TransferResult<size_t>::failure(E::I2C_NO_ACK, bus::EndState::Stuck,
                                                         bus::TransferStage::Address, E::IO_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultError(failure), E::I2C_NO_ACK);
+    EXPECT_EQ(lhal_test_support::resultError(failure), E::I2C_NO_ACK);
     auto value = bus::TransferResult<size_t>::success(size_t{3}, bus::EndState::Stuck, bus::TransferStage::Terminate,
                                                       E::IO_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultError(value), E::IO_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(value), E::IO_ERROR);
     auto unknown = bus::TransferResult<void>::success(bus::EndState::Unknown);
-    EXPECT_EQ(m5hal_test_support::resultError(unknown), E::UNKNOWN_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(unknown), E::UNKNOWN_ERROR);
     auto successful = bus::TransferResult<void>::success(bus::EndState::Released);
-    EXPECT_EQ(m5hal_test_support::resultError(successful), E::OK);
+    EXPECT_EQ(lhal_test_support::resultError(successful), E::OK);
 }
 
 TEST(BusTransferResult, NoopCloseCannotEraseEarlierTermination)
@@ -559,15 +559,15 @@ TEST(BusTransferResult, NoopCloseCannotEraseEarlierTermination)
             bus::TransferResult<size_t>::success(size_t{9}, ending, bus::TransferStage::Terminate, E::IO_ERROR);
         const auto merged = bus::detail::foldTransferResult(body, noop);
         EXPECT_EQ(merged.ending(), ending);
-        EXPECT_EQ(m5hal_test_support::resultError(merged), E::IO_ERROR);
-        ASSERT_NE(m5hal_test_support::resultValuePointer(merged), nullptr);
-        EXPECT_EQ(*m5hal_test_support::resultValuePointer(merged), 9u);
+        EXPECT_EQ(lhal_test_support::resultError(merged), E::IO_ERROR);
+        ASSERT_NE(lhal_test_support::resultValuePointer(merged), nullptr);
+        EXPECT_EQ(*lhal_test_support::resultValuePointer(merged), 9u);
     }
     const auto body  = bus::TransferResult<size_t>::success(size_t{9}, bus::EndState::Released);
     const auto drain = bus::EndResult::failure(E::TIMEOUT_ERROR, bus::EndState::Released);
     auto merged      = bus::detail::foldTransferResult(body, drain);
-    EXPECT_EQ(m5hal_test_support::resultOperation(merged), E::TIMEOUT_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultValuePointer(merged), nullptr);
+    EXPECT_EQ(lhal_test_support::resultOperation(merged), E::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultValuePointer(merged), nullptr);
     EXPECT_EQ(merged.stage(), bus::TransferStage::End);
 }
 
@@ -577,19 +577,19 @@ TEST(BusTransferResult, LaterEndErrorIsNotLostBehindUnreportedTermination)
     const auto body   = bus::TransferResult<size_t>::success(size_t{9}, bus::EndState::Unknown);
     const auto ended  = bus::EndResult::failure(E::OK, bus::EndState::Unknown, E::IO_ERROR);
     const auto merged = bus::detail::foldTransferResult(body, ended);
-    EXPECT_EQ(m5hal_test_support::resultOperation(merged), E::OK);
+    EXPECT_EQ(lhal_test_support::resultOperation(merged), E::OK);
     EXPECT_EQ(merged.ending(), bus::EndState::Unknown);
     EXPECT_EQ(merged.stage(), bus::TransferStage::End);
-    EXPECT_EQ(m5hal_test_support::resultError(merged), E::IO_ERROR);
-    ASSERT_NE(m5hal_test_support::resultValuePointer(merged), nullptr);
-    EXPECT_EQ(*m5hal_test_support::resultValuePointer(merged), 9u);
+    EXPECT_EQ(lhal_test_support::resultError(merged), E::IO_ERROR);
+    ASSERT_NE(lhal_test_support::resultValuePointer(merged), nullptr);
+    EXPECT_EQ(*lhal_test_support::resultValuePointer(merged), 9u);
 }
 
 TEST(BusTransferResult, DiagnosticStringAndCompactStorage)
 {
     const auto result = bus::TransferResult<void>::failure(error::error_t::I2C_NO_ACK, bus::EndState::Released,
                                                            bus::TransferStage::Address);
-    EXPECT_EQ(m5hal_test_support::resultDescription(result),
+    EXPECT_EQ(lhal_test_support::resultDescription(result),
               "operation=I2C_NO_ACK ending=Released endingError=OK stage=Address");
     EXPECT_EQ(sizeof(bus::TransferResult<void>), 4u);
     EXPECT_LE(sizeof(bus::TransferResult<size_t>), sizeof(size_t) * 2);
@@ -768,7 +768,7 @@ TEST(I2cStallLimit, FixedEffectiveLimitDistinguishesEqualityDegradationAndUnsupp
     EXPECT_TRUE(*looser);
     EXPECT_EQ(stall::fixedSetting(bus::WaitFor::us(2001), fixed).error(), error::error_t::UNSUPPORTED);
     EXPECT_EQ(stall::fixedSetting(bus::WaitFor::us(0), fixed).error(), error::error_t::UNSUPPORTED);
-    result_t<bus::WaitFor> unknown = m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    result_t<bus::WaitFor> unknown = lhal::v2::make_unexpected(error::error_t::UNSUPPORTED);
     EXPECT_EQ(stall::fixedSetting(bus::WaitFor::us(1), unknown).error(), error::error_t::UNSUPPORTED);
     auto omitted = stall::fixedSetting(std::nullopt, unknown);
     ASSERT_TRUE(omitted.has_value()) << error::toString(omitted.error());
@@ -799,14 +799,14 @@ TEST(BusWait, UnrepresentableLockWaitIsRejectedBeforeLockOrBackendBegin)
         cfg.lock_wait = wait;
         i2c::MasterAccessor accessor{backend, cfg};
         auto rejected = accessor.probe();
-        EXPECT_EQ(m5hal_test_support::resultOperation(rejected), error::error_t::UNSUPPORTED);
+        EXPECT_EQ(lhal_test_support::resultOperation(rejected), error::error_t::UNSUPPORTED);
 
         EXPECT_EQ(backend.begin_calls, 0u);
         EXPECT_EQ(backend.transfer_calls, 0u);
     }
     i2c::MasterAccessor maximum{backend, i2c::MasterAccessConfig{}};
     auto accepted = maximum.probe();
-    EXPECT_TRUE(m5hal_test_support::resultCompleted(accepted)) << m5hal_test_support::resultDescription(accepted);
+    EXPECT_TRUE(lhal_test_support::resultCompleted(accepted)) << lhal_test_support::resultDescription(accepted);
     EXPECT_EQ(backend.begin_calls, 1u);
     EXPECT_EQ(backend.transfer_calls, 1u);
 }
@@ -821,11 +821,11 @@ TEST(I2cStallLimit, ExpiredPeerAdmissionNeverStartsBackendWire)
     accessor.context().runtime.budget = bus::WaitFor::us(1);
     accessor.context().runtime.started_us -= 100000u;
     auto rejected = accessor.probe();
-    EXPECT_EQ(m5hal_test_support::resultOperation(rejected), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultOperation(rejected), error::error_t::TIMEOUT_ERROR);
 
     EXPECT_EQ(backend.transfer_calls, 0u);
     auto ended = accessor.endAccess();
-    EXPECT_TRUE(m5hal_test_support::resultCompleted(ended)) << m5hal_test_support::resultDescription(ended);
+    EXPECT_TRUE(lhal_test_support::resultCompleted(ended)) << lhal_test_support::resultDescription(ended);
 }
 
 TEST(BusWait, ClosingAndTransfersNeverRestartTheBudget)
@@ -850,7 +850,7 @@ TEST(I2CMasterAccessor, MissingConfigurationIsRejectedAfterBinding)
 #ifdef NDEBUG
     EXPECT_EQ(accessor.beginAccess().error(), error::error_t::INVALID_STATE);
     auto rejected = accessor.probe();
-    EXPECT_EQ(m5hal_test_support::resultOperation(rejected), error::error_t::INVALID_STATE);
+    EXPECT_EQ(lhal_test_support::resultOperation(rejected), error::error_t::INVALID_STATE);
 
 #else
     EXPECT_DEATH((void)accessor.beginAccess(), "no valid configuration");
@@ -883,11 +883,11 @@ TEST(I2CMasterAccessor, FinishPreservesTheAcquisitionErrorCode)
     FakeI2cBus backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     bus::ScopedAccess scope{accessor};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     backend.fail_end  = true;
     const auto result = scope.finish();
-    EXPECT_FALSE(m5hal_test_support::resultCompleted(result));
-    EXPECT_EQ(m5hal_test_support::resultError(result), error::error_t::IO_ERROR);
+    EXPECT_FALSE(lhal_test_support::resultCompleted(result));
+    EXPECT_EQ(lhal_test_support::resultError(result), error::error_t::IO_ERROR);
     EXPECT_FALSE(scope.has_value());
     EXPECT_EQ(scope.error(), error::error_t::OK);
 }
@@ -905,14 +905,14 @@ TEST(I2CMasterAccessor, UnreportedBackendTerminationRemainsUnknown)
     UnreportedI2cBus backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     bus::ScopedAccess scope{accessor};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     auto result = accessor.probe();
-    EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::OK);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::OK);
     EXPECT_TRUE(scope.finish().has_value());
     EXPECT_TRUE(result.has_value());
     auto status = accessor.getLastTransferStatus();
     ASSERT_TRUE(status.has_value()) << error::toString(status.error());
-    EXPECT_EQ(status->error, m5hal_test_support::resultOperation(result));
+    EXPECT_EQ(status->error, lhal_test_support::resultOperation(result));
 }
 
 TEST(I2CMasterAccessor, TemporaryEndFailurePreservesValueAndPerIoStatus)
@@ -922,18 +922,18 @@ TEST(I2CMasterAccessor, TemporaryEndFailurePreservesValueAndPerIoStatus)
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     const uint8_t payload = 0x12;
     const auto result     = accessor.write(&payload, 1);
-    EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::OK);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::OK);
     EXPECT_TRUE(result.has_value());
-    ASSERT_NE(m5hal_test_support::resultValuePointer(result), nullptr);
-    EXPECT_EQ(*m5hal_test_support::resultValuePointer(result), 1u);
-    EXPECT_EQ(m5hal_test_support::resultError(result), error::error_t::OK);
+    ASSERT_NE(lhal_test_support::resultValuePointer(result), nullptr);
+    EXPECT_EQ(*lhal_test_support::resultValuePointer(result), 1u);
+    EXPECT_EQ(lhal_test_support::resultError(result), error::error_t::OK);
     auto next = accessor.write(&payload, 1);
     EXPECT_FALSE(next.has_value());
     EXPECT_EQ(next.error(), error::error_t::INVALID_STATE);
     auto status = accessor.getLastTransferStatus();
     ASSERT_TRUE(status.has_value()) << error::toString(status.error());
     EXPECT_EQ(status->completion, bus::CompletionLevel::Complete);
-    EXPECT_EQ(status->error, m5hal_test_support::resultOperation(result));
+    EXPECT_EQ(status->error, lhal_test_support::resultOperation(result));
     EXPECT_EQ(status->totals.tx, 1u);
 }
 
@@ -955,9 +955,9 @@ TEST(I2CMasterAccessor, UnreportedTierBTerminationIsUnknown)
     UnreportedTierBI2cBus backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     bus::ScopedAccess scope{accessor};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     auto result = accessor.probe();
-    EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::OK);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::OK);
     EXPECT_TRUE(scope.finish().has_value());
     EXPECT_TRUE(result.has_value());
 }
@@ -966,8 +966,8 @@ TEST(I2CMasterAccessor, ZeroByteRegisterReadHasNoInventedValue)
     FakeI2cBus backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     auto result = accessor.readRegister8(0x12);
-    EXPECT_EQ(m5hal_test_support::resultOperation(result), error::error_t::IO_ERROR);
-    EXPECT_EQ(m5hal_test_support::resultValuePointer(result), nullptr);
+    EXPECT_EQ(lhal_test_support::resultOperation(result), error::error_t::IO_ERROR);
+    EXPECT_EQ(lhal_test_support::resultValuePointer(result), nullptr);
 }
 TEST(BusEndResult, ConcreteEndingErrorSurvivesGenericMoreSevereEnding)
 {
@@ -990,8 +990,8 @@ public:
         auto context = makeOperationContext(getConfig());
         auto result  = _beginOperationAccess(
             context, getConfig().lock_wait, bus::OperationMode::Control, [](uint32_t) -> result_t<void> { return {}; },
-            []() -> result_t<void> { return m5::stl::make_unexpected(error::error_t::IO_ERROR); },
-            [](auto&) -> result_t<void> { return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT); });
+            []() -> result_t<void> { return lhal::v2::make_unexpected(error::error_t::IO_ERROR); },
+            [](auto&) -> result_t<void> { return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT); });
         observed     = context.runtime.ending;
         ending_error = context.runtime.ending_error;
         return result;
@@ -1011,8 +1011,8 @@ TEST(I2CMasterAccessor, BeginAndUnlockFailureFenceBusWithStuck)
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    m5hal_test_support::installGtestWatchdog();
-    m5hal_test_support::installBusRegistryCleanup();
+    lhal_test_support::installGtestWatchdog();
+    lhal_test_support::installBusRegistryCleanup();
     return RUN_ALL_TESTS();
 }
 
@@ -1030,18 +1030,18 @@ TEST(I2cPreviousWaitEnding, FailurePreservesPreviousEndingAndStage)
             context.runtime.ending       = bus::EndState::Stuck;
             context.runtime.ending_error = error::error_t::IO_ERROR;
             context.runtime.stage        = bus::TransferStage::End;
-            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+            return lhal::v2::make_unexpected(error::error_t::TIMEOUT_ERROR);
         }
     } backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     ASSERT_TRUE(accessor.beginAccess().has_value());
     auto transfer = accessor.transfer(i2c::TransferDesc{}, nullptr, 0, nullptr, 0);
-    EXPECT_EQ(m5hal_test_support::resultOperation(transfer), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultOperation(transfer), error::error_t::TIMEOUT_ERROR);
     auto status = accessor.getLastTransferStatus();
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->stage, bus::TransferStage::End);
     auto ended = accessor.endAccess();
-    EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
 }
 
 namespace {
@@ -1076,7 +1076,7 @@ protected:
 }  // namespace
 TEST(BusOperationWait, AccessConfigsDefaultToAnUnboundedAcquisition)
 {
-    using namespace m5::hal::v2;
+    using namespace lhal::v2;
     EXPECT_TRUE(i2c::MasterAccessConfig{}.lock_wait.forever());
     EXPECT_TRUE(spi::MasterAccessConfig{}.lock_wait.forever());
     EXPECT_TRUE(uart::AccessConfig{}.lock_wait.forever());
@@ -1134,7 +1134,7 @@ TEST(I2CMasterAccessor, DefaultLockWaitSurvivesContentionWithoutSettingWireDeadl
     EXPECT_TRUE(finite_done.load());
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     EXPECT_FALSE(default_done.load());
-    const auto release_time = m5::hal::v2::service::sharedNowUs();
+    const auto release_time = lhal::v2::service::sharedNowUs();
     EXPECT_TRUE(holder.endAccess().has_value());
     other.join();
     EXPECT_EQ(finite_error, error::error_t::TIMEOUT_ERROR);
@@ -1177,7 +1177,7 @@ protected:
         ++transfers;
         if (dst != nullptr && rx_len != 0) {
             auto buffer = dst->reserve(1);
-            if (!buffer.has_value()) return m5::stl::make_unexpected(buffer.error());
+            if (!buffer.has_value()) return lhal::v2::make_unexpected(buffer.error());
             buffer->data[0] = 0xA5;
             auto committed  = dst->commit(1);
             if (!committed.has_value()) return committed;
@@ -1193,7 +1193,7 @@ protected:
     result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override
     {
         ++recoveries;
-        if (!recoverable) return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
+        if (!recoverable) return lhal::v2::make_unexpected(error::error_t::I2C_BUS_ERROR);
         return {};
     }
 };
@@ -1237,7 +1237,7 @@ TEST(I2cOneAxis, FinishRetainsAnEarlierEndingFailureAfterARecoveredTransfer)
     DataThenEndingFaultBus backend;
     i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
     bus::ScopedAccess scope{accessor};
-    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
+    ASSERT_TRUE(scope.has_value()) << lhal::v2::error::toString(scope.error());
     auto first = accessor.readRegister8(0);
     ASSERT_TRUE(first.has_value()) << error::toString(first.error());
     backend.fail_ending = false;
@@ -1246,7 +1246,7 @@ TEST(I2cOneAxis, FinishRetainsAnEarlierEndingFailureAfterARecoveredTransfer)
     ASSERT_TRUE(second.has_value()) << error::toString(second.error());
     auto ended = scope.finish();
     EXPECT_FALSE(ended.has_value());
-    EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(lhal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
     auto later = accessor.readRegister8(0);
     EXPECT_TRUE(later.has_value()) << error::toString(later.error());
     EXPECT_EQ(backend.recoveries, 1u);
