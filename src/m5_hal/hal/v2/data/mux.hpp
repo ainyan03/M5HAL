@@ -140,6 +140,9 @@ public:
 
     Source* createBlockStream(uint8_t stream_id);
 
+    /// Drop buffered and subsequent Data. Keep the block source and ID alive until destroyStream().
+    void discardBlockStream(uint8_t stream_id);
+
     void destroyStream(uint8_t stream_id);
 
     bool setSink(uint8_t stream_id, Sink& sink);
@@ -156,8 +159,8 @@ public:
       Returns SIZE_MAX when no block-mode stream is active. The credit
       notifier caps the advertised credit with this value so a peer is
       never granted more frames than a block stream can actually queue
-      (`BlockSource::kMaxBlocks`), which may be smaller than the temp
-      pool block count.
+      (`BlockSource::kMaxBlocks`, 32 blocks matching the default 8 KiB
+      temp pool).
      */
     size_t blockStreamFreeSlots() const;
 
@@ -186,6 +189,7 @@ private:
         uint8_t* owned_buf = nullptr;
         bool active        = false;
         bool block_mode    = false;
+        bool discarding    = false;
         // Bytes of the current (not-yet-fully-delivered) Data frame's
         // payload already committed to the sink. deliverData() resumes
         // from here instead of offset 0 when the sink backpressures

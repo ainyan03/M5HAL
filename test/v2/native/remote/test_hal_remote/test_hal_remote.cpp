@@ -28,7 +28,7 @@ void expectOkValue(const R& r)
 
 void expectLocalI2CAcquire(Hal& hal)
 {
-    auto acq = hal.I2C.acquire(i2c::BusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto acq = hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
     expectOkValue(acq);
 }
 
@@ -40,25 +40,25 @@ TEST(HalRemoteFacade, UnboundUserHalReportsNotConnected)
 
     EXPECT_FALSE(hal.hasRemoteConnection());
 
-    expectError(hal.I2C.acquire(i2c::BusConfig{i2c::Scl{22}, i2c::Sda{21}}), error::error_t::NOT_CONNECTED);
-    expectError(hal.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}}), error::error_t::NOT_CONNECTED);
-    expectError(hal.I2C.commitBuses(), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21)), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21)), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2C.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
-    expectError(hal.SPI.acquire(spi::BusConfig{spi::Clk{18}, spi::Mosi{23}, spi::Miso{19}}),
+    expectError(hal.SPI.acquire(spi::BusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.SPI.acquire(spi::LogicalBusConfig{spi::Clk{18}, spi::Mosi{23}, spi::Miso{19}}),
+    expectError(hal.SPI.acquire(spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.SPI.commitBuses(), error::error_t::NOT_CONNECTED);
+    expectError(hal.SPI.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(hal.UART.acquire(uart::BusConfig{}), error::error_t::NOT_CONNECTED);
-    expectError(hal.UART.acquire(uart::LogicalBusConfig{uart::Tx{17}, uart::Rx{16}}), error::error_t::NOT_CONNECTED);
-    expectError(hal.UART.commitBuses(), error::error_t::NOT_CONNECTED);
+    expectError(hal.UART.acquire(uart::LogicalBusConfig{}.setPinTx(17).setPinRx(16)), error::error_t::NOT_CONNECTED);
+    expectError(hal.UART.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
-    expectError(hal.I2S.acquire(i2s::IBusConfig{i2s::Bclk{12}, i2s::Ws{0}, i2s::Dout{2}}),
+    expectError(hal.I2S.acquire(i2s::IBusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.I2S.acquire(i2s::LogicalBusConfig{i2s::Bclk{12}, i2s::Ws{0}, i2s::Dout{2}}),
+    expectError(hal.I2S.acquire(i2s::LogicalBusConfig{}.setPinBclk(12).setPinWs(0).setPinDout(2)),
                 error::error_t::NOT_CONNECTED);
-    expectError(hal.I2S.commitBuses(), error::error_t::NOT_CONNECTED);
+    expectError(hal.I2S.commitBuses(m5::hal::v2::bus::WaitForever{}), error::error_t::NOT_CONNECTED);
 
     expectError(hal.pumpRemote(), error::error_t::NOT_CONNECTED);
 }

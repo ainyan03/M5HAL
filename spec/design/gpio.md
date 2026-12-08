@@ -57,8 +57,8 @@ public:
     void write(bool v) const;
     void writeHigh() const;
     void writeLow() const;
-    bool read() const;
-    void setMode(types::gpio_mode_t mode) const;
+    [[nodiscard]] bool read() const;
+    result_t<void> setMode(types::gpio_mode_t mode) const;
 
     types::gpio_local_pin_t getLocalPin() const;
     IPort* getPort() const;
@@ -76,11 +76,22 @@ private:
 
 ### 契約
 
+`Pin::setMode` と `IPort::setMode` は `[[nodiscard]]` の `result_t<void>` を返す。無効な mode や
+無効な SDK ピン番号は `INVALID_ARGUMENT`。入力専用ピンへの pull-up など、provider が実現できない
+組み合わせは `UNSUPPORTED`。SDK による設定の失敗は `IO_ERROR`。
+remote の mode 設定は peer の応答を確認し、接続・通信のエラーも返す。
+
+open-drain を方向切り替えで模擬する Arduino core では、同じ物理ピンへの mode 変更と読み書きを呼び出し側で直列化する。
+模擬中の `write` は core の `pinMode` を呼ぶため、割り込みから呼ばない。
+
 - **値型**: caller がローカル変数として保持できる
 - **ctor は private** — `IPort::getPin(gpio_local_pin_t)` factory 経由でのみ生成 (`IGPIO::getPin` も同 factory に委譲)。 caller が encoded_num を直接組み立てる経路を持たせない
 - **encoded_num の意味は IPort 実装に依存** — 絶対 gpio 番号 / bit 位置 / pin_mask / 任意 index など。 `uint32_t` 幅で pin_mask 直格納も許容 (espressif::esp32 が採用)
 - **操作 hook = 1 段 virtual** — Pin の操作は `IPort` の encoded hook (`_writePinEncoded` 等) を使う
 - **default 構築は invalid** — `Pin{}` は `_owner == nullptr`。 `isValid()` で判定可
+- **remote GPIO の読み取り**。`Pin::read()` と `IPort` の pin / port 読み取りは host 側のキャッシュから値を取得する。
+  通知による更新は監視対象のピンに限られる。ポート全体を明示的に読み直す方法は
+  [remote.md の GPIO 節](remote.md#gpio-キャッシュと通知)を参照。
 
 ## IPort (bank-level 操作)
 
@@ -93,8 +104,8 @@ public:
     void write(types::gpio_local_pin_t pin_index, bool v);
     void writeHigh(types::gpio_local_pin_t pin_index);
     void writeLow(types::gpio_local_pin_t pin_index);
-    bool read(types::gpio_local_pin_t pin_index);
-    void setMode(types::gpio_local_pin_t pin_index, types::gpio_mode_t mode);
+    [[nodiscard]] bool read(types::gpio_local_pin_t pin_index);
+    result_t<void> setMode(types::gpio_local_pin_t pin_index, types::gpio_mode_t mode);
 
     // Pin factory
     Pin getPin(types::gpio_local_pin_t pin_index);
@@ -103,7 +114,7 @@ protected:
     // encoded hook (variant が override 必須)
     virtual void _writePinEncoded(uint32_t encoded_num, bool v) = 0;
     virtual bool _readPinEncoded(uint32_t encoded_num)          = 0;
-    virtual void _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) = 0;
+    virtual result_t<void> _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) = 0;
 
     // 高速 path (default = _writePinEncoded に dispatch、 variant 任意 override)
     virtual void _writePinEncodedHigh(uint32_t encoded_num);
@@ -382,7 +393,7 @@ private:
   変更しない。caller が runtime に
   `GPIOGroup::removeGPIO` してよいという意味ではない。切替前に取得済みの `Pin` / `PortAccess` は
   raw `IPort*` を含むため、旧 remote port storage はその `Hal` の破棄まで保持される。旧 handle は
-  close 済みなので新 peer へ付け替わらず、read は最終 cache、write / mode 変更は no-op となる
+  close 済みなので新 peer へ付け替わらず、read は最終 cache、write は no-op となり、`setMode()` は `CLOSED` を返す
   ([remote.md](remote.md) §Hal facade)
 - watcher API 自体の並行性契約は上の §watcher API (port mask 方式) を参照
 - watch サービスは `ServiceRunner` に登録して駆動される。sink コールバックの実行コンテキスト・
@@ -412,9 +423,9 @@ expander 登録の全体像: I/O expander (PCA9554 等) は `IGPIO` を実装し
 constexpr m5::hal::v2::types::gpio_slot_t EXPANDER_SLOT = 1;   // slot 0 は MCU 予約
 m5::hal::v2::M5_Hal.Gpio.addGPIO(&pca9554_gpio, EXPANDER_SLOT);
 
-m5::hal::v2::i2c::IBusConfig bus_cfg{
-    m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 0),   // expander local pin 0 = SCL
-    m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 1)};  // expander local pin 1 = SDA
+auto bus_cfg = m5::hal::v2::i2c::IBusConfig{}
+    .setPinScl(m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 0))
+    .setPinSda(m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 1));
 i2c_bus.init(bus_cfg);   // software bit-bang variant が束縛domainのGPIOGroupでPin解決してdriving
 ```
 

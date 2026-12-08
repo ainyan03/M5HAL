@@ -80,7 +80,7 @@ M5HAL_INLINE_V2 namespace v2
       User code writes `void scan(Hal& hal)` and works with either:
       @code
       void scanI2C(Hal& hal) {
-          i2c::BusConfig cfg{i2c::Scl{22}, i2c::Sda{21}};
+          i2c::BusConfig cfg = i2c::BusConfig{}.setPinScl(22).setPinSda(21);
           auto bus = hal.I2C.acquire(cfg);
           // works identically for local and remote
       }
@@ -192,8 +192,8 @@ M5HAL_INLINE_V2 namespace v2
           A remote `gpio::Pin` / `GPIOGroup::PortAccess` obtained before a
           successful reconnect is never rebound to the new peer. Its port
           storage remains valid until this `Hal` is destroyed, but its old
-          session is closed: reads return the final cached level, while writes
-          and mode changes are no-ops.
+          session is closed: reads return the final cached level, writes are
+          no-ops, and mode changes report CLOSED.
           @{
          */
         [[nodiscard]] result_t<void> connect(const char* endpoint = nullptr, const remote::DeviceConfig& cfg = {});

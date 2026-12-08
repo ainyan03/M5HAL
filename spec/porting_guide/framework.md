@@ -253,7 +253,9 @@ facade (`spi::Bus`) と`Hal.SPI.acquire(cfg)`は、このfactory経由でbuild�
 ### waitTransferBackend / transferBusyBackend
 
 - 同期実装なら `waitTransferBackend` は即座に totals を返し、`transferBusyBackend` は常に `false`
-- 非同期実装なら進行中の DMA / タスクの完了を待つ
+- 非同期実装では `waitTransferBackend` が進行中の DMA / タスクの完了を待つ。
+  明示Access内のTXのみの転送では、`transferBackend` の復帰後に `transferBusyBackend` が `true` なら、
+  Accessor は受理長を返す。実数と完了エラーは完了の回収時に取得する。
 
 ### backendKind / controllerId
 

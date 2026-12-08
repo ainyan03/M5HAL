@@ -6,7 +6,20 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
+
 namespace m5::hal::v2::memory::detail {
+
+inline constexpr size_t kTempAlignment = 64;
+
+#if defined(ESP_PLATFORM)
+inline void* allocateEspidfTemp(size_t size)
+{
+    return ::heap_caps_aligned_alloc(kTempAlignment, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+}
+#endif
 
 template <size_t BlockSize, size_t BlockCount>
 class FixedBlockPool {
@@ -16,6 +29,17 @@ class FixedBlockPool {
     static_assert(BlockCount <= 32, "This pool variant stores block usage in one 32-bit bitmap");
 
 public:
+    FixedBlockPool()                                 = default;
+    FixedBlockPool(const FixedBlockPool&)            = delete;
+    FixedBlockPool& operator=(const FixedBlockPool&) = delete;
+
+#if defined(ESP_PLATFORM)
+    ~FixedBlockPool()
+    {
+        ::heap_caps_free(storage_);
+    }
+#endif
+
     void* allocate(size_t size);
     void* reallocate(void* ptr, size_t preserve_size, size_t new_size);
     bool deallocate(void* ptr);
@@ -25,7 +49,17 @@ public:
     /// pool allocation out to the fallback heap.
     size_t allocationSize(const void* ptr) const;
     size_t usedBlocks() const;
+    size_t freeSingleBlocks() const;
     size_t largestFreeRun() const;
+
+    bool hasStorage() const
+    {
+#if defined(ESP_PLATFORM)
+        return storage_ != nullptr;
+#else
+        return true;
+#endif
+    }
 
     static constexpr size_t blockSize()
     {
@@ -45,6 +79,16 @@ public:
 private:
     static constexpr size_t kPoolSize = BlockSize * BlockCount;
 
+    static constexpr bool isAlignedStart(size_t index)
+    {
+#if defined(ESP_PLATFORM)
+        return (index * BlockSize) % kTempAlignment == 0;
+#else
+        (void)index;
+        return true;
+#endif
+    }
+
     void lockPool() const;
     void unlockPool() const;
     bool containsPointer(const void* ptr) const;
@@ -54,7 +98,13 @@ private:
     bool findFreeRunInBitmap(uint32_t bitmap, size_t needed, size_t& found) const;
     bool findFreeRun(size_t needed, size_t& found) const;
 
-    alignas(16) uint8_t storage_[kPoolSize]{};
+#if defined(ESP_PLATFORM)
+    // Each domain owns its pool. Place the backing in DMA-capable internal
+    // RAM independently of where the containing domain or allocator lives.
+    uint8_t* const storage_ = static_cast<uint8_t*>(allocateEspidfTemp(kPoolSize));
+#else
+    alignas(kTempAlignment) uint8_t storage_[kPoolSize]{};
+#endif
     uint32_t bitmap_ = 0;
     uint8_t block_counts_[BlockCount]{};
     /*!

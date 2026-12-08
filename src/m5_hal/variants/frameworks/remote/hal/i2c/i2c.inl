@@ -27,38 +27,57 @@ result_t<void> Bus_remote::transferBackend(bus::OperationContext<i2c::MasterAcce
                                            const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
                                            data::Sink* dst, size_t rx_len)
 {
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
-    const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
-    if (!operation) {
-        return m5::stl::make_unexpected(operation.error());
-    }
-    (void)owner;
-    if (_session == nullptr) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    if ((tx_len != 0 && src == nullptr) || (rx_len != 0 && dst == nullptr)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
-    // meta_buf only reserves PREFIX_CAPACITY bytes for the prefix; reject an
-    // over-length prefix instead of overflowing the stack buffer in encodeI2cMeta.
-    if (desc.prefix_len > i2c::TransferDesc::PREFIX_CAPACITY) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
+    context.runtime.ending = bus::EndState::NotRun;
+    auto result            = [&]() -> result_t<void> {
+        auto* owner     = &bus::OperationSlot::contextOwner(context);
+        const auto& cfg = context.config;
+        bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
+        if (!operation) {
+            return m5::stl::make_unexpected(operation.error());
+        }
+        (void)owner;
+        if (_session == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        if ((tx_len != 0 && src == nullptr) || (rx_len != 0 && dst == nullptr)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        // meta_buf only reserves PREFIX_CAPACITY bytes for the prefix; reject an
+        // over-length prefix instead of overflowing the stack buffer in encodeI2cMeta.
+        if (desc.prefix_len > i2c::TransferDesc::PREFIX_CAPACITY) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
 
-    uint8_t cfg_buf[bytecode::kI2CConfigSize];
-    auto cfg_bytes = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    // +2 covers the (repeated-start) address phases on top of the data bytes.
-    const uint32_t timeout_ms = remote::detail::remoteI2cResponseTimeoutMs(cfg.freq, cfg.wire_timeout_ms,
-                                                                           tx_len + rx_len + desc.prefix_len + 2);
-    auto r = remote::remoteAtomicTransferWire(_session, _bus_id, cfg_bytes, desc, src, tx_len, dst, rx_len, timeout_ms,
-                                              &_config_cache);
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    _last_totals = r.value();
-    _has_totals  = true;
-    return {};
+        uint8_t cfg_buf[bus::WireCodec<i2c::MasterAccessConfig>::kSize];
+        auto wire_config = cfg;
+        if (desc.isIndependentProbe()) wire_config.stall_limit.reset();
+        if (wire_config.stall_limit && !wire_config.stall_limit->representable())
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        auto cfg_bytes = remote::detail::encodeRemoteConfig(cfg_buf, wire_config);
+        // A proxy may not know its peer's effective stall limit. Allow the
+        // longest supported SCL timer (31-bit exponent at 40 MHz) per pulse.
+        const uint64_t bytes                    = remote::detail::saturatingAddU64(tx_len, rx_len);
+        const uint64_t phased_bytes             = remote::detail::saturatingAddU64(bytes, desc.prefix_len + 4u);
+        const uint64_t pulses                   = remote::detail::saturatingMulU64(phased_bytes, 9u);
+        constexpr uint64_t kMaxEffectiveStallUs = 53687091u;
+        const uint64_t stall_us                 = wire_config.stall_limit
+                                                                 ? remote::detail::saturatingMulU64(wire_config.stall_limit->microseconds(), 2u)
+                                                                 : kMaxEffectiveStallUs;
+        const uint64_t stall_ms                 = stall_us / 1000 + (stall_us % 1000 != 0);
+        const uint64_t budget_ms                = remote::detail::saturatingMulU64(pulses, stall_ms);
+        const uint32_t nominal_ms               = remote::detail::remoteWireBitDurationMs(pulses, cfg.freq);
+        const auto wire_ms                      = static_cast<uint32_t>(
+            std::min<uint64_t>(remote::detail::saturatingAddU64(budget_ms, nominal_ms), types::TIMEOUT_FOREVER - 1));
+        auto r = remote::remoteAtomicTransferWire(_session, _bus_id, cfg_bytes, desc, src, tx_len, dst, rx_len, wire_ms,
+                                                             &_config_cache, &context.runtime);
+        if (!r.has_value()) {
+            return m5::stl::make_unexpected(r.error());
+        }
+        _last_totals = r.value();
+        _has_totals  = true;
+        return {};
+    }();
+    return result;
 }
 
 result_t<bus::TransferTotals> Bus_remote::waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)

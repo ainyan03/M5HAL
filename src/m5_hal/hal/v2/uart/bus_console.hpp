@@ -56,6 +56,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<AccessConfig>& context) override;
     result_t<size_t> writeBackend(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len) override;
     result_t<size_t> readBackend(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len) override;
@@ -74,6 +75,9 @@ private:
     int _fd_in           = -1;
     int _fd_out          = -1;
     Transport _transport = Transport::None;
+#if defined(ESP_PLATFORM)
+    bool _uart_fifo_only = false;
+#endif
     std::unique_ptr<IBus> _delegate;
 };
 

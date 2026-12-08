@@ -6,6 +6,7 @@
 // Authoritative spec: spec/design/gpio.md.
 
 #include "../assert.hpp"
+#include "../error.hpp"
 #include "../types.hpp"
 
 #include <stdint.h>
@@ -15,6 +16,18 @@
   @brief GPIO abstractions (Pin, IPort, IGPIO, GPIOGroup).
  */
 namespace m5::hal::v2::gpio {
+
+namespace detail {
+
+constexpr bool validPinMode(types::gpio_mode_t mode)
+{
+    namespace bits       = types::gpio_mode_bits;
+    const auto value     = static_cast<uint8_t>(mode);
+    constexpr auto known = bits::output | bits::open_drain | bits::pull_up | bits::pull_down;
+    return (value & ~known) == 0 && ((value & bits::open_drain) == 0 || (value & bits::output) != 0);
+}
+
+}  // namespace detail
 
 class IPort;
 
@@ -35,8 +48,8 @@ public:
     void write(bool v) const;
     void writeHigh() const;
     void writeLow() const;
-    bool read() const;
-    void setMode(::m5::hal::v2::types::gpio_mode_t mode) const;
+    [[nodiscard]] bool read() const;
+    [[nodiscard]] result_t<void> setMode(::m5::hal::v2::types::gpio_mode_t mode) const;
 
     /*! @brief Return the local pin index inside the owning `IPort`. */
     ::m5::hal::v2::types::gpio_local_pin_t getLocalPin() const;
@@ -83,13 +96,17 @@ public:
     {
         _writePinEncodedLow(_fromLocalPin(pin_index));
     }
-    bool read(::m5::hal::v2::types::gpio_local_pin_t pin_index)
+    [[nodiscard]] bool read(::m5::hal::v2::types::gpio_local_pin_t pin_index)
     {
         return _readPinEncoded(_fromLocalPin(pin_index));
     }
-    void setMode(::m5::hal::v2::types::gpio_local_pin_t pin_index, ::m5::hal::v2::types::gpio_mode_t mode)
+    [[nodiscard]] result_t<void> setMode(::m5::hal::v2::types::gpio_local_pin_t pin_index,
+                                         ::m5::hal::v2::types::gpio_mode_t mode)
     {
-        _setPinModeEncoded(_fromLocalPin(pin_index), mode);
+        if (!detail::validPinMode(mode)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        return _setPinModeEncoded(_fromLocalPin(pin_index), mode);
     }
 
     /*!
@@ -102,7 +119,7 @@ public:
         return Pin{this, _fromLocalPin(pin_index)};
     }
 
-    uint32_t readPort()
+    [[nodiscard]] uint32_t readPort()
     {
         return _readPortAll();
     }
@@ -114,9 +131,9 @@ public:
 
 protected:
     // Encoded hooks (variants MUST override).
-    virtual void _writePinEncoded(uint32_t encoded_num, bool v)                                   = 0;
-    virtual bool _readPinEncoded(uint32_t encoded_num)                                            = 0;
-    virtual void _setPinModeEncoded(uint32_t encoded_num, ::m5::hal::v2::types::gpio_mode_t mode) = 0;
+    virtual void _writePinEncoded(uint32_t encoded_num, bool v)                                             = 0;
+    virtual bool _readPinEncoded(uint32_t encoded_num)                                                      = 0;
+    virtual result_t<void> _setPinModeEncoded(uint32_t encoded_num, ::m5::hal::v2::types::gpio_mode_t mode) = 0;
 
     // Fast-path overrides: if the variant overrides these, the high /
     // low writes go straight to a value-less hardware register (e.g.
@@ -174,10 +191,13 @@ inline bool Pin::read() const
     M5HAL_ASSERT(_owner != nullptr, "Pin is invalid");
     return _owner->_readPinEncoded(_encoded_num);
 }
-inline void Pin::setMode(::m5::hal::v2::types::gpio_mode_t mode) const
+inline result_t<void> Pin::setMode(::m5::hal::v2::types::gpio_mode_t mode) const
 {
     M5HAL_ASSERT(_owner != nullptr, "Pin is invalid");
-    _owner->_setPinModeEncoded(_encoded_num, mode);
+    if (!detail::validPinMode(mode)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return _owner->_setPinModeEncoded(_encoded_num, mode);
 }
 inline ::m5::hal::v2::types::gpio_local_pin_t Pin::getLocalPin() const
 {

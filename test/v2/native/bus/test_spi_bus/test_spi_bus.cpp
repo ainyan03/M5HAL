@@ -172,7 +172,7 @@ TEST(SpiBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_clk  = 24;
     cfg.pin_mosi = 25;
     cfg.pin_miso = 26;
-    v2::spi::MasterAccessConfig acc;
+    v2::spi::MasterAccessConfig acc{};
 
     // Co-own straight from the acquire temporary (no `*value()` deref). The
     // registry holds only a weak ref, so the accessor is the sole strong owner.

@@ -14,20 +14,22 @@
 namespace m5::hal::v2::remote {
 namespace detail {
 
-inline void putI16LE(uint8_t* dst, types::gpio_number_t value)
+inline result_t<bus::TransferTotals> decodeStreamTotals(data::ConstDataSpan stored,
+                                                        const bus::TransferTotals& requested, bool succeeded)
 {
-    const auto v = static_cast<uint16_t>(value);
-    dst[0]       = static_cast<uint8_t>(v & 0xFFu);
-    dst[1]       = static_cast<uint8_t>((v >> 8) & 0xFFu);
-}
-
-inline uint8_t sizeToUnit(size_t value, size_t unit)
-{
-    if (value == 0) {
-        return 0;
+    if (stored.size != 8 || stored.data == nullptr) {
+        // Inline empty transfers and execution failures may omit the record.
+        if (succeeded && (requested.tx != 0 || requested.rx != 0)) {
+            return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        }
+        return bus::TransferTotals{};
     }
-    size_t units = (value + unit - 1) / unit;
-    return units > 255 ? 255 : static_cast<uint8_t>(units);
+    const bus::TransferTotals totals{bus_capabilities_wire::getU32LE(stored.data),
+                                     bus_capabilities_wire::getU32LE(stored.data + 4)};
+    if (totals.tx > requested.tx || totals.rx > requested.rx) {
+        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+    }
+    return totals;
 }
 
 inline uint8_t remoteKindIndex(types::bus_kind_t kind)
@@ -51,19 +53,17 @@ inline uint8_t remoteKindIndex(types::bus_kind_t kind)
 inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
 {
     Capabilities caps;
-    if (resp.size == 0) {
-        caps.proto_ver           = kProtocolVersion;
-        caps.supports_bus_create = true;
-        return caps;
-    }
-    if (resp.size < 3) {
+    if (resp.size == 0) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    if (resp.data == nullptr || resp.size < 3) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
     caps.proto_ver = resp.data[0];
     if (caps.proto_ver != kProtocolVersion) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    const uint8_t flags       = resp.data[1];
+    const uint8_t flags        = resp.data[1];
+    caps.supports_wait_outcome = (flags & kHelloFlagWaitAndOutcome) != 0;
+    if (!caps.supports_wait_outcome) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     caps.has_gpio             = (flags & kHelloFlagGpio) != 0;
     caps.supports_bus_create  = (flags & kHelloFlagBusCreate) != 0;
     caps.has_bus_capabilities = (flags & kHelloFlagBusCapabilities) != 0;
@@ -87,9 +87,6 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
                                   static_cast<uint16_t>(static_cast<uint16_t>(resp.data[tail_off + 2]) << 8));
         tail_off += 3;
     }
-    if (!caps.has_bus_capabilities) {
-        return caps;
-    }
     if (resp.size <= tail_off) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
@@ -99,6 +96,7 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
     }
     const size_t envelope_end = tail_off + envelope_size;
     bool seen[Capabilities::kMaxEntries]{};
+    bool seen_wait = false;
     while (tail_off < envelope_end) {
         if (envelope_end - tail_off < 2) {
             return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
@@ -109,6 +107,15 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
             return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
         }
         const size_t tlv_end = tail_off + len;
+        if (tag == kHelloExtensionWaitAndOutcome) {
+            if (seen_wait || len != 4) return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+            caps.server_max_interval_ms = bus_capabilities_wire::getU32LE(resp.data + tail_off);
+            if (caps.server_max_interval_ms == types::TIMEOUT_FOREVER)
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            seen_wait = true;
+            tail_off  = tlv_end;
+            continue;
+        }
         if (tag != kHelloExtensionBusCapabilities) {
             tail_off = tlv_end;
             continue;
@@ -137,14 +144,16 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
                     break;
                 }
             }
-            auto decoded = decodeBusCapabilitiesWire({resp.data + tail_off, rec_size});
+            std::optional<bus::WaitFor> stall;
+            auto decoded = decodeBusCapabilitiesWire({resp.data + tail_off, rec_size}, &stall);
             if (entry_index < caps.bus_count) {
                 if (seen[entry_index]) {
                     return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
                 }
                 seen[entry_index] = true;
                 if (decoded.has_value()) {
-                    caps.buses[entry_index].capabilities = decoded.value();
+                    caps.buses[entry_index].capabilities    = decoded.value();
+                    caps.buses[entry_index].i2c_stall_limit = stall;
                 } else if (decoded.error() != error::error_t::UNSUPPORTED) {
                     return m5::stl::make_unexpected(decoded.error());
                 }
@@ -157,7 +166,56 @@ inline result_t<Capabilities> decodeHelloCaps(data::ConstDataSpan resp)
             return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
         }
     }
+    if (!seen_wait || envelope_end != resp.size) return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     return caps;
+}
+
+inline bus::OperationRuntime combinedRemoteInterval(const bus::OperationRuntime& tx, const bus::OperationRuntime& rx,
+                                                    bool have_tx, bool have_rx)
+{
+    if (!have_rx) return tx;
+    if (!have_tx) return rx;
+    bus::OperationRuntime interval;
+    const auto now = service::sharedNowUs();
+    interval.begin(now, bus::detail::shorterWait(bus::remainingWait(tx, now), bus::remainingWait(rx, now)),
+                   bus::OperationMode::TxRx);
+    const auto& queue = bus::detail::shorterWait(bus::remainingQueueWait(tx, now), bus::remainingQueueWait(rx, now)) ==
+                                bus::remainingQueueWait(tx, now)
+                            ? tx
+                            : rx;
+    interval.limitQueueWait(queue.queue_started_us, queue.queue_wait);
+    return interval;
+}
+inline uint32_t localRequestLockMs(const bus::OperationRuntime& runtime)
+{
+    const auto now = service::sharedNowUs();
+    return bus::detail::waitMilliseconds(
+        bus::detail::shorterWait(bus::remainingWait(runtime, now), bus::remainingQueueWait(runtime, now)));
+}
+inline void copyRemoteOutcome(const bus::OperationRuntime& from, bus::OperationRuntime& to)
+{
+    to.ending       = from.ending;
+    to.ending_error = from.ending_error;
+    to.stage        = from.stage;
+}
+
+inline result_t<void> decodeResponseOutcome(data::ConstDataSpan response, bus::OperationRuntime& runtime,
+                                            bool* authoritative = nullptr)
+{
+    if (authoritative != nullptr) *authoritative = false;
+    bytecode::BytecodeRunner decoder{memory::defaultAllocator()};
+    decoder.setReceiveOnly(true);
+    auto decoded = decoder.run(response);
+    if (!decoded.has_value()) return m5::stl::make_unexpected(decoded.error());
+    if (!decoder.statusReported() || !decoder.outcomeReported())
+        return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+    if (authoritative != nullptr) *authoritative = true;
+    const auto& outcome  = decoder.reportedOutcome();
+    runtime.ending       = outcome.ending();
+    runtime.ending_error = outcome.endingError();
+    runtime.stage        = outcome.stage();
+    if (error::isError(outcome.operation())) return m5::stl::make_unexpected(outcome.operation());
+    return {};
 }
 
 inline result_t<void> decodeResponseStatus(data::ConstDataSpan resp, bytecode::BytecodeRunner* runner = nullptr)

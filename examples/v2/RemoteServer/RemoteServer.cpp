@@ -117,12 +117,10 @@ static void initDebugPins()
 {
     auto p13 = m5hal::M5_Hal.Gpio.getPin(PIN_DBG_SPI);
     auto p14 = m5hal::M5_Hal.Gpio.getPin(PIN_DBG_MUX);
-    if (p13.isValid()) {
-        p13.setMode(m5hal::types::gpio_mode_t::Output);
+    if (p13.isValid() && p13.setMode(m5hal::types::gpio_mode_t::Output).has_value()) {
         p13.writeHigh();
     }
-    if (p14.isValid()) {
-        p14.setMode(m5hal::types::gpio_mode_t::Output);
+    if (p14.isValid() && p14.setMode(m5hal::types::gpio_mode_t::Output).has_value()) {
         p14.writeHigh();
     }
 }
@@ -137,13 +135,13 @@ static void initBuses()
     // host-side dynamic I2C create for the same id is rejected with
     // INVALID_STATE; use env:RemoteServer_esp32_host_i2c when the host should
     // own the I2C bus instead (e.g. RemoteI2S amplifier init on Core2).
-    m5hal::i2c::BusConfig i2c_cfg{m5hal::i2c::Scl{PIN_I2C_SCL}, m5hal::i2c::Sda{PIN_I2C_SDA}};
-    auto i2c_init_r = i2c_bus.init(i2c_cfg);
+    m5hal::i2c::BusConfig i2c_cfg = m5hal::i2c::BusConfig{}.setPinScl(PIN_I2C_SCL).setPinSda(PIN_I2C_SDA);
+    auto i2c_init_r               = i2c_bus.init(i2c_cfg);
     ESP_LOGI("MUX", "I2C init scl=%d sda=%d: %s", PIN_I2C_SCL, PIN_I2C_SDA, i2c_init_r.has_value() ? "OK" : "FAIL");
 
     if (i2c_init_r.has_value()) {
         for (uint16_t addr = 0x08; addr <= 0x77; ++addr) {
-            auto p = i2c_bus.probe(addr, 100000, 50);
+            auto p = i2c_bus.probe(addr);
             if (p.has_value()) {
                 ESP_LOGI("MUX", "  I2C 0x%02X: ACK", addr);
             }
@@ -151,20 +149,15 @@ static void initBuses()
         ESP_LOGI("MUX", "I2C self-scan done");
     }
 
-    m5hal::i2c::MasterAccessConfig i2c_acc_cfg;
+    m5hal::i2c::MasterAccessConfig i2c_acc_cfg{};
     static m5hal::i2c::MasterAccessor i2c_acc{i2c_bus, i2c_acc_cfg};
     (void)g_srv.registerI2C(BUS_ID_I2C, i2c_acc);
 #endif
 
 #if M5HAL_EXAMPLE_REMOTE_SPI
-    m5hal::spi::BusConfig spi_cfg;
-    spi_cfg.pin_clk  = PIN_SPI_CLK;
-    spi_cfg.pin_mosi = PIN_SPI_MOSI;
-    spi_cfg.pin_miso = PIN_SPI_MISO;
+    auto spi_cfg = m5hal::spi::BusConfig{}.setPinClk(PIN_SPI_CLK).setPinMosi(PIN_SPI_MOSI).setPinMiso(PIN_SPI_MISO);
     if (spi_bus.init(spi_cfg).has_value()) {
-        static m5hal::spi::MasterAccessConfig spi_acc_cfg;
-        spi_acc_cfg.pin_cs = PIN_SPI_CS;
-        spi_acc_cfg.freq   = 1000000;
+        static const auto spi_acc_cfg = m5hal::spi::MasterAccessConfig{}.setPinCs(PIN_SPI_CS).setFreq(1000000);
         static m5hal::spi::MasterAccessor spi_acc{spi_bus, spi_acc_cfg};
         (void)g_srv.registerSPI(BUS_ID_SPI, spi_acc);
         g_spi_acc = &spi_acc;
@@ -192,22 +185,25 @@ void setup()
 {
     initBuses();
 
-    m5hal::uart::BusConfig bus_cfg;
-    bus_cfg.pin_tx         = PIN_UART_TX;
-    bus_cfg.pin_rx         = PIN_UART_RX;
-    bus_cfg.rx_buffer_size = 8192;
-    bus_cfg.tx_buffer_size = 2048;
-    auto acquired          = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::borrowed(Serial));
+    auto bus_cfg = m5hal::uart::BusConfig{}.setPinTx(PIN_UART_TX).setPinRx(PIN_UART_RX);
+#if defined(ARDUINO_ARCH_ESP32)
+    Serial.setRxBufferSize(8192);
+    Serial.setTxBufferSize(2048);
+    Serial.begin(M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
+#else
+    Serial.begin(M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE);
+#endif
+    auto acquired = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::borrowed(Serial));
     if (!acquired.has_value()) {
         return;
     }
     uart_bus = acquired.value();
 
-    m5hal::uart::AccessConfig uart_cfg;
-    uart_cfg.baud_rate             = M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE;
-    uart_cfg.first_byte_timeout_ms = 2;
-    uart_cfg.inter_byte_timeout_ms = 1;
-    uart_cfg.write_timeout_ms      = 100;
+    auto uart_cfg = m5hal::uart::AccessConfig{}
+                        .setBaudRate(M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE)
+                        .setFirstByteTimeout(m5::hal::v2::bus::WaitFor::ms(2))
+                        .setInterByteTimeout(m5::hal::v2::bus::WaitFor::ms(1))
+                        .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(100));
 
     static m5hal::uart::TxAccessor uart_tx{uart_bus, uart_cfg};
     static m5hal::uart::RxAccessor uart_rx{uart_bus, uart_cfg};
@@ -285,21 +281,17 @@ extern "C" void app_main(void)
     static m5hal::data::StreamSource wire_src{g_jtag_reader, m5hal::data::DataSpan{rx_scratch, sizeof(rx_scratch)}};
     static m5hal::data::StreamSink wire_snk{g_jtag_writer, m5hal::data::DataSpan{tx_scratch, sizeof(tx_scratch)}};
 #else
-    m5hal::uart::BusConfig bus_cfg;
-    bus_cfg.pin_tx         = PIN_UART_TX;
-    bus_cfg.pin_rx         = PIN_UART_RX;
-    bus_cfg.rx_buffer_size = 8192;
-    bus_cfg.tx_buffer_size = 2048;
+    auto bus_cfg = m5hal::uart::BusConfig{}.setPinTx(PIN_UART_TX).setPinRx(PIN_UART_RX);
     (void)uart_bus.init(bus_cfg);
     uart_flush(uart_bus.nativePort());
     vTaskDelay(pdMS_TO_TICKS(100));
     uart_flush(uart_bus.nativePort());
 
-    m5hal::uart::AccessConfig uart_cfg;
-    uart_cfg.baud_rate             = M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE;
-    uart_cfg.first_byte_timeout_ms = 2;
-    uart_cfg.inter_byte_timeout_ms = 1;
-    uart_cfg.write_timeout_ms      = 100;
+    auto uart_cfg = m5hal::uart::AccessConfig{}
+                        .setBaudRate(M5HAL_EXAMPLE_REMOTE_UART_BAUD_RATE)
+                        .setFirstByteTimeout(m5::hal::v2::bus::WaitFor::ms(2))
+                        .setInterByteTimeout(m5::hal::v2::bus::WaitFor::ms(1))
+                        .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(100));
 
     static m5hal::uart::TxAccessor uart_tx{uart_bus, uart_cfg};
     static m5hal::uart::RxAccessor uart_rx{uart_bus, uart_cfg};

@@ -40,16 +40,17 @@ RemoteSession                             RemoteServerAdapter
 - [データチャネル](#データチャネル)
   - [BusStreamTransfer + attachStream](#busstreamtransfer--attachstream)
   - [I2C / SPI atomic transfer](#i2c--spi-atomic-transfer)
+  - [SPI TX stream](#spi-tx-stream)
   - [UART stream timeout / short transfer](#uart-stream-timeout--short-transfer)
 - [push イベント (GPIO 変化通知)](#push-イベント-gpio-変化通知)
   - [wire](#wire)
-  - [意味論](#意味論)
+  - [GPIO キャッシュと通知](#gpio-キャッシュと通知)
 - [GPIO ポート操作](#gpio-ポート操作)
   - [wire](#wire-1)
-  - [意味論](#意味論-1)
+  - [意味論](#意味論)
 - [動的バス生成 (BusCreate / BusRelease)](#動的バス生成-buscreate--busrelease)
   - [wire](#wire-2)
-  - [意味論](#意味論-2)
+  - [意味論](#意味論-1)
 - [安全境界](#安全境界)
 - [エラー写像](#エラー写像)
 - [採用しない要素](#採用しない要素)
@@ -67,7 +68,9 @@ B3 (= stream_id)** で表現し、別系統のchannel-id枠、CRC16形式、管�
 - `MuxFrameDecoder::pump(wire_rx)` は 1 呼び出しあたり最大 `kPumpMaxFramesPerCall = 32` frame で返る。密なインバウンドイベント列で応答待ち側へ制御が戻らなくなる livelock の防止が目的
 - 最大 `kMaxStreams` (16) のデータストリーム
 - **フロー制御**: 2 層構造。ハードな backpressure は従来どおり Source/Sink の `reserve`/`commit` が短く返すことで伝わる (受信側が詰まると decoder が wire を advance せず送信が滞る)。加えて `RemoteSession` / `RemoteServerAdapter` / `RemoteWireService` は **credit 通知** (`Credit` KIND、[frame.md](frame.md)) を自動送出する:
-  - B3 = 受け入れ可能な Data frame 数の**絶対値** (受信側 TempBuffer pool の空きブロック数と、block-mode stream の残キュースロット (`BlockSource::kMaxBlocks` 基準、active な block stream の最小値) の小さい方。255 で飽和。heap fallback 分は数えない)
+  - B3 = 受け入れ可能な Data frame 数の**絶対値** (受信側 Temp pool で単独確保できるブロック数と、block-mode stream の残キュースロット (`BlockSource::kMaxBlocks = 32` 基準、active な block stream の最小値) の小さい方。255 で飽和。heap fallback 分は数えない)
+  - 受信キューの上限 (`BlockSource::kMaxBlocks`) は **32 ブロック**、Temp pool は既定 **256 B × 32 = 8 KiB** のまま運用する。1 つの block-mode stream が pool の 32 ブロックすべてを使い切ることができ、使い切った時点では残ブロック 0 = credit 0 となるため、他の stream の `Data` 送出は解放まで credit 0 で待機する (in-flight の `Data` が届いても `MuxFrameDecoder::deliverBlockData` は pool 外確保を拒否し wire 上で待たせる)。一方、`MuxFrameEncoder::writeFrame()` 系による応答・制御 frame (`Response` / `Credit` / `Pong` / `Control` / `HelloResp` / `Event` 等) や runner の一時 store (`TempBuffer`) は Temp pool が尽きている間も `Allocator` の heap fallback で確保して送出後に解放するため、制御・応答は止まらずに進む
+  - Temp pool の領域自体を持たない allocator (`hasTempPool() == false`) の場合、credit は 0 になり、ブロック受信が必要な stream の開始は `OUT_OF_RESOURCE` を返す。
   - 値が前回送信値から変化した pump 時のみ送信 (セッション開始後の最初の pump では必ず 1 回送る)
   - 送信側 `MuxFrameEncoder` は**最初の `Credit` 受信で gating を有効化**し (未受信なら無制限 = 従来と後方互換)、Data frame を 1 つ生成するごとに 1 減算、0 で Data 生成を停止する。`writeFrame()` (制御 frame) は gating 対象外 (制御面が詰まると deadlock するため)
   - 絶対値方式は loss-tolerant (通知が欠落しても次の通知で自己回復) だが、in-flight frame の分だけ一時的な過送出があり得る。credit は保守的ヒントであり、ハードな上限は上記 wire 停止 + pool 限定割当が担保する
@@ -94,8 +97,9 @@ transport別経路ではなく単一のadopt手順を通し、旧service / GPIO 
   呼べる best-effort snapshot である。返却値は呼出し時点付近の active slot 数であり、slot 内の
   stream / server / adapter の生存期間を固定する barrier ではない。これらの payload は引き続き
   service thread だけが触る。
-- **切断 = lease 解放**: stream の `CLOSED`/`IO_ERROR` または adapter エラーでその接続の
-  `releaseAll()` が走り、bus lease と物理 refcount が戻る。他接続は影響を受けない。
+- **切断 = lease 解放**。stream の `CLOSED` / `IO_ERROR` または adapter エラーで、その接続の
+  保留中の SPI Source を閉じ、投入済み DMA の回収と `endAccess()` を行う。受信 stream を破棄してから
+  `releaseAll()` で bus lease と物理 refcount を戻す。他接続は影響を受けない。
 - **信頼境界**: 認証・暗号化は持たない (§安全境界の transport 責務の原則どおり)。
   信頼できる LAN / loopback での利用を前提とする。
 
@@ -188,38 +192,34 @@ refcount が 0 に戻っても解体せず保持する)。
 [proto_ver:1][flags:1][n:1]([bus_kind:1][bus_id:1]) * n  [gpio_port_count:1][gpio_pin_count:u16]? [extension_envelope]?
 ```
 
-- `proto_ver` = 1 (本版)。host は自分の知らない版を `UNSUPPORTED` として扱う
-- `flags` bit0 = GPIO 公開あり、bit1 = `supports_bus_create` (動的バス生成対応 / ServerBusPool あり)、
-  bit2 = Bus instance capability extensionあり。他 bit は予約 0
-- `(bus_kind, bus_id)` は静的登録バス一覧 (`n` 件)。動的バスプールのみの server は `n = 0` を返す
-- `flags` bit0 が立つときのみ末尾に `[gpio_port_count:1][gpio_pin_count:u16 LE]` が続く
-- bit2が立つ場合、既知prefixの後に`[envelope_len:u8]`と、その長さ内の
-  `[tag:u8][len:u8][body:len]` TLV列が続く。tag 1のbodyは
-  `[entry_count:u8]([bus_kind:u8][bus_id:u8][record_len:u8][record])*`で、recordは
-  [bus_capabilities.md](bus_capabilities.md)のschemaである
-- hostは未知tagをlengthでskipする。bit2なしの余剰tailは旧host互換のため無視する。bit2ありで
-  envelope/TLV/recordがtruncateまたは長さ不整合なら`PROTOCOL_ERROR`
-- serverは全静的entryを一つのbounded payloadへ収められる場合だけbit2とextensionを付ける。収まらない場合は
-  旧prefixを変えずextension全体を省略する
-- 末尾へのフィールド追加は前方互換とする。旧hostは既知prefixだけ読み、extensionを無視する。新hostは
-  bit2なしの旧Helloを保守的な空instance snapshotとして受理する
-- protocol v1 の hello は board ID を運ばず、backend の `variant_id_t` に board を混在させない。将来
-  device 固有情報が必要になった場合も、既存フィールドの意味を変えず hello 末尾の独立した
-  device descriptor として additive に追加できる
+- `proto_ver` = 2。host は版の不一致を Hello / 接続 / acquire 時に `UNSUPPORTED` とする。
+- `flags` bit0 = GPIO、bit1 = 動的バス生成、bit2 = instance capability、bit3 = Wait / Outcome 対応。
+  bit3 と下記 tag 2 は必須。他 bit は予約 0。
+- `(bus_kind, bus_id)` は静的登録一覧。動的 pool だけの場合は `n = 0`。
+- bit0 が立つ場合は GPIO の port 数 / pin 数が続く。
+- prefix の後に `[envelope_len:u8]` と `[tag:u8][len:u8][body:len]` の TLV 列が続く。
+  tag 1 は `[entry_count:u8]([kind:u8][bus_id:u8][record_len:u8][record])*`。
+  record は [bus_capabilities.md](bus_capabilities.md) の schema。
+  tag 2 は `[server_max_interval_ms:u32 LE]`。無限 sentinel は使用しない。
+- 未知 tag は length で skip。切断・長さ不整合・tag 2 の重複や欠落は `PROTOCOL_ERROR`。
+  tag 1 が収まらない場合はその TLV と bit2 を省略する。tag 2 は必ず返す。
+- 版 1 の peer は、停止値と区間、終端状態を区別できないため受理しない。
+  board ID は運ばず、将来の device descriptor は独立した拡張で追加する。
 - host 側のデコードは `detail::decodeHelloCaps`、結果は `Capabilities` 構造体に格納する
 
 ### request / response
 
-- `Request` の payload は bytecode script そのもの。server は実行し、`Response` の payload に応答 script (`StoreData*` + `ReportError`/`ReportComplete` + 終端) を返す
+- `Request` の payload は bytecode script そのもの。server は実行し、`Response` の payload に応答 script (`StoreData*` + `ReportError`/`ReportComplete` + `ReportOutcome` + 終端) を返す
 - host は応答 script を自分の BytecodeRunner (受信専用) で実行し、store スロットと report を回収する
-- protocol レベルの拒否 (handler 不在・サイズ超過・実行前検査の不合格など) は `Response` の代わりに `Control` フレーム (`[error:i8]`) で返す。host はこれを `mapRemoteError` で `error_t` に写像する
+- handler 不在やフレーム上の拒否には `Control` (`[error:i8]`) を使う。server の script 実行前検査での拒否は
+  `ReportError` と `NotRun` の `ReportOutcome` を持つ `Response` で返す。host は remote error を `error_t` に写像する
 
 ### サイズ上限
 
 1 フレームの payload 上限は `frame::kMaxPayload` (252) で、これがメッセージ payload 上限を兼ねる:
 
 - `kMaxScriptSize` = `frame::kMaxPayload` = **252** — request script の上限。`RemoteSession::request` が組み立て時に検査し、超過は `INVALID_ARGUMENT` で拒否する
-- **`kMaxTransferRx` = 244** — Response 1 フレームで持ち帰れる受信データ上限 (`StoreData` 命令と `ReportComplete` のオーバーヘッド 8 byte を差引)
+- **`kMaxTransferRx` = 238** — Response の StoreData header 3 byte、最大 ReportError 4 byte、ReportOutcome 6 byte、終端 1 byte を差し引く
 
 ### timeout / resync
 
@@ -236,16 +236,20 @@ refcount が 0 に戻っても解体せず保持する)。
 
 - `RemoteServerAdapter` が受信フレームを `RemoteServerHandler::handler(ctx, kind, seq, payload, enc)` に渡し、KIND で分岐する (HelloReq → 能力応答、Ping → Pong、Control → reset、Request → `Server::processScript`)
 - ハンドラは応答を `MuxFrameEncoder::writeFrame()` で書き、`flushTx()` が wire Sink へ送る
-- **実行前検査**: 命令は全て長さ前置なので、実行前に script を 1 パス走査できる。`DelayMs` が server 設定の `max_delay_ms` を超える script は実行せず `ReportError(INVALID_ARGUMENT)` で拒否する (黙って切り詰める clamp はしない)。`BusConfigure` が運ぶ timeout は server 設定の上限で制限する
-- したがって server の **worst-case ブロック時間 = `max_delay_ms` の総和 + 制限後の bus timeout** で有界になる
+- **実行前検査**: 命令は全て長さ前置なので、実行前に script を 1 パス走査できる。`DelayMs` が server 設定の `max_delay_ms` を超える script は実行せず `ReportError(INVALID_ARGUMENT)` で拒否する (黙って切り詰める clamp はしない)。`BusWait` は要求の残りと `max_bus_timeout_ms` の小さい方を server の区間として開始する。長い区間や無限の要求を拒否せず、この上限で実行する。I2C の停止値はこの区間と独立である
+- `BusWait` は各要求の開始を制限する。開始後の時間は、対象backendのI/O完了と停止検出にも依存する
 - `RemoteWireService` (`service::IService` 実装) を `ServiceRunner` に登録すると、frame mux の wire I/O (encoder pump → wire Sink、wire Source → decoder pump) が service poll ループの中でバスサービスと協調駆動される
+
+
+サーバーの通信路と既定のコンソールが同じ線を使う場合、表示や診断を有効化するには
+`console::setOutput` で別の出力先を指定する。詳細は [console と log](console_log.md) を参照。
 
 ## データチャネル
 
 request/response は RTT に律速される。連続データ転送 (I2S ストリーミング等) には `Data` フレームのストリームを直接使う。
 
 remote proxyはwire正規形にした実効`AccessConfig`が、そのproxyで前回成功確認した
-設定と異なる場合だけ`BusConfigure`を送る。UART / I2S / PDM の stream transfer は同じ bytecode
+設定と異なる場合だけ`BusConfigure`を送る。UART / I2S / PDM / SPI の stream transfer は同じ bytecode
 script内で`BusStreamTransfer`の直前に置く。I2C / SPI の atomic transfer は transfer payload 上限を
 初回だけ縮めないため、独立した bus transfer を伴わない request で configure を成功させてから`BusTransfer` requestを送る。
 初回transfer、`Hello`後、前回requestがエラーになった場合も送る。設定が同一なら省略するが、
@@ -261,9 +265,9 @@ sentinel として扱う。remote host は device の物理配線を知らない
 
 ストリーム確立は bytecode opcode と frame mux の attach を組み合わせる:
 
-`BusStreamTransfer` は UART / I2S / PDM の stream 系 kind 用である。非zero長の I2C / SPI request は、
-frame chunkやSourceの短い`peek()`ごとにSTART/prefixまたはcommand/address/dummy phaseを再適用して
-単一transferの意味を変えるため、server prescanがbus副作用前に`UNSUPPORTED`で拒否する。
+`BusStreamTransfer` は UART / I2S / PDM と、受信待ちから再開できる backend での SPI TX を扱う。
+server prescan は非zero長の I2C、SPI の RX・全二重、対応 backend を持たない SPI TX を
+bus に触れる前に `UNSUPPORTED` で拒否する。
 
 1. host が `RemoteSession::attachStream(tx_source, rx_sink)` を呼ぶ。空き stream_id (0..15) を割り当て、tx 側を `encoder.attach(id, *tx)`、rx 側を `decoder.setSink(id, *rx)` に登録する
 2. host が `BusStreamTransfer` (0x12) opcode を含む Request を送る。payload = `[kind:1][bus_id:1][stream_id:1][meta_size:1][tx_len:u32 LE][rx_len:u32 LE][meta]`
@@ -275,20 +279,21 @@ frame chunkやSourceの短い`peek()`ごとにSTART/prefixまたはcommand/addre
 `StoreData([actual_tx:u32 LE][actual_rx:u32 LE])`と`Report*`だけを運ぶ — 後続命令がresponse slotへ
 格納したデータは応答に乗らない。このためdevice側prescanはpendingになるstream transferの後に
 命令が続くscriptを実行前に`INVALID_ARGUMENT`で拒否する (`tx_len == rx_len == 0` のinline実行は
-対象外)。実長を持たない旧protocol v1 serverに新hostが接続した場合だけ、互換動作として要求長を
-実長とみなす。実長が要求長を超える応答は`PROTOCOL_ERROR`である。
+対象外)。非空 stream の成功応答には8 byte の実長レコードが必須。
+欠落、長さの不一致、要求長を超える実長は `PROTOCOL_ERROR`。実行前拒否はレコードを省略できる。
 
 転送の一般完了条件は `tx_consumed >= tx_len` **かつ** `rx_produced >= rx_len` である。ただし
-UART RX は backend が要求長未満を正常に返した時点で成功 short read として完了し、その実長を
-host へ返す。UART TX は一般条件どおり要求長まで受理する exact operation である。device 側
-stream 実行はチャンク単位で write/read を呼ぶため、転送全体にわたる TX+RX 両チャネルロック保持や
+UART / I2S / PDM の RX は backend が要求長未満を正常に返した時点で成功 short read として完了し、その実長を
+host へ返す。UART TX も受理済みのprefixで短く完了する場合がある。device 側の UART / I2S / PDM stream は
+チャンク単位で write/read を呼ぶため、転送全体にわたる TX+RX 両チャネルロック保持や
 真の同時性は wire 越しには保証されない (ローカル既定実装も方向独立の逐次合成であり、remote だけが
 劣るわけではない)。
 
 ### I2C / SPI atomic transfer
 
-I2C / SPI remote proxyはinline `BusTransfer` opcodeを使い、公開1 transferをserver backendの
-1 `transfer()` callへ写像する。host側Sourceはbounded scratchへ要求長を集約してからscriptへ埋めるため、
+I2C と小さい SPI remote transfer は inline `BusTransfer` opcode を使う。SPI TX の stream も含め、
+公開1 transferにつき server backend の `transfer()` を1回呼ぶ。inline の host側Sourceは
+bounded scratchへ要求長を集約してからscriptへ埋めるため、
 Sourceが短いspanを返してもwire transactionは分割されない。responseの`StoreData`はSinkへ順次commitする。
 集約中にSourceが空になった場合、`closed()`または`eof()`なら`BUFFER_UNDERFLOW`、openならretry可能な
 `WOULD_BLOCK`としてwire送信前に返す。現在のatomic APIはSource到着待ちの期限を別に持たないため、暗黙に
@@ -296,44 +301,69 @@ pollや無期限待機を行わない。
 zero-length の transfer も script として送る。device は zero-length チャンクを 1 回実行し、リモート
 `probe` の開通確認はこの経路を使う (NACK はエラーとして返る)。
 
-protocol v1 frame内にrequest/responseを収める保証上限は次の通り。これを超えるatomic要求は
-`UNSUPPORTED`であり、暗黙分割しない。
+protocol v2 frame内にrequest/responseを収める inline 上限は次の通り。超過した SPI TX のみ
+stream へ切り替える。これ以外の上限超過は `UNSUPPORTED` を返す。
 
 | kind / direction | 上限 |
 |---|---:|
-| I2C TX data | `243 - TransferDesc::prefix_len` byte |
-| SPI TX data | 229 byte |
-| I2C / SPI RX data | 244 byte |
+| I2C TX data | `230 - TransferDesc::prefix_len` byte |
+| SPI TX data | 216 byte |
+| I2C / SPI RX data | 238 byte |
 
-I2Cのprefix、SPIのcommand/address/dummyはdata countに含めない。大容量atomic transferを将来提供する場合は、
-frame分割とは別にbus operation continuation protocolを追加する。
+I2C の prefix と SPI の command / address / dummy は data count に含めない。
+
+### SPI TX stream
+
+remote SPI proxy は `rx_len == 0` で TX が216 byteを超えると `BusStreamTransfer` を使う。
+ホストの呼び出しは終端 Response を待ち、送信中の Data frame の進捗で応答待ちを更新する。
+サーバは宣言長の Source を SPI に一度渡し、command / address / dummy と D/C 遷移をその転送内で扱う。
+CS は一つの Access で保持する。既存 Access を借りた stream が成功した場合は、その Access 内で次の転送も行える。
+stream の開始や DMA に失敗した場合も、サーバは借りた Access を終了する。
+ホストは stream Request を送ったあと、終端応答を確認できずに失敗した Access では、終了または回復だけを行える。
+要求を送る前のローカルエラーや、prescan の `UNSUPPORTED` / `NotRun` の応答では、既存の Access で次の転送を行える。
+
+サーバの `poll` は DMA の完了を回収して到着済みのデータを渡す。データを待っている間は `poll` から戻り、
+受信処理を進められる。成功条件は回収済みの実送信量が宣言長に達すること。
+保留中の同じ bus ID への別の転送や設定、開始・終了要求は `BUSY` を返す。
+
+無進捗の満了 (既定5000 ms) では Source を閉じ、後続の `poll` で投入済みの DMA を待たずに回収する。
+取消時には受信済みブロックを返す。同じ stream ID への遅着 Data は読み捨て、ほかの stream が受信できるようにする。
+回収後は借りた Access も閉じ、CS の終了結果と `TIMEOUT_ERROR` を返す。`Released` であればネストした
+トランザクションも終了し、ホストは新しい Access を開く。`Stuck` の場合はトランザクションの深さを維持し、
+後続の終了要求で回復を試せる。SDK が descriptor の回収に失敗した場合は、DMA 領域を保持したまま
+`Stuck` と回収エラーを返す。暗黙の Access で発生した `Stuck` も終了要求で回復を試せる。
+`Hello` と接続切断は、転送の終了と受信 stream の破棄を済ませてから接続の pool を解放する。
+
+ホストの Source が宣言長より先に尽きると、届いた分は線上に出ることがあり、無進捗の満了後に
+`TIMEOUT_ERROR` となる。サーバが SPI TX stream に対応していない場合は、ホストが Source の一部を
+消費したあとに `UNSUPPORTED` を受け取ることがある。
 
 ### UART stream timeout / short transfer
 
-UART remote proxyはUARTの設定値からhost側の応答期限を保守的に求める。TXは最悪1 byteずつ
-進む場合を含めて`tx_len * write_timeout_ms`、RXは
-`first_byte_timeout_ms + (rx_len - 1) * inter_byte_timeout_ms`をnominal期限とし、複合transferでは
-両者を加算する。最後にtransport往復margin 250 msを一度だけ加え、32 bit overflowと
-`TIMEOUT_FOREVER` sentinelを避けて飽和させる。
+proxy は従来の `BusWait` のバイト形式を使う。サーバの受付上限を適用し、ホストの応答待ちは
+その上限と、転送量、SPIの線上時間、UARTのI/O窓、PCMのサンプル時間などから計算する。
+I2Cのproxyはpeerの実効SCLタイマを直接読めないため、対応上限を使った見積もりを加える。
+受信や送信の開始が確認できる前に応答待ちが満了する場合もあり、ローカル要求キューに入った後は実行結果不明となる。
+server は `BusWait` の受理時から最初のデータまでを計時する。データの授受が始まった後のchunkは、既存のstream進捗タイムアウトと
+各kindのI/O待ちに従う。クライアントの応答期限は、応答が失われたと判断するため引き続き適用する。
 
-他のproxy busも固定定数でなく同じ方式で応答期限を実設定から導出する。I2C/SPIはclock周波数から
-求めた期待wire時間をnominalとし（I2Cは9 bit/byte + address相当バイト、さらにserverのtransaction
-予算に対応するSCL stall許容 `wire_timeout_ms` を加算）、I2S/PDMはPCM実時間
-（sample_rate/bits/channelsから算出。全二重I2Sは両方向の長い方）にDMA待ち予算
-（`write_timeout_ms` / `read_timeout_ms`）を加える。margin・飽和の扱いはUARTと同一。
-PCM導出はpayload実効レートがtransportレートを下回ることを前提とする（現行サポート形状では成立。
-より高速な形状を追加する場合は再検討する）。
+内部の `ReportOutcome` は操作と終端を別々に運ぶ。操作に成功して終端だけが失敗した場合も受信済みデータを保持する。
+明示Accessの終了エラーは `finish()` または `endAccess()` で確認する。一時Accessはデータ授受の結果だけを返す。
+SPIの開始・終了の応答が失われた場合は、次の開始に先立ちpeerのCS解放を確認する。
+旧peerが終了失敗を要求全体のエラーとして返し、データ結果を提供しない場合はその応答をエラーとして扱う。
+remote の終了時 mutex / lease は、データ transfer と独立した内部の有限の猶予を使う。
 
 device側のpending stream timeout（既定5000 ms、進捗ごとに更新）はData欠落や停止したpeerを
 回収するtransport安全網であり、UART readの論理期限ではない。UART backendが要求長未満を正常に
 返した時点でRXを完了し、上記の実長をhostへ返す。frame上限を跨ぐreadでは最初のchunkだけ
-`first_byte_timeout_ms`、後続chunkの最初の待ちには`inter_byte_timeout_ms`を使うため、chunk境界で
+`first_byte_timeout`、後続chunkの最初の待ちには`inter_byte_timeout`を使うため、chunk境界で
 first-byte期限を再開しない。
 
-TX Dataはhostの`Source`をadvanceしながらwireへ流れるため、remote TXは要求したstreamを最後まで
-受理させるexact operationとする。device backendの正のshort writeは未受理suffixへ再試行する。
-これは未受理suffixをcallerへ残せるlocal UARTのshort-write契約との、stream transport固有の差である。
-0 byteのtimeout/errorは通常どおりerrorとなり、自動的にrequest全体を再送しない。
+UARTのhostは、peerが終端応答で受理を確認したバイト数だけ呼出元の `Source` を進める。
+正のshort writeの未受理suffixは現在の要求内で試行し、peer側の空き待ち満了や終了エラーでは
+その時点の授受数でstreamを閉じる。受理0のまま待ちが満了した場合は `TIMEOUT_ERROR`。
+応答を失った場合の実行結果は不明であり、自動再送は行わない。出力が詰まったserverは期限満了時に
+stream入力を解放し、出力枠が再び使えるようになった時点で終了応答を送る。
 
 ストリーミングは`BusStreamTransfer`と`Data`フレームのstream_idだけで表現する。
 `BusWriteStream` / `EvtStreamCredit`のような専用opcodeや、channel-idベースの
@@ -364,8 +394,11 @@ host の GPIO read は通信せずキャッシュを読む。device 側で購読
   (deny mask 対象や未登録 pin) は購読対象から除外される
 - **購読は接続単位**: `hello` で server の購読テーブルと GPIO 変化監視マスクはクリアされる
 
-### 意味論
+### GPIO キャッシュと通知
 
+- **GPIO 読み取りはキャッシュ**。`Pin::read()`、`IPort::read()`、`IPort::readPort()` は host 側の保持値を返し、
+  読み取りのたびに通信しない。初期取得で保持値を設定し、以降は監視対象のピンを通知で更新する。
+  `Port_remote::syncRead()` は peer に `GpioPortRead` を送り、成功するとポート全体の保持値を置き換える。
 - **検出は server の poll**: server 内部の購読状態は `(slot, port_index, subscribed_mask, last_value)` の
   port 単位。poll サイクルごとに購読 port を `readPort()` で 1 回読み、`subscribed_mask` に含まれる
   変化 bit を `EvtGpioState` の pin/level event に展開して送る。**poll 幅より短いパルスは取りこぼす**
@@ -422,18 +455,25 @@ host の GPIO read は通信せずキャッシュを読む。device 側で購読
 
 静的登録 (`registerI2C` 等) に加えて、host から**実行時にバスを作る**仕組み。device がボード固有のピンマップを持たず、host がバス構成を決める「汎用ペリフェラルサーバ」パターンを可能にする。
 
+静的に SPI を登録する場合は、接続ごとに別の accessor を用意する。同じ物理バスは複数の accessor から共有できる。
+同じ SPI accessor を一つの Server の別 bus ID に登録すると `INVALID_STATE` を返す。
+
 ### wire
 
 `BusCreate` (0x92) / `BusRelease` (0x93) は critical opcode。非対応サーバは `PROTOCOL_ERROR` で明示拒否する。pin_config のレイアウトは [bytecode.md](bytecode.md) §BusCreate の pin_config payload。
 
 ### 意味論
 
+- `BusRelease` は対象 binding の保留中 stream を破棄してから binding を解放する。この動作はバスの kind を問わない。SPI は投入済みの転送と Access を終了してから受信 stream を破棄する。
 - **server 側**: `Server::setBusCreateHandler` でアプリ提供のコールバックを登録。コールバック内で物理バスを構築し `registerI2C/SPI/UART/I2S/PDM` で binding に追加する。handler 未設定で `BusCreate` が届いた場合は `UNSUPPORTED`。callback 成功後に binding / capability 登録または response store が失敗した場合は同じ callback の release を呼び、失敗した要求から hidden binding / pool entry を残さない。補償 release も失敗した場合は、その release error を応答する
 - **custom handler の identity 契約**: host は応答喪失時に create / release の到達を確定できない。
   `setBusCreateHandler` の実装は、同一 kind + core pin identity の create を同じ物理bus/lockへ
   internして参照計数し、存在しないbindingのreleaseを冪等成功にする。標準
   `ServerPhysicalBusPool` はこの契約を満たす。応答喪失を理由に別の物理busを同じ配線へ作る
   handlerは非対応である。
+- **動的取得で省くピン**: SPI のバス側 `pin_dc` と `pin_d2`〜`pin_d7`、UART の `pin_rts` / `pin_cts`、
+  I2S の `pin_mclk` は BusCreate に含めない。remote の `acquire` はこれらが既定値 `-1` 以外なら送信前に `UNSUPPORTED` を返す。
+  SPI のアクセサ側 `pin_dc` は `BusConfigure` に含まれる。
 - **hello との関係**: `setBusCreateHandler` 登録済みであれば `HelloResp` の `flags` bit1 が立つ。Hello 時に全動的バスを自動 release する (新規接続は白紙から開始)
 - **bus_id 空間**: kind 別に独立 (I2C bus_id=1 と UART bus_id=1 は無関係)。上限 = `kMaxBusBindings` (4)。超過は `OUT_OF_RESOURCE`
 - **host registry identity**: connection ownerが発行するnonzero monotonic 64-bit session generationと
@@ -462,7 +502,9 @@ host の GPIO read は通信せずキャッシュを読む。device 側で購読
 - **BytecodeRunner の登録制 dispatch が許可リスト (allowlist) を兼ねる**。server に登録したバス / GPIOGroup 以外にはリモートから到達できない
 - GPIO を公開する場合は、**公開専用の GPIOGroup を別に組み、公開してよいピンの IGPIO だけを register する**。platform の GPIO 実装を丸ごと登録すると、flash 接続ピン (ESP32 の GPIO6-11 等) まで露出する
 - **ポート操作の deny_mask**: `GPIOGroup` が管理する deny_mask でポート操作時もピン単位のアクセス制御を維持する
-- **device 側の実行予算** (`Server::Config`): script 1 本あたりの `DelayMs` 合計 (`max_delay_ms`)、`BusConfigure` が運ぶタイムアウト上限 (`max_bus_timeout_ms`)、`BusTransfer` が要求できる rx 確保量の上限 (`max_transfer_rx`)。違反は実行前の prescan が `ReportError(INVALID_ARGUMENT)` で拒否する
+- **device 側の制限** (`Server::Config`): prescan は `DelayMs` の合計が `max_delay_ms`、
+  `BusTransfer` の RX 要求が `max_transfer_rx`、または UART / I2S / PDM の明示 I/O 待ちが
+  `max_bus_timeout_ms` を超える場合に拒否する。`BusWait` は実行時に `max_bus_timeout_ms` 以下へ切り詰める
 - **host 側の受信制限**: host の runner は受信専用 (`BytecodeRunner::setReceiveOnly`)。応答 / イベント script が実行できるのは `StoreData` / `Report*` / `Evt*` のみで、実行系 opcode は `PROTOCOL_ERROR` で拒否する
 - **認証・認可は本仕様のスコープ外** (transport の責務)。物理 UART は物理アクセスを信頼境界とする
 
@@ -551,12 +593,26 @@ GPIO も接続時に `Hal.Gpio` に自動登録される。peer が GPIO を公�
 うち最小の空きを事前選択する。`GPIOGroup` の同時登録上限 16 entries、または remote `IGPIO` の
 pin count 1〜256 契約を満たせない場合は `INVALID_ARGUMENT` を返し、新しく作成した connection を破棄して
 旧 backend / connection / GPIO / service を保持する。事前検証の成功後だけ旧 connection を切り替える。
-`read()` / `readPort()` はホスト側キャッシュを返し、
-接続時の `seedCache` と `GpioSubscribe` 後の `EvtGpioState` push で更新される。物理 wire の値を
-キャッシュから切り分けたい場合は、host 側から `GpioPortRead` を含む bytecode request を発行する。
+通常の GPIO 読み取りは[GPIO キャッシュと通知](#gpio-キャッシュと通知)に従う。アプリからポート全体を読み直すには、
+remote variant を有効にしたビルドで `<M5HAL_v2.hpp>` をインクルードし、接続した `Hal` の
+remote slot からポートを得る。この slot のポートは `gpio::Port_remote` なので、null を検査してから変換できる。
+
+```cpp
+if (hal.hasRemoteGpio()) {
+    const auto* gpio = hal.Gpio.getGPIO(hal.remoteGpioSlot());
+    if (auto* port = gpio ? gpio->getPort(0) : nullptr) {
+        auto* remote_port = static_cast<m5::hal::v2::gpio::Port_remote*>(port);
+        auto refreshed = remote_port->syncRead();
+        if (refreshed.has_value()) {
+            const uint32_t levels = remote_port->readPort();
+            (void)levels;  // Use the refreshed port levels.
+        }
+    }
+}
+```
 reconnect 前に取得した `Pin` / `PortAccess` は新 peer へ付け替えない。raw port pointer の値型契約を
 安全に保つため旧 `Port_remote` のみを `Hal` の寿命まで保持し、旧 connection / transport は延命しない。
-旧 handle close 後は read が最終 cache、void の write / mode 変更が no-op、`syncRead()` が `CLOSED`
+旧 handle close 後は read が最終 cache、void の write が no-op、`setMode()` と `syncRead()` が `CLOSED`
 となる。`Hal` 自体の破棄後まで `Pin` / `PortAccess` を使えるという意味ではない。
 host tool は待ち窓や idle loop で `Hal::pumpRemote()` を呼ぶことで remote I/O、keepalive、
 watch callback dispatch を 1 つの入口から進められる。使用例は

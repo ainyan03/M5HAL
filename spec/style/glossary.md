@@ -27,14 +27,14 @@
 | 排他制御 | mutual exclusion / locking | Accessor内部の`acquireAccessLock` / `releaseAccessLock` |
 | 同時に 1 owner のみ保有可能 | exclusive | "exclusive ownership" |
 | wire frame (SPI CS assert区間 / I2C START〜STOP) | wire frame | protocol境界。Accessor lifecycle名とは分離する |
-| Access | Access / access scope | `beginAccess`〜`endAccess`。排他・設定・backend開始終了を含む |
+| Access | Access / access window | `beginAccess`〜`endAccess`。排他・設定・backend開始終了を含む |
 | 入れ子の Access | nested Access | 禁止。二重`beginAccess`は`INVALID_STATE` |
 | active Accessの借用 | borrow the active Access | sugarは二重beginせず既存Accessへ参加する |
 | 再 lock / 二重 lock | re-lock / re-acquire | |
 | アクセス権限の所有者 | lock owner | コード上 `_lock_owner` |
-| タイムアウト (lock取得待ち) | acquisition timeout | `beginAccess(timeout_ms)`の予算 (省略 = `TIMEOUT_FOREVER`、0 = 即時try) |
-| runtime 設備 (time / mutex) | runtime kind | `m5::hal::v2::runtime` ([design/runtime.md](../design/runtime.md))。 bus 構造を持たない設備 kind |
-| 非再帰 (mutex) | non-recursive | 保有タスク自身の再 lock も timeout まで待って失敗 |
+| 確保の待ち | acquisition wait | master / stream の `lock_wait` は既定無限。I2C のバス単位の `probe(address)` は既定無限、slave の `beginAccess()` は即時試行。各 Accessor の `beginAccess(bus::Wait)` で呼び出しごとの待ちを指定 |
+| runtime 設備 (time / mutex / task / event) | runtime kind | `m5::hal::v2::runtime` ([design/runtime.md](../design/runtime.md))。 bus 構造を持たない設備 kind |
+| 非再帰 (mutex) | non-recursive | mutexの再取得は成立しない。Busで同じ所有タスクを識別できる場合は即座に `INVALID_STATE` |
 | セッションゲート | session gate / operation gate | 1 `RemoteSession` の complete RPC を直列化する canonical mutex。bus/channel → session の順で取得 |
 
 ## Source / Sink (stream I/O)
@@ -89,7 +89,7 @@
 | 避ける表記 | 推奨表記 | 備考 |
 |---|---|---|
 | view (Accessorの意味) | accessor | data viewではなくbus上の操作主体 |
-| session (Accessの意味) | Access / access scope | network sessionと区別する |
+| session (Accessの意味) | Access / access window | network sessionと区別する |
 | execute a transfer | issue / perform a transfer | transferの動詞形 |
 
 ## GPIO

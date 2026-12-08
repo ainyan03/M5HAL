@@ -325,10 +325,22 @@ Source* MuxFrameDecoder::createBlockStream(uint8_t stream_id)
     if (s.active) {
         return s.block_mode ? static_cast<Source*>(&s.blocks) : static_cast<Source*>(&s.ring.source());
     }
+    if (!_alloc->hasTempPool()) {
+        return nullptr;
+    }
     s.direct_sink = nullptr;
     s.block_mode  = true;
     s.active      = true;
     return &s.blocks;
+}
+
+void MuxFrameDecoder::discardBlockStream(uint8_t stream_id)
+{
+    if (stream_id >= kMaxStreams) return;
+    auto& s = _streams[stream_id];
+    if (!s.active || !s.block_mode) return;
+    s.discarding = true;
+    s.blocks.releaseAll();
 }
 
 void MuxFrameDecoder::destroyStream(uint8_t stream_id)
@@ -352,6 +364,7 @@ void MuxFrameDecoder::destroyStream(uint8_t stream_id)
     s.direct_sink    = nullptr;
     s.owned_buf      = nullptr;
     s.block_mode     = false;
+    s.discarding     = false;
     s.active         = false;
     s.partial_offset = 0;
 }
@@ -400,7 +413,7 @@ size_t MuxFrameDecoder::blockStreamFreeSlots() const
 {
     size_t min_slots = SIZE_MAX;
     for (const auto& s : _streams) {
-        if (s.active && s.block_mode) {
+        if (s.active && s.block_mode && !s.discarding) {
             const size_t remaining = BlockSource::kMaxBlocks - s.blocks.blockCount();
             if (remaining < min_slots) {
                 min_slots = remaining;
@@ -630,6 +643,7 @@ bool MuxFrameDecoder::deliverData(uint8_t stream_id, ConstDataSpan payload)
         return true;
     }
     auto& s = _streams[stream_id];
+    if (s.discarding) return true;
     if (s.block_mode) {
         return deliverBlockData(s, payload);
     }

@@ -104,8 +104,8 @@ constexpr gpio_local_pin_t extractLocalPin(gpio_number_t gpio_num)
   Callers may OR axes together with
   `static_cast<gpio_mode_t>(static_cast<uint8_t>(A) | static_cast<uint8_t>(B))`,
   but whether the combination is honored depends on the variant
-  implementation (e.g. simultaneous pull-up + pull-down may be ignored
-  or warned about by hardware that cannot represent it).
+  implementation. A variant reports UNSUPPORTED when it cannot configure
+  the requested combination.
  */
 enum class GpioMode : uint8_t {
     Input                 = 0b0000,
@@ -131,29 +131,6 @@ constexpr uint8_t pull_down  = 0b1000;
   the concrete kind. The reverse is also true: every `BusConfig` /
   `AccessConfig` derivation sets its kind from its constructor.
  */
-// SAMD51's CMSIS device header (framework-cmsis-atmel) #defines DAC as the
-// peripheral's register base address, and STM32's CMSIS device headers
-// (framework-arduinoststm32) do the same for ADC (a legacy alias of
-// ADC1_COMMON), which textually corrupts not only the plain `DAC,`/`ADC,`
-// enumerators below but every later `BusKind::DAC`/`BusKind::ADC` spelling
-// in this translation unit too (preprocessing has no concept of enum-class
-// scoping, so restoring the macro after this definition would just move the
-// corruption to the next call site instead of fixing it). Pull in the core
-// header first so the macros exist here regardless of what the consumer TU
-// included before us, then #undef them permanently for the rest of the TU.
-// Any SAMD51/STM32 code that genuinely needs the raw CMSIS register macros
-// must grab them before pulling in M5HAL headers.
-//
-// The early include is scoped to non-ESP32 Arduino cores (the only place a
-// CMSIS DAC macro exists): on arduino-esp32 2.x, Arduino.h ahead of <cmath>
-// corrupts the bundled GCC 8.4 libstdc++ (::acos undeclared and friends) —
-// the mirror image of the abs()/round() <chrono> landmine on the GCC 9
-// cores (see _checker.hpp), just with the include order reversed.
-#if defined(ARDUINO) && !defined(ESP_PLATFORM) && __has_include(<Arduino.h>)
-#include <Arduino.h>
-#endif
-#undef DAC
-#undef ADC
 enum class BusKind : uint8_t {
     Unknown = 0,
     I2C     = 1,
@@ -161,10 +138,10 @@ enum class BusKind : uint8_t {
     I2S     = 3,
     UART    = 4,
 
-    PWM  = 5,
-    GPIO = 6,
-    ADC  = 7,
-    DAC  = 8,
+    Pwm  = 5,
+    Gpio = 6,
+    Adc  = 7,
+    Dac  = 8,
     PDM  = 9,
 };
 using bus_kind_t = BusKind;

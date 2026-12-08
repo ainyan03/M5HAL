@@ -43,6 +43,11 @@ public:
     {
         return _capabilities;
     }
+    result_t<bus::WaitFor> maxStallLimit() const override
+    {
+        if (_stall_limit) return *_stall_limit;
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
     /*! @brief Remote bus_id assigned to this proxy on the peer. */
     uint8_t busId(void) const
     {
@@ -59,6 +64,12 @@ public:
     }
 
 protected:
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override
+    {
+        // The peer owns physical recovery; the next RPC retries its entry.
+        return {};
+    }
+
     result_t<void> transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                    const i2c::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
                                    size_t rx_len) override;
@@ -68,9 +79,10 @@ protected:
 private:
     friend class remote::RemoteBackend;
 
-    void setRemoteCapabilities(const bus::BusCapabilities& value)
+    void setRemoteCapabilities(const bus::BusCapabilities& value, std::optional<bus::WaitFor> stall)
     {
         _capabilities = value;
+        _stall_limit  = stall;
     }
 
     static size_t encodeI2cMeta(uint8_t* buf, const i2c::MasterAccessConfig& cfg, const i2c::TransferDesc& desc);
@@ -83,6 +95,7 @@ private:
     bus::TransferTotals _last_totals;
     remote::RemoteConfigCache _config_cache;
     bus::BusCapabilities _capabilities;
+    std::optional<bus::WaitFor> _stall_limit;
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_remote(const bus::LocalResourceContext&, const IBusConfig&)

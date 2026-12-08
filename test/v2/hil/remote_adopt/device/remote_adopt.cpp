@@ -59,19 +59,20 @@ void setup()
     }
 
     m5hal::uart::BusConfig bus_cfg;
-    bus_cfg.pin_tx         = 1;
-    bus_cfg.pin_rx         = 3;
-    bus_cfg.rx_buffer_size = 8192;
-    bus_cfg.tx_buffer_size = 2048;
+    bus_cfg.pin_tx = 1;
+    bus_cfg.pin_rx = 3;
+    Serial.setRxBufferSize(8192);
+    Serial.setTxBufferSize(2048);
+    Serial.begin(115200, SERIAL_8N1, bus_cfg.pin_rx, bus_cfg.pin_tx);
     if (!transport_bus.init(bus_cfg, m5hal::native::borrowed(Serial)).has_value()) {
         halt();
     }
 
-    m5hal::uart::AccessConfig uart_cfg;
-    uart_cfg.baud_rate             = 115200;
-    uart_cfg.first_byte_timeout_ms = 2;
-    uart_cfg.inter_byte_timeout_ms = 1;
-    uart_cfg.write_timeout_ms      = 100;
+    m5hal::uart::AccessConfig uart_cfg{};
+    uart_cfg.baud_rate          = 115200;
+    uart_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(2);
+    uart_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(1);
+    uart_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(100);
 
     static m5hal::uart::TxAccessor uart_tx{transport_bus, uart_cfg};
     static m5hal::uart::RxAccessor uart_rx{transport_bus, uart_cfg};

@@ -5,6 +5,7 @@
 #ifndef M5_HAL_VARIANTS_FRAMEWORKS_SOFTWARE_HAL_SPI_SPI_INL
 #define M5_HAL_VARIANTS_FRAMEWORKS_SOFTWARE_HAL_SPI_SPI_INL
 
+#include "../../../../../hal/v2/log.hpp"
 #include "spi.hpp"
 
 #include <M5Utility.hpp>
@@ -58,8 +59,8 @@ struct TransferPlan {
 TransferPlan makePlan(const spi::MasterAccessConfig& cfg, bool has_mosi, bool has_miso)
 {
     TransferPlan plan;
-    plan.cpol     = (cfg.spi_mode & 0x02) != 0;
-    plan.cpha     = (cfg.spi_mode & 0x01) != 0;
+    plan.cpol     = (static_cast<uint8_t>(cfg.spi_mode) & 0x02) != 0;
+    plan.cpha     = (static_cast<uint8_t>(cfg.spi_mode) & 0x01) != 0;
     plan.has_mosi = has_mosi;
     plan.has_miso = has_miso;
     // A bit is driven as MOSI update -> first clock level -> second clock
@@ -68,10 +69,11 @@ TransferPlan makePlan(const spi::MasterAccessConfig& cfg, bool has_mosi, bool ha
     plan.first_level  = plan.cpol ^ plan.cpha;
     plan.second_level = !plan.first_level;
 
-    uint8_t mask = (cfg.spi_order == 0) ? uint8_t{0x80} : uint8_t{0x01};
+    uint8_t mask = (cfg.bit_order == BitOrder::MsbFirst) ? uint8_t{0x80} : uint8_t{0x01};
     for (uint8_t i = 0; i < 8; ++i) {
         plan.masks[i] = mask;
-        mask          = (cfg.spi_order == 0) ? static_cast<uint8_t>(mask >> 1) : static_cast<uint8_t>(mask << 1);
+        mask =
+            (cfg.bit_order == BitOrder::MsbFirst) ? static_cast<uint8_t>(mask >> 1) : static_cast<uint8_t>(mask << 1);
     }
     return plan;
 }
@@ -79,7 +81,7 @@ TransferPlan makePlan(const spi::MasterAccessConfig& cfg, bool has_mosi, bool ha
 bool isSingleLaneHalfDuplexMode(spi::spi_data_mode_t mode)
 {
     using spi::spi_data_mode_t;
-    return mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithDcPin ||
+    return mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
            mode == spi_data_mode_t::HalfDuplexWithDcBit;
 }
 
@@ -270,7 +272,11 @@ public:
         _input_available = has_miso;
         _rx_phase        = false;
         if (_shared_data_pin) {
-            _mosi.setMode(types::gpio_mode_t::Output);
+            auto direction = _mosi.setMode(types::gpio_mode_t::Output);
+            if (!direction.has_value()) {
+                _error = direction.error();
+                return;
+            }
         }
         // Intra-call spin anchor: begin() itself paces real edges through
         // setDC (enterPhase below), so it reads the live counter once. This
@@ -321,6 +327,9 @@ public:
 
     service::ServicePoll service(const service::ServiceContext& ctx)
     {
+        if (error::isError(_error)) {
+            return service::ServiceResult::Error;
+        }
         if (!active()) {
             return service::ServiceResult::Done;
         }
@@ -359,6 +368,9 @@ public:
             _error = polled.error();
             enterDone();  // park the clock at idle even on the error path
             _due_v = static_cast<service::fast_tick_t>(_svc_now + (_due_tick - ctx.local_tick));
+            return service::ServiceResult::Error;
+        }
+        if (error::isError(_error)) {
             return service::ServiceResult::Error;
         }
         return polled.value();
@@ -517,7 +529,10 @@ private:
         _due_tick += _half_tick;
         waitUntil(_due_tick);
         if (_shared_data_pin) {
-            _mosi.setMode(types::gpio_mode_t::Output);
+            auto direction = _mosi.setMode(types::gpio_mode_t::Output);
+            if (!direction.has_value() && !error::isError(_error)) {
+                _error = direction.error();
+            }
         }
         _phase = Phase::done;
     }
@@ -533,7 +548,10 @@ private:
         _plan.has_mosi = false;
         _plan.has_miso = _input_available;
         if (_shared_data_pin) {
-            _mosi.setMode(types::gpio_mode_t::Input);
+            auto direction = _mosi.setMode(types::gpio_mode_t::Input);
+            if (!direction.has_value()) {
+                _error = direction.error();
+            }
         }
     }
 
@@ -611,6 +629,9 @@ private:
         }
         if (_half_duplex && !_rx_phase && _tx_span.size == 0) {
             enterRxPhase();
+            if (error::isError(_error)) {
+                return m5::stl::make_unexpected(_error);
+            }
         }
         if (!_half_duplex || _rx_phase) {
             if (_rx != nullptr && _rx_remaining > 0 && !_rx->closed()) {
@@ -860,7 +881,7 @@ result_t<void> Bus_software::init(const IBusConfig& config)
     }
 
     if (config.pin_clk < 0) {
-        M5_LIB_LOGE("software::spi::Bus_software::init: CLK pin not set");
+        M5HAL_LOGW("spi", "Set the CLK pin for software SPI");
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     auto clk = resources.gpio->tryGetPin(config.pin_clk);
@@ -893,19 +914,35 @@ result_t<void> Bus_software::init(const IBusConfig& config)
     _pin_mosi = pin_mosi;
     _pin_miso = pin_miso;
 
-    _pin_clk.setMode(types::gpio_mode_t::Output);
+    auto mode = _pin_clk.setMode(types::gpio_mode_t::Output);
+    if (!mode.has_value()) {
+        (void)teardown();
+        return mode;
+    }
     _pin_clk.writeLow();
     if (_pin_dc.isValid()) {
-        _pin_dc.setMode(types::gpio_mode_t::Output);
+        mode = _pin_dc.setMode(types::gpio_mode_t::Output);
+        if (!mode.has_value()) {
+            (void)teardown();
+            return mode;
+        }
         _pin_dc.writeHigh();
         _dc_level_high = true;
     }
     if (_pin_mosi.isValid()) {
-        _pin_mosi.setMode(types::gpio_mode_t::Output);
+        mode = _pin_mosi.setMode(types::gpio_mode_t::Output);
+        if (!mode.has_value()) {
+            (void)teardown();
+            return mode;
+        }
         _pin_mosi.writeLow();
     }
     if (_pin_miso.isValid()) {
-        _pin_miso.setMode(types::gpio_mode_t::Input);
+        mode = _pin_miso.setMode(types::gpio_mode_t::Input);
+        if (!mode.has_value()) {
+            (void)teardown();
+            return mode;
+        }
     }
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
@@ -955,8 +992,11 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
     const bool has_mosi        = _pin_mosi.isValid();
     const bool has_miso        = _pin_miso.isValid();
     const bool shared_data_pin = rx_len > 0 && !has_miso && half_duplex && has_mosi;
+    if ((tx_len > 0 || desc.command_bytes > 0 || desc.address_bytes > 0) && !has_mosi) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
     if (rx_len > 0 && !has_miso && !shared_data_pin) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
     // Per-device D/C override: a non-negative accessor pin_dc beats the
@@ -967,8 +1007,11 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
         if (!acc_dc.has_value()) {
             return m5::stl::make_unexpected(acc_dc.error());
         }
+        auto configured = acc_dc->setMode(types::gpio_mode_t::Output);
+        if (!configured.has_value()) {
+            return configured;
+        }
         _pin_dc_acc = acc_dc.value();
-        _pin_dc_acc.setMode(types::gpio_mode_t::Output);
         _pin_dc_acc.writeHigh();
         _acc_dc_num = cfg.pin_dc;
     }
@@ -1024,19 +1067,16 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<spi::MasterAc
             }
             return m5::stl::make_unexpected(added.error());
         }
+        // The bit-bang backend relies on service progress. Finish it before
+        // returning so a caller's busy-poll loop cannot starve the runner.
+        finishServiceTransfer();
     }
 
     return {};
 }
 
-result_t<bus::TransferTotals> Bus_software::waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
+void Bus_software::finishServiceTransfer(void)
 {
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
-    using GateState = service::CompletionGate::State;
-    if (_transfer_gate.state() != GateState::Idle && _transfer_owner != owner) {
-        return m5::stl::make_unexpected(error::error_t::BUSY);
-    }
-
     // Yield budget sized to outlast a typical transfer: the sleep phase
     // quantizes completion latency to the FreeRTOS tick (10 ms at the
     // IDF-default 100 Hz), so it must stay the priority-inversion liveness
@@ -1076,7 +1116,16 @@ result_t<bus::TransferTotals> Bus_software::waitTransferBackend(bus::OperationCo
             }
         }
     }
+}
 
+result_t<bus::TransferTotals> Bus_software::waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
+{
+    auto* owner     = &bus::OperationSlot::contextOwner(context);
+    using GateState = service::CompletionGate::State;
+    if (_transfer_gate.state() != GateState::Idle && _transfer_owner != owner) {
+        return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+    finishServiceTransfer();
     if (_transfer_gate.state() == GateState::Error) {
         const auto err = _transfer_error;
         auto cleared   = clearTransferService();
@@ -1112,9 +1161,13 @@ result_t<void> Bus_software::beginOperationBackend(bus::OperationContext<spi::Ma
         return m5::stl::make_unexpected(cs_result.error());
     }
 
-    _pin_clk.write((cfg.spi_mode & 0x02) != 0);
+    _pin_clk.write((static_cast<uint8_t>(cfg.spi_mode) & 0x02) != 0);
     if (_transaction_cs.isValid()) {
-        _transaction_cs.setMode(types::gpio_mode_t::Output);
+        auto configured = _transaction_cs.setMode(types::gpio_mode_t::Output);
+        if (!configured.has_value()) {
+            _transaction_cs = {};
+            return configured;
+        }
         _transaction_cs.writeLow();
     }
     if (_pin_dc.isValid() && !_dc_level_high) {
@@ -1126,17 +1179,25 @@ result_t<void> Bus_software::beginOperationBackend(bus::OperationContext<spi::Ma
 
 result_t<void> Bus_software::endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
 {
-    const auto& cfg = context.config;
-    auto waited     = waitTransferBackend(context);
-    _pin_clk.write((cfg.spi_mode & 0x02) != 0);
-    if (_transaction_cs.isValid()) {
-        _transaction_cs.writeHigh();
-        _transaction_cs = {};
+    auto result = [&]() -> result_t<void> {
+        const auto& cfg = context.config;
+        auto waited     = waitTransferBackend(context);
+        _pin_clk.write((static_cast<uint8_t>(cfg.spi_mode) & 0x02) != 0);
+        if (_transaction_cs.isValid()) {
+            _transaction_cs.writeHigh();
+            _transaction_cs = {};
+        }
+        if (!waited.has_value()) {
+            return m5::stl::make_unexpected(waited.error());
+        }
+        return {};
+    }();
+    if (result.has_value()) {
+        context.runtime.ending = bus::EndState::Released;
+    } else {
+        context.runtime.ending = bus::EndState::Unknown;
     }
-    if (!waited.has_value()) {
-        return m5::stl::make_unexpected(waited.error());
-    }
-    return {};
+    return result;
 }
 
 }  // namespace m5::hal::v2::spi

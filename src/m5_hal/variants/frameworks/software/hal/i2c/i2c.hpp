@@ -19,6 +19,7 @@
 // (global lookup through the `M5HALCore` singleton) and stores the
 // resulting `IPort` / `Pin` in members. Any `gpio_number_t` is
 // accepted, including pins behind an I/O expander.
+
 namespace m5::variants::frameworks::software::hal::v2::i2c {
 
 using namespace ::m5::hal::v2;  // resolve unqualified types::/bus:: refs
@@ -38,8 +39,8 @@ public:
 
 // Timing pair for the detail services. fromConfig() stores mixed
 // duration units explicitly: `half_period` is nanoseconds for sub-us
-// hardware-clock precision, while `timeout` is microseconds so
-// millisecond-scale wire timeouts fit in uint32_t. The synchronous
+// hardware-clock precision, while `timeout` is microseconds for one SCL
+// stretch. The synchronous
 // transfer path converts both once with serviceTimingToTicks() and pumps
 // raw fastTick() counts instead. Unit tests that drive detail services
 // directly may still fill both fields with arbitrary comparable ticks.
@@ -51,6 +52,8 @@ struct MasterTiming {
     static constexpr uint32_t kUsecPerMsec = 1000u;
     static constexpr uint32_t kMaxUsec     = 0xFFFFFFFFu;
 
+    // Both explicit and default stretches must fit the clock-dependent
+    // wrap-safe virtual tick domain.
     static ::m5::hal::v2::result_t<MasterTiming> fromConfig(const ::m5::hal::v2::i2c::MasterAccessConfig& cfg);
 };
 
@@ -389,6 +392,7 @@ public:
     }
 
     result_t<void> init(const IBusConfig& config);
+    result_t<bus::WaitFor> maxStallLimit() const override;
 
     bus::BusCapabilities capabilities(void) const override
     {
@@ -397,6 +401,7 @@ public:
             .enable(bus::BusFeature::Transmit)
             .enable(bus::BusFeature::Receive)
             .enable(bus::BusFeature::MasterProbe)
+            .enable(bus::BusFeature::MasterStallLimitConfigurable)
             .build();
     }
 
@@ -404,6 +409,8 @@ private:
     result_t<void> teardown(void);
 
 protected:
+    StallLimitQuery dynamicStallLimitQuery() const override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime&) override;
     result_t<void> transferBackend(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
                                    data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len) override;
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<MasterAccessConfig>& context) override;
@@ -422,7 +429,9 @@ private:
     bus::IAccessor* _transfer_owner = nullptr;
     std::atomic<bool> _transfer_registered{false};
     service::CompletionGate _transfer_gate;
-    error::error_t _transfer_error = error::error_t::OK;
+    error::error_t _transfer_error        = error::error_t::OK;
+    bus::EndState _transfer_ending        = bus::EndState::NotRun;
+    error::error_t _transfer_ending_error = error::error_t::OK;
     bus::TransferTotals _transfer_totals{};
 };
 
@@ -437,11 +446,12 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_software(const bus::L
 // LogicalBusConfig's pins. M5HALCore wires this into i2c::BusView (the logical
 // acquire path). The software variant is always present, so this is the
 // universal software fallback used when a bus is not (or not yet) on hardware.
-inline IBus* makeSoftwareBackendForI2C(const bus::LocalResourceContext& resources, const LogicalBusConfig& logical)
+inline result_t<IBus*> makeSoftwareBackendForI2C(const bus::LocalResourceContext& resources,
+                                                 const LogicalBusConfig& logical)
 {
     auto* backend = new (std::nothrow) Bus_software();
     if (backend == nullptr) {
-        return nullptr;
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     backend->bindLocalResources(resources);
     IBusConfig cfg;
@@ -450,9 +460,9 @@ inline IBus* makeSoftwareBackendForI2C(const bus::LocalResourceContext& resource
     auto r      = backend->init(cfg);
     if (!r.has_value()) {
         delete backend;
-        return nullptr;
+        return m5::stl::make_unexpected(r.error());
     }
-    return backend;
+    return static_cast<IBus*>(backend);
 }
 
 template <class Policy>

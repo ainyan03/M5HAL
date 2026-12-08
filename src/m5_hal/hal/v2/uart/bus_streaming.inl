@@ -10,26 +10,19 @@
 
 namespace m5::hal::v2::uart {
 
-result_t<size_t> Bus_streaming::completeWrite(result_t<size_t>&& accepted, error::error_t completion_error)
-{
-    if (!accepted.has_value() || accepted.value() > 0 || !error::isError(completion_error)) {
-        return std::move(accepted);
-    }
-    return m5::stl::make_unexpected(completion_error);
-}
-
 result_t<size_t> Bus_streaming::writeBackend(bus::OperationContext<AccessConfig>& context, data::Source* src,
                                              size_t len)
 {
     const auto& cfg = context.config;
     auto drained =
         bus::drainSourceStreaming(src, len, [&](data::ConstDataSpan span, size_t) -> result_t<bus::StreamChunkOutcome> {
-            auto w = rawWrite(span.data, span.size, cfg.write_timeout_ms);
+            auto w = rawWrite(span.data, span.size, bus::detail::waitMilliseconds(cfg.write_timeout));
             if (!w.has_value()) {
                 return m5::stl::make_unexpected(w.error());
             }
+            if (*w == 0) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
             // A partial raw write is not a stop: the next chunk waits its own
-            // write_timeout_ms for send-buffer space, and a genuinely full
+            // write_timeout for send-buffer space, and a genuinely full
             // transport reports 0 on that attempt, which ends the drain.
             return bus::StreamChunkOutcome{w.value(), false};
         });
@@ -43,7 +36,8 @@ result_t<size_t> Bus_streaming::readBackend(bus::OperationContext<AccessConfig>&
     auto drained                      = bus::drainSinkStreaming(_rx_state, *localResources().memory, dst, len,
                                                                 [&](data::DataSpan span, size_t done) -> result_t<bus::StreamChunkOutcome> {
                                                const uint32_t timeout =
-                                                   (done == 0) ? cfg.first_byte_timeout_ms : cfg.inter_byte_timeout_ms;
+                                                   (done == 0) ? bus::detail::waitMilliseconds(cfg.first_byte_timeout)
+                                                                                    : bus::detail::waitMilliseconds(cfg.inter_byte_timeout);
                                                auto r = rawRead(span.data, span.size, timeout);
                                                if (!r.has_value()) {
                                                    return m5::stl::make_unexpected(r.error());

@@ -12,13 +12,12 @@
 // Output format matches M5HAL_ASSERT's shape (see assert.hpp):
 //     [D][file:line] func(): msg
 //
-// Known pitfall: on a remote server device where the console UART
-// also carries the wire protocol, writing diagnostics to stderr can
-// corrupt the wire itself. Targets in that shape must call setSink()
-// to redirect diagnostics to a channel that does not alias the wire.
+// Route the default trace through console so a remote server stays quiet
+// until the application enables output. An explicit diagnostic sink can
+// still opt in independently for targets that provide a separate channel.
 
+#include <atomic>
 #include <cstdarg>
-#include <cstdio>
 
 #ifndef M5HAL_CONFIG_DIAG
 #define M5HAL_CONFIG_DIAG 0
@@ -26,39 +25,27 @@
 
 namespace m5::hal::v2::diag {
 
-// Sink receives one diagnostic event (unformatted args). Replace with
-// setSink() when stderr is not safe on the target.
+// A sink receives one diagnostic event synchronously with unformatted
+// arguments. The caller may hold bus or access locks. Do not access the
+// emitting bus or wait for another task to do so.
 using sink_t = void (*)(const char* file, int line, const char* func, const char* fmt, va_list ap);
 
 namespace detail {
 
-// Function-local static: the sink slot is initialized on first use,
-// which sidesteps static-initialization-order issues across
-// translation units (no global object depends on construction order).
-inline sink_t& sinkSlot()
+inline std::atomic<sink_t>& sinkSlot()
 {
-    static sink_t s = nullptr;
-    return s;
+    static std::atomic<sink_t> sink{nullptr};
+    return sink;
 }
 
-// Default sink: stderr, flushed immediately, same message shape as
-// M5HAL_ASSERT's assertFail (see assert.hpp).
-inline void defaultSink(const char* file, int line, const char* func, const char* fmt, va_list ap)
-{
-    std::fprintf(stderr, "[D][%s:%d] %s(): ", file, line, func);
-    std::vfprintf(stderr, fmt, ap);
-    std::fputc('\n', stderr);
-    std::fflush(stderr);
-}
+void defaultSink(const char* file, int line, const char* func, const char* fmt, va_list ap);
 
 }  // namespace detail
 
-// Install `sink` as the diagnostic event sink. `nullptr` restores the
-// default (stderr) sink. Not thread-safe against concurrent diagLog
-// calls; install the sink once during startup.
+// Install a diagnostic sink. Passing nullptr restores the console output.
 inline void setSink(sink_t sink)
 {
-    detail::sinkSlot() = sink;
+    detail::sinkSlot().store(sink, std::memory_order_release);
 }
 
 }  // namespace m5::hal::v2::diag
@@ -66,7 +53,7 @@ inline void setSink(sink_t sink)
 namespace m5::hal::v2::detail {
 
 // Format and dispatch one diagnostic event to the current sink
-// (installed sink, or the default stderr sink when none is set).
+// (installed sink, or the console output when none is set).
 // Always compiled regardless of M5HAL_CONFIG_DIAG (only the
 // M5HAL_DIAG macro expansion is gated) so tests can call this
 // directly without rebuilding with the flag on.
@@ -74,7 +61,7 @@ inline void diagLog(const char* file, int line, const char* func, const char* fm
 {
     va_list ap;
     va_start(ap, fmt);
-    auto sink = ::m5::hal::v2::diag::detail::sinkSlot();
+    auto sink = ::m5::hal::v2::diag::detail::sinkSlot().load(std::memory_order_acquire);
     if (sink != nullptr) {
         sink(file, line, func, fmt, ap);
     } else {

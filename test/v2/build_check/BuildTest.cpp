@@ -146,12 +146,17 @@ static void checkAllocationAndBusViews()
     (void)i2s_view;
     (void)pdm_view;
 
-    m5hal::i2c::LogicalBusConfig i2c_log{m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}, require_hw};
-    m5hal::spi::LogicalBusConfig spi_log{m5hal::spi::Clk{18}, m5hal::spi::Mosi{23}, m5hal::spi::Miso{19}, prefer_hw};
-    m5hal::uart::LogicalBusConfig uart_log{m5hal::uart::Tx{17}, m5hal::uart::Rx{16}, auto_intent};
-    m5hal::i2s::LogicalBusConfig i2s_log{m5hal::i2s::Bclk{26}, m5hal::i2s::Ws{25}, m5hal::i2s::Dout{22},
-                                         m5hal::i2s::Din{21}, software_only};
-    m5hal::pdm::LogicalBusConfig pdm_log{m5hal::pdm::Clk{0}, m5hal::pdm::Din{34}, require_hw};
+    m5hal::i2c::LogicalBusConfig i2c_log =
+        m5hal::i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21).setIntent(require_hw);
+    m5hal::spi::LogicalBusConfig spi_log =
+        m5hal::spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setPinMiso(19).setIntent(prefer_hw);
+    m5hal::uart::LogicalBusConfig uart_log =
+        m5hal::uart::LogicalBusConfig{}.setPinTx(17).setPinRx(16).setIntent(auto_intent);
+    m5hal::i2s::LogicalBusConfig i2s_log =
+        m5hal::i2s::LogicalBusConfig{}.setPinBclk(26).setPinWs(25).setPinDout(22).setPinDin(21).setIntent(
+            software_only);
+    m5hal::pdm::LogicalBusConfig pdm_log =
+        m5hal::pdm::LogicalBusConfig{}.setPinClk(0).setPinDin(34).setIntent(require_hw);
     (void)i2c_log.pin_scl;
     (void)spi_log.pin_clk;
     (void)uart_log.pin_tx;
@@ -161,34 +166,28 @@ static void checkAllocationAndBusViews()
     if (false) {
         auto i2c_bus = i2c_view.acquire(i2c_log);
         (void)i2c_view.close(i2c_bus.value());
-        (void)i2c_view.commitBuses();
+        (void)i2c_view.commitBuses(m5::hal::v2::bus::WaitForever{});
         (void)i2c_view.hardwareInUse();
-        (void)i2c_view.createBusConfig(m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}, require_hw);
 
         auto spi_bus = spi_view.acquire(spi_log);
         (void)spi_view.close(spi_bus.value());
-        (void)spi_view.commitBuses();
+        (void)spi_view.commitBuses(m5::hal::v2::bus::WaitForever{});
         (void)spi_view.hardwareInUse();
-        (void)spi_view.createBusConfig(m5hal::spi::Clk{18}, m5hal::spi::Mosi{23}, m5hal::spi::Miso{19}, prefer_hw);
 
         auto uart_bus = uart_view.acquire(uart_log);
         (void)uart_view.close(uart_bus.value());
-        (void)uart_view.commitBuses();
+        (void)uart_view.commitBuses(m5::hal::v2::bus::WaitForever{});
         (void)uart_view.hardwareInUse();
-        (void)uart_view.createBusConfig(m5hal::uart::Tx{17}, m5hal::uart::Rx{16}, auto_intent);
 
         auto i2s_bus = i2s_view.acquire(i2s_log);
         (void)i2s_view.close(i2s_bus.value());
-        (void)i2s_view.commitBuses();
+        (void)i2s_view.commitBuses(m5::hal::v2::bus::WaitForever{});
         (void)i2s_view.hardwareInUse();
-        (void)i2s_view.createBusConfig(m5hal::i2s::Bclk{26}, m5hal::i2s::Ws{25}, m5hal::i2s::Dout{22},
-                                       m5hal::i2s::Din{21}, software_only);
 
         auto pdm_bus = pdm_view.acquire(pdm_log);
         (void)pdm_view.close(pdm_bus.value());
-        (void)pdm_view.commitBuses();
+        (void)pdm_view.commitBuses(m5::hal::v2::bus::WaitForever{});
         (void)pdm_view.hardwareInUse();
-        (void)pdm_view.createBusConfig(m5hal::pdm::Clk{0}, m5hal::pdm::Din{34}, require_hw);
     }
 }
 
@@ -204,21 +203,19 @@ static void checkI2C()
     (void)sizeof(m5hal::i2c::MasterAccessConfig);
     (void)sizeof(m5hal::i2c::MasterAccessor);
     (void)sizeof(m5hal::i2c::TransferDesc);
-    (void)sizeof(m5hal::i2c::Scl);
-    (void)sizeof(m5hal::i2c::Sda);
 
-    m5hal::i2c::IBusConfig bus_cfg{m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}};
+    m5hal::i2c::IBusConfig bus_cfg = m5hal::i2c::IBusConfig{}.setPinScl(22).setPinSda(21);
     (void)bus_cfg.pin_scl;
     (void)bus_cfg.pin_sda;
     (void)bus_cfg.getBusKind();
 
-    m5hal::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.freq                   = 400000;
-    acc_cfg.wire_timeout_ms        = 10;
-    acc_cfg.i2c_addr               = 0x3C;
-    acc_cfg.address_is_10bit       = false;
-    acc_cfg.register_address_bytes = 1;
-    acc_cfg.use_restart            = true;
+    auto acc_cfg = m5hal::i2c::MasterAccessConfig{}
+                       .setFreq(400000)
+                       .setStallLimit(::m5::hal::v2::bus::WaitFor::ms(10))
+                       .setAddress(0x3C)
+                       .setAddressIs10Bit(false)
+                       .setRegisterAddressBytes(1)
+                       .setUseRestart(true);
     (void)acc_cfg.getBusKind();
 
     m5hal::i2c::TransferDesc no_prefix;
@@ -245,6 +242,7 @@ static void checkI2C()
     m5hal::data::MemorySink dst{buf, sizeof(buf)};
     if (false) {
         (void)bus->probe(0x3C);
+        (void)bus->probe(0x3C, m5hal::bus::WaitFor::ms(10), 400000);
 
         (void)accessor.bind(*bus);
         (void)accessor.getConfig();
@@ -264,12 +262,20 @@ static void checkI2C()
         (void)accessor.read(dst, sizeof(buf));
         (void)accessor.read(buf, sizeof(buf));
         (void)accessor.writeRegister(0x12, m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)accessor.writeRegister(0x12, uint8_t{0x34});
+        (void)accessor.writeRegister8(0x12, uint8_t{0x34});
+        (void)accessor.writeRegister16BE(0x12, uint16_t{0x34});
+        (void)accessor.writeRegister16LE(0x12, uint16_t{0x34});
+        (void)accessor.writeRegister32BE(0x12, uint32_t{0x34});
+        (void)accessor.writeRegister32LE(0x12, uint32_t{0x34});
         (void)accessor.writeRegister(0x12, buf, sizeof(buf));
         (void)accessor.writeRegister(0x12, src, sizeof(buf));
         (void)accessor.readRegister(0x12, m5hal::data::DataSpan{buf, sizeof(buf)});
         (void)accessor.readRegister(0x12, buf, sizeof(buf));
-        (void)accessor.readRegister(0x12);
+        (void)accessor.readRegister8(0x12);
+        (void)accessor.readRegister16BE(0x12);
+        (void)accessor.readRegister16LE(0x12);
+        (void)accessor.readRegister32BE(0x12);
+        (void)accessor.readRegister32LE(0x12);
         (void)accessor.readRegister(0x12, dst, sizeof(buf));
         (void)accessor.probe();
     }
@@ -287,44 +293,49 @@ static void checkSPI()
     (void)sizeof(m5hal::spi::MasterAccessConfig);
     (void)sizeof(m5hal::spi::MasterAccessor);
     (void)sizeof(m5hal::spi::TransferDesc);
-    (void)sizeof(m5hal::spi::Clk);
-    (void)sizeof(m5hal::spi::Mosi);
-    (void)sizeof(m5hal::spi::Miso);
 
-    m5hal::spi::IBusConfig bus_cfg{m5hal::spi::Clk{18}, m5hal::spi::Mosi{23}, m5hal::spi::Miso{19}};
-    bus_cfg.pin_dc = 27;
-    bus_cfg.pin_d2 = 2;
-    bus_cfg.pin_d3 = 4;
-    bus_cfg.pin_d4 = 12;
-    bus_cfg.pin_d5 = 13;
-    bus_cfg.pin_d6 = 14;
-    bus_cfg.pin_d7 = 15;
+    auto bus_cfg = m5hal::spi::IBusConfig{}
+                       .setPinClk(18)
+                       .setPinMosi(23)
+                       .setPinMiso(19)
+                       .setPinDc(27)
+                       .setPinD2(2)
+                       .setPinD3(4)
+                       .setPinD4(12)
+                       .setPinD5(13)
+                       .setPinD6(14)
+                       .setPinD7(15);
     (void)bus_cfg.pin_clk;
     (void)bus_cfg.pin_mosi;
     (void)bus_cfg.pin_miso;
     (void)bus_cfg.getBusKind();
 
-    m5hal::spi::IBusConfig write_only_cfg{m5hal::spi::Clk{18}, m5hal::spi::Mosi{23}};
+    m5hal::spi::IBusConfig write_only_cfg = m5hal::spi::IBusConfig{}.setPinClk(18).setPinMosi(23);
     (void)write_only_cfg.pin_miso;
 
-    m5hal::spi::MasterAccessConfig acc_cfg;
-    acc_cfg.pin_cs                = 5;
-    acc_cfg.pin_dc                = 27;
-    acc_cfg.freq                  = 40000000;
-    acc_cfg.spi_data_mode         = m5hal::spi::spi_data_mode_t::FullDuplex;
-    acc_cfg.spi_mode              = 0;
-    acc_cfg.spi_order             = 0;
-    acc_cfg.spi_command_length    = 8;
-    acc_cfg.spi_address_length    = 24;
-    acc_cfg.spi_read_dummy_cycle  = 8;
-    acc_cfg.spi_write_dummy_cycle = 0;
-    (void)acc_cfg.setupWithDCPin(27);
-    (void)acc_cfg.setupWithDCBit();
+    auto acc_cfg = m5hal::spi::MasterAccessConfig{}
+                       .setPinCs(5)
+                       .setPinDc(27)
+                       .setFreq(40000000)
+                       .setSpiDataMode(m5hal::spi::spi_data_mode_t::FullDuplex)
+                       .setSpiMode(m5hal::spi::Mode::Mode0)
+                       .setBitOrder(m5hal::spi::BitOrder::MsbFirst)
+                       .setCommandBits(8)
+                       .setAddressBits(24)
+                       .setReadDummyCycles(8)
+                       .setWriteDummyCycles(0);
+    (void)m5hal::spi::MasterAccessConfig{}
+        .setSpiMode(m5hal::spi::Mode::Mode1)
+        .setSpiMode(m5hal::spi::Mode::Mode2)
+        .setSpiMode(m5hal::spi::Mode::Mode3)
+        .setBitOrder(m5hal::spi::BitOrder::LsbFirst);
+    (void)acc_cfg.setupWithPinDc(27);
+    (void)acc_cfg.setupWithDcBit();
     (void)acc_cfg.getBusKind();
     (void)m5hal::spi::spi_data_mode_t::HalfDuplex;
     (void)m5hal::spi::spi_data_mode_t::FullDuplex;
-    (void)m5hal::spi::spi_data_mode_t::HalfDuplexWithDcPin;
-    (void)m5hal::spi::spi_data_mode_t::FullDuplexWithDcPin;
+    (void)m5hal::spi::spi_data_mode_t::HalfDuplexWithPinDc;
+    (void)m5hal::spi::spi_data_mode_t::FullDuplexWithPinDc;
     (void)m5hal::spi::spi_data_mode_t::HalfDuplexWithDcBit;
     (void)m5hal::spi::spi_data_mode_t::FullDuplexWithDcBit;
     (void)m5hal::spi::spi_data_mode_t::DualOutput;
@@ -396,8 +407,7 @@ static void checkSPI()
         (void)accessor.readCommandAddressData(uint32_t{0x0B}, uint32_t{0x010203}, dst, sizeof(buf));
         (void)accessor.sendDummyClock(8);
         m5hal::bus::ScopedAccess access_scope{accessor};
-        (void)access_scope.has_error();
-        (void)access_scope.ok();
+        (void)access_scope.has_value();
         (void)access_scope.error();
     }
 }
@@ -415,27 +425,27 @@ static void checkUART()
     (void)sizeof(m5hal::uart::TxAccessor);
     (void)sizeof(m5hal::uart::RxAccessor);
     (void)sizeof(m5hal::uart::Accessor);
-    (void)sizeof(m5hal::uart::Tx);
-    (void)sizeof(m5hal::uart::Rx);
 
-    m5hal::uart::IBusConfig bus_cfg{m5hal::uart::Tx{17}, m5hal::uart::Rx{16}};
-    bus_cfg.pin_rts        = 4;
-    bus_cfg.pin_cts        = 5;
-    bus_cfg.rx_buffer_size = 512;
-    bus_cfg.tx_buffer_size = 256;
+    auto bus_cfg = m5hal::uart::IBusConfig{}
+                       .setPinTx(17)
+                       .setPinRx(16)
+                       .setPinRts(4)
+                       .setPinCts(5)
+                       .setRxBufferSize(512)
+                       .setTxBufferSize(256);
     (void)bus_cfg.pin_tx;
     (void)bus_cfg.pin_rx;
     (void)bus_cfg.getBusKind();
 
-    m5hal::uart::AccessConfig acc_cfg;
-    acc_cfg.baud_rate             = 115200;
-    acc_cfg.first_byte_timeout_ms = 100;
-    acc_cfg.inter_byte_timeout_ms = 20;
-    acc_cfg.write_timeout_ms      = 1000;
-    acc_cfg.data_bits             = 8;
-    acc_cfg.stop_bits             = 1;
-    acc_cfg.parity                = m5hal::uart::parity_t::None;
-    acc_cfg.invert                = false;
+    auto acc_cfg = m5hal::uart::AccessConfig{}
+                       .setBaudRate(115200)
+                       .setFirstByteTimeout(m5::hal::v2::bus::WaitFor::ms(100))
+                       .setInterByteTimeout(m5::hal::v2::bus::WaitFor::ms(20))
+                       .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(1000))
+                       .setDataBits(8)
+                       .setStopBits(1)
+                       .setParity(m5hal::uart::parity_t::None)
+                       .setInvert(false);
     (void)acc_cfg.getBusKind();
     (void)m5hal::uart::parity_t::Even;
     (void)m5hal::uart::parity_t::Odd;
@@ -519,31 +529,30 @@ static void checkI2S()
     (void)sizeof(m5hal::i2s::TxAccessor);
     (void)sizeof(m5hal::i2s::RxAccessor);
     (void)sizeof(m5hal::i2s::Accessor);
-    (void)sizeof(m5hal::i2s::Bclk);
-    (void)sizeof(m5hal::i2s::Ws);
-    (void)sizeof(m5hal::i2s::Dout);
-    (void)sizeof(m5hal::i2s::Din);
 
-    m5hal::i2s::IBusConfig tx_cfg{m5hal::i2s::Bclk{26}, m5hal::i2s::Ws{25}, m5hal::i2s::Dout{22}};
-    m5hal::i2s::IBusConfig rx_cfg{m5hal::i2s::Bclk{26}, m5hal::i2s::Ws{25}, m5hal::i2s::Din{21}};
-    m5hal::i2s::IBusConfig duplex_cfg{m5hal::i2s::Bclk{26}, m5hal::i2s::Ws{25}, m5hal::i2s::Dout{22},
-                                      m5hal::i2s::Din{21}};
-    duplex_cfg.pin_mclk       = 0;
-    duplex_cfg.tx_buffer_size = 4096;
-    duplex_cfg.rx_buffer_size = 4096;
-    duplex_cfg.role           = m5hal::i2s::IBusConfig::Role::Master;
+    m5hal::i2s::IBusConfig tx_cfg = m5hal::i2s::IBusConfig{}.setPinBclk(26).setPinWs(25).setPinDout(22);
+    m5hal::i2s::IBusConfig rx_cfg = m5hal::i2s::IBusConfig{}.setPinBclk(26).setPinWs(25).setPinDin(21);
+    auto duplex_cfg               = m5hal::i2s::IBusConfig{}
+                          .setPinBclk(26)
+                          .setPinWs(25)
+                          .setPinDout(22)
+                          .setPinDin(21)
+                          .setPinMclk(0)
+                          .setTxBufferSize(4096)
+                          .setRxBufferSize(4096)
+                          .setRole(m5hal::i2s::IBusConfig::Role::Master);
     (void)tx_cfg.pin_dout;
     (void)rx_cfg.pin_din;
     (void)duplex_cfg.pin_bclk;
     (void)duplex_cfg.getBusKind();
     (void)m5hal::i2s::IBusConfig::Role::Slave;
 
-    m5hal::i2s::AccessConfig acc_cfg;
-    acc_cfg.sample_rate_hz   = 48000;
-    acc_cfg.write_timeout_ms = 100;
-    acc_cfg.read_timeout_ms  = 100;
-    acc_cfg.bits_per_sample  = 16;
-    acc_cfg.channels         = 2;
+    auto acc_cfg = m5hal::i2s::AccessConfig{}
+                       .setSampleRateHz(48000)
+                       .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(100))
+                       .setReadTimeout(m5::hal::v2::bus::WaitFor::ms(100))
+                       .setBitsPerSample(16)
+                       .setChannels(2);
     (void)acc_cfg.getBusKind();
     (void)m5hal::i2s::Channel::None;
     (void)m5hal::i2s::Channel::Tx;
@@ -623,20 +632,17 @@ static void checkPDM()
     (void)sizeof(m5hal::pdm::LogicalBusConfig);
     (void)sizeof(m5hal::pdm::AccessConfig);
     (void)sizeof(m5hal::pdm::RxAccessor);
-    (void)sizeof(m5hal::pdm::Clk);
-    (void)sizeof(m5hal::pdm::Din);
 
-    m5hal::pdm::IBusConfig bus_cfg{m5hal::pdm::Clk{0}, m5hal::pdm::Din{34}};
-    bus_cfg.rx_buffer_size = 8192;
+    auto bus_cfg = m5hal::pdm::IBusConfig{}.setPinClk(0).setPinDin(34).setRxBufferSize(8192);
     (void)bus_cfg.pin_clk;
     (void)bus_cfg.pin_din;
     (void)bus_cfg.getBusKind();
 
-    m5hal::pdm::AccessConfig acc_cfg;
-    acc_cfg.sample_rate_hz  = 16000;
-    acc_cfg.read_timeout_ms = 100;
-    acc_cfg.bits_per_sample = 16;
-    acc_cfg.channels        = 1;
+    auto acc_cfg = m5hal::pdm::AccessConfig{}
+                       .setSampleRateHz(16000)
+                       .setReadTimeout(m5::hal::v2::bus::WaitFor::ms(100))
+                       .setBitsPerSample(16)
+                       .setChannels(1);
     (void)acc_cfg.getBusKind();
 
     m5hal::pdm::RxAccessor rx;
@@ -728,7 +734,7 @@ static void checkGPIO()
         port->writeHigh(0);
         port->writeLow(0);
         (void)port->read(0);
-        port->setMode(0, m5hal::types::gpio_mode_t::Output);
+        (void)port->setMode(0, m5hal::types::gpio_mode_t::Output);
         (void)port->getPin(0);
         (void)port->readPort();
         port->writePort(0x01, 0x02);
@@ -737,7 +743,7 @@ static void checkGPIO()
         pin.writeHigh();
         pin.writeLow();
         (void)pin.read();
-        pin.setMode(m5hal::types::gpio_mode_t::Input);
+        (void)pin.setMode(m5hal::types::gpio_mode_t::Input);
         (void)pin.getLocalPin();
     }
 }
@@ -888,6 +894,8 @@ static void checkBytecode()
     (void)m5hal::bytecode::OpCode::BusRelease;
     (void)m5hal::bytecode::OpCode::BusBeginTransaction;
     (void)m5hal::bytecode::OpCode::BusEndTransaction;
+    (void)m5hal::bytecode::OpCode::BusWait;
+    (void)m5hal::bytecode::OpCode::ReportOutcome;
 
     (void)m5hal::bytecode::kCriticalOpcodeBit;
     (void)m5hal::bytecode::kDiscardStoreId;
@@ -898,7 +906,7 @@ static void checkBytecode()
     (void)m5hal::bytecode::kUARTConfigSize;
     (void)m5hal::bytecode::kI2SConfigSize;
     (void)m5hal::bytecode::kPDMConfigSize;
-    (void)m5hal::bytecode::kI2CConfigWireTimeoutOffset;
+    (void)m5hal::bytecode::kI2CConfigStallOffset;
     (void)m5hal::bytecode::kUARTConfigFirstByteTimeoutOffset;
     (void)m5hal::bytecode::kUARTConfigInterByteTimeoutOffset;
     (void)m5hal::bytecode::kUARTConfigWriteTimeoutOffset;
@@ -915,11 +923,11 @@ static void checkBytecode()
     (void)len.consumed;
     (void)len.valid;
 
-    m5hal::i2c::MasterAccessConfig i2c_cfg;
-    m5hal::spi::MasterAccessConfig spi_cfg;
-    m5hal::uart::AccessConfig uart_cfg;
-    m5hal::i2s::AccessConfig i2s_cfg;
-    m5hal::pdm::AccessConfig pdm_cfg;
+    m5hal::i2c::MasterAccessConfig i2c_cfg{};
+    m5hal::spi::MasterAccessConfig spi_cfg{};
+    m5hal::uart::AccessConfig uart_cfg{};
+    m5hal::i2s::AccessConfig i2s_cfg{};
+    m5hal::pdm::AccessConfig pdm_cfg{};
     m5hal::i2c::TransferDesc i2c_desc;
     m5hal::spi::TransferDesc spi_desc;
     m5hal::types::gpio_number_t pins[2] = {1, 2};
@@ -1225,26 +1233,26 @@ static void checkSlaveTypes()
     (void)sizeof(m5hal::spi::ISlaveBus);
     (void)sizeof(m5hal::spi::SpiSlaveAccessor);
 
-    m5hal::i2c::SlaveBusConfig i2c_cfg;
-    i2c_cfg.pin_scl            = 22;
-    i2c_cfg.pin_sda            = 21;
-    i2c_cfg.address            = 0x42;
-    i2c_cfg.address_is_10bit   = false;
-    i2c_cfg.tx_underrun        = m5hal::i2c::TxUnderrun::Fill;
-    i2c_cfg.tx_fill_byte       = 0xFF;
-    i2c_cfg.stretch_timeout_ms = 100;
+    auto i2c_cfg = m5hal::i2c::SlaveBusConfig{}
+                       .setPinScl(22)
+                       .setPinSda(21)
+                       .setAddress(0x42)
+                       .setAddressIs10Bit(false)
+                       .setTxUnderrun(m5hal::i2c::TxUnderrun::Fill)
+                       .setTxFillByte(0xFF)
+                       .setStretchTimeoutMs(100);
     (void)i2c_cfg.getBusKind();
     (void)m5hal::i2c::TxUnderrun::Stretch;
 
-    m5hal::spi::SlaveBusConfig spi_cfg;
-    spi_cfg.pin_clk      = 18;
-    spi_cfg.pin_mosi     = 23;
-    spi_cfg.pin_miso     = 19;
-    spi_cfg.pin_cs       = 5;
-    spi_cfg.spi_mode     = 0;
-    spi_cfg.spi_order    = 0;
-    spi_cfg.controller   = -1;
-    spi_cfg.tx_fill_byte = 0;
+    auto spi_cfg = m5hal::spi::SlaveBusConfig{}
+                       .setPinClk(18)
+                       .setPinMosi(23)
+                       .setPinMiso(19)
+                       .setPinCs(5)
+                       .setSpiMode(m5hal::spi::Mode::Mode0)
+                       .setBitOrder(m5hal::spi::BitOrder::MsbFirst)
+                       .setController(-1)
+                       .setTxFillByte(0);
     (void)spi_cfg.getBusKind();
 
     m5hal::i2c::ISlaveBus* i2c_bus = nullptr;
@@ -1263,10 +1271,10 @@ static void checkSlaveTypes()
         (void)i2c_queue_acc.getConfig();
         (void)i2c_queue_acc.getBus();
         (void)i2c_queue_acc.write(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)i2c_queue_acc.beginAccess(1);
+        (void)i2c_queue_acc.beginAccess();
         (void)i2c_queue_acc.dispatchEvents();
         (void)i2c_queue_acc.acknowledgeEvents(m5hal::slave::SlaveEvent::FrameCompleted);
-        (void)i2c_queue_acc.endAccess(1);
+        (void)i2c_queue_acc.endAccess();
         (void)i2c_queue_acc.read(m5hal::data::DataSpan{buf, sizeof(buf)});
         (void)i2c_queue_acc.clearRx();
 
@@ -1276,9 +1284,9 @@ static void checkSlaveTypes()
         (void)reg_map.pointer();
         (void)reg_map.setOnRead(nullptr, nullptr);
         (void)reg_map.setOnWrite(nullptr, nullptr);
-        (void)reg_map.beginAccess(1);
+        (void)reg_map.beginAccess();
         (void)reg_map.inAccess();
-        (void)reg_map.endAccess(1);
+        (void)reg_map.endAccess();
         reg_map.beginExchange();
         reg_map.ingest(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
         (void)reg_map.composeReply(m5hal::data::DataSpan{buf, sizeof(buf)}, 0);
@@ -1293,16 +1301,15 @@ static void checkSlaveTypes()
 #endif
 
         m5hal::slave::StaticSlaveQueueStorage<8, 8, 2, 2> spi_storage;
-        m5hal::spi::SlaveAccessConfig spi_access_cfg;
-        spi_access_cfg.transaction_bytes = sizeof(buf);
+        auto spi_access_cfg = m5hal::spi::SlaveAccessConfig{}.setTransactionBytes(sizeof(buf));
         m5hal::spi::SpiSlaveAccessor spi_acc{*spi_bus, spi_storage.tx(), spi_storage.rx(), spi_access_cfg};
         (void)spi_acc.getConfig();
         (void)spi_acc.getBus();
         (void)spi_acc.write(m5hal::data::ConstDataSpan{buf, sizeof(buf)});
-        (void)spi_acc.beginAccess(1);
+        (void)spi_acc.beginAccess();
         (void)spi_acc.dispatchEvents();
         (void)spi_acc.acknowledgeEvents(m5hal::slave::SlaveEvent::FrameCompleted);
-        (void)spi_acc.endAccess(1);
+        (void)spi_acc.endAccess();
         (void)spi_acc.rxFrames().peekFrame();
         (void)spi_acc.clearRx();
     }

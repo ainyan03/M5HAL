@@ -30,19 +30,44 @@ result_t<void> TxAccessor::setConfig(const AccessConfig& cfg)
     return {};
 }
 
-result_t<void> TxAccessor::beginAccess(uint32_t timeout_ms)
+result_t<void> TxAccessor::beginAccess()
 {
-    return _beginOperationAccess(
-        _context, timeout_ms, bus::OperationMode::Tx,
-        [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Tx, remaining_ms); },
-        [&] { return getBus().unlockChannel(*this, Channel::Tx); },
-        [&](auto& context) { return getBus().beginOperation(context); });
+    return beginAccess(_context.config.lock_wait);
 }
 
-result_t<void> TxAccessor::endAccess(uint32_t timeout_ms)
+result_t<void> TxAccessor::beginAccess(bus::Wait wait)
 {
-    return _endOperationAccess(
-        _context, timeout_ms, [&](auto& context) { return getBus().endOperation(context); },
+    return beginWithInterval(wait, nullptr);
+}
+
+result_t<void> TxAccessor::beginWithin(const bus::OperationRuntime& interval)
+{
+    return beginWithInterval(interval.budget, &interval);
+}
+
+result_t<void> TxAccessor::beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval)
+{
+    return _beginOperationAccess(
+        _context, wait, bus::OperationMode::Tx,
+        [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Tx, remaining_ms); },
+        [&] { return getBus().unlockChannel(*this, Channel::Tx); },
+        [&](auto& context) { return getBus().beginOperation(context); }, interval);
+}
+
+result_t<void> TxAccessor::endAccess()
+{
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult TxAccessor::endAccessInternal()
+{
+    return _endTransferAccess(
+        _context,
+        [&](auto& context) {
+            auto result = getBus().endOperation(context);
+            return bus::detail::observedEndOperation(result.has_value() ? error::error_t::OK : result.error(),
+                                                     context.runtime.ending, context.runtime.ending_error);
+        },
         [&] { return getBus().unlockChannel(*this, Channel::Tx); });
 }
 
@@ -95,7 +120,7 @@ result_t<size_t> TxAccessor::write(data::Source& src, size_t len)
     _last_write_accepted = 0;
     const bool borrowed  = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
@@ -109,13 +134,7 @@ result_t<size_t> TxAccessor::write(data::Source& src, size_t len)
         // before a failing write must be visible so upstreams never re-send it.
         _last_write_accepted = _context.runtime.transfer_progress;
     }
-    if (!borrowed) {
-        auto ended = endAccess();
-        if (result.has_value() && !ended.has_value()) {
-            _last_write_accepted = result.value();
-            return m5::stl::make_unexpected(ended.error());
-        }
-    }
+    if (!borrowed) (void)endAccessInternal();
     return result;
 }
 
@@ -148,19 +167,44 @@ result_t<void> RxAccessor::setConfig(const AccessConfig& cfg)
     return {};
 }
 
-result_t<void> RxAccessor::beginAccess(uint32_t timeout_ms)
+result_t<void> RxAccessor::beginAccess()
 {
-    return _beginOperationAccess(
-        _context, timeout_ms, bus::OperationMode::Rx,
-        [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Rx, remaining_ms); },
-        [&] { return getBus().unlockChannel(*this, Channel::Rx); },
-        [&](auto& context) { return getBus().beginOperation(context); });
+    return beginAccess(_context.config.lock_wait);
 }
 
-result_t<void> RxAccessor::endAccess(uint32_t timeout_ms)
+result_t<void> RxAccessor::beginAccess(bus::Wait wait)
 {
-    return _endOperationAccess(
-        _context, timeout_ms, [&](auto& context) { return getBus().endOperation(context); },
+    return beginWithInterval(wait, nullptr);
+}
+
+result_t<void> RxAccessor::beginWithin(const bus::OperationRuntime& interval)
+{
+    return beginWithInterval(interval.budget, &interval);
+}
+
+result_t<void> RxAccessor::beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval)
+{
+    return _beginOperationAccess(
+        _context, wait, bus::OperationMode::Rx,
+        [&](uint32_t remaining_ms) { return getBus().lockChannel(*this, Channel::Rx, remaining_ms); },
+        [&] { return getBus().unlockChannel(*this, Channel::Rx); },
+        [&](auto& context) { return getBus().beginOperation(context); }, interval);
+}
+
+result_t<void> RxAccessor::endAccess()
+{
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult RxAccessor::endAccessInternal()
+{
+    return _endTransferAccess(
+        _context,
+        [&](auto& context) {
+            auto result = getBus().endOperation(context);
+            return bus::detail::observedEndOperation(result.has_value() ? error::error_t::OK : result.error(),
+                                                     context.runtime.ending, context.runtime.ending_error);
+        },
         [&] { return getBus().unlockChannel(*this, Channel::Rx); });
 }
 
@@ -208,7 +252,7 @@ result_t<size_t> RxAccessor::read(data::Sink& dst, size_t len)
 {
     const bool borrowed = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
@@ -217,12 +261,7 @@ result_t<size_t> RxAccessor::read(data::Sink& dst, size_t len)
     beginTransferStatus();
     auto result = getBus().read(_context, &dst, len);
     finishTransferStatus(result, len);
-    if (!borrowed) {
-        auto ended = endAccess();
-        if (result.has_value() && !ended.has_value()) {
-            return m5::stl::make_unexpected(ended.error());
-        }
-    }
+    if (!borrowed) (void)endAccessInternal();
     return result;
 }
 
@@ -235,18 +274,13 @@ result_t<size_t> RxAccessor::readUntil(uint8_t delim, uint8_t* dst, size_t max_l
 {
     const bool borrowed = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto result = data::readUntil(*this, delim, data::DataSpan{dst, max_len});
-    if (!borrowed) {
-        auto ended = endAccess();
-        if (result.has_value() && !ended.has_value()) {
-            return m5::stl::make_unexpected(ended.error());
-        }
-    }
+    if (!borrowed) (void)endAccessInternal();
     return result;
 }
 
@@ -254,18 +288,13 @@ result_t<size_t> RxAccessor::readableBytes(void)
 {
     const bool borrowed = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto result = getBus().readableBytes(_context);
-    if (!borrowed) {
-        auto ended = endAccess();
-        if (result.has_value() && !ended.has_value()) {
-            return m5::stl::make_unexpected(ended.error());
-        }
-    }
+    if (!borrowed) (void)endAccessInternal();
     return result;
 }
 
@@ -297,53 +326,51 @@ result_t<void> Accessor::setConfig(const AccessConfig& cfg)
     return _rx.setConfig(cfg);
 }
 
-result_t<void> Accessor::beginAccess(uint32_t timeout_ms)
+result_t<void> Accessor::beginAccess()
+{
+    return beginAccess(bus::detail::shorterWait(_tx.getConfig().lock_wait, _rx.getConfig().lock_wait));
+}
+
+result_t<void> Accessor::beginAccess(bus::Wait wait)
 {
     if (_combined_active || _tx.inAccess() || _rx.inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    const uint32_t start = runtime::millis();
-    auto tx_result       = _tx.beginAccess(timeout_ms);
+    // Check both channels before waiting on either: owning RX while waiting
+    // for another task's TX would otherwise hide a self-acquisition conflict.
+    if ((_tx.isBound() && _tx.getBus().channelOwnedByCurrentTask(Channel::Tx)) ||
+        (_rx.isBound() && _rx.getBus().channelOwnedByCurrentTask(Channel::Rx))) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    bus::OperationRuntime runtime;
+    runtime.begin(service::sharedNowUs(), wait, bus::OperationMode::TxRx);
+    auto tx_result = _tx.beginWithin(runtime);
     if (!tx_result.has_value()) {
         return tx_result;
     }
-    // Spend what is left of the budget on the RX lock so the call as a
-    // whole honours timeout_ms (an infinite budget stays infinite).
-    uint32_t remaining = timeout_ms;
-    if (timeout_ms != 0 && timeout_ms != types::TIMEOUT_FOREVER) {
-        const uint32_t elapsed = runtime::millis() - start;
-        remaining              = (elapsed < timeout_ms) ? (timeout_ms - elapsed) : 0;
-    }
-    auto rx_result = _rx.beginAccess(remaining);
+    auto rx_result = _rx.beginWithin(runtime);
     if (!rx_result.has_value()) {
-        (void)_tx.endAccess();  // rollback; the primary (rx) error takes priority
+        (void)_tx.endAccessInternal();
         return rx_result;
     }
     _combined_active = true;
     return {};
 }
 
-result_t<void> Accessor::endAccess(uint32_t timeout_ms)
+result_t<void> Accessor::endAccess()
+{
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult Accessor::endAccessInternal()
 {
     if (!_combined_active) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
     }
-    const uint32_t start = runtime::millis();
-    auto rx_result       = _rx.endAccess(timeout_ms);
-    uint32_t remaining   = timeout_ms;
-    if (timeout_ms != 0 && timeout_ms != types::TIMEOUT_FOREVER) {
-        const uint32_t elapsed = runtime::millis() - start;
-        remaining              = elapsed < timeout_ms ? timeout_ms - elapsed : 0;
-    }
-    auto tx_result   = _tx.endAccess(remaining);
+    auto rx_result   = bus::detail::AccessEnd::finish(_rx);
+    auto tx_result   = bus::detail::AccessEnd::finish(_tx);
     _combined_active = false;
-    if (!rx_result.has_value()) {
-        return rx_result;
-    }
-    if (!tx_result.has_value()) {
-        return tx_result;
-    }
-    return {};
+    return bus::detail::combineEndResults(rx_result, tx_result);
 }
 
 result_t<bus::TransferStatus> Accessor::getLastTransferStatus(void) const
@@ -424,23 +451,35 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
     bool opened_tx         = false;
     bool opened_rx         = false;
 
+    const auto wait = tx_len == 0   ? _rx.getConfig().lock_wait
+                      : rx_len == 0 ? _tx.getConfig().lock_wait
+                                    : bus::detail::shorterWait(_tx.getConfig().lock_wait, _rx.getConfig().lock_wait);
+    bus::OperationRuntime runtime;
+    runtime.begin(service::sharedNowUs(), wait, bus::OperationMode::TxRx);
+
     auto begin = [&]() -> result_t<void> {
+        if ((tx_len != 0 && !borrowed_tx && _tx.isBound() && _tx.getBus().channelOwnedByCurrentTask(Channel::Tx)) ||
+            (rx_len != 0 && !borrowed_rx && _rx.isBound() && _rx.getBus().channelOwnedByCurrentTask(Channel::Rx))) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
         if (tx_len != 0 && !borrowed_tx) {
-            auto tx_result = _tx.beginAccess();
+            auto tx_result = _tx.beginWithin(runtime);
             if (!tx_result.has_value()) {
                 return tx_result;
             }
+            _tx._context.runtime.limitQueueWait(runtime.started_us, runtime.budget);
             opened_tx = true;
         }
         if (rx_len != 0 && !borrowed_rx) {
-            auto rx_result = _rx.beginAccess();
+            auto rx_result = _rx.beginWithin(runtime);
             if (!rx_result.has_value()) {
                 if (opened_tx) {
-                    (void)_tx.endAccess();
+                    (void)_tx.endAccessInternal();
                     opened_tx = false;
                 }
                 return rx_result;
             }
+            _rx._context.runtime.limitQueueWait(runtime.started_us, runtime.budget);
             opened_rx = true;
         }
         return {};
@@ -470,19 +509,13 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
         return getBus().transfer(_tx._context, _rx._context, &src, tx_len, &dst, rx_len);
     };
 
-    auto end = [&]() -> result_t<void> {
-        result_t<void> rx_result{};
+    auto end = [&]() {
         if (opened_rx) {
-            rx_result = _rx.endAccess();
+            (void)_rx.endAccessInternal();
         }
-        result_t<void> tx_result{};
         if (opened_tx) {
-            tx_result = _tx.endAccess();
+            (void)_tx.endAccessInternal();
         }
-        if (!rx_result.has_value()) {
-            return rx_result;
-        }
-        return tx_result;
     };
 
     auto begun = begin();
@@ -507,10 +540,7 @@ result_t<bus::TransferTotals> Accessor::transfer(data::Source& src, size_t tx_le
         _last_transfer_status.error      = result.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
     }
-    auto ended = end();
-    if (result.has_value() && !ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
+    end();
     return result;
 }
 
@@ -563,6 +593,8 @@ bus::IAccessor* IBus::operationOwner(bus::OperationContext<AccessConfig>& contex
 
 result_t<void> IBus::beginOperation(bus::OperationContext<AccessConfig>& context)
 {
+    if (!context.config.ioWaitsRepresentable()) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+
     auto* slot = operationSlot(context);
     bus::IAccessor* owner =
         context.runtime.mode == bus::OperationMode::Tx   ? _tx_lock_owner.load(std::memory_order_relaxed)
@@ -720,6 +752,13 @@ result_t<void> IBus::releaseAccessLock(bus::IAccessor& owner)
     return unlockChannel(owner, Channel::TxRx);
 }
 
+bool IBus::channelOwnedByCurrentTask(Channel ch) const
+{
+    const auto task = runtime::currentTaskId();
+    return task != nullptr && ((hasChannel(ch, Channel::Tx) && _tx_lock_task.load(std::memory_order_acquire) == task) ||
+                               (hasChannel(ch, Channel::Rx) && _rx_lock_task.load(std::memory_order_acquire) == task));
+}
+
 result_t<void> IBus::lockChannel(bus::IAccessor& owner, Channel ch, uint32_t timeout_ms)
 {
     if (!hasChannel(ch, Channel::Tx) && !hasChannel(ch, Channel::Rx)) {
@@ -729,6 +768,9 @@ result_t<void> IBus::lockChannel(bus::IAccessor& owner, Channel ch, uint32_t tim
         return m5::stl::make_unexpected(error::error_t::CLOSED);
     }
 
+    if (channelOwnedByCurrentTask(ch)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     const uint32_t start = runtime::millis();
     if (hasChannel(ch, Channel::Tx)) {
         auto locked = _tx_mutex.lock(timeout_ms);
@@ -795,8 +837,8 @@ result_t<void> IBus::lockChannel(bus::IAccessor& owner, Channel ch, uint32_t tim
 result_t<void> IBus::tryAcquireCloseBarrier(void)
 {
     const void* current = runtime::currentTaskId();
-    if (_tx_lock_task.load(std::memory_order_relaxed) == current ||
-        _rx_lock_task.load(std::memory_order_relaxed) == current) {
+    if (current != nullptr && (_tx_lock_task.load(std::memory_order_relaxed) == current ||
+                               _rx_lock_task.load(std::memory_order_relaxed) == current)) {
         return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
     }
     auto tx_locked = _tx_mutex.lock(0);
@@ -899,7 +941,8 @@ QuiescenceGrant IBus::tryAcquireOppositeChannel(bus::IAccessor* owner, Channel e
     // thread already holds is undefined behavior on POSIX
     // std::timed_mutex. Busy either way: the opposite channel is genuinely
     // in use from this caller's point of view.
-    if (opposite_task_slot.load(std::memory_order_relaxed) == runtime::currentTaskId()) {
+    const auto current = runtime::currentTaskId();
+    if (current != nullptr && opposite_task_slot.load(std::memory_order_relaxed) == current) {
         return grant;  // not granted
     }
 

@@ -70,8 +70,7 @@ public:
     }
 
 protected:
-    result_t<size_t> writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
-                                  size_t len) override;
+    result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
 
     bus::CloseOutcome closeBackend(void) override
     {
@@ -86,13 +85,14 @@ private:
     bus::CloseOutcome teardownBackend(void);
     void onRxReady();
 
-    static TickType_t ticks(uint32_t timeout_ms)
+    static result_t<TickType_t> ticks(uint32_t timeout_ms)
     {
         return ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
     }
 
     tinyusb_cdcacm_itf_t _itf = TINYUSB_CDC_ACM_0;
     SemaphoreHandle_t _rx_sem = nullptr;
+    bool _tx_pending_flush    = false;
     bool _installed           = false;
     bool _driver_owned        = false;
 };

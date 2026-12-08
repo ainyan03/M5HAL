@@ -32,6 +32,13 @@ using FakeBusConfig = IBusConfig;
 
 class FakeBus : public IBus {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::i2s::AccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     m5::hal::v2::result_t<void> init(const FakeBusConfig& cfg)
     {
         if (cfg.pin_bclk < 0 || cfg.pin_ws < 0 || (cfg.pin_dout < 0 && cfg.pin_din < 0)) {
@@ -212,7 +219,7 @@ TEST(I2sBusFacade, WriteForwardedToBackend)
 
     const uint8_t payload[] = {0x01, 0x02, 0x03, 0x04};
     v2::data::MemorySource src{v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::TxAccessor tx{facade, acc};
     auto r = tx.write(src, sizeof(payload));
     ASSERT_TRUE(r.has_value());
@@ -229,7 +236,7 @@ TEST(I2sBusFacade, WritableBytesForwardedToBackend)
     cfg.tx_buffer_size = 4096;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::TxAccessor tx{facade, acc};
     auto r = tx.writableBytes();
     ASSERT_TRUE(r.has_value());
@@ -359,7 +366,7 @@ TEST(I2sBusView, StaticPolicyCommitIsNoop)
     v2::test::bus_contract::expectStaticCommitSurface(hal.I2S);
 }
 
-TEST(I2sBusView, LogicalAcquireSurfaceExistsButIsStaticPolicy)
+TEST(I2sBusView, LogicalAcquireSharesPortableBus)
 {
     v2::i2s::FakeHal hal;
     v2::i2s::LogicalBusConfig req;
@@ -369,7 +376,33 @@ TEST(I2sBusView, LogicalAcquireSurfaceExistsButIsStaticPolicy)
     v2::i2s::LogicalBusConfig unset_pin = req;
     unset_pin.pin_bclk                  = -1;
 
-    v2::test::bus_contract::expectStaticLogicalAcquireContract(hal.I2S, req, unset_pin);
+    v2::test::bus_contract::expectStaticLogicalAcquireContract<v2::i2s::BusTraits>(hal.I2S, req, unset_pin);
+}
+
+TEST(I2sAccessor, InvalidFormatIsRejectedBeforeStartingEitherChannel)
+{
+    v2::i2s::Bus facade;
+    v2::i2s::FakeBusConfig bus_cfg;
+    bus_cfg.pin_bclk = 4;
+    bus_cfg.pin_ws   = 5;
+    bus_cfg.pin_dout = 6;
+    bus_cfg.pin_din  = 7;
+    auto initialized = v2::i2s::initFakeFacade(facade, bus_cfg);
+    ASSERT_TRUE(initialized.has_value()) << v2::error::toString(initialized.error());
+
+    const auto invalid = v2::i2s::AccessConfig{}.setBitsPerSample(24);
+    v2::i2s::Accessor dev{facade, invalid};
+    auto begun = dev.beginAccess(v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_FALSE(dev.inAccess());
+
+    auto configured = dev.setConfig(v2::i2s::AccessConfig{}.setChannels(3));
+    ASSERT_FALSE(configured.has_value());
+    EXPECT_EQ(configured.error(), v2::error::error_t::INVALID_ARGUMENT);
+    configured = dev.setConfig(v2::i2s::AccessConfig{}.setChannels(1));
+    ASSERT_TRUE(configured.has_value()) << v2::error::toString(configured.error());
+    EXPECT_EQ(dev.getConfig().channels, 1u);
 }
 
 // Co-own: a TxAccessor built from the acquire temporary keeps the bus alive
@@ -382,7 +415,7 @@ TEST(I2sBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_bclk = 8;
     cfg.pin_ws   = 9;
     cfg.pin_dout = 10;
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
 
     // Co-own straight from the acquire temporary (no `*value()` deref).
     v2::i2s::TxAccessor tx{hal.I2S.acquire(cfg).value(), acc};
@@ -406,7 +439,7 @@ TEST(I2sBusFacade, ReadForwardedToBackend)
     // Prime the FIFO via a write, then read it back through the facade.
     const uint8_t payload[] = {0x10, 0x20, 0x30, 0x40};
     v2::data::MemorySource src{v2::data::ConstDataSpan{payload, sizeof(payload)}};
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::Accessor io{facade, acc};
     ASSERT_TRUE(io.write(src, sizeof(payload)).has_value());
 
@@ -428,7 +461,7 @@ TEST(I2sBusFacade, ReadableBytesForwardedToBackend)
     cfg.pin_din  = 7;  // RX wired so readableBytes is meaningful
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::Accessor io{facade, acc};
     // Empty FIFO -> 0 readable.
     auto r0 = io.readableBytes();
@@ -459,7 +492,7 @@ TEST(I2sBusFacade, TxOnlyRejectsReadAndReportsZeroReadable)
     cfg.pin_din  = -1;  // TX-only wiring
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::RxAccessor rx{facade, acc};
     uint8_t out[4] = {};
     v2::data::MemorySink sink{v2::data::DataSpan{out, sizeof(out)}};
@@ -485,7 +518,7 @@ TEST(I2sBusFacade, RxOnlyRejectsWriteAndReportsZeroWritable)
     cfg.pin_din  = 6;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::TxAccessor tx{facade, acc};
     const uint8_t payload[] = {0x01, 0x02, 0x03, 0x04};
     v2::data::MemorySource src{v2::data::ConstDataSpan{payload, sizeof(payload)}};
@@ -510,7 +543,7 @@ TEST(I2sRxAccessor, ReadDrainsBus)
     cfg.pin_din  = 7;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     // Prime the FIFO directly through a TX accessor, then drain via RX accessor.
     v2::i2s::TxAccessor tx{facade, acc};
     const uint8_t payload[] = {0xAA, 0xBB, 0xCC, 0xDD};
@@ -534,7 +567,7 @@ TEST(I2sRxAccessor, ReadableBytesReportsBuffered)
     cfg.pin_din  = 7;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::RxAccessor rx{facade, acc};
     auto empty = rx.readableBytes();
     ASSERT_TRUE(empty.has_value());
@@ -559,7 +592,7 @@ TEST(I2sRxBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_bclk = 30;
     cfg.pin_ws   = 31;
     cfg.pin_din  = 32;
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
 
     v2::i2s::RxAccessor rx{hal.I2S.acquire(cfg).value(), acc};
     EXPECT_EQ(rx.getBusConfig().getBusKind(), v2::types::bus_kind_t::I2S);
@@ -577,14 +610,15 @@ TEST(I2sFullDuplex, WriteThenReadRoundTrips)
     cfg.pin_din  = 43;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::TxAccessor tx{facade, acc};
     v2::i2s::RxAccessor rx{facade, acc};
 
     // TX and RX hold independent channel locks: holding the TX window open must
     // not block taking the RX window (a single-mutex bus would deadlock here).
-    ASSERT_TRUE(tx.beginAccess(0).has_value());
-    ASSERT_TRUE(rx.beginAccess(0).has_value()) << "RX lock must be independent of the held TX lock";
+    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value())
+        << "RX lock must be independent of the held TX lock";
     ASSERT_TRUE(rx.endAccess().has_value());
     ASSERT_TRUE(tx.endAccess().has_value());
 
@@ -611,7 +645,7 @@ TEST(I2sFullDuplex, BundledAccessorRoundTrips)
     cfg.pin_din  = 47;
     ASSERT_TRUE(v2::i2s::initFakeFacade(facade, cfg).has_value());
 
-    v2::i2s::AccessConfig acc;
+    v2::i2s::AccessConfig acc{};
     v2::i2s::Accessor dev{facade, acc};
 
     const uint8_t payload[] = {0x55, 0x66, 0x77, 0x88};

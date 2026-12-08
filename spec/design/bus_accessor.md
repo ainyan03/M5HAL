@@ -37,13 +37,13 @@ Bus は **Accessor を所有・生成しない**。利用者が Bus と Accessor
 - I/Oごとの同期結果と `TransferStatus` の更新
 
 Accessはlockだけではない。開始時にlockを取得してAccess全体に必要な設定・backend状態を確立し、終了時に最後の
-I/O完了、backend終了、lock解放までを行う。最外Access一回につきBus hookを各一回だけ呼ぶ。
+I/O完了、backend終了、lock解放までを行う。Access一回につきBus hookを各一回だけ呼ぶ。
 
 ```text
-beginAccess(timeout)
+beginAccess(wait)
   context runtime初期化 → lock取得 → beginOperation(context) [検査・slot登録] → beginOperationBackend(context)
   transfer / read / write ... （各I/Oが自身の結果を返す）
-endAccess(timeout)
+endAccess()
   outstanding I/O完了 → endOperation(context) → endOperationBackend(context) → Context失効 → lock解放
 ```
 
@@ -56,13 +56,83 @@ kindごとのwire効果は同じhook名の実装差として表す。
 | kind / role | Access中のbackend保証 |
 |---|---|
 | SPI master | `beginOperation`でCSをassertし、`endOperation`でdeassertする。複数transferで一つのCS frameを構成できる |
-| I2C master | busを占有する。一つのAccess内に複数の独立したSTART〜STOP transferを置ける。target address、wire timeout、frequencyは物理transferの入力として各transfer直前に検証・cached適用する |
+| I2C master | busを占有する。一つのAccess内に複数の独立したSTART〜STOP transferを置ける。target address、`stall_limit`、frequencyは物理transferの入力として各transfer直前に検証・cached適用する |
 | UART / I2S / PDM | 方向別channelを占有し、必要な設定・flush/drainを開始終了hookで行う |
 | I2C / SPI slave | `beginAccess`で外部masterからの受付を開始し、`endAccess`で受付停止・進行中frameの有界cleanupを行う |
 
 **共有の単位 (契約)**: `Bus` はスレッド間で共有してよいが、**`Accessor` は共有してはならない**
 (スレッドごとにAccessorを作って同じBusへbindする)。UART/I2SのTXとRXは独立channel lockなので、
 `TxAccessor` / `RxAccessor`は同時にAccessを持てる。
+
+## 待ちの設定
+
+master / stream の AccessConfig は既定値で構築できる。例えば `i2c::MasterAccessConfig cfg{};` で
+構成を始める。`bus::Wait` は `WaitFor::ms(n)`、`WaitFor::us(n)`、`WaitForever{}` から構築できる。
+設定を渡さずに作ったAccessorは、bind後も `setConfig` まで開始時に `INVALID_STATE` となる。
+開発ビルドは同じ不足をassertで示す。
+
+| 待ち | 設定箇所 | 既定 | 満了 |
+| --- | --- | --- | --- |
+| 確保の待ち | master・stream の AccessConfig の `lock_wait`。I2C のバス単位の probe は呼び出し引数 | 無限 | 確保できず、通信は未着手。remote ではローカル要求キューに入れる前のみ未着手と判断できる |
+| slave 受付開始 | `beginAccess(bus::Wait)` の呼び出し引数 | ロックを即時試行。取得後の準備はバックエンドの有限予算 | [slave の開始結果](slave_queue.md#受付開始の結果)を参照 |
+| I/O の窓 | UART の `first_byte_timeout`・`inter_byte_timeout`・`write_timeout`、I2S の `read_timeout`・`write_timeout`、PDM の `read_timeout` | 各kindの既定の有限値 | 受信は0を含む短い成功。送信は受理済み量を返し、空でない書き込みでバッファ待ちが満了し受理が0なら `TIMEOUT_ERROR` |
+| 線の停止 | I2C AccessConfig の `stall_limit` | 連続35 ms (SMBus tTIMEOUT の上限、`M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US`) を実効上限までに制限して切上げ。固定タイマ・借用先は [I2C の規則](i2c.md) に従う | その取引を失敗として扱う |
+| slave受付終了の猶予 | SlaveBusConfig の `end_wait` | 1000 ms | 進行中の取引の中止と終了失敗 |
+
+master / stream の `beginAccess()`、`ScopedAccess(acc)`、単発の通信は `lock_wait` を使う。
+`beginAccess(bus::Wait)`、`ScopedAccess(acc, bus::Wait)`、`probe(addr, wait, freq)` で確保だけを
+上書きできる。UART/I2S の複合Accessは両方向で短い方の確保待ちを共有する。
+最初の取得試行は `WaitFor::ms(0)` でも行う。内部の単位に表現できない有限値は
+`UNSUPPORTED`。変換は切上げで、無限の番兵を有限待ちに流用しない。
+
+完了の待ち、後始末、回復、SDKの安全網はHALが扱う。I2C処理時間の目安は
+**確保 + 線の上の時間 + 停止上限 × 停止しうる回数 + 内部処理の時間** で、所要時間の保証値ではない。
+数ms以内に制御を返す必要がある場合は、別タスクで実行して完了を観測する。
+I2C SDKやremoteの応答喪失の待ちは各kindの仕様を参照。
+
+再送できるのは、HALが未着手を確認できる場合、またはデバイスドライバが操作の冪等性を知っている場合。
+要求送出後に応答を失うと実行結果は不明になる。I/O後のセンサー変換、EEPROM書き込み周期、
+コマンド再試行の待ちはデバイスドライバの責務であり、その間は共有バスを手放す。
+
+slave の確保待ちは `beginAccess(bus::Wait)` で指定する。受付終了の既定値は `endAccess(bus::Wait)` で上書きできる。
+`commitBuses` と `swapPending` の明示の待ちは割当・入替用で、通信の待ちとは独立する。
+
+## 通信結果とAccessの終了結果
+
+I2C / SPI / UART / I2S / PDM の `transfer`、`read`、`write` などは `result_t<T>` を返す。
+`has_value()` はその呼出しが担当したデータ授受の成功を示し、`value()` で値を読む。
+データ取得後にSTOPだけが失敗した場合も、取得できた値を成功として返す。
+一時Accessの終了失敗を、直前の通信結果へ畳み込まない。
+
+全kindの `endAccess()` / `ScopedAccess::finish()` は `result_t<void>` を返す。
+`has_value()` で終了の成功を確かめ、失敗時は `error()` で負のエラーコードを読む。
+公開の詳細状態照会は提供しない。
+取得した区間を保持しているかは `ScopedAccess::has_value()` で確認する。
+取得失敗の詳細は `error()` で負のエラーコードを読む。
+
+公開の終了エラーは次の優先順で決める。
+
+1. 終了が担当する未完了I/O待ち・終了処理の操作エラー。
+2. 操作エラーがなければ後始末の負のエラーコード。
+3. コードのない `Stuck` は `UNKNOWN_ERROR`。
+4. コードのない `Unknown` は成功。終了の明確な成否を返す契約のもと、NACK後にSTOPを出して
+   線が戻っていてもbackendが成否を分離して申告できない間の扱いである。線の確認処理はまだ実装していない。
+
+正の未完了状態は `UNKNOWN_ERROR` に正規化し、公開の失敗結果に正の値を出さない。
+`EndResult` / `EndState` はremote・bytecode・backend合成用の内部モデルとして保持する。
+一時Accessの後始末の失敗は報告しない。後始末でリソースを使用できる状態に戻せなければ
+Busを使用不能にし、次の取得でbackendの回復または状態確認を試みる。回復できなかった入口は、
+その回の回復エラーを返す。利用状況が変われば、さらに後の入口で回復できる。
+
+明示のI2C Accessでは、通信中に判明した終端失敗を `finish()` / `endAccess()` まで保持する。
+その後の通信が回復しても、既知の失敗は残る。失敗コードのない `Unknown` は、後続の正常な終端で
+`Released` と確定できる。直前I/Oのtotals・completion・stageは `TransferStatus` に保持する。
+デストラクタによる終了では戻り値を取得できない。結果を確認するときは `finish()` を使う。
+
+unlock自体の失敗で所有権が不明な場合は、引き続きAccess取得を拒否する。
+
+`bus::TransferResult<T>` はremote / bytecode内部で操作・終端・段階を運ぶモデルとして残す。
+通信の公開戻り値はデータ授受に対応する単一の結果である。
 
 ## backend hook の段階実装 (デフォルト実装連鎖)
 
@@ -100,20 +170,21 @@ producer/workerをquiesceしてからchecked入口へ戻る。
 m5::hal::v2::i2c::MasterAccessor accessor{i2c_bus, acc_cfg};
 
 // 単発: sugar 内部で beginAccess → transfer → endAccess
-accessor.writeRegister(REG_CTRL, VAL_MODE);
+accessor.writeRegister8(REG_CTRL, VAL_MODE);
 
 // 連続 atomic: ScopedAccess で一つのAccessを保持
 {
-    m5::hal::v2::bus::ScopedAccess access{accessor, 100};
-    if (access.has_error()) { /* lock 競合 (timeout) */ return; }
-    accessor.writeRegister(REG_CTRL, VAL_MODE);
-    accessor.readRegister(REG_DATA, dst_span);
+    m5::hal::v2::bus::ScopedAccess access{accessor};
+    if (!access.has_value()) { /* access.error() で原因を確認 */ return; }
+    accessor.writeRegister8(REG_CTRL, VAL_MODE);
+    auto received = accessor.readRegister(REG_DATA, dst_span);
+    if (!received.has_value()) { /* Report received.error(). */ }
 }  // ここで endAccess
 ```
 
 - 単発sugarは一時Accessを開閉する
 - 明示Access中のsugarはそのAccessをborrowする
-- `ScopedAccess::finish(timeout)`を使うとdestructorでは報告できない終了errorも観測できる
+- デストラクタはAccessを閉じる。終了エラーを確認するには `ScopedAccess::finish()` を呼ぶ。終了でBusが使用不能になった場合は、次の取得で回復を試みる。
 
 SPIではAccessそのものがCS frameである。
 
@@ -121,13 +192,21 @@ SPIではAccessそのものがCS frameである。
 m5::hal::v2::spi::MasterAccessor dev{spi_bus, spi_cfg};
 
 // 単発: CS はこの write の前後だけ assert される
-dev.write(tx_span);
+auto written = dev.write(tx_span);
+if (!written.has_value()) { /* Report written.error(). */ return; }
 
 // 複数 transfer で CS を維持する場合
-dev.beginAccess();
-dev.write(command_span);
-dev.write(data_span);
-dev.endAccess();
+auto begun = dev.beginAccess();
+if (!begun.has_value()) { /* Report begun.error(). */ return; }
+auto command = dev.write(command_span);
+if (command.has_value()) {
+    auto payload = dev.write(data_span);
+    if (!payload.has_value()) { /* Report payload.error(). */ }
+} else {
+    /* Report command.error(). */
+}
+auto ended = dev.endAccess();
+if (!ended.has_value()) { /* Report ended.error(). */ }
 ```
 
 raw lock APIと`ScopedLock`は公開しない。Busの`transfer` / `waitTransfer`はbackend実装と
@@ -137,7 +216,7 @@ Accessor coreのseamであり、通常利用者はtyped Accessor経由で呼ぶ�
 ## Bus の保持
 
 bus の入手・共有は **全 kind 共通の所有レジストリモデル**。I2C / SPI はさらに intent 駆動の
-HW 割当を持つ。UART / I2S / PDM は同じ `commitBuses()` / `hardwareInUse()` / logical acquire
+HW 割当を持つ。UART / I2S / PDM は同じ `commitBuses(wait)` / `hardwareInUse()` / logical acquire
 surface を持つが、現時点では static-backend policy で運用する。
 
 ### 全 kind = domain-local所有レジストリ — `hal.<KIND>`
@@ -147,12 +226,12 @@ I2C / SPI / UART / I2S / PDM はすべて、**`Hal`の`ResourceDomain`が所有�
 利用者は物理配線 (ピン) で `acquire(cfg)` し、所有権を持つ `shared_ptr` を取得する:
 
 ```cpp
-auto i2c  = M5_Hal.I2C.acquire(m5hal::i2c::BusConfig{m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}});
+auto i2c  = M5_Hal.I2C.acquire(m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21));
 auto spi  = M5_Hal.SPI.acquire(spi_cfg);    // identity = CLK / MOSI / MISO
-auto uart = M5_Hal.UART.acquire(m5hal::uart::BusConfig{m5hal::uart::Tx{17}, m5hal::uart::Rx{16}});
+auto uart = M5_Hal.UART.acquire(m5hal::uart::BusConfig{}.setPinTx(17).setPinRx(16));
 auto i2s  = M5_Hal.I2S.acquire(i2s_cfg);    // identity = BCLK / WS / DOUT / DIN
 auto pdm  = M5_Hal.PDM.acquire(pdm_cfg);     // identity = CLK / DIN
-if (!i2c) { /* backend init 失敗 / OUT_OF_RESOURCE / NOT_CONNECTED (init()/connect() 前の自作 Hal — M5_Hal では発生しない) */ }
+if (!i2c.has_value()) { /* Report i2c.error(). */ return; }
 m5hal::i2c::MasterAccessor dev{i2c.value(), acc_cfg};  // shared_ptr 直渡し = accessor が bus を co-own
 ```
 
@@ -170,10 +249,9 @@ m5hal::i2c::MasterAccessor dev{i2c.value(), acc_cfg};  // shared_ptr 直渡し =
   `acquire(cfg, native::borrowed(resource))` / `acquire(cfg, native::managed(resource))`を追加できる。
   `Native` / `Path` tokenはそのnative identityを表す。未対応policyを全providerが受理するとは限らず、
   bus取得用の`attach` / `open`は公開しない。
-  pin の `-1` sentinel も他の値と同様に identity の一部として比較し、BusView は未指定roleを理由に
-  事前拒否しない。その構成で動作可能かは選択backendの `init()` が判定し、失敗したbusはregistryへ
-  登録されない。これにより、backend既定配線を使う全pin未指定configや、特定roleを物理出力しない
-  backendを共通identity機構の外へ追い出さない。
+  portable 取得では pin の `-1` も identity の値として比較し、各 provider が配線の可否を判定する。
+  init に失敗した bus は登録されない。ローカルの I2C / SPI 論理取得は identity を作る前に
+  固定配線の補完と検証を行い、必須ピンがなければ `INVALID_ARGUMENT` を返す。
   remote keyはconnection ownerが発行するnonzero 64-bit session generationとexact targetを含み、
   reconnect後の同じtargetを旧sessionと同一視しない。remoteはportable `BusConfig`だけをwireへ送り、
   native ownership policyは送信前に`UNSUPPORTED`で拒否する。
@@ -226,13 +304,14 @@ m5hal::i2c::MasterAccessor dev{i2c.value(), acc_cfg};  // shared_ptr 直渡し =
 
 ```cpp
 auto bus = hal.I2C.acquire(cfg);
-if (!bus) { /* handle error */ }
+if (!bus.has_value()) { /* Report bus.error(). */ return; }
 {
     m5hal::i2c::MasterAccessor device{bus.value(), access_cfg};
     // use device
 }  // Accessor の co-own を先に終える
 auto closed = hal.I2C.close(bus.value());
-// success: bus.value() == nullptr; BUSY: alias/Accessor/close がまだ競合中
+if (!closed.has_value()) { /* Report closed.error(). */ return; }
+// On success bus.value() == nullptr.
 ```
 
 外部 identity を持つ bus は proxy と registry で同じ `BusLifecycle` を共有する。状態遷移は次の
@@ -266,11 +345,13 @@ master/slave切替等の再構成はこの形を使う。registryから`acquire(
 - **直接構築も可**: `<kind>::Bus bus; bus.init(cfg);` も引き続き可能 (acquire はインターン共有が要るときの
   導線)。無印 `<kind>::Bus` はbuildで選ばれたproviderへのfacadeで、portable `BusConfig`を受ける。
   特定providerの固有初期化が必要な場合だけ`Bus_<variant>::init(...)`をadvanced escape hatchとして使う
-  ([variants.md](variants.md) §facade kind / 各 kind の spec)。
+  ([variants.md](variants.md) §facade kind / 各 kind の spec)。直接構築した `i2c::Bus_software` などには、
+  `bindLocalResources(hal.resourceDomain().localResources())` で GPIO とサービスを持つ domain を渡してから `init` する。
 
 ### I2C / SPI: intent 駆動の HW 割当
 
-I2C / SPI は上記に加え `acquire(LogicalBusConfig{pins, intent})` + 明示 `commitBuses()` で
+I2C / SPI は上記に加え、ピンと `setIntent(intent)` を指定した `LogicalBusConfig` を
+`acquire(cfg)` に渡し、明示的に `commitBuses(wait)` を呼ぶことで
 HW コントローラ割当を遅延解決し、ロック下で backend を hot-swap (reassign) できる。
 portable `acquire(cfg)` はbuildで選ばれたproviderを使う。native resourceを明示する取得は、対応providerの
 `acquire(cfg, native::borrowed(...))` / `native::managed(...)`で表し、intent管理対象にはならない。
@@ -280,17 +361,46 @@ portable `acquire(cfg)` はbuildで選ばれたproviderを使う。native resour
 ### UART / I2S / PDM: static-backend policy
 
 UART / I2S / PDM も `BusView` の形は I2C / SPI と揃える (実装は共有 — §BusView の実装共有)。つまり
-`commitBuses()` は呼べるが no-op、`hardwareInUse()` は 0 (`BusTraits::MANAGED_ALLOCATION = false`)、
-`acquire(LogicalBusConfig)` は surface とintent validationだけを持つ。
-logical request はpin値によらずbackend未提供なら`NOT_IMPLEMENTED`、`AllocationIntent` の
-require/forbid衝突は `INVALID_ARGUMENT`。実際の bus 生成はportable `acquire(cfg)` が担い、providerは
-buildのwinner bindingで固定される。UART/I2S/PDMへcontroller allocation policyを追加する場合も、利用者が覚える
-top-level API名は変えない。
+`commitBuses(wait)` は呼べるが no-op、`hardwareInUse()` は 0 (`BusTraits::MANAGED_ALLOCATION = false`)、
+`acquire(LogicalBusConfig)` は、ローカルでは同じピンの portable `acquire(cfg)` に委譲する。
+既定の intent とハードウェアの要求・優先を受ける。ハードウェアの禁止、特定 controller、
+周波数の条件や、選択できない能力の要求・優先は `UNSUPPORTED`。
+require/forbid の衝突は `INVALID_ARGUMENT`。remote でも同じ検査を送信前に行い、受理したピンは接続先で取得する。
+logical が持たない UART の RTS/CTS やバッファ長、I2S の MCLK、バッファ長や role は portable の既定値になる。
+同一ピンで取得済みの設定と既定値が食い違う場合、取得は `INVALID_STATE` になり得る。
+Arduino と POSIX の UART には portable の取得経路がないため、ローカルの logical 取得も `UNSUPPORTED` になる。
+
+ストリームの Accessor は利用する方向で選ぶ。UART・I2S の片方向は `TxAccessor` / `RxAccessor`、
+両方向は `Accessor` を使い、必要なときは `tx()` / `rx()` で片方向を得る。PDM は現在 `RxAccessor` を提供する。
+
+### native resource を借りる場合
+
+貸す側が初期化、ピン・線路・バッファの構成、寿命、M5HAL 外の利用との排他を担う。
+
+| provider・借用対象 | M5HAL が呼ぶ native API | 貸す側に残す操作と制約 |
+|---|---|---|
+| Arduino UART / `HardwareSerial`、`Stream` | ESP32・ESP8266 の `HardwareSerial::operator bool` で開始確認、`available`、`read`、`write`、`availableForWrite` (提供時)、TX の `flush` | `begin`、`end`、`setTimeout`、RX/TX バッファの設定。設定済みの baud・線路形式は `AccessConfig` で適用も照合もしない |
+| POSIX UART / `NativeFd` | `dup` 相当、取得時の `tcgetattr` / `F_GETFL`、`select`、`ioctl(FIONREAD)`、`read`、`write`、複製 fd の `close` | raw I/O、`VMIN=0` / `VTIME=0`、TX 可能な fd には `O_NONBLOCK` を設定する。読み出し専用 fd はブロッキングでもよい。条件外は `INVALID_STATE`。termios・速度・fd の状態フラグを変更しない |
+| Arduino I2C / `TwoWire` | ESP32 では開始状態と Wire の容量を取得時に照会。Access ごとに `setClock`、転送 API、照会可能な timeout の退避・設定・復元 | `begin`、`end`、`setBufferSize`。貸している間はバッファを変更しない。取得した容量か、照会できない core の保証下限を使う。Access 後は最後の周波数が残る |
+| Arduino SPI / `SPIClass` | `SPIClass::beginTransaction`、転送 API、`SPIClass::endTransaction` | `begin`、`end`、ピン設定。core の内部で周辺回路をどう再設定するかは core の契約による |
+| ESP-IDF gen5 I2C / `NativeMasterBus` | device handle の追加・削除、転送 API。障害時は `i2c_master_bus_reset` と線の状態確認を試みる | バス handle の生成・破棄。外部利用との排他を守る。classic ESP32 では線が復帰してもドライバの状態が残る場合があり、作り直しが必要になることがある |
+| ESP-IDF console UART / USB Serial/JTAG | 入出力 API。既にドライバがある場合はそのまま使う | 既存コンソールの構成と、借用したドライバのアンインストール |
+
+取得時に未初期化と判定できる場合は `INVALID_STATE` を返す。ESP32 の `TwoWire` では
+`i2cIsInit` と当該オブジェクトに確保された送受信バッファを確認する。ほかの core や plain `Stream` 等でも貸す前に初期化する。
+
+### 取得失敗のログ
+
+`INVALID_ARGUMENT`、`INVALID_STATE`、`NOT_IMPLEMENTED`、`UNSUPPORTED` は修正の手がかり付きの W。
+`IO_ERROR`、`OUT_OF_RESOURCE`、`I2C_BUS_ERROR`、`UNKNOWN_ERROR` と接続先・プロトコル障害
+(`REMOTE_FAULT`、`PROTOCOL_ERROR`、`CHECKSUM_ERROR`、`DISCONNECTED`) は E。
+`BUSY`、`TIMEOUT_ERROR`、`WOULD_BLOCK` など上記以外の結果は取得失敗としてログに出さない。
+provider 固有の行を追加する場合は同じ分類を使い、取得ログに加えて SDK のコードや設定の詳細を記録できる。
+ログの有無にかかわらず `result_t` で取得の結果を確認する。
 
 ### BusView の実装共有 — `bus::BusViewCore<Traits>`
 
-5 kind の `BusView` は `bus::BusViewCore<Traits>` を共有し、 各 kind の `BusView` は
-**`createBusConfig()` のオーバーロードだけを持つ薄い派生**である。 kind 差は `BusTraits` が持つ。
+5 kind の `BusView` は `bus::BusViewCore<Traits>` を共有する。kind 差は `BusTraits` が持つ。
 
 I2C / SPIのmanaged `Bus`は`bus::ManagedBusFacade<Traits>`で
 `transfer` / `waitTransfer` / `transferBusy`のbackend転送を共有する。SPIだけに存在する
@@ -301,15 +411,14 @@ factoryはlocal adapter内部に閉じる。これによりresolverやfake polic
 
 - `Traits::MANAGED_ALLOCATION` — `true` = managed policy (I2C / SPI、 `hardwareInUse()` は backend へ
   委譲)、 `false` = static-backend policy (UART / I2S / PDM、 `hardwareInUse()` は 0)
-- `createBusConfig()` はピン型 (`Scl`/`Sda`、 `Clk`/`Mosi`/`Miso` 等) が kind 固有のため共有できず、
-  各 kind の派生に残る
 
 **なぜ共有するのか**: `BusView` は `IHalBackend` の共通フックを呼び出す唯一の場所である。kindごとに
 コピーを持つと、新しいフックを追加した際に一部の呼び出し側だけが更新されず、エラーを出さずに
 処理を省略する経路が生じる。実装を1本にすることで、全kindが同じhook列を必ず通る。
 
 **フック呼び出しの契約**: `acquire(const LogicalBusConfig&)` は identity 導出の**前に**
-`IHalBackend::completeLogicalRequest()` を必ず呼ぶ。 補完フックを持たない kind では既定の no-op が
+`IHalBackend::completeLogicalRequest()` を必ず呼ぶ。ローカル I2C / SPI はこのフックで必須ピンも検査する。
+補完・検証が不要な kind では既定の no-op が
 返るだけで、 呼び出し自体は省略しない。
 
 **なぜportable acquireを共通境界に置くのか**: `acquire(const BusConfig&)`ならlocal / remoteが同じ
@@ -372,9 +481,10 @@ Accessor identityで追跡する。これにより:
 
 `transfer(desc, Source*, tx_len, Sink*, rx_len)` の長さ引数は**上限**であり、`Source` が
 `tx_len` より先に EOF に達した場合・`Sink` が先に閉じた場合は**エラーではなく自然な転送終了**
-として扱う。実際に授受した量は各`transfer`が返す`TransferTotals`と
-`getLastTransferStatus()`に記録され、不足の検出は呼び手がtotalsと要求長を比較して行う。span版sugarは
-長さが既知なのでこの規約の影響を受けない (write 系は full-or-fail — 成功時は要求長を返す)。
+として扱う。完了した転送の `TransferTotals` と `getLastTransferStatus()` には実数を記録する。
+明示Access内の非同期SPI TXは受理長を返す。完了を回収した後、次の転送を始める前に
+`getLastTransferStatus()` の実数を参照できる。不足の検出はこの実数と要求長の比較で行う。
+span版writeの完了結果は全量送信またはエラーとなる。
 
 **Why**: `Source`/`Sink` は `peek`/`reserve` が要求より短く返せる設計であり、「長さは正確な契約」
 という前提の方が層の設計と合わない。remote 経由の可変長ストリームとも整合する。
@@ -396,14 +506,10 @@ in-flight転送がある状態で次のI/Oまたは`endAccess`を呼ぶと、Acc
 Accessorの`beginAccess` / `endAccess`だけがprotected seam
 `acquireAccessLock` / `releaseAccessLock`を呼ぶ。
 
-- `beginAccess(timeout_ms)`のlock段は保有者がいる間`timeout_ms`まで待つ。取得できなければ
-  **`TIMEOUT_ERROR`** (`timeout_ms == 0` は即時 try-lock、 `types::TIMEOUT_FOREVER` = 既定 =
-  取得まで無限に待つ)。 lock timeout は **呼び出しコンテキストの属性**であり config には
-  置かない: 明示の待ち時間を渡すのが本筋で、 省略 (無限待ち) は「タイムアウト後の
-  処理が面倒な場面」向けのシュガー。 sugar (readRegister 等) の内部 lock も無限待ち —
-  単発呼び出しと `ScopedAccess` で挙動が揃う
-- **非再帰・非nesting**: 同一Accessorの二重beginはlock前に`INVALID_STATE`。同一Bus上の別Accessorは
-  timeoutまで待ち、取得できなければ`TIMEOUT_ERROR`
+- master / stream の `beginAccess()` は設定の `lock_wait`（既定無限）を使う。`beginAccess(bus::Wait)` は
+  呼び出しごとに待ちを指定し、満了時は `TIMEOUT_ERROR`。`WaitFor::ms(0)` は即時試行、`WaitForever{}` は無限待ち。
+- slave の引数なし `beginAccess()` はロックを一度試行する。明示の待ちとの違いは [slave の開始結果](slave_queue.md#受付開始の結果)を参照。
+- **非再帰・非nesting**: 同一Accessorの二重beginはlock前に`INVALID_STATE`。同一タスクが同じBus/channelを持つ別Accessorから確保しても即`INVALID_STATE`。
 - **task-context only**: ISR から呼ばない (runtime kind の契約に従う)
 - **timeout 粒度**: runtime variant 依存 (FreeRTOS 環境では tick = 既定 10 ms)
 - `_lock_owner`の更新は取得・解放ともmutex保持下で行う。owner不一致の内部解放はmutexに触れず
@@ -423,31 +529,29 @@ Accessorの`beginAccess` / `endAccess`だけがprotected seam
 
 | 型 | 対象 | コンストラクタ引数 |
 |---|---|---|
-| `m5::hal::v2::bus::ScopedAccess` | Accessor の `beginAccess` / `endAccess` | `Accessor&` (+ timeout_ms) |
+| `m5::hal::v2::bus::ScopedAccess` | Accessor の `beginAccess` / `endAccess` | `Accessor&` (+ bus::Wait) |
 
 `ScopedAccess`は:
 - ctor内で`beginAccess`を試行
-- 成否は `ok()` (成功 = true) / 失敗詳細は `has_error()` / `error()` で確認 (`ok() == !has_error()`)。極性曖昧さ回避のため `operator bool` は意図的に持たない
+- 保持中のAccessを `has_value()` で確認する。条件式では `has_value()` を明示する。
+- 取得に失敗した場合の `error()` は負のエラーコードを返す。取得失敗に非負の値が渡された場合は `UNKNOWN_ERROR` を返す。
 - dtorは取得失敗時に`endAccess`しない
-- `finish(timeout_ms)`で終了errorを明示的に取得できる
+- `finish()`で終了errorを明示的に取得できる
 
-### guarded (解放エラーも観測する厳格イディオム)
+### 終了結果の確認
 
-RAII の destructor は解放 (`endAccess`) の失敗を報告
-できない。解放エラーまで観測したい厳格な用途 (bring-up コード等) には
-`bus::guarded(begin, body, end)` を使う:
+デストラクタは終了結果を返せないため、明示的な確認には `finish()` を使う。
+終了処理後は `has_value()` が false になる。`error()` は取得時の結果を保ち、取得に成功していた場合は `OK` を返す。
 
 ```cpp
-auto r = m5::hal::v2::bus::guarded(
-    [&] { return dev.beginAccess(); },
-    [&] { return dev.write(init_seq); },
-    [&] { return dev.endAccess(); });
+m5::hal::v2::bus::ScopedAccess access{dev};
+if (!access.has_value()) { /* Report access.error(). */ return; }
+auto transferred = dev.write(init_seq);
+auto ended = access.finish();
+if (!transferred.has_value() || !ended.has_value()) { /* inspect both errors */ }
 ```
 
-policy (全 accessor sugar が内部で従うものと同一):
-- `begin` 失敗は即 return (解放するものがない)
-- `body` のエラーは `end` のエラーより優先
-- **body 成功 + end 失敗はendのerrorを返す**。`end`は`begin`成功時に必ず1回呼ばれる
+公開の `bus::guarded` は提供しない。内部のbackend差替えと、Access終了結果の合成は分けて持つ。
 
 ## API 宣言と kind 固有契約
 

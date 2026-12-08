@@ -22,7 +22,7 @@ constexpr int kPinMosi = 17;
 constexpr int kPinMiso = 8;
 constexpr int kPinCs   = 9;
 
-constexpr uint8_t kMode          = 1;
+constexpr m5hal::spi::Mode kMode = m5hal::spi::Mode::Mode1;
 constexpr size_t kLength         = 32;
 constexpr size_t kTransactions   = 101;
 constexpr size_t kObservedFrames = kTransactions + 1;
@@ -53,7 +53,7 @@ bool runBatch(m5hal::spi::SpiSlaveAccessor& accessor)
         }
     }
 
-    auto begun = accessor.beginAccess(kTimeoutMs);
+    auto begun = accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(kTimeoutMs));
     if (!begun.has_value()) {
         ESP_LOGE(kTag, "beginAccess failed error=%d", static_cast<int>(begun.error()));
         return false;
@@ -65,7 +65,7 @@ bool runBatch(m5hal::spi::SpiSlaveAccessor& accessor)
            m5hal::runtime::millis() - started < kTimeoutMs * 2) {
         m5hal::runtime::delayMs(1);
     }
-    auto ended = accessor.endAccess(kTimeoutMs);
+    auto ended = accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kTimeoutMs));
     if (!ended.has_value()) {
         ESP_LOGE(kTag, "endAccess failed error=%d", static_cast<int>(ended.error()));
         return false;

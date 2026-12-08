@@ -48,17 +48,12 @@ protected:
     result_t<size_t> readBackend(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len) override;
     result_t<size_t> readableBytesBackend(bus::OperationContext<AccessConfig>& context) override;
 
-    // Merge a post-write completion/drain status with the accepted byte
-    // count. result_t<size_t> cannot carry both; an accepted prefix wins so
-    // callers have an unambiguous retry boundary. With zero accepted bytes,
-    // the completion error remains visible.
-    static result_t<size_t> completeWrite(result_t<size_t>&& accepted, error::error_t completion_error);
-
     void resetReadDrainState()
     {
         _rx_state.reset();
     }
 
+    // Internal provider boundary retains checked integer milliseconds.
     virtual result_t<size_t> rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms) = 0;
     virtual result_t<size_t> rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)         = 0;
     virtual result_t<size_t> rawReadableBytes()                                             = 0;

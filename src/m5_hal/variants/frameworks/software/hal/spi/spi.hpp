@@ -58,6 +58,7 @@ protected:
 private:
     service::ServicePoll serviceImpl(const service::ServiceContext& ctx) override;
     service::ServicePoll serviceTransfer(const service::ServiceContext& ctx);
+    void finishServiceTransfer(void);
     result_t<void> unregisterTransferService(void);
     result_t<void> clearTransferService(void);
 
@@ -92,11 +93,12 @@ inline result_t<std::unique_ptr<IBus>> makePortableBackend_software(const bus::L
 // LogicalBusConfig's pins. M5HALCore wires this into spi::BusView (the logical
 // acquire path). The software variant is always present, so this is the
 // universal software fallback used when a bus is not (or not yet) on hardware.
-inline IBus* makeSoftwareBackendForSPI(const bus::LocalResourceContext& resources, const LogicalBusConfig& logical)
+inline result_t<IBus*> makeSoftwareBackendForSPI(const bus::LocalResourceContext& resources,
+                                                 const LogicalBusConfig& logical)
 {
     auto* backend = new (std::nothrow) Bus_software();
     if (backend == nullptr) {
-        return nullptr;
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
     backend->bindLocalResources(resources);
     IBusConfig cfg;
@@ -106,9 +108,9 @@ inline IBus* makeSoftwareBackendForSPI(const bus::LocalResourceContext& resource
     auto r       = backend->init(cfg);
     if (!r.has_value()) {
         delete backend;
-        return nullptr;
+        return m5::stl::make_unexpected(r.error());
     }
-    return backend;
+    return static_cast<IBus*>(backend);
 }
 
 template <class Policy>

@@ -70,6 +70,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
 
     // Override write for coalescing optimisation; read uses Bus_streaming::read.
@@ -82,7 +83,8 @@ protected:
 public:
     result_t<void> adoptOwnedNative(
         int fd, const IBusConfig& config, size_t tx_coalesce_bytes,
-        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token);
+        bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token,
+        bool borrowed = false);
     int nativeHandle() const
     {
         return _fd;
@@ -106,7 +108,8 @@ protected:
 private:
     bus::CloseOutcome teardownBackend(void);
     result_t<void> resetForInitialization(void);
-    result_t<void> initOwnedDirect(int fd, const IBusConfig& config, const NativeOptions& options);
+    result_t<void> initOwnedDirect(int fd, const IBusConfig& config, const NativeOptions& options,
+                                   bool borrowed = false);
     // Reconfiguration quiescence gate (spec/design/uart.md): `owner`/`entered`
     // identify the calling accessor and the channel it already holds so a
     // config change different from `_applied_cfg` can be gated through
@@ -119,7 +122,7 @@ private:
     // Drain the coalescing buffer (no-op when empty / coalescing disabled).
     // Self-locking (takes `_state_mutex`); call flushCoalescedLocked()
     // instead from a caller that already holds it (write()'s append path).
-    result_t<void> flushCoalesced(uint32_t timeout_ms);
+    result_t<void> flushCoalesced(uint32_t timeout_ms, bool* internal_wait_timed_out = nullptr);
     result_t<void> flushCoalescedLocked(uint32_t timeout_ms);
 
     static constexpr size_t kCoalesceCapacity = NativeOptions::kMaxTxCoalesceBytes;
@@ -127,10 +130,12 @@ private:
     size_t _tx_coalesce          = 0;
     int _fd                      = -1;
     bool _owns_fd                = false;
+    bool _borrowed_settings      = false;
     bool _begun                  = false;
     bool _original_termios_valid = false;
     struct termios _original_termios {};
-    uart::AccessConfig _applied_cfg;
+    uart::AccessConfig _applied_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
     size_t _co_used = 0;
     uint8_t _co_buf[kCoalesceCapacity];
     // Leaf mutex (see uart::IBus class comment) guarding

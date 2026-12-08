@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstdint>
 #include <new>
+#include <type_traits>
+#include <utility>
 
 namespace m5::hal::v2::uart {
 
@@ -53,86 +55,47 @@ bus::BindingDescriptor makeNativeBinding(const IBusConfig& cfg, bus::NativeToken
     return binding;
 }
 
-#if !defined(ESP_PLATFORM) && !defined(ARDUINO_ARCH_ESP8266) && !defined(SERIAL_8N1)
-#error "This Arduino core does not define the SERIAL_* uart config macros; extend serialConfig() for it."
-#endif
-
-result_t<uint32_t> serialConfig(const uart::AccessConfig& cfg)
+bool borrowedSerialReady(::Stream& stream, bool hardware_serial)
 {
-    if (cfg.data_bits != 8 || (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
-#if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)
-    // arduino-esp32 and the ESP8266 core define the SERIAL_* configs as
-    // SerialConfig enum values (not macros), with every 8-bit combination
-    // available.
-    switch (cfg.parity) {
-        case uart::parity_t::None:
-            return cfg.stop_bits == 1 ? SERIAL_8N1 : SERIAL_8N2;
-        case uart::parity_t::Even:
-            return cfg.stop_bits == 1 ? SERIAL_8E1 : SERIAL_8E2;
-        case uart::parity_t::Odd:
-            return cfg.stop_bits == 1 ? SERIAL_8O1 : SERIAL_8O2;
-        default:
-            break;
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_ESP8266)
+    if (hardware_serial) {
+        return static_cast<bool>(static_cast<::HardwareSerial&>(stream));
     }
 #else
-    // The non-ESP allowlisted cores define their SERIAL_* configs as macros,
-    // and the set a core defines tracks the UART peripheral's real capability
-    // (e.g. the Adafruit nRF52 core omits SERIAL_8O1/8O2 entirely — nRF52
-    // UARTE has no odd-parity support). Guard each constant so a missing
-    // combination rejects at runtime with INVALID_ARGUMENT (the spec's code
-    // for 未対応値, uart.md) instead of failing the whole variant at compile
-    // time. The #error above trips if a future core ships no SERIAL_8N1
-    // macro at all (either a different constant style — like arduino-esp32's
-    // enum — or none; both need explicit handling here, not silent
-    // all-reject).
-    switch (cfg.parity) {
-        case uart::parity_t::None:
-            if (cfg.stop_bits == 1) {
-                return SERIAL_8N1;
-            }
-#if defined(SERIAL_8N2)
-            if (cfg.stop_bits == 2) {
-                return SERIAL_8N2;
-            }
+    (void)stream;
+    (void)hardware_serial;
 #endif
-            break;
-        case uart::parity_t::Even:
-#if defined(SERIAL_8E1)
-            if (cfg.stop_bits == 1) {
-                return SERIAL_8E1;
-            }
-#endif
-#if defined(SERIAL_8E2)
-            if (cfg.stop_bits == 2) {
-                return SERIAL_8E2;
-            }
-#endif
-            break;
-        case uart::parity_t::Odd:
-#if defined(SERIAL_8O1)
-            if (cfg.stop_bits == 1) {
-                return SERIAL_8O1;
-            }
-#endif
-#if defined(SERIAL_8O2)
-            if (cfg.stop_bits == 2) {
-                return SERIAL_8O2;
-            }
-#endif
-            break;
-        default:
-            break;
-    }
-#endif
-    return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    return true;
 }
 
-bool sameConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& rhs)
+template <class Port, class = void>
+constexpr bool hasWriteCapacity = false;
+
+template <class Port>
+constexpr bool
+    hasWriteCapacity<Port, std::void_t<decltype(static_cast<int>(std::declval<Port&>().availableForWrite()))>> = true;
+
+template <class Port>
+result_t<size_t> writeWithTimeout(Port& serial, const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
-    return lhs.baud_rate == rhs.baud_rate && lhs.data_bits == rhs.data_bits && lhs.stop_bits == rhs.stop_bits &&
-           lhs.parity == rhs.parity && lhs.invert == rhs.invert;
+    auto& stream = static_cast<::Stream&>(serial);
+    if constexpr (hasWriteCapacity<Port>) {
+        const uint32_t started_ms = millis();
+        do {
+            const int available = serial.availableForWrite();
+            if (available > 0) {
+                const size_t written = stream.write(data, std::min(len, static_cast<size_t>(available)));
+                if (written != 0) return written;
+            }
+            if (bus::remainingTimeout(started_ms, timeout_ms, millis()) == 0) break;
+            delay(1);
+        } while (bus::remainingTimeout(started_ms, timeout_ms, millis()) != 0);
+    } else {
+        // The core owns the wait when its stream cannot report TX buffer space.
+        const size_t written = stream.write(data, len);
+        if (written != 0) return written;
+    }
+    return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
 }
 
 }  // namespace impl_arduino
@@ -154,12 +117,8 @@ result_t<void> Bus_arduino::teardown(void)
     }
     _native_interner = nullptr;
     _native_token    = {};
-    if (_serial != nullptr && _begun && !_attached && _hw_serial) {
-        static_cast<::HardwareSerial*>(_serial)->end();
-    }
-    _serial   = nullptr;
-    _begun    = false;
-    _attached = false;
+    _serial          = nullptr;
+    _hw_serial       = false;
     resetReadDrainState();
     return {};
 }
@@ -175,11 +134,7 @@ bus::CloseOutcome Bus_arduino::closeBackend(void)
 
 uint32_t Bus_arduino::reconfigSkips()
 {
-    if (!_state_mutex.lock(types::TIMEOUT_FOREVER).has_value()) {
-        return 0;
-    }
-    runtime::ScopedUnlock state_unlock{_state_mutex};
-    return _reconfig_skips;
+    return 0;  // All Arduino UART resources are configured by their owners.
 }
 
 result_t<void> Bus_arduino::adoptBorrowedNative(
@@ -203,6 +158,9 @@ result_t<void> Bus_arduino::initBorrowedDirect(const IBusConfig& config, ::Strea
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    if (!impl_arduino::borrowedSerialReady(stream, hardware_serial)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
@@ -215,8 +173,6 @@ result_t<void> Bus_arduino::initBorrowedDirect(const IBusConfig& config, ::Strea
     _config          = config;
     _serial          = &stream;
     _hw_serial       = hardware_serial;
-    _attached        = true;
-    _begun           = false;
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         _serial = nullptr;
@@ -243,6 +199,9 @@ result_t<std::shared_ptr<IBus>> Bus_arduino::acquireBorrowed(bus::IHalBackend& b
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
+    if (!impl_arduino::borrowedSerialReady(stream, hardware_serial)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&stream));
     auto identity          = bus::NativeIdentity::make(bus::NativeIdentityKind::ObjectAddress, {address});
     if (!identity.has_value()) {
@@ -311,130 +270,49 @@ result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::Stream
     return Bus_arduino::acquireBorrowed(backend, cfg, policy.resource(), false, impl_arduino::kNativeStreamProvider);
 }
 
-result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
+result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<uart::AccessConfig>&)
 {
-    const Channel entered = context.runtime.mode == bus::OperationMode::Tx ? Channel::Tx : Channel::Rx;
-    return applyConfig(operationOwner(context), entered, context.config,
-                       bus::remainingTimeout(context.runtime, runtime::millis()));
+    // The lending code owns the line configuration. Read and write waits
+    // are enforced by the HAL without changing the Stream timeout.
+    if (_serial == nullptr) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    return {};
 }
 
 result_t<void> Bus_arduino::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
-    if (context.runtime.mode == bus::OperationMode::Tx && _serial != nullptr) {
-        _serial->flush();
-    }
-    return {};
-}
-
-result_t<void> Bus_arduino::applyConfig(bus::IAccessor* owner, Channel entered, const uart::AccessConfig& cfg,
-                                        uint32_t timeout_ms)
-{
-    if (_serial == nullptr) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
-
-    auto locked = _state_mutex.lock(timeout_ms);
-    if (!locked.has_value()) {
-        return m5::stl::make_unexpected(locked.error());
-    }
-    runtime::ScopedUnlock state_unlock{_state_mutex};
-
-    if (!_begun) {
-        // First apply: no other owner can be mid-transfer yet
-        // (spec/design/uart.md), so no quiescence gate is needed.
-        return applyConfigLocked(cfg);
-    }
-    if (impl_arduino::sameConfig(_applied_cfg, cfg)) {
+    if (context.runtime.mode != bus::OperationMode::Tx) {
+        context.runtime.ending = bus::EndState::NotRun;
         return {};
     }
 
-    if (owner == nullptr) {
-        // A reconfigure without an accessor identity cannot prove quiescence.
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: no accessor identity (skips=%u)", static_cast<unsigned>(_reconfig_skips));
+    auto result = [&]() -> result_t<void> {
+        if (context.runtime.mode == bus::OperationMode::Tx && _serial != nullptr) {
+            _serial->flush();
+        }
         return {};
+    }();
+    if (result.has_value()) {
+        context.runtime.ending = bus::EndState::Released;
+    } else {
+        context.runtime.ending = bus::EndState::Unknown;
     }
-
-    // Reconfigure: apply only when the opposite channel is quiescent for
-    // `owner` (spec/design/uart.md; IBus::tryAcquireOppositeChannel is the
-    // sanctioned exception to the channel-lock -> state-mutex ordering).
-    // Applies uniformly regardless of `_hw_serial` (see applyConfigLocked).
-    auto& ibus = static_cast<IBus&>(owner->getBus());
-    auto grant = ibus.tryAcquireOppositeChannel(owner, entered);
-    if (!grant.granted) {
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: opposite channel busy (skips=%u)", static_cast<unsigned>(_reconfig_skips));
-        return m5::stl::make_unexpected(error::error_t::BUSY);
-    }
-    auto applied = applyConfigLocked(cfg);
-    ibus.releaseOppositeChannel(owner, grant);
-    return applied;
-}
-
-result_t<void> Bus_arduino::applyConfigLocked(const uart::AccessConfig& cfg)
-{
-    if (_hw_serial) {
-        if (cfg.baud_rate == 0) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        }
-        auto native_cfg = impl_arduino::serialConfig(cfg);
-        if (!native_cfg.has_value()) {
-            return m5::stl::make_unexpected(native_cfg.error());
-        }
-        auto* hw = static_cast<::HardwareSerial*>(_serial);
-#if defined(ESP_PLATFORM)
-        if (!_begun) {
-            if (_config.rx_buffer_size > 0) {
-                hw->setRxBufferSize(_config.rx_buffer_size);
-            }
-            if (_config.tx_buffer_size > 0) {
-                hw->setTxBufferSize(_config.tx_buffer_size);
-            }
-        }
-        hw->begin(cfg.baud_rate, native_cfg.value(), static_cast<int>(_config.pin_rx), static_cast<int>(_config.pin_tx),
-                  cfg.invert);
-#elif defined(ARDUINO_ARCH_ESP8266)
-        // The ESP8266 core has an RX buffer setter (TX is FIFO+blocking
-        // there, so tx_buffer_size has nothing to apply to) and its begin()
-        // exposes signal inversion; mode and TX pin keep the overload's own
-        // defaults (SERIAL_FULL, GPIO1 — pin selection is not honored on
-        // this core, see variants.md).
-        if (!_begun && _config.rx_buffer_size > 0) {
-            hw->setRxBufferSize(_config.rx_buffer_size);
-        }
-        hw->begin(cfg.baud_rate, static_cast<decltype(SERIAL_8N1)>(native_cfg.value()), SERIAL_FULL, 1, cfg.invert);
-        if (!*hw) {
-            // Before begin(), setRxBufferSize() only records the size; the
-            // core's uart_init() does the actual RX buffer malloc inside
-            // begin() and leaves the port unusable on failure (operator
-            // bool() == false). Surface that as the bounded-resource error
-            // (uart.md) instead of recording a successful apply.
-            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-        }
-#else
-        // Every other allowlisted core provides a begin(baud, config)
-        // overload (uint8_t on STM32, uint16_t on the ArduinoCore-API
-        // cores) — decltype(SERIAL_8N1) matches each core's constant type,
-        // so the validated config is actually applied instead of silently
-        // staying at the core-default 8N1. None of these cores can invert
-        // the signal; reject instead of silently ignoring (the uart.md
-        // contract for unsupported values).
-        if (cfg.invert) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        }
-        hw->begin(cfg.baud_rate, static_cast<decltype(SERIAL_8N1)>(native_cfg.value()));
-#endif
-    }
-    _serial->setTimeout(cfg.first_byte_timeout_ms);
-    _applied_cfg = cfg;
-    _begun       = true;
-    return {};
+    return result;
 }
 
 result_t<size_t> Bus_arduino::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
-    (void)timeout_ms;
-    return _serial->write(data, len);
+    if (len == 0) return size_t{0};
+    if (timeout_ms == types::TIMEOUT_FOREVER) return _serial->write(data, len);
+
+    if constexpr (!impl_arduino::hasWriteCapacity<::Stream>) {
+        // Some cores only expose the buffer query on the hardware UART type.
+        if (_hw_serial) {
+            return impl_arduino::writeWithTimeout(*static_cast<::HardwareSerial*>(_serial), data, len, timeout_ms);
+        }
+    }
+    return impl_arduino::writeWithTimeout(*_serial, data, len, timeout_ms);
 }
 
 result_t<size_t> Bus_arduino::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)

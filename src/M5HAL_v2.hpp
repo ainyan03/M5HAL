@@ -11,7 +11,7 @@
 #ifndef M5_HAL_V2_HPP
 #define M5_HAL_V2_HPP
 
-// The v2 API is written in C++17 (tag-typed pins, `constexpr` config,
+// The v2 API is written in C++17 (`constexpr` config,
 // `if constexpr` variant selection). Fail loudly and early here instead
 // of drowning the user in ~80 unexplained `constexpr` errors from deep
 // inside the headers. A PlatformIO consumer on espressif32@6.x (Arduino
@@ -110,6 +110,11 @@ static_assert(M5HAL_CONFIG_VARIANT_UART == M5HAL_CONFIG_VARIANT_UART,
 // (same dispatch block in offer_all.inl, other kinds masked); the main
 // scan further down only re-emits the runtime variant aliases.
 #include "./m5_hal/hal/v2/runtime/runtime.hpp"
+#include "./m5_hal/hal/v2/console.hpp"
+#include "./m5_hal/hal/v2/log.hpp"
+#if M5HAL_FRAMEWORK_HAS_ARDUINO
+#include "./m5_hal/variants/frameworks/arduino/hal/console.hpp"
+#endif
 
 #include "./m5_hal/hal/v2/i2c/i2c.hpp"
 #include "./m5_hal/hal/v2/i2c/slave.hpp"
@@ -191,10 +196,9 @@ static_assert(M5HAL_CONFIG_VARIANT_UART == M5HAL_CONFIG_VARIANT_UART,
 // of the same HAL kind. Always included.
 #include "./m5_hal/variants/frameworks/software/hal.hpp"
 
-// Public access to the active variant's HAL goes through the winner
-// aliases emitted by _macro/offer_all.inl below (e.g. m5::hal::i2c::Bus
-// = i2c::Bus_<variant>). The legacy `using namespace` flat injection
-// is retained only by the runtime kind (free functions + Mutex).
+// The selected variant backs the public facades (for example,
+// m5::hal::v2::i2c::Bus). The scan below selects providers and emits
+// aliases for kinds that expose their concrete variant directly.
 
 // === variant scan and winner alias generation ===
 //

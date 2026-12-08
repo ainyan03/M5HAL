@@ -79,15 +79,15 @@ EspidfSpiBus& makeBus()
 
 ::m5::hal::v2::spi::MasterAccessConfig makeAccessConfig(uint8_t mode = 0, uint8_t order = 0)
 {
-    ::m5::hal::v2::spi::MasterAccessConfig cfg;
+    ::m5::hal::v2::spi::MasterAccessConfig cfg{};
     cfg.pin_cs                = M5HAL_TEST_ESPIDF_SPI_PIN_CS;
     cfg.freq                  = M5HAL_TEST_ESPIDF_SPI_FREQUENCY_HZ;
-    cfg.spi_mode              = mode & 0x03;
-    cfg.spi_order             = order ? 1 : 0;
-    cfg.spi_command_length    = 8;
-    cfg.spi_address_length    = 24;
-    cfg.spi_read_dummy_cycle  = 8;
-    cfg.spi_write_dummy_cycle = 4;
+    cfg.spi_mode              = static_cast<m5::hal::v2::spi::Mode>(mode & 0x03);
+    cfg.bit_order             = order ? m5::hal::v2::spi::BitOrder::LsbFirst : m5::hal::v2::spi::BitOrder::MsbFirst;
+    cfg.command_bits          = 8;
+    cfg.address_bits          = 24;
+    cfg.read_dummy_cycles     = 8;
+    cfg.write_dummy_cycles    = 4;
     return cfg;
 }
 

@@ -4,7 +4,6 @@
 
 #include "allocator.hpp"
 #include "../assert.hpp"
-#include "../m5_hal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -105,6 +104,16 @@ M5HAL_INLINE_V2 namespace v2
         return _temp_pool.usedBlocks();
     }
 
+    size_t Allocator::freeTempBlocks() const
+    {
+        return _temp_pool.freeSingleBlocks();
+    }
+
+    bool Allocator::hasTempPool() const
+    {
+        return _temp_pool.hasStorage();
+    }
+
     size_t Allocator::largestFreeRun() const
     {
         return _temp_pool.largestFreeRun();
@@ -130,7 +139,11 @@ M5HAL_INLINE_V2 namespace v2
         if (malloc_fn != nullptr) {
             return malloc_fn(size, usage);
         }
-        (void)usage;
+#if defined(ESP_PLATFORM)
+        if (usage == usage_t::Temp) {
+            return detail::allocateEspidfTemp(size);
+        }
+#endif
         return std::malloc(size);
     }
 
@@ -232,11 +245,6 @@ M5HAL_INLINE_V2 namespace v2
         _size   = 0;
         _usage  = usage_t::Temp;
         return p;
-    }
-
-    Allocator& defaultAllocator()
-    {
-        return getM5_Hal().Memory;
     }
 
     }  // namespace memory

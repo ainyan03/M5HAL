@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+#include "../log.hpp"
 #include "i2c.hpp"
 #include "../bus/transfer_drain.hpp"
 #include "../error.hpp"
@@ -38,28 +39,60 @@ m5::hal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& 
     return {};
 }
 
-m5::hal::v2::result_t<void> MasterAccessor::beginAccess(uint32_t timeout_ms)
+result_t<void> MasterAccessor::beginAccess()
 {
-    return _beginOperationAccess(_context, timeout_ms, bus::OperationMode::TxRx,
-                                 [&](auto& context) { return getBus().beginOperation(context); });
+    return beginAccess(_context.config.lock_wait);
 }
 
-m5::hal::v2::result_t<void> MasterAccessor::endAccess(uint32_t timeout_ms)
+m5::hal::v2::result_t<void> MasterAccessor::beginAccess(bus::Wait wait)
 {
-    return _endOperationAccess(_context, timeout_ms, [&](auto& context) {
-        error::error_t wait_error = error::error_t::OK;
+    auto begun = _beginOperationAccess(_context, wait, bus::OperationMode::TxRx,
+                                       [&](auto& context) { return getBus().beginOperation(context); });
+    if (begun.has_value()) _access_ending = bus::EndResult::notRun();
+    return begun;
+}
+
+result_t<void> MasterAccessor::endAccess()
+{
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult MasterAccessor::endAccessInternal()
+{
+    if (!_inOperationAccess()) return bus::EndResult::failure(error::error_t::INVALID_STATE, bus::EndState::NotRun);
+    auto ended_access = _endTransferAccess(_context, [&](auto& context) {
+        error::error_t operation = error::error_t::OK;
         if (getBus().transferBusy(context)) {
             auto waited = getBus().waitTransfer(context);
+            rememberTransferEnding();
             if (!waited.has_value()) {
-                wait_error = waited.error();
+                operation = waited.error();
             }
         }
         auto ended = getBus().endOperation(context);
-        if (error::isError(wait_error)) {
-            return result_t<void>{m5::stl::make_unexpected(wait_error)};
+        // STOP belongs to transfer. This no-op close cannot erase its outcome.
+        if (operation != error::error_t::OK) {
+            return bus::detail::observedEnd(operation, context.runtime.ending, context.runtime.ending_error);
         }
-        return ended;
+        return bus::detail::observedEndOperation(ended.has_value() ? error::error_t::OK : ended.error(),
+                                                 context.runtime.ending, context.runtime.ending_error);
     });
+    // Keep this Access's first ending failure even after the bus recovers.
+    return bus::detail::combineEndResults(_access_ending, ended_access);
+}
+
+void MasterAccessor::rememberTransferEnding()
+{
+    const auto observed =
+        bus::detail::observedEnd(error::error_t::OK, _context.runtime.ending, _context.runtime.ending_error);
+    if (observed.ending() == bus::EndState::NotRun && !error::isError(observed.endingError())) return;
+    if (_access_ending.ending() != bus::EndState::Stuck && !error::isError(_access_ending.endingError())) {
+        // Unknown is absence of proof, not a recorded failure. A later
+        // released transaction supplies that proof; known failures stay sticky.
+        _access_ending = observed;
+    } else {
+        _access_ending = bus::detail::combineEndResults(_access_ending, observed);
+    }
 }
 
 m5::hal::v2::result_t<bus::TransferStatus> MasterAccessor::getLastTransferStatus(void) const
@@ -70,9 +103,8 @@ m5::hal::v2::result_t<bus::TransferStatus> MasterAccessor::getLastTransferStatus
     return _last_transfer_status;
 }
 
-m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc,
-                                                                    data::ConstDataSpan src_bytes,
-                                                                    data::DataSpan dst_bytes)
+result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::ConstDataSpan src_bytes,
+                                                       data::DataSpan dst_bytes)
 {
     if (!_inOperationAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
@@ -83,8 +115,8 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const Transf
                          dst_bytes.size ? &_span_dst : nullptr, dst_bytes.size);
 }
 
-m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::Source* src,
-                                                                    size_t tx_len, data::Sink* dst, size_t rx_len)
+result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                       data::Sink* dst, size_t rx_len)
 {
     if (!_inOperationAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
@@ -92,8 +124,8 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const Transf
     return startTransfer(desc, src, tx_len, dst, rx_len);
 }
 
-m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const TransferDesc& desc, data::Source* src,
-                                                                         size_t tx_len, data::Sink* dst, size_t rx_len)
+result_t<bus::TransferTotals> MasterAccessor::startTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                            data::Sink* dst, size_t rx_len)
 {
     ++_next_transfer_id;
     if (_next_transfer_id == 0) {
@@ -104,17 +136,24 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const T
 
     if (getBus().transferBusy(_context)) {
         auto previous = getBus().waitTransfer(_context);
+        rememberTransferEnding();
         if (!previous.has_value()) {
             _last_transfer_status.error      = previous.error();
             _last_transfer_status.completion = bus::CompletionLevel::Aborted;
+            _last_transfer_status.stage      = _context.runtime.stage;
+            _context.runtime.ending          = bus::EndState::NotRun;
+            _context.runtime.ending_error    = error::error_t::OK;
             return m5::stl::make_unexpected(previous.error());
         }
     }
 
+    _context.runtime.beginTransfer();
     auto started = getBus().transfer(_context, desc, (src != nullptr && tx_len > 0) ? src : nullptr, tx_len,
                                      (dst != nullptr && rx_len > 0) ? dst : nullptr, rx_len);
     if (!started.has_value()) {
         _last_transfer_status.error = started.error();
+        _last_transfer_status.stage = _context.runtime.stage;
+        rememberTransferEnding();
         return m5::stl::make_unexpected(started.error());
     }
     _last_transfer_status.completion = bus::CompletionLevel::Accepted;
@@ -123,16 +162,18 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const T
     if (!waited.has_value()) {
         _last_transfer_status.error      = waited.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
+        _last_transfer_status.stage      = _context.runtime.stage;
+        rememberTransferEnding();
         return m5::stl::make_unexpected(waited.error());
     }
     _last_transfer_status.totals     = waited.value();
     _last_transfer_status.completion = bus::CompletionLevel::Complete;
-    return waited.value();
+    rememberTransferEnding();
+    return waited;
 }
 
-m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc,
-                                                                        data::ConstDataSpan src_bytes,
-                                                                        data::DataSpan dst_bytes)
+result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc, data::ConstDataSpan src_bytes,
+                                                           data::DataSpan dst_bytes)
 {
     data::MemorySource tx_src{src_bytes};
     data::MemorySink rx_dst{dst_bytes};
@@ -140,96 +181,84 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const Tr
                         (dst_bytes.size > 0) ? &rx_dst : nullptr, dst_bytes.size);
 }
 
-m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc, data::Source* src,
-                                                                        size_t tx_len, data::Sink* dst, size_t rx_len)
+result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                           data::Sink* dst, size_t rx_len)
 {
     const bool borrowed = _inOperationAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto transferred = transfer(desc, src, tx_len, dst, rx_len);
-    result_t<void> ended{};
     if (!borrowed) {
-        ended = endAccess();
+        (void)endAccess();
     }
-    if (!transferred.has_value()) {
-        return m5::stl::make_unexpected(transferred.error());
-    }
-    if (!ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
-    return transferred.value();
+    return transferred;
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::write(data::Source& src, size_t len)
+result_t<size_t> MasterAccessor::write(data::Source& src, size_t len)
 {
     auto r = transferSync(TransferDesc{}, &src, len, nullptr, 0);
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return r->tx;
+    if (r.has_value()) return r->tx;
+    return m5::stl::make_unexpected(r.error());
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::read(data::Sink& dst, size_t len)
+result_t<size_t> MasterAccessor::read(data::Sink& dst, size_t len)
 {
     auto r = transferSync(TransferDesc{}, nullptr, 0, &dst, len);
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return r->rx;
+    if (r.has_value()) return r->rx;
+    return m5::stl::make_unexpected(r.error());
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::write(data::ConstDataSpan src_bytes)
+result_t<size_t> MasterAccessor::write(data::ConstDataSpan src_bytes)
 {
     auto r = transferSync(TransferDesc{}, src_bytes, data::DataSpan{});
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return r->tx;
+    if (r.has_value()) return r->tx;
+    return m5::stl::make_unexpected(r.error());
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::read(data::DataSpan dst_bytes)
+result_t<size_t> MasterAccessor::read(data::DataSpan dst_bytes)
 {
     auto r = transferSync(TransferDesc{}, data::ConstDataSpan{}, dst_bytes);
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return r->rx;
+    if (r.has_value()) return r->rx;
+    return m5::stl::make_unexpected(r.error());
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::write(const uint8_t* src, size_t len)
+result_t<size_t> MasterAccessor::write(const uint8_t* src, size_t len)
 {
     return write(data::ConstDataSpan{src, len});
 }
 
-m5::hal::v2::result_t<size_t> MasterAccessor::read(uint8_t* dst, size_t len)
+result_t<size_t> MasterAccessor::read(uint8_t* dst, size_t len)
 {
     return read(data::DataSpan{dst, len});
 }
 
-m5::hal::v2::result_t<void> MasterAccessor::probe(void)
+result_t<void> MasterAccessor::probe(void)
 {
-    auto r = transferSync(TransferDesc{}, data::ConstDataSpan{}, data::DataSpan{});
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return {};
+    TransferDesc desc;
+    desc._independent_probe = true;
+    auto r                  = transferSync(desc, data::ConstDataSpan{}, data::DataSpan{});
+    if (r.has_value()) return {};
+    return m5::stl::make_unexpected(r.error());
 }
 
-m5::hal::v2::result_t<void> IBus::probe(uint16_t i2c_addr, uint32_t freq, uint32_t timeout_ms)
+result_t<void> IBus::probe(uint16_t address)
 {
-    MasterAccessConfig cfg;
-    cfg.i2c_addr = i2c_addr;
-    cfg.freq     = freq;
-    // Keep scans fast on stuck buses: the probe budget also bounds the
-    // wire-level wait, not just the lock acquisition below.
-    cfg.wire_timeout_ms = timeout_ms;
+    return probe(address, bus::WaitForever{});
+}
+
+result_t<void> IBus::probe(uint16_t address, bus::Wait wait, uint32_t freq)
+{
+    // Probe communication remains finite even when acquisition waits forever.
+    MasterAccessConfig cfg{};
+    cfg.lock_wait = wait;
+    cfg.address   = address;
+    cfg.freq      = freq;
     MasterAccessor sentinel{*this, cfg};
-    return bus::guarded([&] { return sentinel.beginAccess(timeout_ms); }, [&] { return sentinel.probe(); },
-                        [&] { return sentinel.endAccess(); });
+    return sentinel.probe();
 }
 
 m5::hal::v2::result_t<void> IBus::beginOperation(bus::OperationContext<MasterAccessConfig>& context)
@@ -257,6 +286,7 @@ m5::hal::v2::result_t<void> IBus::endOperation(bus::OperationContext<MasterAcces
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto ended = endOperationBackend(context);
+    rememberTermination(context.runtime);
     _operation_slot.invalidate(context);
     return ended;
 }
@@ -267,7 +297,19 @@ m5::hal::v2::result_t<void> IBus::transfer(bus::OperationContext<MasterAccessCon
     if (!_operation_slot.valid(context, this, _lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return transferBackend(context, desc, src, tx_len, dst, rx_len);
+    // The caller may still hold an explicit Access from a failed transfer.
+    // Check the current wire state before issuing another START there too.
+    auto recovered = recoverAccess(context.runtime);
+    if (!recovered.has_value()) return recovered;
+    const auto remaining = bus::remainingWait(context.runtime, service::sharedNowUs());
+    if (!remaining.forever() && remaining.microseconds() == 0) {
+        context.runtime.ending = bus::EndState::NotRun;
+        context.runtime.stage  = bus::TransferStage::Data;
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    auto transferred = transferBackend(context, desc, src, tx_len, dst, rx_len);
+    if (!transferred.has_value() || !transferBusyBackend(context)) rememberTermination(context.runtime);
+    return transferred;
 }
 
 m5::hal::v2::result_t<bus::TransferTotals> IBus::waitTransfer(bus::OperationContext<MasterAccessConfig>& context)
@@ -275,12 +317,60 @@ m5::hal::v2::result_t<bus::TransferTotals> IBus::waitTransfer(bus::OperationCont
     if (!_operation_slot.valid(context, this, _lock_owner)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return waitTransferBackend(context);
+    auto waited = waitTransferBackend(context);
+    rememberTermination(context.runtime);
+    return waited;
 }
 
 bool IBus::transferBusy(bus::OperationContext<MasterAccessConfig>& context)
 {
     return _operation_slot.valid(context, this, _lock_owner) && transferBusyBackend(context);
+}
+
+void IBus::recordTimeoutDegradation(bool completion_degraded, bool stall_degraded)
+{
+    if (!completion_degraded && !stall_degraded) return;
+
+    // Count before a vendor call that may never return. The facade shares
+    // this storage, so another owner can observe it without taking a lock.
+    auto& diagnostics = *_timeout_diagnostics;
+    diagnostics.count.fetch_add(1, std::memory_order_relaxed);
+
+    auto report = [&](uint32_t flag, auto&& emit) {
+        if ((diagnostics.warnings.load(std::memory_order_relaxed) & flag) != 0) return;
+        if ((diagnostics.reporting.fetch_or(flag, std::memory_order_acquire) & flag) != 0) return;
+        struct ReleaseClaim {
+            std::atomic<uint32_t>& reporting;
+            uint32_t flag;
+            ~ReleaseClaim()
+            {
+                reporting.fetch_and(~flag, std::memory_order_release);
+            }
+        } claim{diagnostics.reporting, flag};
+        if ((diagnostics.warnings.load(std::memory_order_relaxed) & flag) == 0 && emit()) {
+            diagnostics.warnings.fetch_or(flag, std::memory_order_relaxed);
+        }
+    };
+
+    if (M5HAL_CONFIG_LOG_LEVEL >= static_cast<int>(log::Level::Debug) && completion_degraded) {
+        report(1u, [] {
+            return M5HAL_DETAIL_TRY_LOG(
+                Debug, "i2c", "I2C vendor completion wait is limited; inspect capabilities and timeoutDegradations()");
+        });
+    }
+    if (M5HAL_CONFIG_LOG_LEVEL >= static_cast<int>(log::Level::Warn) && stall_degraded) {
+        report(2u, [] {
+            return M5HAL_DETAIL_TRY_LOG(
+                Warn, "i2c",
+                "I2C fixed SCL stall timer is looser than requested; inspect maxStallLimit() and "
+                "timeoutDegradations()");
+        });
+    }
+}
+
+void IBus::rememberTermination(const bus::OperationRuntime& runtime)
+{
+    if (runtime.ending == bus::EndState::Stuck) markWireStuck();
 }
 
 m5::hal::v2::result_t<void> IBus::beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context)
@@ -291,7 +381,7 @@ m5::hal::v2::result_t<void> IBus::beginOperationBackend(bus::OperationContext<Ma
 
 m5::hal::v2::result_t<void> IBus::endOperationBackend(bus::OperationContext<MasterAccessConfig>& context)
 {
-    (void)context;
+    context.runtime.ending = bus::EndState::NotRun;
     return {};
 }
 
@@ -301,6 +391,7 @@ m5::hal::v2::result_t<void> IBus::transferBackend(bus::OperationContext<MasterAc
                                                   const TransferDesc& desc, data::Source* src, size_t tx_len,
                                                   data::Sink* dst, size_t rx_len)
 {
+    context.runtime.ending = bus::EndState::Unknown;
     _seam.resetForTransfer();
 
     const size_t tx_total = (src != nullptr) ? tx_len : 0;
@@ -322,7 +413,10 @@ m5::hal::v2::result_t<void> IBus::transferBackend(bus::OperationContext<MasterAc
         // backends still must not retain a span beyond the hook call.
         auto drained = bus::drainSourceTransactional(*src, tx_len, [&](data::ConstDataSpan span, bool final_stable) {
             _seam.final_chunk_stable = final_stable;
-            return writeChunkBackend(context, span);
+            _seam.base_chunk         = false;
+            auto result              = writeChunkBackend(context, span);
+            if (!_seam.base_chunk) _seam.base_staging = false;
+            return result;
         });
         first_error  = drained.first_error;
         sent         = drained.sent;
@@ -332,8 +426,12 @@ m5::hal::v2::result_t<void> IBus::transferBackend(bus::OperationContext<MasterAc
     if (!error::isError(first_error) && dst != nullptr && rx_len > 0) {
         // A sink that lends nothing degrades the transfer to write-only (the
         // staged write phase must still hit the wire).
-        auto lent =
-            bus::lendSinkOnce(*dst, rx_len, [&](data::DataSpan span) { return readChunkBackend(context, span); });
+        auto lent   = bus::lendSinkOnce(*dst, rx_len, [&](data::DataSpan span) {
+            _seam.base_chunk = false;
+            auto result      = readChunkBackend(context, span);
+            if (!_seam.base_chunk) _seam.base_staging = false;
+            return result;
+        });
         first_error = lent.first_error;
         received    = lent.received;
     }
@@ -366,15 +464,18 @@ m5::hal::v2::result_t<void> IBus::beginTransferBackend(bus::OperationContext<Mas
 {
     (void)context;
     _seam.resetForTransfer();
-    _seam.desc     = &desc;
-    _seam.tx_total = tx_total;
-    _seam.rx_total = rx_total;
+    _seam.base_staging = true;
+    _seam.desc         = &desc;
+    _seam.tx_total     = tx_total;
+    _seam.rx_total     = rx_total;
     // Merging is required only when both a prefix and payload chunks may
     // arrive and tier C cannot chain split buffers; a prefix-only or
     // payload-only transfer passes its single contiguous span copy-free.
     _seam.merge_prefix = !splitPrefixSupportedBackend() && desc.prefix_len > 0 && tx_total > 0;
     if (_seam.merge_prefix) {
-        return seamStageAppend(data::ConstDataSpan{desc.prefix, desc.prefix_len});
+        auto staged = seamStageAppend(data::ConstDataSpan{desc.prefix, desc.prefix_len});
+        if (!staged.has_value()) context.runtime.ending = bus::EndState::NotRun;
+        return staged;
     }
     return {};
 }
@@ -383,6 +484,7 @@ m5::hal::v2::result_t<void> IBus::writeChunkBackend(bus::OperationContext<Master
                                                     data::ConstDataSpan chunk)
 {
     (void)context;
+    _seam.base_chunk = true;
     if (!_seam.merge_prefix && _seam.write_chunks == 0 && _seam.final_chunk_stable) {
         // Zero-copy fast path: a single stable chunk covering the whole
         // payload is held by reference until tier C executes.
@@ -409,6 +511,7 @@ m5::hal::v2::result_t<void> IBus::writeChunkBackend(bus::OperationContext<Master
 m5::hal::v2::result_t<void> IBus::readChunkBackend(bus::OperationContext<MasterAccessConfig>& context,
                                                    data::DataSpan chunk)
 {
+    _seam.base_chunk = true;
     if (_seam.executed) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -418,7 +521,12 @@ m5::hal::v2::result_t<void> IBus::readChunkBackend(bus::OperationContext<MasterA
 m5::hal::v2::result_t<void> IBus::endTransferBackend(bus::OperationContext<MasterAccessConfig>& context, bool aborted)
 {
     result_t<void> result{};
-    if (!aborted && !_seam.executed) {
+    if (_seam.base_staging && !_seam.executed) {
+        // Only the base staging path proves that wire was untouched. A custom
+        // chunk hook keeps its own ending, and must not trigger an extra probe.
+        context.runtime.ending = bus::EndState::NotRun;
+    }
+    if (!aborted && _seam.base_staging && !_seam.executed) {
         // Write-only transfer or probe path: tier C runs here. A transfer
         // with no write content that DECLARED a read phase must not reach
         // tier C as an all-empty (= probe) call: a sink that legally lends
@@ -498,7 +606,16 @@ m5::hal::v2::result_t<void> IBus::seamStageAppend(data::ConstDataSpan span)
 
 m5::hal::v2::result_t<void> IBus::seamExecute(bus::OperationContext<MasterAccessConfig>& context, data::DataSpan rx)
 {
-    _seam.executed = true;
+    // Source/Sink staging can consume the interval after the public entry
+    // check. Recheck immediately before the single contiguous wire call.
+    const auto remaining = bus::remainingWait(context.runtime, service::sharedNowUs());
+    if (!remaining.forever() && remaining.microseconds() == 0) {
+        context.runtime.ending = bus::EndState::NotRun;
+        context.runtime.stage  = bus::TransferStage::Data;
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    context.runtime.ending = bus::EndState::Unknown;
+    _seam.executed         = true;
     static const TransferDesc kEmptyDesc{};
     const TransferDesc* desc = (_seam.desc != nullptr) ? _seam.desc : &kEmptyDesc;
 

@@ -35,7 +35,7 @@ public:
     {
     }
 
-    m5::hal::v2::result_t<size_t> read(DataSpan dst) override
+    [[nodiscard]] m5::hal::v2::result_t<size_t> read(DataSpan dst) override
     {
         auto r = _inner.read(dst);
         if (_mirror != nullptr && r.has_value() && r.value() > 0) {
@@ -44,7 +44,7 @@ public:
         return r;
     }
 
-    m5::hal::v2::result_t<size_t> readableBytes() override
+    [[nodiscard]] m5::hal::v2::result_t<size_t> readableBytes() override
     {
         return _inner.readableBytes();
     }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -188,6 +189,13 @@ private:
 
 class CountingCloseUartBus : public v2::uart::IBus {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     v2::result_t<void> close(void)
     {
         return v2::bus::IBus::close();
@@ -206,6 +214,13 @@ public:
 
 class CountingCloseI2sBus : public v2::i2s::IBus {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::i2s::AccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     v2::result_t<void> close(void)
     {
         return v2::bus::IBus::close();
@@ -356,10 +371,10 @@ public:
         return m5::stl::make_unexpected(v2::error::error_t::NOT_IMPLEMENTED);
     }
 
-    v2::result_t<void> commitBuses(v2::types::bus_kind_t kind, uint32_t timeout_ms) override
+    v2::result_t<void> commitBuses(v2::types::bus_kind_t kind, m5::hal::v2::bus::Wait wait) override
     {
         (void)kind;
-        (void)timeout_ms;
+        (void)wait;
         return {};
     }
 
@@ -415,6 +430,7 @@ public:
         return v2::bus::detail::BusCapabilitiesBuilder{}
             .enable(v2::bus::BusFeature::LowPowerBackend, _low_power)
             .setLimit(v2::bus::BusLimit::MaxAtomicTxBytes, _low_power ? 111u : 222u)
+            .setLimit(v2::bus::BusLimit::MaxAtomicRxBytes, _low_power ? 65535u : 32767u)
             .build();
     }
 
@@ -539,7 +555,8 @@ TEST(BusRegistry, ManagedFacadeNaturalTeardownFailureQuarantinesIdentity)
     int closes = 0;
     auto made  = registry.acquireOrFind(keyOf(22, 21), [&]() -> v2::result_t<std::shared_ptr<v2::bus::IBus>> {
         auto facade  = std::make_shared<v2::i2c::Bus>();
-        auto swapped = facade->swapBackend(std::unique_ptr<v2::i2c::IBus>{new FailingCloseHwBackend(1, &closes)});
+        auto swapped = facade->swapBackend(std::unique_ptr<v2::i2c::IBus>{new FailingCloseHwBackend(1, &closes)},
+                                            m5::hal::v2::bus::WaitForever{});
         if (!swapped.has_value()) {
             return m5::stl::make_unexpected(swapped.error());
         }
@@ -878,12 +895,14 @@ TEST(BusDirectClose, ActiveAccessReturnsBusyWithoutBackendTeardownThenCanClose)
 {
     v2::i2c::Bus bus;
     int closes = 0;
-    ASSERT_TRUE(bus.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes)}).has_value());
+    ASSERT_TRUE(
+        bus.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes)}, m5::hal::v2::bus::WaitForever{})
+            .has_value());
 
-    v2::i2c::MasterAccessConfig access_cfg;
-    access_cfg.i2c_addr = 0x42;
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
     v2::i2c::MasterAccessor accessor{bus, access_cfg};
-    auto begun = accessor.beginAccess(0);
+    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
 
     auto busy = bus.close();
@@ -891,8 +910,8 @@ TEST(BusDirectClose, ActiveAccessReturnsBusyWithoutBackendTeardownThenCanClose)
     EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
     EXPECT_EQ(closes, 0);
 
-    auto ended = accessor.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(closes, 1);
@@ -901,12 +920,12 @@ TEST(BusDirectClose, ActiveAccessReturnsBusyWithoutBackendTeardownThenCanClose)
 TEST(BusDirectClose, UartBothChannelAccessesFormCloseBarrier)
 {
     CountingCloseUartBus bus;
-    v2::uart::AccessConfig cfg;
+    v2::uart::AccessConfig cfg{};
     v2::uart::TxAccessor tx{bus, cfg};
     v2::uart::RxAccessor rx{bus, cfg};
-    auto tx_begun = tx.beginAccess(0);
+    auto tx_begun = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(tx_begun.has_value()) << "err=" << v2::error::toString(tx_begun.error());
-    auto rx_begun = rx.beginAccess(0);
+    auto rx_begun = rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(rx_begun.has_value()) << "err=" << v2::error::toString(rx_begun.error());
 
     auto busy = bus.close();
@@ -914,15 +933,15 @@ TEST(BusDirectClose, UartBothChannelAccessesFormCloseBarrier)
     EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
     EXPECT_EQ(bus.close_calls, 0);
 
-    auto tx_ended = tx.endAccess(0);
-    ASSERT_TRUE(tx_ended.has_value()) << "err=" << v2::error::toString(tx_ended.error());
-    auto rx_ended = rx.endAccess(0);
-    ASSERT_TRUE(rx_ended.has_value()) << "err=" << v2::error::toString(rx_ended.error());
+    auto tx_ended = tx.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
+    auto rx_ended = rx.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(bus.close_calls, 1);
 
-    auto after_close = tx.beginAccess(0);
+    auto after_close = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(after_close.has_value());
     EXPECT_EQ(after_close.error(), v2::error::error_t::CLOSED);
 }
@@ -930,12 +949,12 @@ TEST(BusDirectClose, UartBothChannelAccessesFormCloseBarrier)
 TEST(BusDirectClose, I2sBothChannelAccessesFormCloseBarrier)
 {
     CountingCloseI2sBus bus;
-    v2::i2s::AccessConfig cfg;
+    v2::i2s::AccessConfig cfg{};
     v2::i2s::TxAccessor tx{bus, cfg};
     v2::i2s::RxAccessor rx{bus, cfg};
-    auto tx_begun = tx.beginAccess(0);
+    auto tx_begun = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(tx_begun.has_value()) << "err=" << v2::error::toString(tx_begun.error());
-    auto rx_begun = rx.beginAccess(0);
+    auto rx_begun = rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(rx_begun.has_value()) << "err=" << v2::error::toString(rx_begun.error());
 
     auto busy = bus.close();
@@ -943,15 +962,15 @@ TEST(BusDirectClose, I2sBothChannelAccessesFormCloseBarrier)
     EXPECT_EQ(busy.error(), v2::error::error_t::BUSY);
     EXPECT_EQ(bus.close_calls, 0);
 
-    auto tx_ended = tx.endAccess(0);
-    ASSERT_TRUE(tx_ended.has_value()) << "err=" << v2::error::toString(tx_ended.error());
-    auto rx_ended = rx.endAccess(0);
-    ASSERT_TRUE(rx_ended.has_value()) << "err=" << v2::error::toString(rx_ended.error());
+    auto tx_ended = tx.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(tx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(tx_ended));
+    auto rx_ended = rx.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(rx_ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(rx_ended));
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << v2::error::toString(closed.error());
     EXPECT_EQ(bus.close_calls, 1);
 
-    auto after_close = rx.beginAccess(0);
+    auto after_close = rx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(after_close.has_value());
     EXPECT_EQ(after_close.error(), v2::error::error_t::CLOSED);
 }
@@ -1069,7 +1088,7 @@ TEST(BusViewClose, DowncastFacadeCannotBypassRegistryCloseOrdering)
     auto facade    = std::make_shared<v2::i2c::Bus>();
     auto scripted  = std::unique_ptr<ScriptedCloseI2cBus>{new ScriptedCloseI2cBus({v2::bus::CloseOutcome::success()})};
     auto* observed = scripted.get();
-    auto installed = facade->swapBackend(std::move(scripted));
+    auto installed = facade->swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
     backend.next_bus = facade;
     facade.reset();
@@ -1127,8 +1146,8 @@ TEST(BusViewClose, CoOwnerAndAccessorReturnBusyWithoutConsumingCaller)
     }
 
     {
-        v2::i2c::MasterAccessConfig access_cfg;
-        access_cfg.i2c_addr = 0x42;
+        v2::i2c::MasterAccessConfig access_cfg{};
+        access_cfg.address = 0x42;
         v2::i2c::MasterAccessor accessor{bus.value(), access_cfg};
         auto busy = view.close(bus.value());
         ASSERT_FALSE(busy.has_value());
@@ -1224,10 +1243,10 @@ TEST(BusViewClose, PartialFailureQuarantinesAcquireAndSameHandleCanRetry)
     ASSERT_FALSE(blocked.has_value());
     EXPECT_EQ(blocked.error(), v2::error::error_t::BUSY);
 
-    v2::i2c::MasterAccessConfig access_cfg;
-    access_cfg.i2c_addr = 0x42;
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
     v2::i2c::MasterAccessor accessor{*bus.value(), access_cfg};
-    auto operation = accessor.beginAccess(0);
+    auto operation = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(operation.has_value());
     EXPECT_EQ(operation.error(), v2::error::error_t::CLOSED);
 
@@ -1251,7 +1270,7 @@ TEST(BusViewClose, DroppedQuarantinedFacadeRetriesTeardownAndReclaimsSlot)
         v2::bus::CloseOutcome::success(),
     })};
     auto* observed = scripted.get();
-    ASSERT_TRUE(facade->swapBackend(std::move(scripted)).has_value());
+    ASSERT_TRUE(facade->swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{}).has_value());
     backend.next_bus = facade;
 
     auto bus = view.acquire(cfg);
@@ -1292,7 +1311,7 @@ TEST(BusBackendQuery, DefaultsAreSafeForUnmigratedBus)
 
 TEST(BusCapabilities, IsBoundedOwnedAndRejectsAbsentOrUnknownValues)
 {
-    static_assert(sizeof(v2::bus::BusCapabilities) == 28);
+    static_assert(sizeof(v2::bus::BusCapabilities) == 32);
     static_assert(std::is_trivially_copyable_v<v2::bus::BusCapabilities>);
 
     const auto caps = v2::bus::detail::BusCapabilitiesBuilder{}
@@ -1361,8 +1380,10 @@ TEST(I2cBusView, AcquireInternsAndDrivesBackend)
     EXPECT_EQ(a.value().get(), b.value().get());
 
     // The registry-created facade actually drives the wire: probe the slave.
-    EXPECT_TRUE(a.value()->probe(0x42).has_value());   // slave ACKs through the acquired bus
-    EXPECT_FALSE(a.value()->probe(0x21).has_value());  // no device -> NACK
+    EXPECT_TRUE(a.value()
+                    ->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50))
+                    .has_value());  // slave ACKs through the acquired bus
+    EXPECT_FALSE(a.value()->probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // no device -> NACK
 
     // The facade forwards the query API to its (software) backend, so an
     // selected software acquire reports software with no controller.
@@ -1371,6 +1392,18 @@ TEST(I2cBusView, AcquireInternsAndDrivesBackend)
 }
 
 // ---- M5_Hal.I2C logical acquire (pins + intent,) ---------
+
+TEST(BusViewLogical, RejectsMissingRequiredWiring)
+{
+    auto& hal      = v2::getM5_Hal();
+    const auto i2c = hal.I2C.acquire(v2::i2c::LogicalBusConfig{}.setPinScl(22));
+    ASSERT_FALSE(i2c.has_value());
+    EXPECT_EQ(i2c.error(), v2::error::error_t::INVALID_ARGUMENT);
+
+    const auto spi = hal.SPI.acquire(v2::spi::LogicalBusConfig{}.setPinMiso(19));
+    ASSERT_FALSE(spi.has_value());
+    EXPECT_EQ(spi.error(), v2::error::error_t::INVALID_ARGUMENT);
+}
 
 TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
 {
@@ -1391,7 +1424,7 @@ TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
 
     // Logical acquire states pins + intent, not a backend type. Before any
     // commit it lands on the software backend, so the bus works immediately.
-    v2::i2c::LogicalBusConfig req{v2::i2c::Scl{gpio.scl()}, v2::i2c::Sda{gpio.sda()}};
+    v2::i2c::LogicalBusConfig req = v2::i2c::LogicalBusConfig{}.setPinScl(gpio.scl()).setPinSda(gpio.sda());
     req.intent = v2::i2c::automatic();
 
     auto a = hal.I2C.acquire(req);
@@ -1399,7 +1432,8 @@ TEST(I2cBusViewLogical, LogicalAcquireCreatesSoftwareBusAndInterns)
     ASSERT_TRUE(a.value());
     EXPECT_EQ(a.value()->getConfig().pin_scl, gpio.scl());
     EXPECT_EQ(a.value()->backendKind(), v2::types::backend_kind_t::Software);  // software before commit
-    EXPECT_TRUE(a.value()->probe(0x42).has_value());                           // drives the wire on software
+    EXPECT_TRUE(
+        a.value()->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // drives the wire on software
 
     // Identity is the pins alone: a portable acquire of the SAME wiring
     // shares the interned instance (first backend wins).
@@ -1435,7 +1469,10 @@ TEST(I2cFacadeSwap, SwapBackendTracksQueryAndBumpsGeneration)
 
     // Swap to a fake hardware backend: the query API tracks the new backend
     // and the generation counter advances.
-    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes_a)}).has_value());
+    ASSERT_TRUE(facade
+                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, &closes_a)},
+                                 m5::hal::v2::bus::WaitForever{})
+                    .has_value());
     EXPECT_EQ(facade.backendKind(), v2::types::backend_kind_t::Hardware);
     EXPECT_EQ(facade.controllerId(), 1);
     EXPECT_EQ(facade.maxFrequency(), 400000u);
@@ -1452,13 +1489,16 @@ TEST(I2cFacadeSwap, SwapBackendTracksQueryAndBumpsGeneration)
     EXPECT_EQ(closes_a, 0);  // backend A is live, not closed yet
 
     // A second swap tears down backend A and advances the generation again.
-    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, &closes_b)}).has_value());
+    ASSERT_TRUE(facade
+                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, &closes_b)},
+                                 m5::hal::v2::bus::WaitForever{})
+                    .has_value());
     EXPECT_EQ(closes_a, 1);  // old backend closed on swap
     EXPECT_EQ(facade.controllerId(), 0);
     EXPECT_EQ(facade.backendGeneration(), 3u);
 
     // A null backend is rejected without disturbing the live one.
-    auto bad = facade.swapBackend(nullptr);
+    auto bad = facade.swapBackend(nullptr, m5::hal::v2::bus::WaitForever{});
     EXPECT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error(), v2::error::error_t::INVALID_ARGUMENT);
     EXPECT_EQ(facade.controllerId(), 0);
@@ -1499,8 +1539,10 @@ TEST(I2cFacadeCapabilities, DirectCloseAndReinitPublishDistinctGenerations)
 TEST(I2cFacadeCapabilities, ConcurrentQueriesObserveOnlyCommittedSnapshots)
 {
     v2::i2c::Bus facade;
-    ASSERT_TRUE(
-        facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new CoherentCapabilityBackend(false)}, 1000).has_value());
+    ASSERT_TRUE(facade
+                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new CoherentCapabilityBackend(false)},
+                                 m5::hal::v2::bus::WaitFor::ms(1000))
+                    .has_value());
     std::atomic<bool> start{false};
     std::atomic<bool> reader_ready{false};
     std::atomic<bool> done{false};
@@ -1517,7 +1559,10 @@ TEST(I2cFacadeCapabilities, ConcurrentQueriesObserveOnlyCommittedSnapshots)
             reader_ready.store(true, std::memory_order_release);
             observations.fetch_add(1, std::memory_order_relaxed);
             auto tx_limit = snapshot.limit(v2::bus::BusLimit::MaxAtomicTxBytes);
-            if (!tx_limit.has_value() ||
+            auto rx_limit = snapshot.limit(v2::bus::BusLimit::MaxAtomicRxBytes);
+            if (!rx_limit.has_value() ||
+                *rx_limit != (snapshot.supports(v2::bus::BusFeature::LowPowerBackend) ? 65535u : 32767u) ||
+                !tx_limit.has_value() ||
                 tx_limit.value() != (snapshot.supports(v2::bus::BusFeature::LowPowerBackend) ? 111u : 222u) ||
                 snapshot.generation() < previous_generation) {
                 failed.store(true, std::memory_order_release);
@@ -1532,8 +1577,8 @@ TEST(I2cFacadeCapabilities, ConcurrentQueriesObserveOnlyCommittedSnapshots)
         std::this_thread::yield();
     }
     for (size_t i = 0; i < 500; ++i) {
-        auto swapped =
-            facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new CoherentCapabilityBackend((i & 1u) != 0)}, 1000);
+        auto swapped = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new CoherentCapabilityBackend((i & 1u) != 0)},
+                                          m5::hal::v2::bus::WaitFor::ms(1000));
         if (!swapped.has_value()) {
             failed.store(true, std::memory_order_release);
             break;
@@ -1553,23 +1598,25 @@ TEST(I2cFacadeSwap, NoMutationCloseFailureKeepsFacadeLiveAndPropagatesExactError
         v2::bus::CloseOutcome::success(),
     })};
     auto* observed = scripted.get();
-    auto installed = facade.swapBackend(std::move(scripted));
+    auto installed = facade.swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
 
-    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)});
+    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)},
+                                     m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), v2::error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(observed->close_calls, 1);
 
-    v2::i2c::MasterAccessConfig access_cfg;
-    access_cfg.i2c_addr = 0x42;
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
     v2::i2c::MasterAccessor accessor{facade, access_cfg};
-    auto begun = accessor.beginAccess(0);
+    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
-    auto ended = accessor.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
 
-    auto retried = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, nullptr)});
+    auto retried = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(0, nullptr)},
+                                      m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(retried.has_value()) << "err=" << v2::error::toString(retried.error());
 }
 
@@ -1581,18 +1628,19 @@ TEST(I2cFacadeSwap, PartialCloseFailureQuarantinesFacadeUntilCloseRetry)
         v2::bus::CloseOutcome::success(),
     })};
     auto* observed = scripted.get();
-    auto installed = facade.swapBackend(std::move(scripted));
+    auto installed = facade.swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(installed.has_value()) << "err=" << v2::error::toString(installed.error());
 
-    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)});
+    auto failed = facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeHwBackend(1, nullptr)},
+                                     m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), v2::error::error_t::IO_ERROR);
     EXPECT_EQ(observed->close_calls, 1);
 
-    v2::i2c::MasterAccessConfig access_cfg;
-    access_cfg.i2c_addr = 0x42;
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
     v2::i2c::MasterAccessor accessor{facade, access_cfg};
-    auto rejected = accessor.beginAccess(0);
+    auto rejected = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), v2::error::error_t::CLOSED);
 
@@ -1604,7 +1652,10 @@ TEST(I2cFacadeClose, FailureKeepsBackendForRetry)
 {
     v2::i2c::Bus facade;
     int closes = 0;
-    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FailingCloseHwBackend(1, &closes)}).has_value());
+    ASSERT_TRUE(facade
+                    .swapBackend(std::unique_ptr<v2::i2c::IBus>{new FailingCloseHwBackend(1, &closes)},
+                                 m5::hal::v2::bus::WaitForever{})
+                    .has_value());
     EXPECT_EQ(facade.backendKind(), v2::types::backend_kind_t::Hardware);
     EXPECT_EQ(facade.controllerId(), 1);
     EXPECT_EQ(facade.backendGeneration(), 1u);
@@ -1631,7 +1682,7 @@ TEST(I2cFacadeClose, PreservesOwnedBackendNoMutationClassification)
         v2::bus::CloseOutcome::success(),
     })};
     auto* observed = scripted.get();
-    auto swapped   = facade.swapBackend(std::move(scripted));
+    auto swapped   = facade.swapBackend(std::move(scripted), m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(swapped.has_value()) << "err=" << v2::error::toString(swapped.error());
 
     auto first = facade.close();
@@ -1646,7 +1697,8 @@ TEST(I2cFacadeClose, PreservesOwnedBackendNoMutationClassification)
 TEST(I2cFacadeClose, DefaultCloseIsNoopSuccess)
 {
     v2::i2c::Bus facade;
-    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeI2cBus()}).has_value());
+    ASSERT_TRUE(facade.swapBackend(std::unique_ptr<v2::i2c::IBus>{new FakeI2cBus()}, m5::hal::v2::bus::WaitForever{})
+                    .has_value());
 
     EXPECT_TRUE(facade.close().has_value());
     auto repeated = facade.close();
@@ -1668,13 +1720,13 @@ TEST(I2cFacadeClose, DirectCloseThenInitReopensForAccess)
     auto reopened = bus.init(cfg);
     ASSERT_TRUE(reopened.has_value()) << "err=" << v2::error::toString(reopened.error());
 
-    v2::i2c::MasterAccessConfig access_cfg;
-    access_cfg.i2c_addr = 0x42;
+    v2::i2c::MasterAccessConfig access_cfg{};
+    access_cfg.address = 0x42;
     v2::i2c::MasterAccessor accessor{bus, access_cfg};
-    auto begun = accessor.beginAccess(0);
+    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
-    auto ended = accessor.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(ended)) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
 
     auto reclosed = bus.close();
     ASSERT_TRUE(reclosed.has_value()) << "err=" << v2::error::toString(reclosed.error());
@@ -1706,10 +1758,10 @@ TEST(I2cBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     cfg.pin_scl = gpio.scl();
     cfg.pin_sda = gpio.sda();
 
-    v2::i2c::MasterAccessConfig present;
-    present.i2c_addr = 0x42;  // the slave that ACKs
-    v2::i2c::MasterAccessConfig absent;
-    absent.i2c_addr = 0x21;  // no device -> NACK
+    v2::i2c::MasterAccessConfig present{};
+    present.address = 0x42;  // the slave that ACKs
+    v2::i2c::MasterAccessConfig absent{};
+    absent.address = 0x21;  // no device -> NACK
 
     // Co-own straight from the acquire temporary: both the result_t and the
     // shared_ptr it holds are destroyed at the end of this full expression,
@@ -1728,4 +1780,14 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
+}
+
+TEST(TypedManagementWait, UnrepresentableSwapIsRejectedBeforeBackendChange)
+{
+    namespace v2 = m5::hal::v2;
+    v2::i2c::Bus facade;
+    auto rejected = facade.swapPending(v2::bus::WaitFor::ms(uint64_t{UINT32_MAX}));
+    EXPECT_FALSE(rejected.has_value());
+    if (!rejected.has_value()) EXPECT_EQ(rejected.error(), v2::error::error_t::UNSUPPORTED);
+    EXPECT_TRUE(facade.swapPending(v2::bus::WaitFor::ms(0)).has_value());
 }

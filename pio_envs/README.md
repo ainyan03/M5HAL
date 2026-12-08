@@ -26,7 +26,7 @@ M5HAL_PIO_EXTRA_CONFIG='pio_envs/*/check.ini.cli' \
 
 | Config | Visibility | Purpose |
 |---|---|---|
-| [`../platformio.ini`](../platformio.ini) | always loaded | common bases; native unit, sanitizer, and ESP-IDF fake tests |
+| [`../platformio.ini`](../platformio.ini) | always loaded | common bases; native unit, sanitizer, and framework fake tests |
 | [`v2/examples.ini`](v2/examples.ini) | GUI/default | public examples and remote example programs |
 | [`v0/check.ini.cli`](v0/check.ini.cli) | on demand | v0 header and target compatibility fences |
 | [`v0v2/check.ini.cli`](v0v2/check.ini.cli) | on demand | v0/v2 same-TU coexistence fences |

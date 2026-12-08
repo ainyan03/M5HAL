@@ -14,7 +14,7 @@
 
 #include <cstdint>
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS)
+#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -67,7 +67,7 @@ inline bool consumePinnedTaskSynchronousRun()
 
 }  // namespace m5hal_hostharness
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS)
+#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 
 namespace m5hal_hostharness {
 
@@ -82,12 +82,20 @@ struct HostTask {
     bool start_released    = true;
 };
 
-inline thread_local HostTask* currentTask = nullptr;
-inline bool holdNewTasks                  = false;
+inline thread_local HostTask* currentTask      = nullptr;
+inline thread_local bool forceNullTaskIdentity = false;
+inline bool holdNewTasks                       = false;
+inline thread_local bool releaseNextTaskOnYield = false;
 
 inline void holdNextCreatedTask()
 {
     holdNewTasks = true;
+}
+
+inline void deferNextCreatedTaskUntilYield()
+{
+    holdNextCreatedTask();
+    releaseNextTaskOnYield = true;
 }
 
 }  // namespace m5hal_hostharness
@@ -101,6 +109,18 @@ inline BaseType_t xTaskCreate(TaskFunction_t function, const char*, configSTACK_
     }
     task->start_released            = !m5hal_hostharness::holdNewTasks;
     m5hal_hostharness::holdNewTasks = false;
+    if (m5hal_hostharness::releaseNextTaskOnYield) {
+        m5hal_hostharness::releaseNextTaskOnYield = false;
+        m5hal_hostharness::nextTaskYield          = {[](void* arg) {
+                                                auto* deferred_task = static_cast<m5hal_hostharness::HostTask*>(arg);
+                                                {
+                                                    std::lock_guard<std::mutex> lock(deferred_task->mutex);
+                                                    deferred_task->start_released = true;
+                                                }
+                                                deferred_task->cv.notify_one();
+                                            },
+                                                     task};
+    }
     task->thread                    = std::thread([task, function, arg] {
         m5hal_hostharness::currentTask = task;
         try {
@@ -127,6 +147,9 @@ inline void vTaskDelete(TaskHandle_t handle)
     auto* task = static_cast<m5hal_hostharness::HostTask*>(handle);
     if (task == nullptr) {
         throw m5hal_hostharness::TaskDeleted{};
+    }
+    if (m5hal_hostharness::nextTaskYield.arg == task) {
+        m5hal_hostharness::nextTaskYield = {};
     }
     {
         std::lock_guard<std::mutex> lock(task->mutex);
@@ -212,7 +235,12 @@ inline BaseType_t xTaskCreatePinnedToCore(TaskFunction_t function, const char* n
 
 inline TaskHandle_t xTaskGetCurrentTaskHandle()
 {
-    return m5hal_hostharness::currentTask;
+    if (m5hal_hostharness::forceNullTaskIdentity) return nullptr;
+    if (m5hal_hostharness::currentTask != nullptr) return m5hal_hostharness::currentTask;
+    // Host test threads also call task-context APIs. Match the non-null,
+    // per-caller identity guaranteed by FreeRTOS for a running task.
+    static thread_local m5hal_hostharness::HostTask caller;
+    return &caller;
 }
 
 #else

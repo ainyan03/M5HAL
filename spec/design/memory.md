@@ -87,6 +87,8 @@ block countは最大32なので、bitmapは`uint32_t`一つで持つ。
 
 ## 内部データ構造
 
+pool の先頭は 64 byte 境界に揃える。ESP-IDF では Allocator を含むオブジェクトの配置にかかわらず、pool の領域を DMA 対応の内部 RAM に確保する。block サイズが 64 byte の倍数でない設定では、64 byte 境界から始まる run を使用する。
+
 実際の型定義 (`FixedBlockPool<BlockSize, BlockCount>`) は [pool.hpp](../../src/m5_hal/hal/v2/memory/pool.hpp) を正本とする。
 `bitmap_` は 1 bit = 1 block。`block_counts_[head]` は、その head block から何 blocks を確保したかを持つ。head 以外の `block_counts_` は 0 のまま。
 
@@ -132,23 +134,23 @@ fallback pointer の再確保は構築時の `FallbackOps` に `realloc_fn_t` �
 
 ## fallback
 
-`usage_t::Temp` は pool を優先し、失敗時に fallback する。
+`usage_t::Temp` は pool を優先し、失敗時に fallback する。ESP-IDF ではどちらの経路も、64 byte 境界に揃った DMA 対応の内部 RAM を返す。バスの寿命にわたり保持する DMA 領域は、短寿命の buffer が使う pool を避け、同じ capability と整列の heap から直接確保する。ESP-IDF の SPI master は最初の Access で DMA 領域を確保し、バスを閉じるまで再利用する。SPI slave は初期化時に同じ条件で確保する。
 
 `usage_t::Persistent` / `usage_t::PersistentSlow` は pool を使わず fallback へ直接回す。default fallbackは `std::malloc` / `std::free` とする。
 
 fallback family は `Allocator` の構築時に `FallbackOps` として値渡しし、object lifetime中は固定する。全関数がnullなら標準 `malloc` / `realloc` / `free` family、custom familyはmalloc/freeの組を必須、reallocだけ任意とする。組が不正ならdebugでassertし、releaseでは混成familyを使わず標準familyへ退避する。確保後の差し替えを許さないため、確保元と解放元が分離しない。
 
-`ESP_PLATFORM` が有効なdefault HALでは、`M5HALCore` がHAL初期化前に `heap_caps_malloc` / `heap_caps_realloc` / `heap_caps_free` を持つ `ResourceDomain` を構築する。ArduinoESP32 は ESP-IDF の上にあるため、この family は Arduino variant と ESP-IDF variant が同居する構成でも有効になる。独立default構築した `ResourceDomain` は他環境と同じ標準familyを使う。
+`ESP_PLATFORM` が有効な default HAL では、`M5HALCore` が HAL 初期化前に ESP-IDF の capability allocator を使う `ResourceDomain` を構築する。ArduinoESP32 は ESP-IDF の上にあるため、この family は Arduino variant と ESP-IDF variant が同居する構成でも有効になる。fallback hook が未設定の Allocator でも、Temp には同じ capability と整列を適用する。
 
 ESP-IDF fallback の usage mapping:
 
-- `usage_t::Temp`: temp pool 失敗時に `MALLOC_CAP_DEFAULT`
+- `usage_t::Temp`: `heap_caps_aligned_alloc` に 64 byte の整列と `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA` を指定する。fallback pointer の再確保も同じ条件で新規確保し、成功時に保持する範囲をコピーして旧領域を解放する。
 - `usage_t::Persistent`: `MALLOC_CAP_DEFAULT`
 - `usage_t::PersistentSlow`: `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT` を優先し、失敗時は `MALLOC_CAP_DEFAULT`
 
 native や ESP-IDF 以外の環境では、fallback hook 未設定時に `std::malloc` / `std::free` を使う。Allocator 本体の public API は framework-specific fallback に依存しない。
 
-custom fallback実装自体のスレッドセーフ性は提供側に委ねる。M5HAL側の関数組は構築後不変なので、動的更新の同期やlive allocation追跡は持たない。custom allocatorを使う `ResourceDomain` / Mux / BlockSource は参照先allocatorより短く生存させる。
+custom fallback 実装のスレッドセーフ性は提供側に委ねる。ESP-IDF の custom `malloc_fn_t` と `realloc_fn_t` は Temp に同じ DMA・内部 RAM・整列条件を満たす領域を返す。M5HAL 側の関数組は構築後不変なので、動的更新の同期や live allocation 追跡は持たない。custom allocator を使う `ResourceDomain` / Mux / BlockSource は参照先 allocator より短く生存させる。
 
 ## lock / ISR
 

@@ -6,6 +6,7 @@
 #include "../../../../../hal/v2/bus/bus.hpp"
 #include "../../../../../hal/v2/bus/hal_backend.hpp"
 #include "../../../../../hal/v2/bus/portable_factory.hpp"
+#include "../../../../../hal/v2/memory/allocator.hpp"
 #include "../../../../../hal/v2/spi/spi.hpp"
 
 namespace m5::hal::v2::spi::detail_espidf_spi {
@@ -43,49 +44,43 @@ constexpr bool slaveHostOrdinal(int8_t controller, uint8_t controller_count, int
     return hostOrdinalForController(controller, controller_count, first_host, host);
 }
 
-// Driver resources must be detached before the worker that services them is
-// stopped. Keeping this small ordering seam outside the ESP_PLATFORM guard
-// lets native tests cover failure paths without faking the ESP-IDF driver.
 struct ReleaseDriverResult {
     error::error_t error;
     bool bus_released;
-    bool worker_stopped;
 };
 
-template <typename RemoveDevice, typename FreeBus, typename StopWorker>
-ReleaseDriverResult releaseDriverBeforeWorker(bool owns_bus, bool bus_free_releases_on_error,
-                                              RemoveDevice remove_device, FreeBus free_bus, StopWorker stop_worker)
+template <typename RemoveDevice, typename FreeBus>
+ReleaseDriverResult releaseDriver(bool owns_bus, bool bus_free_releases_on_error, RemoveDevice remove_device,
+                                  FreeBus free_bus)
 {
     auto err = remove_device();
     if (error::isError(err)) {
-        return {err, false, false};
+        return {err, false};
     }
     if (owns_bus) {
         err = free_bus();
         if (error::isError(err)) {
             if (!bus_free_releases_on_error) {
-                return {err, false, false};
+                return {err, false};
             }
             // Arduino-core 2.x's embedded ESP-IDF 4.4 frees the bus even when
-            // a registered destroy callback fails. The worker must not survive
-            // that destructive error, and release must report completion so the
+            // a registered destroy callback fails. Report completion so the
             // facade does not retain an already-freed backend.
-            stop_worker();
-            return {error::error_t::OK, true, true};
+            return {error::error_t::OK, true};
         }
     }
-    stop_worker();
-    return {error::error_t::OK, owns_bus, true};
+    return {error::error_t::OK, owns_bus};
 }
 
 }  // namespace m5::hal::v2::spi::detail_espidf_spi
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_SPI_HAS_MASTER
 
-#include <atomic>
+#include "chunk_pump.hpp"
+
+#include <cstddef>
 #include <driver/spi_master.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 
 namespace m5::hal::v2::spi {
 
@@ -193,28 +188,37 @@ public:
     }
 
 protected:
+    bool supportsDeferredTx() const override
+    {
+        return _config.pin_mosi >= 0;
+    }
+
     bus::CloseOutcome closeBackend(void) override
     {
         return teardownBackend();
     }
     result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
                                    const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
                                    size_t rx_len) override;
     result_t<bus::TransferTotals> waitTransferBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
     bool transferBusyBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<bool> deferredTxDrainedBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
 
 private:
     bus::CloseOutcome teardownBackend(void);
     result_t<void> initBackend(const IBusConfig& config, ::spi_host_device_t host);
     friend spi::IBus* makeHardwareBackendForSPI(const bus::LocalResourceContext&, const spi::LogicalBusConfig&, int8_t);
     result_t<void> resetForInitialization(void);
-    static void workerEntry(void* arg);
-    void workerLoop(void);
-    void waitInFlight(void);
-    void stopWorker(void);
-    void freeDmaBuffers(void);
+    result_t<void> _fillQueue(bool polling = false);
+    result_t<bool> _collectChunk(TickType_t wait);
+    result_t<void> _advanceTransfer();
+    result_t<void> _finishTransfer();
+    result_t<void> _takeTransferResult();
+    void _failTransfer(error::error_t err);
+    void _clearTransfer();
     // true = the device was (re)created (SCK idle level may need settling).
     result_t<bool> ensureDevice(const spi::MasterAccessConfig& cfg);
     result_t<void> removeDevice(void);
@@ -226,31 +230,46 @@ private:
     types::gpio_number_t _last_acc_dc      = -1;
     bool _owns_bus                         = false;
     bool _transaction_active               = false;
+    types::gpio_number_t _active_cs_pin    = -1;
     uint32_t _device_freq                  = 0;
-    uint8_t _device_mode                   = 0;
-    uint8_t _device_order                  = 0;
+    size_t _polling_max_bytes              = 0;
+    Mode _device_mode                      = Mode::Mode0;
+    BitOrder _device_order                 = BitOrder::MsbFirst;
     spi::spi_data_mode_t _device_data_mode = spi::spi_data_mode_t::FullDuplex;
+    bool _device_used_interrupts           = false;
 
-    // Double-buffer DMA transfer. One buffer is owned by the SPI peripheral
-    // while the worker prepares or drains the other.
-    static constexpr size_t kMaxDmaChunk = 32768;
-    uint8_t* _dma_buf[2]                 = {nullptr, nullptr};
-    ::spi_transaction_t _dma_trans[2];
-    TaskHandle_t _worker_task = nullptr;
-    std::atomic<bool> _in_flight{false};
-    std::atomic<bool> _worker_active{false};
-    std::atomic<error::error_t> _worker_status{error::error_t::OK};
-    data::Source* _worker_src = nullptr;
-    data::Sink* _worker_dst   = nullptr;
-    size_t _worker_remaining  = 0;
+    // Driver-owned descriptors and DMA buffers share a lifetime. TX-only
+    // chunks can occupy both slots. A full-duplex chunk uses both buffers,
+    // and every RX chunk retains the Sink's single outstanding lend.
+    static constexpr size_t kMaxDmaChunk  = 1280;
+    static constexpr size_t kDmaSlotCount = 2;
+    struct DmaSlot {
+        alignas(memory::detail::kTempAlignment) uint8_t buffer[kMaxDmaChunk];
+        ::spi_transaction_t transaction{};
+        espidf_detail::DataChunk chunk{};
+    };
+    struct DmaSlots {
+        DmaSlot slots[kDmaSlotCount];
+    };
+    struct DmaSlotsDeleter {
+        void operator()(DmaSlots* slots) const;
+    };
+    void _completeChunk(const DmaSlot& slot);
+
+    std::unique_ptr<DmaSlots, DmaSlotsDeleter> _dma_slots;
+    size_t _max_dma_chunk          = kMaxDmaChunk;
+    size_t _queue_head             = 0;
+    size_t _queued_count           = 0;
+    data::Source* _transfer_src    = nullptr;
+    data::Sink* _transfer_dst      = nullptr;
+    size_t _tx_remaining           = 0;
+    size_t _rx_remaining           = 0;
+    bool _sequential               = false;
+    bool _advancing_transfer       = false;
+    bool _transfer_failed          = false;
+    error::error_t _transfer_error = error::error_t::OK;
     bus::TransferTotals _transfer_totals{};
     bus::IAccessor* _transfer_owner = nullptr;
-    size_t _worker_tx_remaining     = 0;
-    size_t _worker_rx_remaining     = 0;
-    size_t _worker_front_tx_len     = 0;
-    size_t _worker_front_rx_len     = 0;
-    data::DataSpan _worker_front_rx_lend{};
-    bool _worker_half_duplex = false;
 };
 
 inline result_t<std::unique_ptr<IBus>> makePortableBackend_espidf(const bus::LocalResourceContext& resources,

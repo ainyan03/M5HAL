@@ -28,10 +28,10 @@ enum class ErrorType : int8_t {
     ASYNC_RUNNING    = 1,    ///< Operation accepted and still running asynchronously.
     OK               = 0,    ///< Success.
     UNKNOWN_ERROR    = -1,   ///< Last-resort fallback; prefer specific codes (see spec/design/data_io.md).
-    TIMEOUT_ERROR    = -2,   ///< Operation timed out before completion.
+    TIMEOUT_ERROR    = -2,   ///< A wait expired, or a transport or clock stall timed out.
     INVALID_ARGUMENT = -3,   ///< A caller-supplied argument violated the API contract.
     NOT_IMPLEMENTED  = -4,   ///< No implementation path exists in the selected build or variant.
-    I2C_BUS_ERROR    = -5,   ///< Low-level I2C bus error (arbitration loss, stretch timeout, etc).
+    I2C_BUS_ERROR    = -5,   ///< Low-level I2C signalling error such as arbitration loss.
     I2C_NO_ACK       = -6,   ///< Addressed I2C target did not acknowledge.
     BUSY             = -7,   ///< Resource is currently locked by another owner.
     IO_ERROR         = -8,   ///< Generic transport / OS / driver I/O failure.
@@ -56,7 +56,7 @@ enum class ErrorType : int8_t {
 using error_t = ErrorType;
 
 // Internal helpers. Public APIs return `result_t<T>` so callers use
-// `if (auto r = ...; !r) ...` uniformly; these are kept for variant
+// `if (auto r = ...; !r.has_value()) ...` uniformly; these are kept for variant
 // implementations and test fixtures that handle a raw error_t.
 constexpr bool isError(const error_t e)
 {

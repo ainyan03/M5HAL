@@ -35,6 +35,8 @@ namespace m5::hal::v2::uart {
 
 namespace {
 namespace impl_posix {
+// Independent finite bound for internal termination bookkeeping.
+constexpr uint32_t kCleanupLockTimeoutMs = 1000;
 
 // Map a numeric baud rate to a termios speed_t, returning false if this libc
 // has no B* constant for it. Rates above the POSIX-standard set are #ifdef
@@ -211,6 +213,25 @@ int duplicateFd(int fd)
     return ::dup(fd);
 }
 
+bool borrowedFdReady(int fd)
+{
+    struct termios settings {};
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::tcgetattr(fd, &settings) != 0) {
+        return false;
+    }
+    const bool can_write = (flags & O_ACCMODE) != O_RDONLY;
+    if (can_write && (flags & O_NONBLOCK) == 0) {
+        return false;
+    }
+    // Byte I/O needs raw input/output and the HAL controls read deadlines.
+    // Line speed, parity and word shape remain under the lender's control.
+    auto raw = settings;
+    ::cfmakeraw(&raw);
+    return settings.c_iflag == raw.c_iflag && settings.c_oflag == raw.c_oflag && settings.c_lflag == raw.c_lflag &&
+           settings.c_cc[VMIN] == 0 && settings.c_cc[VTIME] == 0;
+}
+
 struct PendingNative {
     int fd                                                                               = -1;
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* interner = nullptr;
@@ -246,6 +267,10 @@ result_t<std::shared_ptr<IBus>> acquireBoundFd(bus::IHalBackend& hal_backend, co
     if (domain == nullptr) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
+    if (ownership == bus::Ownership::Borrowed && !borrowedFdReady(owned_fd)) {
+        M5HAL_LOGW("uart", "Configure borrowed NativeFd for raw I/O with VMIN=VTIME=0 and O_NONBLOCK for TX");
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     auto identity = identityForFd(owned_fd);
     if (!identity.has_value()) {
         return m5::stl::make_unexpected(identity.error());
@@ -278,8 +303,8 @@ result_t<std::shared_ptr<IBus>> acquireBoundFd(bus::IHalBackend& hal_backend, co
                 return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
             }
             concrete->bindLocalResources(hal_backend.localResources());
-            auto adopted_native =
-                concrete->adoptOwnedNative(pending.fd, cfg, options.tx_coalesce_bytes, interner, token.value());
+            auto adopted_native = concrete->adoptOwnedNative(pending.fd, cfg, options.tx_coalesce_bytes, interner,
+                                                                  token.value(), ownership == bus::Ownership::Borrowed);
             if (!adopted_native.has_value()) {
                 return m5::stl::make_unexpected(adopted_native.error());
             }
@@ -327,7 +352,7 @@ result_t<void> Bus_posix::init(const IBusConfig& config)
     return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 }
 
-result_t<void> Bus_posix::initOwnedDirect(int fd, const IBusConfig& config, const NativeOptions& options)
+result_t<void> Bus_posix::initOwnedDirect(int fd, const IBusConfig& config, const NativeOptions& options, bool borrowed)
 {
     if (fd < 0 || options.tx_coalesce_bytes > kCoalesceCapacity) {
         if (fd >= 0) {
@@ -335,18 +360,25 @@ result_t<void> Bus_posix::initOwnedDirect(int fd, const IBusConfig& config, cons
         }
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    if (borrowed && !impl_posix::borrowedFdReady(fd)) {
+        (void)::close(fd);
+        M5HAL_LOGW("uart", "Configure borrowed NativeFd for raw I/O with VMIN=VTIME=0 and O_NONBLOCK for TX");
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     auto reset = resetForInitialization();
     if (!reset.has_value()) {
         (void)::close(fd);
         return reset;
     }
-    _config      = config;
-    _fd          = fd;
-    _owns_fd     = true;
-    _begun       = false;
-    _tx_coalesce = options.tx_coalesce_bytes;
+    _config            = config;
+    _fd                = fd;
+    _borrowed_settings = borrowed;
+    _owns_fd           = true;
+    _begun             = false;
+    _tx_coalesce       = options.tx_coalesce_bytes;
 
-    uart::AccessConfig access_config;
+    uart::AccessConfig access_config =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
     auto applied = applyConfig(nullptr, Channel::None, access_config);
     if (!applied.has_value()) {
         (void)resetForInitialization();
@@ -361,7 +393,7 @@ result_t<void> Bus_posix::initOwnedDirect(int fd, const IBusConfig& config, cons
 
 result_t<void> Bus_posix::init(const IBusConfig& config, native::Borrowed<NativeFd> policy)
 {
-    return initOwnedDirect(impl_posix::duplicateFd(policy.resource().value), config, NativeOptions{});
+    return initOwnedDirect(impl_posix::duplicateFd(policy.resource().value), config, NativeOptions{}, true);
 }
 
 result_t<void> Bus_posix::init(const IBusConfig& config, native::Managed<NativePath> policy)
@@ -460,7 +492,8 @@ result_t<void> Bus_posix::resetForInitialization(void)
 
 result_t<void> Bus_posix::adoptOwnedNative(
     int fd, const IBusConfig& config, size_t tx_coalesce_bytes,
-    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token)
+    bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token,
+    bool borrowed)
 {
     if (fd < 0 || !token.valid() || tx_coalesce_bytes > kCoalesceCapacity) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -469,13 +502,14 @@ result_t<void> Bus_posix::adoptOwnedNative(
     if (!reset.has_value()) {
         return reset;
     }
-    _fd              = fd;
-    _owns_fd         = true;
-    _begun           = false;
-    _config          = config;
-    _tx_coalesce     = tx_coalesce_bytes;
-    _native_interner = &interner;
-    _native_token    = token;
+    _fd                = fd;
+    _borrowed_settings = borrowed;
+    _owns_fd           = true;
+    _begun             = false;
+    _config            = config;
+    _tx_coalesce       = tx_coalesce_bytes;
+    _native_interner   = &interner;
+    _native_token      = token;
     return {};
 }
 
@@ -518,6 +552,7 @@ result_t<std::shared_ptr<IBus>> NativeProvider_posix<native::Managed<NativePath,
     }
     const int fd = ::open(canonical, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
+        M5HAL_LOGE("uart", "open for managed NativePath failed: errno=%d", errno);
         return m5::stl::make_unexpected(impl_posix::posixIOError());
     }
     return impl_posix::acquireBoundFd(backend, cfg, fd, bus::Ownership::Managed, opt);
@@ -536,79 +571,107 @@ result_t<void> Bus_posix::beginOperationBackend(bus::OperationContext<uart::Acce
 {
     const Channel entered = context.runtime.mode == bus::OperationMode::Tx ? Channel::Tx : Channel::Rx;
     return applyConfig(operationOwner(context), entered, context.config,
-                       bus::remainingTimeout(context.runtime, runtime::millis()));
+                       bus::remainingTimeout(context.runtime, service::sharedNowUs()));
+}
+
+result_t<void> Bus_posix::recoverAccessBackend(const bus::OperationRuntime& runtime)
+{
+    return flushCoalesced(bus::remainingTimeout(runtime, service::sharedNowUs()));
 }
 
 result_t<void> Bus_posix::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
     if (context.runtime.mode != bus::OperationMode::Tx) {
+        context.runtime.ending = bus::EndState::NotRun;
         return {};
     }
-    return flushCoalesced(bus::remainingTimeout(context.runtime, runtime::millis()));
+
+    auto result = [&]() -> result_t<void> {
+        if (context.runtime.mode != bus::OperationMode::Tx) {
+            return {};
+        }
+        bool internal_wait_timed_out = false;
+        auto flushed =
+            flushCoalesced(bus::detail::waitMilliseconds(context.config.write_timeout), &internal_wait_timed_out);
+        if (internal_wait_timed_out) {
+            // The state lock is cleanup bookkeeping; data-drain timeouts remain operation errors.
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = error::error_t::TIMEOUT_ERROR;
+        }
+        return flushed;
+    }();
+    if (context.runtime.ending != bus::EndState::Stuck) {
+        context.runtime.ending = result.has_value() ? bus::EndState::Released : bus::EndState::Unknown;
+    }
+    return result;
 }
 
 result_t<void> Bus_posix::applyConfig(bus::IAccessor* owner, Channel entered, const uart::AccessConfig& cfg,
                                       uint32_t timeout_ms)
 {
-    if (cfg.baud_rate == 0 || cfg.data_bits != 8 || (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
+    const char* reason = nullptr;
+    unsigned skips     = 0;
+    auto result        = [&]() -> result_t<void> {
+        auto locked = _state_mutex.lock(timeout_ms);
+        if (!locked.has_value()) {
+            return m5::stl::make_unexpected(locked.error());
+        }
+        runtime::ScopedUnlock state_unlock{_state_mutex};
 
-    // One deadline for the whole reconfigure: the state-mutex wait below and
-    // the pre-reconfigure flush share this budget (uart.md §POSIX row) —
-    // measured locally because this seam receives only the raw timeout.
-    const uint32_t started_ms = runtime::millis();
-    auto locked               = _state_mutex.lock(timeout_ms);
-    if (!locked.has_value()) {
-        return m5::stl::make_unexpected(locked.error());
-    }
-    runtime::ScopedUnlock state_unlock{_state_mutex};
+        if (_fd < 0) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
 
-    if (_fd < 0) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
+        if (_borrowed_settings) {
+            return {};
+        }
+        if (cfg.baud_rate == 0 || cfg.data_bits != 8 || (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
 
-    if (!_begun) {
-        // First apply on this fd: no other owner can be mid-transfer yet
-        // (spec/design/uart.md), so no quiescence gate is needed.
-        return applyConfigLocked(cfg);
-    }
-    if (impl_posix::sameConfig(_applied_cfg, cfg)) {
-        return {};
-    }
+        if (!_begun) {
+            // First apply on this fd: no other owner can be mid-transfer yet
+            // (spec/design/uart.md), so no quiescence gate is needed.
+            return applyConfigLocked(cfg);
+        }
+        if (impl_posix::sameConfig(_applied_cfg, cfg)) {
+            return {};
+        }
 
-    if (owner == nullptr) {
-        // A reconfigure without an accessor identity cannot prove quiescence.
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: no accessor identity (skips=%u)", static_cast<unsigned>(_reconfig_skips));
-        return {};
-    }
+        if (owner == nullptr) {
+            // The public beginOperation path checks the owner before dispatch.
+            // Internal reconfiguration still needs it to prove quiescence.
+            skips  = ++_reconfig_skips;
+            reason = "no accessor identity";
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
 
-    // Reconfigure: apply only when the opposite channel is quiescent for
-    // `owner` (spec/design/uart.md; IBus::tryAcquireOppositeChannel is the
-    // sanctioned exception to the channel-lock -> state-mutex ordering).
-    auto& ibus = static_cast<IBus&>(owner->getBus());
-    auto grant = ibus.tryAcquireOppositeChannel(owner, entered);
-    if (!grant.granted) {
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: opposite channel busy (skips=%u)", static_cast<unsigned>(_reconfig_skips));
-        return m5::stl::make_unexpected(error::error_t::BUSY);
-    }
-    // A drained budget still allows one non-blocking flush attempt
-    // (write_drain.hpp waits only on WouldBlock), so a reconfigure that just
-    // made its deadline is not converted into a failure by the lock wait.
-    // TIMEOUT_FOREVER passes through remainingTimeout() and the min() then
-    // selects the plain write timeout.
-    const uint32_t remaining     = bus::remainingTimeout(started_ms, timeout_ms, runtime::millis());
-    const uint32_t flush_timeout = std::min(remaining, _applied_cfg.write_timeout_ms);
-    auto flushed                 = flushCoalescedLocked(flush_timeout);
-    if (!flushed.has_value()) {
+        // Reconfigure: apply only when the opposite channel is quiescent for
+        // `owner` (spec/design/uart.md; IBus::tryAcquireOppositeChannel is the
+        // sanctioned exception to the channel-lock -> state-mutex ordering).
+        auto& ibus = static_cast<IBus&>(owner->getBus());
+        auto grant = ibus.tryAcquireOppositeChannel(owner, entered);
+        if (!grant.granted) {
+            skips  = ++_reconfig_skips;
+            reason = "opposite channel busy";
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
+        // The retained suffix belongs to the previous write. Flush it under
+        // that write's policy before changing the line settings.
+        auto flushed = flushCoalescedLocked(bus::detail::waitMilliseconds(_applied_cfg.write_timeout));
+        if (!flushed.has_value()) {
+            ibus.releaseOppositeChannel(owner, grant);
+            return flushed;
+        }
+        auto applied = applyConfigLocked(cfg);
         ibus.releaseOppositeChannel(owner, grant);
-        return flushed;
+        return applied;
+    }();
+    if (reason != nullptr) {
+        M5HAL_DIAG("uart reconfig rejected: %s (skips=%u)", reason, skips);
     }
-    auto applied = applyConfigLocked(cfg);
-    ibus.releaseOppositeChannel(owner, grant);
-    return applied;
+    (void)skips;
+    return result;
 }
 
 result_t<void> Bus_posix::applyConfigLocked(const uart::AccessConfig& cfg)
@@ -678,7 +741,7 @@ result_t<void> Bus_posix::applyConfigLocked(const uart::AccessConfig& cfg)
         }
     }
 #endif
-    // Ensure the descriptor is non-blocking even when it was adopted via attach().
+    // Managed descriptors use nonblocking I/O.
     int flags = ::fcntl(_fd, F_GETFL, 0);
     if (flags >= 0) {
         (void)::fcntl(_fd, F_SETFL, flags | O_NONBLOCK);
@@ -720,6 +783,7 @@ result_t<size_t> Bus_posix::rawWrite(const uint8_t* data, size_t len, uint32_t t
     if (drained.failed) {
         return m5::stl::make_unexpected(impl_posix::posixIOError());
     }
+    if (len != 0 && drained.accepted == 0) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
     return drained.accepted;
 }
 
@@ -731,7 +795,7 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
     const size_t pending = _co_used;
     // B12: rawWrite runs while _state_mutex is still held (the accepted
     // trade-off — see spec/design/uart.md — a concurrent RX-side flush call
-    // waits up to write_timeout_ms behind this write instead of racing it).
+    // waits up to write_timeout behind this write instead of racing it).
     auto w = rawWrite(_co_buf, pending, timeout_ms);
     if (!w.has_value()) {
         return m5::stl::make_unexpected(w.error());
@@ -752,20 +816,28 @@ result_t<void> Bus_posix::flushCoalescedLocked(uint32_t timeout_ms)
     return {};
 }
 
-result_t<void> Bus_posix::flushCoalesced(uint32_t timeout_ms)
+result_t<void> Bus_posix::flushCoalesced(uint32_t timeout_ms, bool* internal_wait_timed_out)
 {
-    // One deadline for the whole call: the state-mutex wait spends from the
-    // same budget as the flush itself (uart.md §POSIX row — waits get only
-    // the remainder measured from the operation start, never a fresh window).
+    if (internal_wait_timed_out != nullptr) {
+        *internal_wait_timed_out = false;
+    }
+    // End-of-access housekeeping has its own finite lock bound. Ordinary
+    // I/O lock waits share the write budget of the flush.
     // A budget that ran dry during the lock wait still allows one
     // non-blocking flush attempt (write_drain.hpp waits only on WouldBlock).
     const uint32_t started_ms = runtime::millis();
-    auto locked               = _state_mutex.lock(timeout_ms);
+    auto locked =
+        _state_mutex.lock(internal_wait_timed_out != nullptr ? impl_posix::kCleanupLockTimeoutMs : timeout_ms);
     if (!locked.has_value()) {
+        if (internal_wait_timed_out != nullptr) {
+            *internal_wait_timed_out = locked.error() == error::error_t::TIMEOUT_ERROR;
+        }
         return m5::stl::make_unexpected(locked.error());
     }
     runtime::ScopedUnlock state_unlock{_state_mutex};
-    return flushCoalescedLocked(bus::remainingTimeout(started_ms, timeout_ms, runtime::millis()));
+    return flushCoalescedLocked(internal_wait_timed_out != nullptr
+                                    ? timeout_ms
+                                    : bus::remainingTimeout(started_ms, timeout_ms, runtime::millis()));
 }
 
 result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
@@ -789,14 +861,15 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
                 // coalesced bytes first; this rawWrite of the NEW span is
                 // deliberately NOT under _state_mutex (B12: only
                 // _co_buf/_co_used need it).
-                auto f = flushCoalesced(cfg.write_timeout_ms);
+                auto f = flushCoalesced(bus::detail::waitMilliseconds(cfg.write_timeout));
                 if (!f.has_value()) {
                     return m5::stl::make_unexpected(f.error());
                 }
-                auto w = rawWrite(span.data, span.size, cfg.write_timeout_ms);
+                auto w = rawWrite(span.data, span.size, bus::detail::waitMilliseconds(cfg.write_timeout));
                 if (!w.has_value()) {
                     return m5::stl::make_unexpected(w.error());
                 }
+                if (*w == 0) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
                 // A short raw write means the write timeout hit: stop and
                 // report the short write instead of stacking another window.
                 return bus::StreamChunkOutcome{w.value(), w.value() < span.size};
@@ -804,13 +877,13 @@ result_t<size_t> Bus_posix::writeBackend(bus::OperationContext<uart::AccessConfi
             // Coalesce-buffer append (B12): capacity check + optional flush +
             // memcpy + size update must be one atomic step against a
             // concurrent RX-side flushCoalesced() call.
-            auto locked = _state_mutex.lock(types::TIMEOUT_FOREVER);
+            auto locked = _state_mutex.lock(bus::detail::waitMilliseconds(cfg.write_timeout));
             if (!locked.has_value()) {
                 return m5::stl::make_unexpected(locked.error());
             }
             runtime::ScopedUnlock state_unlock{_state_mutex};
             if (_co_used + span.size > cap) {
-                auto f = flushCoalescedLocked(cfg.write_timeout_ms);
+                auto f = flushCoalescedLocked(bus::detail::waitMilliseconds(cfg.write_timeout));
                 if (!f.has_value()) {
                     return m5::stl::make_unexpected(f.error());
                 }
@@ -854,7 +927,7 @@ result_t<size_t> Bus_posix::rawReadableBytes()
 result_t<size_t> Bus_posix::readBackend(bus::OperationContext<uart::AccessConfig>& context, data::Sink* dst, size_t len)
 {
     const auto& cfg = context.config;
-    auto flushed    = flushCoalesced(cfg.write_timeout_ms);
+    auto flushed    = flushCoalesced(bus::detail::waitMilliseconds(cfg.write_timeout));
     if (!flushed.has_value()) {
         return m5::stl::make_unexpected(flushed.error());
     }
@@ -864,7 +937,7 @@ result_t<size_t> Bus_posix::readBackend(bus::OperationContext<uart::AccessConfig
 result_t<size_t> Bus_posix::readableBytesBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
     const auto& cfg = context.config;
-    auto flushed    = flushCoalesced(cfg.write_timeout_ms);
+    auto flushed    = flushCoalesced(bus::detail::waitMilliseconds(cfg.write_timeout));
     if (!flushed.has_value()) {
         return m5::stl::make_unexpected(flushed.error());
     }

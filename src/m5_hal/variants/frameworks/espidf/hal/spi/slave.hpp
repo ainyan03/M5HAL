@@ -3,6 +3,7 @@
 #define M5_HAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_SPI_SLAVE_HPP
 
 #include "../../detail/espidf_version.hpp"
+#include "../../../../../hal/v2/memory/allocator.hpp"
 #include "../../../../../hal/v2/spi/slave.hpp"
 #include "spi.hpp"
 
@@ -82,8 +83,16 @@ public:
     }
 
 protected:
+    bus::WaitFor _slavePreparationWait() const override
+    {
+        // 100 ms allows worker scheduling and the first driver queue operation,
+        // matching the scheduler allowance for stopping the worker during an abort.
+        return bus::WaitFor::ms(100);
+    }
+
     result_t<void> beginOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context) override;
-    result_t<void> endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context) override;
+    result_t<void> endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context,
+                                       const bus::OperationRuntime& close_budget) override;
     bus::CloseOutcome closeBackend(void) override
     {
         return teardownBackend();
@@ -121,7 +130,6 @@ private:
     void forceDeleteWorker();
     bool waitForWorkerStop(uint32_t timeout_ms);
     error::error_t stopDriver();
-    void freeBounceBuffers();
     void abandonDriverOwnedStorage();
 
     ::spi_host_device_t _host = SPI2_HOST;
@@ -130,8 +138,11 @@ private:
     bool _driver_enabled      = false;
     bool _broken              = false;
 
-    uint8_t* _tx_bounce = nullptr;
-    uint8_t* _rx_bounce = nullptr;
+    struct BounceDeleter {
+        void operator()(uint8_t* storage) const;
+    };
+    std::unique_ptr<uint8_t, BounceDeleter> _tx_bounce;
+    std::unique_ptr<uint8_t, BounceDeleter> _rx_bounce;
 
     // Exactly one descriptor is outstanding. It and both buffers outlive the
     // driver queue even when the master never asserts CS.

@@ -57,7 +57,17 @@ inline ISlaveBus& SlaveAccessor::getBus() const
     return static_cast<ISlaveBus&>(bus::IAccessor::getBus());
 }
 
-inline result_t<void> SlaveAccessor::beginAccess(uint32_t timeout_ms)
+inline result_t<void> SlaveAccessor::beginAccess()
+{
+    return _beginAccess(std::nullopt);
+}
+
+inline result_t<void> SlaveAccessor::beginAccess(bus::Wait wait)
+{
+    return _beginAccess(wait);
+}
+
+inline result_t<void> SlaveAccessor::_beginAccess(std::optional<bus::Wait> wait)
 {
     if (error::isError(queue_bind_error_)) {
         return m5::stl::make_unexpected(queue_bind_error_);
@@ -65,34 +75,46 @@ inline result_t<void> SlaveAccessor::beginAccess(uint32_t timeout_ms)
     if (tx_queue_.hasReservation() || rx_queue_.hasReservation() || segment_queue_.hasReservation()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    return _beginOperationAccess(context_, timeout_ms, bus::OperationMode::Slave,
-                                 [&](bus::OperationContext<SlaveAccessConfig>& context) -> result_t<void> {
-                                     auto tx_generation = tx_queue_.setGeneration(context.runtime.generation);
-                                     if (!tx_generation.has_value()) {
-                                         return tx_generation;
-                                     }
-                                     auto rx_generation = rx_queue_.setGeneration(context.runtime.generation);
-                                     if (!rx_generation.has_value()) {
-                                         return rx_generation;
-                                     }
-                                     auto segment_generation = segment_queue_.setGeneration(context.runtime.generation);
-                                     if (!segment_generation.has_value()) {
-                                         return segment_generation;
-                                     }
-                                     auto events_started = events_.begin(context.runtime.generation);
-                                     if (!events_started.has_value()) {
-                                         return events_started;
-                                     }
-                                     auto begun = getBus().beginOperation(context);
-                                     if (!begun.has_value()) {
-                                         events_.end(context.runtime.generation);
-                                     }
-                                     return begun;
-                                 });
+    return _beginSlaveOperationAccess(
+        context_, wait, [&](bus::OperationContext<SlaveAccessConfig>& context) -> result_t<void> {
+            if (!bus::detail::waitFitsMilliseconds(getBus().getConfig().end_wait)) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            auto tx_generation = tx_queue_.setGeneration(context.runtime.generation);
+            if (!tx_generation.has_value()) {
+                return tx_generation;
+            }
+            auto rx_generation = rx_queue_.setGeneration(context.runtime.generation);
+            if (!rx_generation.has_value()) {
+                return rx_generation;
+            }
+            auto segment_generation = segment_queue_.setGeneration(context.runtime.generation);
+            if (!segment_generation.has_value()) {
+                return segment_generation;
+            }
+            auto events_started = events_.begin(context.runtime.generation);
+            if (!events_started.has_value()) {
+                return events_started;
+            }
+            auto begun = getBus().beginOperation(context);
+            if (!begun.has_value()) {
+                events_.end(context.runtime.generation);
+            }
+            return begun;
+        });
 }
 
-inline result_t<void> SlaveAccessor::endAccess(uint32_t timeout_ms)
+inline result_t<void> SlaveAccessor::endAccess()
 {
+    return endAccess(getBus().getConfig().end_wait);
+}
+
+inline result_t<void> SlaveAccessor::endAccess(bus::Wait wait)
+{
+    auto converted = bus::detail::checkedWaitMilliseconds(wait);
+    if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+    const auto timeout_ms = *converted;  // Internal close-hook boundary, in milliseconds.
+
     if (!inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
@@ -102,28 +124,30 @@ inline result_t<void> SlaveAccessor::endAccess(uint32_t timeout_ms)
         context_.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
     }
     bool leaked_backend_reservation = false;
-    auto ended                      = _endOperationAccess(
-        context_, timeout_ms, [&](bus::OperationContext<SlaveAccessConfig>& context) -> result_t<void> {
-            auto backend               = getBus().endOperation(context);
-            leaked_backend_reservation = rx_queue_.hasReservation() || segment_queue_.hasReservation();
-            if (rx_queue_.hasReservation()) {
-                (void)rx_queue_.cancelReservation();
-            }
-            if (segment_queue_.hasReservation()) {
-                (void)segment_queue_.cancelReservation();
-            }
-            if (leaked_backend_reservation) {
-                context.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
-            }
-            events_.end(context.runtime.generation);
-            if (!backend.has_value()) {
-                return backend;
-            }
-            if (leaked_backend_reservation) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-            }
-            return {};
-        });
+    auto ended                      = _endOperationAccess(context_, timeout_ms,
+                                                          [&](bus::OperationContext<SlaveAccessConfig>& context,
+                                         const bus::OperationRuntime& close_budget) -> result_t<void> {
+                                         auto backend = getBus().endOperation(context, close_budget);
+                                         leaked_backend_reservation =
+                                             rx_queue_.hasReservation() || segment_queue_.hasReservation();
+                                         if (rx_queue_.hasReservation()) {
+                                             (void)rx_queue_.cancelReservation();
+                                         }
+                                         if (segment_queue_.hasReservation()) {
+                                             (void)segment_queue_.cancelReservation();
+                                         }
+                                         if (leaked_backend_reservation) {
+                                             context.runtime.state |= bus::OperationStateFlags::ReservationCancelled;
+                                         }
+                                         events_.end(context.runtime.generation);
+                                         if (!backend.has_value()) {
+                                             return backend;
+                                         }
+                                         if (leaked_backend_reservation) {
+                                             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+                                         }
+                                         return {};
+                                     });
     if (!ended.has_value()) {
         return ended;
     }

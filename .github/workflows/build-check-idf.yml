@@ -23,7 +23,7 @@
 # Modeled on the LovyanGFX / M5GFX / M5Unified `IDFBuild.yml` pattern, using the
 # official image directly as the job container (no manual esp-idf clone). The
 # tiny consumer project registers M5HAL + the sibling M5Utility checkout as
-# components and compiles the canonical examples/v2/BuildTest API fixture.
+# components and compiles the canonical test/v2/build_check API fixture.
 name: build-check-idf
 
 on:

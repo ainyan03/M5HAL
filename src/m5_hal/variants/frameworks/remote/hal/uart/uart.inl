@@ -24,8 +24,18 @@ bool sameAccessConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& r
 
 bool sameFullAccessConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& rhs)
 {
-    return sameAccessConfig(lhs, rhs) && lhs.first_byte_timeout_ms == rhs.first_byte_timeout_ms &&
-           lhs.inter_byte_timeout_ms == rhs.inter_byte_timeout_ms && lhs.write_timeout_ms == rhs.write_timeout_ms;
+    return sameAccessConfig(lhs, rhs) && lhs.first_byte_timeout == rhs.first_byte_timeout &&
+           lhs.inter_byte_timeout == rhs.inter_byte_timeout && lhs.write_timeout == rhs.write_timeout;
+}
+
+uint32_t responseWorkMs(const AccessConfig& cfg, size_t tx, size_t rx)
+{
+    const auto io_ms = remote::detail::remoteUartTransferResponseTimeoutMs(
+        bus::detail::waitMilliseconds(cfg.write_timeout), bus::detail::waitMilliseconds(cfg.first_byte_timeout),
+        bus::detail::waitMilliseconds(cfg.inter_byte_timeout), tx, rx);
+    const uint32_t frame_bits = 1u + cfg.data_bits + cfg.stop_bits + (cfg.parity == parity_t::None ? 0u : 1u);
+    const auto wire_ms        = remote::detail::remoteWireDurationMs(tx, frame_bits, cfg.baud_rate);
+    return remote::detail::saturatingAddU32(io_ms, wire_ms);
 }
 
 }  // namespace
@@ -49,14 +59,14 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<uart::Acc
     if (accessor == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
     if (_session == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    auto locked = _state_mutex.lock(bus::remainingTimeout(context.runtime, runtime::millis()));
+    auto locked = _state_mutex.lock(bus::remainingTimeout(context.runtime, service::sharedNowUs()));
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
     }
@@ -83,7 +93,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<uart::Acc
         }
     };
 
-    uint8_t cfg_buf[bytecode::kUARTConfigSize];
+    uint8_t cfg_buf[bus::WireCodec<uart::AccessConfig>::kSize];
     auto cfg_bytes = remote::detail::encodeRemoteConfig(cfg_buf, context.config);
     uint8_t script_buf[remote::kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
@@ -96,13 +106,14 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<uart::Acc
         release_gate();
         return m5::stl::make_unexpected(encoded.error());
     }
-    remote::RemoteSessionHandle::Lease lease{*_session};
+    remote::RemoteSessionHandle::Lease lease{*_session, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!lease) {
         release_gate();
         return m5::stl::make_unexpected(lease.error());
     }
     auto& session = lease.session();
     auto request  = session.request({script_buf, script.written()});
+    if (session.lastRequestEnqueued()) context.runtime.noteRequestEnqueued();
     if (!request.has_value()) {
         _config_cache.invalidate();
         release_gate();
@@ -121,24 +132,43 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<uart::Acc
     return {};
 }
 
+result_t<void> Bus_remote::recoverAccessBackend(const bus::OperationRuntime& runtime)
+{
+    // There is no distributed close for this Access. Verify the lifecycle
+    // gate that closing failed to acquire. The peer guards its own wire.
+    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
+    if (!operation) return m5::stl::make_unexpected(operation.error());
+    return {};
+}
+
 result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
-    if (!operation) {
-        return m5::stl::make_unexpected(operation.error());
+    auto result = [&]() -> result_t<void> {
+        bus::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
+        if (!operation) {
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = operation.error();
+            return m5::stl::make_unexpected(operation.error());
+        }
+        (void)context;
+        // UART bytecode currently has no begin/end operation opcodes. The local
+        // Access still provides channel exclusion and eager configuration; no
+        // distributed close can be emitted until that wire seam is added.
+        return {};
+    }();
+    if (result.has_value()) {
+        context.runtime.ending = bus::EndState::NotRun;
+    } else if (context.runtime.ending != bus::EndState::Stuck) {
+        context.runtime.ending = bus::EndState::Unknown;
     }
-    (void)context;
-    // UART bytecode currently has no begin/end operation opcodes. The local
-    // Access still provides channel exclusion and eager configuration; no
-    // distributed close can be emitted until that wire seam is added.
-    return {};
+    return result;
 }
 
 result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
                                           size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -152,11 +182,11 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<uart::AccessConf
         return static_cast<size_t>(0);
     }
 
-    uint8_t cfg_buf[bytecode::kUARTConfigSize];
-    auto cfg_bytes            = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    const uint32_t timeout_ms = remote::detail::remoteUartWriteResponseTimeoutMs(cfg.write_timeout_ms, len);
+    uint8_t cfg_buf[bus::WireCodec<uart::AccessConfig>::kSize];
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = responseWorkMs(cfg, len, 0);
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::UART, _bus_id, cfg_bytes, {}, src, len, nullptr, 0,
-                                        timeout_ms, &_config_cache);
+                                        timeout_ms, &_config_cache, &context.runtime);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -167,7 +197,7 @@ result_t<size_t> Bus_remote::readBackend(bus::OperationContext<uart::AccessConfi
                                          size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -181,12 +211,11 @@ result_t<size_t> Bus_remote::readBackend(bus::OperationContext<uart::AccessConfi
         return static_cast<size_t>(0);
     }
 
-    uint8_t cfg_buf[bytecode::kUARTConfigSize];
-    auto cfg_bytes = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    const uint32_t timeout_ms =
-        remote::detail::remoteUartReadResponseTimeoutMs(cfg.first_byte_timeout_ms, cfg.inter_byte_timeout_ms, len);
+    uint8_t cfg_buf[bus::WireCodec<uart::AccessConfig>::kSize];
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = responseWorkMs(cfg, 0, len);
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::UART, _bus_id, cfg_bytes, {}, nullptr, 0, dst, len,
-                                        timeout_ms, &_config_cache);
+                                        timeout_ms, &_config_cache, &context.runtime);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -198,10 +227,12 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
                                                           data::Source* src, size_t tx_len, data::Sink* dst,
                                                           size_t rx_len)
 {
-    uart::AccessConfig cfg    = tx_context.config;
-    cfg.first_byte_timeout_ms = rx_context.config.first_byte_timeout_ms;
-    cfg.inter_byte_timeout_ms = rx_context.config.inter_byte_timeout_ms;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    uart::AccessConfig cfg = tx_context.config;
+    cfg.first_byte_timeout = rx_context.config.first_byte_timeout;
+    cfg.inter_byte_timeout = rx_context.config.inter_byte_timeout;
+    auto interval =
+        remote::detail::combinedRemoteInterval(tx_context.runtime, rx_context.runtime, tx_len != 0, rx_len != 0);
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(interval)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -215,12 +246,16 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
         return bus::TransferTotals{};
     }
 
-    uint8_t cfg_buf[bytecode::kUARTConfigSize];
-    auto cfg_bytes            = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    const uint32_t timeout_ms = remote::detail::remoteUartTransferResponseTimeoutMs(
-        cfg.write_timeout_ms, cfg.first_byte_timeout_ms, cfg.inter_byte_timeout_ms, tx_len, rx_len);
+    uint8_t cfg_buf[bus::WireCodec<uart::AccessConfig>::kSize];
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = responseWorkMs(cfg, tx_len, rx_len);
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::UART, _bus_id, cfg_bytes, {}, src, tx_len, dst,
-                                        rx_len, timeout_ms, &_config_cache);
+                                        rx_len, timeout_ms, &_config_cache, &interval);
+    remote::detail::copyRemoteOutcome(interval, tx_context.runtime);
+    remote::detail::copyRemoteOutcome(interval, rx_context.runtime);
+    // A paired request carries one peer ending; report it once on close.
+    auto& closing    = tx_len != 0 ? tx_context.runtime : rx_context.runtime;
+    closing.peer_end = bus::detail::combineEndResults(closing.peer_end, interval.peer_end);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -229,7 +264,7 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
 
 result_t<size_t> Bus_remote::readableBytesBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }

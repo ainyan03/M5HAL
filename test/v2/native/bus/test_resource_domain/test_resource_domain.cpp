@@ -199,8 +199,8 @@ TEST(ResourceDomain, IndependentHalUsesItsOwnGpioServicesAndRegistry)
     EXPECT_NE(first_bus.value().get(), second_bus.value().get());
     EXPECT_EQ(first_bus.value()->localResourceContext().gpio, &first.Gpio);
     EXPECT_EQ(second_bus.value()->localResourceContext().gpio, &second.Gpio);
-    EXPECT_TRUE(first_bus.value()->probe(0x42).has_value());
-    EXPECT_FALSE(second_bus.value()->probe(0x42).has_value());
+    EXPECT_TRUE(first_bus.value()->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());
+    EXPECT_FALSE(second_bus.value()->probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());
 }
 
 TEST(ResourceDomain, AcquiredBusCoOwnsStateAfterFacadeAndHalDestruction)

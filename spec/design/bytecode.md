@@ -46,6 +46,8 @@
 | `EvtGpioState` | 0x60 | `([gpio_num:u16][level:u8])*` | (イベント) 変化したピンと新レベル。受信側 runner はハンドラ未登録なら黙って無視 |
 | `BusBeginTransaction` | 0xB4 (critical) | `[kind:1][bus_id:1]` | legacy wire名。現在SPI Access開始へadapterし、CS windowを開く |
 | `BusEndTransaction` | 0xB5 (critical) | `[kind:1][bus_id:1]` | legacy wire名。SPI Access終了へadapterする |
+| `BusWait` | 0xB6 (critical) | `[kind:u8][bus_id:u8][forever:u8][remaining_us:u64 LE]` | 次の転送 / 開始用の区間。受理時から計時 |
+| `ReportOutcome` | 0xC3 (critical) | `[operation:i8][ending:u8][ending_error:i8][stage:u8]` | 二軸の実行結果 |
 
 - `kind` は `types::bus_kind_t` の値 (I2C/SPI/UART/I2S/PDM)。`gpio_num` は統合 `gpio_number_t` 空間 (スロット込み) の u16 表現
 - 0xB4-0xB5 が critical (bit7) なのは、これらを知らない実行環境による黙殺 = 「CS 制御漏れ」を `PROTOCOL_ERROR` で即検出するため
@@ -72,21 +74,31 @@ pin は全て **little-endian signed 16-bit** (`int16_t` の LE 表現、-1 = �
   `ReportComplete` / `ReportError`のみ。その他のstore IDでは、bindingされた新serverは成功応答に
   `StoreData(store_id, BusCapabilities record)`を加える。recordは
   [bus_capabilities.md](bus_capabilities.md)のschemaである
-- 新hostが旧serverからstatusだけを受け取った場合、Bus作成は成功のまま、instance feature/limitは
-  保守的な空snapshotとする。旧hostは0xFFを送り、新serverから追加storeを受け取らない
+- 能力recordのないstatusだけの応答では、Bus作成は成功のまま、instance feature/limitは
+  保守的な空snapshotとする。discard store IDは追加storeを要求しない。remote接続では別途protocol v2のHelloが必須である
 - Hello (新接続) 時に全動的バスを自動 release (server 側)
 
 ### BusConfigure の cfg payload
 
-accessor の現在の config を起点に、既知フィールドだけ上書きする**寛容 decode** (payload が短ければ前半のみ適用、長ければ余剰をスキップ — config 拡張の前方互換)。
+accessor の現在の config に、既知のフィールドを上書きする。I2C は SCL 停止有無フラグを含む
+16 byte が必須で、短い payload は `PROTOCOL_ERROR`。SPI、UART、I2S、PDM は短い payload のうち
+完全に含まれる先頭フィールドを適用する。長い payload の余剰は読み飛ばす。
 
 | kind | layout (LE) | 計 |
 |---|---|---|
-| I2C | `freq:u32, wire_timeout_ms:u32, i2c_addr:u16, flags:u8 (bit0=10bit, bit1=use_restart), register_address_bytes:u8` | 12 B |
+| I2C | `freq:u32, stall_us:u64, address:u16, flags:u8 (bit0=10bit, bit1=use_restart, bit2=stall_present), register_address_bytes:u8` | 16 B |
 | SPI | `pin_cs:i16, pin_dc:i16, freq:u32, data_mode:u8, mode:u8 (bit0-1=spi_mode, bit2=order), cmd_len:u8, addr_len:u8, read_dummy:u8, write_dummy:u8` | 14 B |
 | UART | `baud:u32, first_byte:u32, inter_byte:u32, write_timeout:u32, data_bits:u8, stop_bits:u8, parity:u8, invert:u8` | 20 B |
 | I2S stream | `sample_rate:u32, write_timeout:u32, bits_per_sample:u8, channels:u8, read_timeout:u32` | 14 B |
 | PDM PCM RX | `sample_rate:u32, read_timeout:u32, bits_per_sample:u8, channels:u8` | 10 B |
+
+I2C の停止値は省略 / 0 / 明示 microsecond を区別する。remote は既存の `BusWait` にサーバ側の受付上限を載せる。ローカルの `lock_wait` は送らない。
+remote server では BusWait が必須。欠落や残り 0 は実行前に拒否し、終端は NotRun とする。
+旧clientの期限やforeverはserver上限で切り詰める。ローカルのbytecode実行で `BusWait` が省略された場合は登録済みAccessorの `lock_wait` を使う。
+
+ReportOutcome は既存の ReportComplete / ReportError に加えて返す。ending は
+`NotRun=0, Released=1, Unknown=2, Stuck=3`。operation / ending_error は error_t の既知値だけを受理し、
+stage も定義域を検査する。未知値・不正長は PROTOCOL_ERROR。
 
 ### BusTransfer の meta
 
@@ -153,7 +165,7 @@ BytecodeRunner::run       ←frame─  BytecodeRunner::writeResponse
 
 ## 関連
 
-- 実例: [`examples/v2/HowToUse/Bytecode`](../../examples/v2/HowToUse/Bytecode/) — byte 配列で記述した GPIO/I2C/SPI スクリプトをボタン操作で実行する sketch (M5Stack Core BASIC)
+- 実例: [`examples/v2/HowToUse/Bytecode`](../../examples/v2/HowToUse/Bytecode/) — `BytecodeEncoder` で組み立てた GPIO/I2C/SPI スクリプトをボタン操作で実行する sketch (M5Stack Core BASIC)
 - remote 搬送: [remote.md](remote.md) (mux 制御チャネル上の Request/Response メッセージにスクリプトを載せる)
 - Source/Sink 契約: [data_io.md](data_io.md)
 - 検証: [../verification.md](../verification.md) (native gtest `test_bytecode` / posix UART ミニ remote 往復)

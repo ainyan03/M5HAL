@@ -44,16 +44,15 @@ while IFS= read -r -d '' file; do
     expected=0
     case "$relative" in
         src/M5HAL_v2.cpp)
-            allowed='^[[:space:]]*(static const LocalResourceContext resources = getM5_Hal\(\)\.resourceDomain\(\)\.localResources\(\);|Hal& M5_Hal = getM5_Hal\(\);)[[:space:]]*$'
-            expected=2
+            # defaultAllocator() lives here next to the ESP-IDF Temp fallback
+            # (DMA-capable internal RAM) so the default domain and its heap
+            # hooks are defined in one translation unit.
+            allowed='^[[:space:]]*(static const LocalResourceContext resources = getM5_Hal\(\)\.resourceDomain\(\)\.localResources\(\);|Hal& M5_Hal = getM5_Hal\(\);|return getM5_Hal\(\)\.Memory;)[[:space:]]*$'
+            expected=3
             ;;
         src/m5_hal/hal/v2/m5_hal.hpp)
             allowed='^[[:space:]]*(friend Hal& getM5_Hal\(\);|inline Hal& getM5_Hal\(\)|extern Hal& M5_Hal;)[[:space:]]*$'
             expected=3
-            ;;
-        src/m5_hal/hal/v2/memory/allocator.inl)
-            allowed='^[[:space:]]*return getM5_Hal\(\)\.Memory;[[:space:]]*$'
-            expected=1
             ;;
     esac
 

@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 // GPIOGroup tests.
 //
@@ -73,8 +74,9 @@ protected:
     {
         return (_state & (1u << encoded_num)) != 0;
     }
-    void _setPinModeEncoded(uint32_t, gpio_mode_t) override
+    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, gpio_mode_t) override
     {
+        return {};
     }
     gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -197,6 +199,22 @@ TEST(MakeGpioNumber, MaxValidSlot127MaxLocal255)
 }
 
 // ----- GPIOGroup behaviour -----
+
+TEST(GPIOGroup, PinAndPortRejectUnknownModeBits)
+{
+    auto* gpio = ::m5::hal::v2::M5_Hal.Gpio.getGPIO(0);
+    ASSERT_NE(gpio, nullptr);
+    auto* port = gpio->getPort(0);
+    ASSERT_NE(port, nullptr);
+    auto pin = port->getPin(0);
+    const auto invalid = static_cast<gpio_mode_t>(0x80);
+    auto from_pin = pin.setMode(invalid);
+    ASSERT_FALSE(from_pin.has_value());
+    EXPECT_EQ(from_pin.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    auto from_port = port->setMode(0, invalid);
+    ASSERT_FALSE(from_port.has_value());
+    EXPECT_EQ(from_port.error(), ::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+}
 
 TEST(GPIOGroup, DefaultCtorIsEmpty)
 {
@@ -706,10 +724,11 @@ using ServiceRunner = ::m5::hal::v2::service::ServiceRunner;
 // intra-call spins, so a purely virtual local_tick (0) is fine.
 using GroupCtx = ::m5::hal::v2::service::ServiceContext;
 
-#define ASSERT_SERVICE_OK(expression)                                                                  \
-    do {                                                                                               \
-        const auto result_ = (expression);                                                             \
-        ASSERT_TRUE(result_.has_value()) << "err=" << ::m5::hal::v2::error::toString(result_.error()); \
+#define ASSERT_SERVICE_OK(expression)                                                              \
+    do {                                                                                           \
+        const auto result_ = (expression);                                                         \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                                  \
+            << "err=" << ::m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_SERVICE_RUN(expression, expected_progress)                                              \

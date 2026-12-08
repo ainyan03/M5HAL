@@ -54,6 +54,7 @@ struct FakeSpiSlave {
     bool fail_disable                  = false;
     bool fail_reset                    = false;
     bool fail_free                     = false;
+    bool timeout_queue                 = false;
     bool hold_queue                    = false;
     bool queue_entered                 = false;
     spi_slave_transaction_t* queued    = nullptr;
@@ -85,6 +86,7 @@ inline void resetSpiSlave()
     state.fail_disable     = false;
     state.fail_reset       = false;
     state.fail_free        = false;
+    state.timeout_queue    = false;
     state.hold_queue       = false;
     state.queue_entered    = false;
     state.queued           = nullptr;
@@ -232,6 +234,7 @@ inline esp_err_t spi_slave_queue_trans(spi_host_device_t, spi_slave_transaction_
     if (!state.active || state.queued != nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (state.timeout_queue) return ESP_ERR_TIMEOUT;
     state.queued = transaction;
     state.cv.notify_all();
     return ESP_OK;

@@ -14,13 +14,9 @@
 namespace m5::hal::v2::i2s {
 
 namespace {
-void putU32(uint8_t* dst, uint32_t value)
-{
-    dst[0] = static_cast<uint8_t>(value);
-    dst[1] = static_cast<uint8_t>(value >> 8);
-    dst[2] = static_cast<uint8_t>(value >> 16);
-    dst[3] = static_cast<uint8_t>(value >> 24);
-}
+// Independent finite bound for internal termination bookkeeping.
+constexpr uint32_t kRemoteCleanupLockTimeoutMs = 1000;
+
 }  // namespace
 
 result_t<void> Bus_remote::init(const IBusConfig& config)
@@ -44,7 +40,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
     if (accessor == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -56,7 +52,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
     if (!tx && !rx) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    auto locked = _operation_mutex.lock(bus::remainingTimeout(context.runtime, runtime::millis()));
+    auto locked = _operation_mutex.lock(bus::remainingTimeout(context.runtime, service::sharedNowUs()));
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
     }
@@ -79,7 +75,7 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
         }
         return {};
     }
-    uint8_t cfg_buf[bytecode::kI2SConfigSize];
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
     auto cfg_bytes = remote::detail::encodeRemoteConfig(cfg_buf, context.config);
     uint8_t script_buf[remote::kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
@@ -91,12 +87,13 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
     if (!encoded.has_value()) {
         return m5::stl::make_unexpected(encoded.error());
     }
-    remote::RemoteSessionHandle::Lease lease{*_session};
+    remote::RemoteSessionHandle::Lease lease{*_session, bus::remainingTimeout(context.runtime, service::sharedNowUs())};
     if (!lease) {
         return m5::stl::make_unexpected(lease.error());
     }
     auto& session  = lease.session();
     auto requested = session.request({script_buf, script.written()});
+    if (session.lastRequestEnqueued()) context.runtime.noteRequestEnqueued();
     if (!requested.has_value()) {
         _config_cache.invalidate();
         return m5::stl::make_unexpected(requested.error());
@@ -117,29 +114,13 @@ result_t<void> Bus_remote::beginOperationBackend(bus::OperationContext<i2s::Acce
     return {};
 }
 
-result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context)
+result_t<void> Bus_remote::recoverAccessBackend(const bus::OperationRuntime& runtime)
 {
-    auto* accessor     = operationOwner(context);
-    auto& active       = context.runtime.mode == bus::OperationMode::Tx ? _active_tx_owner : _active_rx_owner;
-    auto recover_owner = [&] {
-        bus::IAccessor* expected = accessor;
-        (void)active.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-    };
-    bus::BusLifecycle::Operation operation{*_lifecycle};
-    if (!operation) {
-        recover_owner();
-        return m5::stl::make_unexpected(operation.error());
-    }
-    auto locked = _operation_mutex.lock(bus::remainingTimeout(context.runtime, runtime::millis()));
-    if (!locked.has_value()) {
-        recover_owner();
-        return m5::stl::make_unexpected(locked.error());
-    }
+    bus::BusLifecycle::Operation operation{*_lifecycle, bus::remainingTimeout(runtime, service::sharedNowUs())};
+    if (!operation) return m5::stl::make_unexpected(operation.error());
+    auto locked = _operation_mutex.lock(bus::remainingTimeout(runtime, service::sharedNowUs()));
+    if (!locked.has_value()) return locked;
     runtime::ScopedUnlock unlocker{_operation_mutex};
-    if (active.load(std::memory_order_acquire) != accessor) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    active.store(nullptr, std::memory_order_release);
     if (_active_tx_owner.load(std::memory_order_acquire) == nullptr &&
         _active_rx_owner.load(std::memory_order_acquire) == nullptr) {
         _operation_configured = false;
@@ -147,11 +128,54 @@ result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<i2s::Access
     return {};
 }
 
+result_t<void> Bus_remote::endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context)
+{
+    auto result = [&]() -> result_t<void> {
+        auto* accessor     = operationOwner(context);
+        auto& active       = context.runtime.mode == bus::OperationMode::Tx ? _active_tx_owner : _active_rx_owner;
+        auto recover_owner = [&] {
+            bus::IAccessor* expected = accessor;
+            (void)active.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        };
+        bus::BusLifecycle::Operation operation{*_lifecycle, remote::kRemoteCleanupTimeoutMs};
+        if (!operation) {
+            context.runtime.ending       = bus::EndState::Stuck;
+            context.runtime.ending_error = operation.error();
+            recover_owner();
+            return m5::stl::make_unexpected(operation.error());
+        }
+        auto locked = _operation_mutex.lock(kRemoteCleanupLockTimeoutMs);
+        if (!locked.has_value()) {
+            recover_owner();
+            // The cleanup mutex is backend housekeeping, not caller I/O.
+            if (locked.error() == error::error_t::TIMEOUT_ERROR) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = locked.error();
+            }
+            return m5::stl::make_unexpected(locked.error());
+        }
+        runtime::ScopedUnlock unlocker{_operation_mutex};
+        if (active.load(std::memory_order_acquire) != accessor) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        active.store(nullptr, std::memory_order_release);
+        if (_active_tx_owner.load(std::memory_order_acquire) == nullptr &&
+            _active_rx_owner.load(std::memory_order_acquire) == nullptr) {
+            _operation_configured = false;
+        }
+        return {};
+    }();
+    if (context.runtime.ending != bus::EndState::Stuck) {
+        context.runtime.ending = result.has_value() ? bus::EndState::Released : bus::EndState::Unknown;
+    }
+    return result;
+}
+
 result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Source* src,
                                           size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -165,12 +189,12 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfi
         return static_cast<size_t>(0);
     }
 
-    uint8_t cfg_buf[bytecode::kI2SConfigSize];
-    auto cfg_bytes            = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    const uint32_t timeout_ms = remote::detail::remotePcmResponseTimeoutMs(cfg.sample_rate_hz, cfg.bits_per_sample,
-                                                                           cfg.channels, cfg.write_timeout_ms, len);
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = remote::detail::remotePcmResponseTimeoutMs(
+        cfg.sample_rate_hz, cfg.bits_per_sample, cfg.channels, bus::detail::waitMilliseconds(cfg.write_timeout), len);
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, src, len, nullptr, 0,
-                                        timeout_ms, &_config_cache);
+                                        timeout_ms, &_config_cache, &context.runtime);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -179,7 +203,7 @@ result_t<size_t> Bus_remote::writeBackend(bus::OperationContext<i2s::AccessConfi
 
 result_t<size_t> Bus_remote::writableBytesBackend(bus::OperationContext<i2s::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -190,7 +214,7 @@ result_t<size_t> Bus_remote::writableBytesBackend(bus::OperationContext<i2s::Acc
 result_t<size_t> Bus_remote::readBackend(bus::OperationContext<i2s::AccessConfig>& context, data::Sink* dst, size_t len)
 {
     const auto& cfg = context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -204,12 +228,12 @@ result_t<size_t> Bus_remote::readBackend(bus::OperationContext<i2s::AccessConfig
         return static_cast<size_t>(0);
     }
 
-    uint8_t cfg_buf[bytecode::kI2SConfigSize];
-    auto cfg_bytes            = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
-    const uint32_t timeout_ms = remote::detail::remotePcmResponseTimeoutMs(cfg.sample_rate_hz, cfg.bits_per_sample,
-                                                                           cfg.channels, cfg.read_timeout_ms, len);
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = remote::detail::remotePcmResponseTimeoutMs(
+        cfg.sample_rate_hz, cfg.bits_per_sample, cfg.channels, bus::detail::waitMilliseconds(cfg.read_timeout), len);
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, nullptr, 0, dst, len,
-                                        timeout_ms, &_config_cache);
+                                        timeout_ms, &_config_cache, &context.runtime);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -223,7 +247,9 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
 {
     const auto& tx_cfg = tx_context.config;
     const auto& rx_cfg = rx_context.config;
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    auto interval =
+        remote::detail::combinedRemoteInterval(tx_context.runtime, rx_context.runtime, tx_len != 0, rx_len != 0);
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(interval)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }
@@ -243,28 +269,23 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
 
-    uint8_t cfg_buf[bytecode::kI2SConfigSize];
-    const auto& format_cfg = tx_len != 0 ? tx_cfg : rx_cfg;
-    putU32(cfg_buf, format_cfg.sample_rate_hz);
-    putU32(cfg_buf + bytecode::kI2SConfigWriteTimeoutOffset, tx_cfg.write_timeout_ms);
-    cfg_buf[8] = format_cfg.bits_per_sample;
-    cfg_buf[9] = format_cfg.channels;
-    putU32(cfg_buf + bytecode::kI2SConfigReadTimeoutOffset, rx_cfg.read_timeout_ms);
-    data::ConstDataSpan cfg_bytes{cfg_buf, sizeof(cfg_buf)};
-    // Full-duplex: both directions run concurrently at the shared format, so
-    // the data term is the longer of the two; each side keeps its own DMA
-    // wait budget.
-    const uint32_t tx_ms = remote::detail::remotePcmDurationMs(format_cfg.sample_rate_hz, format_cfg.bits_per_sample,
-                                                               format_cfg.channels, tx_len);
-    const uint32_t rx_ms = remote::detail::remotePcmDurationMs(format_cfg.sample_rate_hz, format_cfg.bits_per_sample,
-                                                               format_cfg.channels, rx_len);
-    const uint32_t timeout_ms = remote::detail::clampBelowForever(remote::detail::saturatingAddU32(
-        remote::detail::saturatingAddU32(
-            tx_ms > rx_ms ? tx_ms : rx_ms,
-            remote::detail::saturatingAddU32(tx_cfg.write_timeout_ms, rx_cfg.read_timeout_ms)),
-        remote::kRemoteTimeoutMarginMs));
+    uint8_t cfg_buf[bus::WireCodec<i2s::AccessConfig>::kSize];
+    auto cfg              = tx_len != 0 ? tx_cfg : rx_cfg;
+    cfg.write_timeout     = tx_cfg.write_timeout;
+    cfg.read_timeout      = rx_cfg.read_timeout;
+    auto cfg_bytes        = remote::detail::encodeRemoteConfig(cfg_buf, cfg);
+    const auto timeout_ms = remote::detail::saturatingAddU32(
+        remote::detail::remotePcmResponseTimeoutMs(tx_cfg.sample_rate_hz, tx_cfg.bits_per_sample, tx_cfg.channels,
+                                                   bus::detail::waitMilliseconds(tx_cfg.write_timeout), tx_len),
+        remote::detail::remotePcmResponseTimeoutMs(rx_cfg.sample_rate_hz, rx_cfg.bits_per_sample, rx_cfg.channels,
+                                                   bus::detail::waitMilliseconds(rx_cfg.read_timeout), rx_len));
     auto r = remote::remoteTransferWire(_session, types::bus_kind_t::I2S, _bus_id, cfg_bytes, {}, src, tx_len, dst,
-                                        rx_len, timeout_ms, &_config_cache);
+                                        rx_len, timeout_ms, &_config_cache, &interval);
+    remote::detail::copyRemoteOutcome(interval, tx_context.runtime);
+    remote::detail::copyRemoteOutcome(interval, rx_context.runtime);
+    // A paired request carries one peer ending; report it once on close.
+    auto& closing    = tx_len != 0 ? tx_context.runtime : rx_context.runtime;
+    closing.peer_end = bus::detail::combineEndResults(closing.peer_end, interval.peer_end);
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
@@ -273,7 +294,7 @@ result_t<bus::TransferTotals> Bus_remote::transferBackend(bus::OperationContext<
 
 result_t<size_t> Bus_remote::readableBytesBackend(bus::OperationContext<i2s::AccessConfig>& context)
 {
-    bus::BusLifecycle::Operation operation{*_lifecycle};
+    bus::BusLifecycle::Operation operation{*_lifecycle, remote::detail::localRequestLockMs(context.runtime)};
     if (!operation) {
         return m5::stl::make_unexpected(operation.error());
     }

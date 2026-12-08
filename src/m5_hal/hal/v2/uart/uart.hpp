@@ -2,6 +2,7 @@
 #ifndef M5_HAL_UART_UART_HPP_
 #define M5_HAL_UART_UART_HPP_
 
+#include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/hal_backend.hpp"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <memory>
 #include <new>
+#include <utility>
 
 /*!
   @namespace m5::hal::v2::uart
@@ -23,26 +25,30 @@
 
   ## Getting a bus (entry point)
 
-  Buses are obtained from a `Hal` facade instance — `M5_Hal` (the local
-  device) or a user-constructed remote `Hal` — never by naming a concrete
-  backend type yourself. Remote instances are connected via
-  `Hal::connect(endpoint)`; see m5_hal.hpp.
+  Acquire buses through `M5_Hal` on the local device or through a connected
+  remote `Hal`. A concrete backend can be constructed when direct access to
+  a particular native controller is needed.
 
   @code
-  m5hal::uart::BusConfig cfg{m5hal::uart::Tx{17}, m5hal::uart::Rx{16}};
-  auto bus = m5hal::M5_Hal.UART.acquire(cfg);  // result_t<shared_ptr<IBus>>
-  if (!bus) {
+  m5hal::uart::BusConfig cfg = m5hal::uart::BusConfig{}.setPinTx(17).setPinRx(16);
+  #if defined(ARDUINO) && defined(ARDUINO_ARCH_ESP32)
+  Serial1.begin(115200, SERIAL_8N1, 16, 17);
+  auto bus = m5hal::M5_Hal.UART.acquire(cfg, m5hal::native::borrowed(Serial1));
+  #elif defined(ARDUINO)
+  Serial1.begin(115200, SERIAL_8N1);
+  auto bus = m5hal::M5_Hal.UART.acquire(cfg, m5hal::native::borrowed(Serial1));
+  #elif M5HAL_FRAMEWORK_HAS_POSIX
+  auto bus = m5hal::M5_Hal.UART.acquire(m5hal::uart::BusConfig{},
+      m5hal::native::managed(m5hal::uart::NativePath{"/dev/ttyUSB0"}));
+  #else
+  auto bus = m5hal::M5_Hal.UART.acquire(cfg);
+  #endif
+  if (!bus.has_value()) {
       // handle bus.error()
   }
   @endcode
 
-  Note: `uart::BusConfig` is an alias supplied by the active build
-  variant — this abstract header defines only the `IBusConfig` base and
-  the pin tags. Include the v2 entry header (`<M5HAL_v2.hpp>`) and the
-  alias resolves to the variant's concrete config type. The
-  pin-tag construction above is for MCU variants; the POSIX variant
-  identifies a bus by `device_path` instead and deliberately has no pin
-  constructor (see the IBusConfig doc below). Acquiring the same wiring
+  Acquiring the same wiring
   twice returns the same instance (identity acquire; see
   spec/design/bus_accessor.md). Direct construction
   (`uart::Bus bus; bus.init(cfg);`) remains the advanced path.
@@ -80,29 +86,6 @@ constexpr bool hasChannel(Channel value, Channel bit)
 }
 
 /*!
-  @brief Strong-typed TX pin for one-line bus-config construction.
-
-  Wraps a global `gpio_number_t` so the constructor argument carries
-  its role in the type. The constructor is `explicit` on purpose: a
-  plain integer never converts into a tag, so an untagged positional
-  call like `BusConfig{17, 16}` stays a compile error.
- */
-struct Tx {
-    constexpr explicit Tx(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
-
-/*! @brief Strong-typed RX pin. See @ref Tx. */
-struct Rx {
-    constexpr explicit Rx(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
-
-/*!
   @brief Bus-level UART configuration.
 
   Pin fields take global `gpio_number_t` numbers; -1 = the line is not
@@ -111,15 +94,14 @@ struct Rx {
   (e.g. ESP-IDF installs no TX ring buffer, so writes block until the
   bytes are queued).
 
-  One-line construction passes the strong-typed pin tags — either order
-  lands on the right field:
+  Set the pin roles by name:
   @code
-  uart::BusConfig cfg{uart::Tx{17}, uart::Rx{16}};
+  uart::BusConfig cfg = uart::BusConfig{}.setPinTx(17).setPinRx(16);
   @endcode
-  RTS / CTS and the buffer sizes stay at their defaults and are set by
-  field assignment when needed.
+  Configure optional flow control and buffer capacity with `setPinRts`,
+  `setPinCts`, `setRxBufferSize` and `setTxBufferSize`.
 
-  The portable config always uses this tag one-liner. Native endpoints such as
+  Native endpoints such as
   a POSIX device path are supplied separately through an explicit native
   ownership policy; they are not part of the shared-registry bus identity
   (which is the TX/RX pin pair — see `identityFromConfig` below).
@@ -136,14 +118,137 @@ struct IBusConfig : public bus::IBusConfig {
     {
     }
 
-    /*! @brief One-line pin construction (tag order is free). */
-    constexpr IBusConfig(Tx tx, Rx rx) : bus::IBusConfig{types::bus_kind_t::UART}, pin_tx{tx.value}, pin_rx{rx.value}
+    /*! @brief Set the TX pin. */
+    constexpr IBusConfig& setPinTx(types::gpio_number_t value) &
     {
+        pin_tx = value;
+        return *this;
     }
-    constexpr IBusConfig(Rx rx, Tx tx) : IBusConfig{tx, rx}
+
+    /*! @overload */
+    constexpr IBusConfig setPinTx(types::gpio_number_t value) &&
     {
+        return std::move(setPinTx(value));
+    }
+
+    /*! @brief Set the RX pin. */
+    constexpr IBusConfig& setPinRx(types::gpio_number_t value) &
+    {
+        pin_rx = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinRx(types::gpio_number_t value) &&
+    {
+        return std::move(setPinRx(value));
+    }
+
+    /*! @brief Set the RTS pin. */
+    constexpr IBusConfig& setPinRts(types::gpio_number_t value) &
+    {
+        pin_rts = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinRts(types::gpio_number_t value) &&
+    {
+        return std::move(setPinRts(value));
+    }
+
+    /*! @brief Set the CTS pin. */
+    constexpr IBusConfig& setPinCts(types::gpio_number_t value) &
+    {
+        pin_cts = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinCts(types::gpio_number_t value) &&
+    {
+        return std::move(setPinCts(value));
+    }
+
+    /*! @brief Set the receive buffer size in bytes. */
+    constexpr IBusConfig& setRxBufferSize(size_t value) &
+    {
+        rx_buffer_size = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setRxBufferSize(size_t value) &&
+    {
+        return std::move(setRxBufferSize(value));
+    }
+
+    /*! @brief Set the transmit buffer size in bytes. */
+    constexpr IBusConfig& setTxBufferSize(size_t value) &
+    {
+        tx_buffer_size = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setTxBufferSize(size_t value) &&
+    {
+        return std::move(setTxBufferSize(value));
     }
 };
+
+}  // namespace m5::hal::v2::uart
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<uart::IBusConfig> {
+    using Config                        = uart::IBusConfig;
+    static constexpr size_t kSize       = 7;
+    static constexpr size_t kBufferUnit = 256;
+
+    static result_t<size_t> encode(data::DataSpan dst, const Config& cfg, uint8_t port = 0)
+    {
+        if (dst.data == nullptr || dst.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+        }
+        wire::putI16(dst.data, cfg.pin_tx);
+        wire::putI16(dst.data + 2, cfg.pin_rx);
+        dst.data[4] = port;
+        dst.data[5] = wire::bufferUnits<kBufferUnit>(cfg.rx_buffer_size);
+        dst.data[6] = wire::bufferUnits<kBufferUnit>(cfg.tx_buffer_size);
+        return kSize;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg, uint8_t* port = nullptr)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        cfg.pin_tx = wire::getI16(src.data);
+        cfg.pin_rx = wire::getI16(src.data + 2);
+        if (port != nullptr) *port = src.data[4];
+        cfg.rx_buffer_size = static_cast<size_t>(src.data[5]) * kBufferUnit;
+        cfg.tx_buffer_size = static_cast<size_t>(src.data[6]) * kBufferUnit;
+        return {};
+    }
+
+private:
+    // This tracks both wire fields and fields intentionally kept local.
+    struct ConfigLayout : IBusConfig {
+        decltype(Config::pin_tx) pin_tx;
+        decltype(Config::pin_rx) pin_rx;
+        decltype(Config::pin_rts) pin_rts;
+        decltype(Config::pin_cts) pin_cts;
+        decltype(Config::rx_buffer_size) rx_buffer_size;
+        decltype(Config::tx_buffer_size) tx_buffer_size;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::uart {
 
 /*! @brief Variant-independent portable UART bus configuration. */
 using BusConfig = IBusConfig;
@@ -151,52 +256,288 @@ using BusConfig = IBusConfig;
 /*!
   @brief Pin + intent acquire request for the unified BusView surface.
 
-  UART currently uses static backend selection through `acquire(BusConfig)`;
-  the logical acquire overload exists on `BusView` for API parity with I2C/SPI
-  and reports `NOT_IMPLEMENTED` until UART grows a controller-allocation policy.
+  Compatible intents use the provider's static backend. On a local HAL,
+  logical pins are translated to the portable `BusConfig`.
  */
 struct LogicalBusConfig {
     types::gpio_number_t pin_tx = -1;
     types::gpio_number_t pin_rx = -1;
     types::AllocationIntent intent{};
 
-    constexpr LogicalBusConfig(void) = default;
-    constexpr LogicalBusConfig(Tx tx, Rx rx, types::AllocationIntent in = {})
-        : pin_tx{tx.value}, pin_rx{rx.value}, intent{in}
+    constexpr LogicalBusConfig()
     {
     }
-    constexpr LogicalBusConfig(Rx rx, Tx tx, types::AllocationIntent in = {}) : LogicalBusConfig{tx, rx, in}
+
+    /*! @brief Set the TX pin. */
+    constexpr LogicalBusConfig& setPinTx(types::gpio_number_t value) &
     {
+        pin_tx = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinTx(types::gpio_number_t value) &&
+    {
+        return std::move(setPinTx(value));
+    }
+
+    /*! @brief Set the RX pin. */
+    constexpr LogicalBusConfig& setPinRx(types::gpio_number_t value) &
+    {
+        pin_rx = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinRx(types::gpio_number_t value) &&
+    {
+        return std::move(setPinRx(value));
+    }
+
+    /*! @brief Set the bus allocation intent. */
+    constexpr LogicalBusConfig& setIntent(types::AllocationIntent value) &
+    {
+        intent = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setIntent(types::AllocationIntent value) &&
+    {
+        return std::move(setIntent(value));
     }
 };
 
 /*!
-  @brief Accessor-level UART configuration. All timeouts are in
-         milliseconds.
+  @brief Accessor-level UART configuration with millisecond I/O timeouts.
 
-  Reads wait `first_byte_timeout_ms` for the first byte and
-  `inter_byte_timeout_ms` between subsequent bytes; expiry is a normal
-  short read, not an error. `write_timeout_ms` bounds backend write waits;
-  an `endAccess(timeout_ms)` budget bounds completion work such as a
-  physical drain (the backend contract table is in spec/design/uart.md).
-  Channel-lock acquisition is NOT a
-  config concern: it is a per-call argument of `beginAccess` on the TX
-  or RX channel accessor (default: wait forever).
+  Reads wait `first_byte_timeout` for the first byte and
+  `inter_byte_timeout` between subsequent bytes; expiry is a normal
+  short read. `write_timeout` is the wait for space in the transmit buffer.
+  An expired space wait yields TIMEOUT_ERROR if the write accepted zero bytes.
+  Accepted bytes may still be draining. The backend completes that work
+  at Access close. `lock_wait` controls channel acquisition and defaults
+  to infinity; `beginAccess(bus::Wait)` overrides only that acquisition.
  */
-struct AccessConfig : public bus::IAccessConfig {
-    uint32_t baud_rate             = 115200;
-    uint32_t first_byte_timeout_ms = 100;
-    uint32_t inter_byte_timeout_ms = 20;
-    uint32_t write_timeout_ms      = 1000;
-    uint8_t data_bits              = 8;
-    uint8_t stop_bits              = 1;
-    parity_t parity                = parity_t::None;
-    bool invert                    = false;
+struct AccessConfig : public bus::IWaitAccessConfig {
+    uint32_t baud_rate           = 115200;
+    bus::Wait first_byte_timeout = bus::WaitFor::ms(100);
+    bus::Wait inter_byte_timeout = bus::WaitFor::ms(20);
+    bus::Wait write_timeout      = bus::WaitFor::ms(1000);
+    uint8_t data_bits            = 8;
+    uint8_t stop_bits            = 1;
+    parity_t parity              = parity_t::None;
+    bool invert                  = false;
 
-    constexpr AccessConfig(void) : bus::IAccessConfig{types::bus_kind_t::UART}
+    // Checked before configuring a backend; finite waits never saturate.
+    constexpr bool ioWaitsRepresentable() const
+    {
+        return bus::detail::waitFitsMilliseconds(first_byte_timeout) &&
+               bus::detail::waitFitsMilliseconds(inter_byte_timeout) &&
+               bus::detail::waitFitsMilliseconds(write_timeout);
+    }
+
+    constexpr AccessConfig() : bus::IWaitAccessConfig{types::bus_kind_t::UART}
     {
     }
+
+    /*! @brief Set the bus or channel acquisition wait. */
+    constexpr AccessConfig& setLockWait(bus::Wait value) &
+    {
+        lock_wait = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setLockWait(bus::Wait value) &&
+    {
+        return std::move(setLockWait(value));
+    }
+
+    /*! @brief Set the UART baud rate. */
+    constexpr AccessConfig& setBaudRate(uint32_t value) &
+    {
+        baud_rate = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setBaudRate(uint32_t value) &&
+    {
+        return std::move(setBaudRate(value));
+    }
+
+    /*! @brief Set the wait for the first received byte. */
+    constexpr AccessConfig& setFirstByteTimeout(bus::Wait value) &
+    {
+        first_byte_timeout = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setFirstByteTimeout(bus::Wait value) &&
+    {
+        return std::move(setFirstByteTimeout(value));
+    }
+
+    /*! @brief Set the wait between received bytes. */
+    constexpr AccessConfig& setInterByteTimeout(bus::Wait value) &
+    {
+        inter_byte_timeout = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setInterByteTimeout(bus::Wait value) &&
+    {
+        return std::move(setInterByteTimeout(value));
+    }
+
+    /*! @brief Set the wait for transmit buffer space. */
+    constexpr AccessConfig& setWriteTimeout(bus::Wait value) &
+    {
+        write_timeout = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setWriteTimeout(bus::Wait value) &&
+    {
+        return std::move(setWriteTimeout(value));
+    }
+
+    /*! @brief Set the number of UART data bits per frame. */
+    constexpr AccessConfig& setDataBits(uint8_t value) &
+    {
+        data_bits = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setDataBits(uint8_t value) &&
+    {
+        return std::move(setDataBits(value));
+    }
+
+    /*! @brief Set the number of UART stop bits per frame. */
+    constexpr AccessConfig& setStopBits(uint8_t value) &
+    {
+        stop_bits = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setStopBits(uint8_t value) &&
+    {
+        return std::move(setStopBits(value));
+    }
+
+    /*! @brief Set the UART parity mode. */
+    constexpr AccessConfig& setParity(parity_t value) &
+    {
+        parity = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setParity(parity_t value) &&
+    {
+        return std::move(setParity(value));
+    }
+
+    /*! @brief Select whether to invert the UART signal. */
+    constexpr AccessConfig& setInvert(bool value) &
+    {
+        invert = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setInvert(bool value) &&
+    {
+        return std::move(setInvert(value));
+    }
 };
+
+}  // namespace m5::hal::v2::uart
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<uart::AccessConfig> {
+    using Config                                    = uart::AccessConfig;
+    static constexpr size_t kSize                   = 20;
+    static constexpr size_t kFirstByteTimeoutOffset = 4;
+    static constexpr size_t kInterByteTimeoutOffset = 8;
+    static constexpr size_t kWriteTimeoutOffset     = 12;
+    static_assert(kFirstByteTimeoutOffset + 4 <= kSize, "uart field must fit the config payload");
+    static_assert(kInterByteTimeoutOffset + 4 <= kSize, "uart field must fit the config payload");
+    static_assert(kWriteTimeoutOffset + 4 <= kSize, "uart field must fit the config payload");
+
+    // The destination must have room for kSize bytes.
+    static void encode(uint8_t* dst, const Config& cfg)
+    {
+        wire::putU32(dst + 0, cfg.baud_rate);
+        wire::putU32(dst + kFirstByteTimeoutOffset, bus::detail::waitMilliseconds(cfg.first_byte_timeout));
+        wire::putU32(dst + kInterByteTimeoutOffset, bus::detail::waitMilliseconds(cfg.inter_byte_timeout));
+        wire::putU32(dst + kWriteTimeoutOffset, bus::detail::waitMilliseconds(cfg.write_timeout));
+        dst[16] = cfg.data_bits;
+        dst[17] = cfg.stop_bits;
+        dst[18] = static_cast<uint8_t>(cfg.parity);
+        dst[19] = cfg.invert ? 1 : 0;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        }
+        decodePrefix(src, cfg);
+        return {};
+    }
+
+    // BusConfigure historically applies only the fields present in a short payload.
+    static void decodePrefix(data::ConstDataSpan src, Config& cfg)
+    {
+        wire::FieldReader r{src};
+        uint8_t parity = 0;
+        if (!r.u32(cfg.baud_rate) || !r.u32(cfg.first_byte_timeout) || !r.u32(cfg.inter_byte_timeout) ||
+            !r.u32(cfg.write_timeout)) {
+            return;
+        }
+        if (!r.u8(cfg.data_bits) || !r.u8(cfg.stop_bits) || !r.u8(parity)) {
+            return;
+        }
+        cfg.parity = static_cast<uart::parity_t>(parity);
+        (void)r.boolean(cfg.invert);
+    }
+
+    static bool timeoutsExceed(data::ConstDataSpan src, uint32_t limit)
+    {
+        return wire::u32FieldExceeds(src, kFirstByteTimeoutOffset, limit) ||
+               wire::u32FieldExceeds(src, kInterByteTimeoutOffset, limit) ||
+               wire::u32FieldExceeds(src, kWriteTimeoutOffset, limit);
+    }
+
+private:
+    // Revisit this codec if the config grows. This mirrors the current ABI
+    // with the target's member types and alignment, including local base state.
+    struct ConfigLayout : IWaitAccessConfig {
+        decltype(Config::baud_rate) baud_rate;
+        decltype(Config::first_byte_timeout) first_byte_timeout;
+        decltype(Config::inter_byte_timeout) inter_byte_timeout;
+        decltype(Config::write_timeout) write_timeout;
+        decltype(Config::data_bits) data_bits;
+        decltype(Config::stop_bits) stop_bits;
+        decltype(Config::parity) parity;
+        decltype(Config::invert) invert;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::uart {
 
 struct IBus;
 
@@ -215,7 +556,7 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     TxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on TX channel). @{ */
-    TxAccessor(void) : _context{makeOperationContext(AccessConfig{})}
+    TxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
     {
     }
     explicit TxAccessor(const AccessConfig& access_config) : _context{makeOperationContext(access_config)}
@@ -237,8 +578,15 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
     IBus& getBus(void) const;
 
     [[nodiscard]] result_t<void> setConfig(const AccessConfig& cfg);
-    [[nodiscard]] result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    [[nodiscard]] result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    [[nodiscard]] result_t<void> beginAccess();
+    [[nodiscard]] result_t<void> beginAccess(bus::Wait wait);
+    [[nodiscard]] result_t<void> endAccess();
+
+private:
+    friend struct bus::detail::AccessEnd;
+    bus::EndResult endAccessInternal();
+
+public:
     bool inAccess(void) const
     {
         return _inOperationAccess();
@@ -256,6 +604,8 @@ struct TxAccessor : public bus::IAccessor, public data::StreamWriter {
 
 private:
     friend struct Accessor;
+    result_t<void> beginWithin(const bus::OperationRuntime& interval);
+    result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
     void beginTransferStatus(void);
     void finishTransferStatus(result_t<size_t>& result, size_t requested);
 
@@ -278,7 +628,7 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
 
     /*! @name Unbound construction + typed bind (gate: `beginAccess` on RX channel). @{ */
-    RxAccessor(void) : _context{makeOperationContext(AccessConfig{})}
+    RxAccessor(void) : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
     {
     }
     explicit RxAccessor(const AccessConfig& access_config) : _context{makeOperationContext(access_config)}
@@ -299,8 +649,15 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     IBus& getBus(void) const;
 
     [[nodiscard]] result_t<void> setConfig(const AccessConfig& cfg);
-    [[nodiscard]] result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    [[nodiscard]] result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    [[nodiscard]] result_t<void> beginAccess();
+    [[nodiscard]] result_t<void> beginAccess(bus::Wait wait);
+    [[nodiscard]] result_t<void> endAccess();
+
+private:
+    friend struct bus::detail::AccessEnd;
+    bus::EndResult endAccessInternal();
+
+public:
     bool inAccess(void) const
     {
         return _inOperationAccess();
@@ -308,9 +665,9 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
 
     result_t<bus::TransferStatus> getLastTransferStatus(void) const;
 
-    result_t<size_t> read(data::DataSpan dst_bytes) override;
-    result_t<size_t> read(data::Sink& dst, size_t len);
-    result_t<size_t> read(uint8_t* dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst_bytes) override;
+    [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(uint8_t* dst, size_t len);
 
     /*!
       @brief Read until `delim` is stored (line-oriented sugar).
@@ -322,12 +679,14 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
       count is a timeout-bounded partial read (not an error). See
       `data::readUntil` for the full contract.
      */
-    result_t<size_t> readUntil(uint8_t delim, uint8_t* dst, size_t max_len);
+    [[nodiscard]] result_t<size_t> readUntil(uint8_t delim, uint8_t* dst, size_t max_len);
 
-    result_t<size_t> readableBytes(void) override;
+    [[nodiscard]] result_t<size_t> readableBytes(void) override;
 
 private:
     friend struct Accessor;
+    result_t<void> beginWithin(const bus::OperationRuntime& interval);
+    result_t<void> beginWithInterval(bus::Wait wait, const bus::OperationRuntime* interval);
     void beginTransferStatus(void);
     void finishTransferStatus(result_t<size_t>& result, size_t requested);
 
@@ -397,8 +756,15 @@ struct Accessor {
     }
 
     [[nodiscard]] result_t<void> setConfig(const AccessConfig& cfg);
-    [[nodiscard]] result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    [[nodiscard]] result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    [[nodiscard]] result_t<void> beginAccess();
+    [[nodiscard]] result_t<void> beginAccess(bus::Wait wait);
+    [[nodiscard]] result_t<void> endAccess();
+
+private:
+    friend struct bus::detail::AccessEnd;
+    bus::EndResult endAccessInternal();
+
+public:
     bool inAccess(void) const
     {
         return _tx.inAccess() || _rx.inAccess();
@@ -410,17 +776,18 @@ struct Accessor {
     result_t<size_t> write(data::Source& src, size_t len);
     result_t<size_t> write(const uint8_t* src, size_t len);
 
-    result_t<size_t> read(data::DataSpan dst_bytes);
-    result_t<size_t> read(data::Sink& dst, size_t len);
-    result_t<size_t> read(uint8_t* dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst_bytes);
+    [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(uint8_t* dst, size_t len);
 
-    result_t<bus::TransferTotals> transfer(data::Source& src, size_t tx_len, data::Sink& dst, size_t rx_len);
-    result_t<bus::TransferTotals> transfer(data::ConstDataSpan src_bytes, data::DataSpan dst_bytes);
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(data::Source& src, size_t tx_len, data::Sink& dst,
+                                                         size_t rx_len);
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(data::ConstDataSpan src_bytes, data::DataSpan dst_bytes);
 
     /*! @brief Line-oriented sugar; forwards to the RX accessor's `readUntil`. */
-    result_t<size_t> readUntil(uint8_t delim, uint8_t* dst, size_t max_len);
+    [[nodiscard]] result_t<size_t> readUntil(uint8_t delim, uint8_t* dst, size_t max_len);
 
-    result_t<size_t> readableBytes(void);
+    [[nodiscard]] result_t<size_t> readableBytes(void);
 
 private:
     void adoptTransferStatus(const result_t<bus::TransferStatus>& before, const result_t<bus::TransferStatus>& after);
@@ -467,7 +834,7 @@ struct IBus : public bus::IBus {
     result_t<void> endOperation(bus::OperationContext<AccessConfig>& context);
 
     result_t<size_t> write(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len);
-    result_t<size_t> read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len);
     /*!
       @brief Transfer bytes in both independent UART directions.
 
@@ -478,13 +845,16 @@ struct IBus : public bus::IBus {
       it. If either step fails, the error is returned immediately, and bytes
       from the earlier step may already have moved.
      */
-    result_t<bus::TransferTotals> transfer(bus::OperationContext<AccessConfig>& tx_context,
-                                           bus::OperationContext<AccessConfig>& rx_context, data::Source* src,
-                                           size_t tx_len, data::Sink* dst, size_t rx_len);
-    result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(bus::OperationContext<AccessConfig>& tx_context,
+                                                         bus::OperationContext<AccessConfig>& rx_context,
+                                                         data::Source* src, size_t tx_len, data::Sink* dst,
+                                                         size_t rx_len);
+    [[nodiscard]] result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
 
 protected:
     virtual result_t<void> beginOperationBackend(bus::OperationContext<AccessConfig>& context);
+    /*! @brief Complete this call's ending steps and report runtime.ending explicitly.
+        A backend that leaves it unreported produces Unknown, even on operation success. */
     virtual result_t<void> endOperationBackend(bus::OperationContext<AccessConfig>& context);
     virtual result_t<size_t> writeBackend(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len);
     virtual result_t<size_t> readBackend(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len);
@@ -529,6 +899,8 @@ protected:
 
     friend struct TxAccessor;
     friend struct RxAccessor;
+    friend struct Accessor;
+    bool channelOwnedByCurrentTask(Channel ch) const;
     result_t<void> acquireAccessLock(bus::IAccessor& owner, uint32_t timeout_ms = types::TIMEOUT_FOREVER) override;
     result_t<void> releaseAccessLock(bus::IAccessor& owner) override;
     virtual result_t<void> lockChannel(bus::IAccessor& owner, Channel ch, uint32_t timeout_ms = types::TIMEOUT_FOREVER);
@@ -698,6 +1070,10 @@ struct BusTraits {
     {
         return bus::ResourceKey::fromPins(KIND, {cfg.pin_tx, cfg.pin_rx});
     }
+    static IBusConfig portableConfig(const LogicalBusConfig& req)
+    {
+        return IBusConfig{}.setPinTx(req.pin_tx).setPinRx(req.pin_rx);
+    }
     static bus::ResourceKey identityFromLogical(const LogicalBusConfig& req)
     {
         return bus::ResourceKey::fromPins(KIND, {req.pin_tx, req.pin_rx});
@@ -768,29 +1144,18 @@ protected:
 
   Shares the acquire / logical-acquire / commit / close spine with every
   other kind through `bus::BusViewCore<BusTraits>` (see bus/bus_view.hpp);
-  this derived type adds only the UART-specific `createBusConfig()` pin
-  overloads. Parity with i2c::BusView: UART buses are interned by the HAL
+  UART buses are interned by the HAL
   backend's registry keyed by physical wiring (the TX / RX pins).
   acquire(cfg) returns the bus for those pins, creating it (the facade + the
-  backend selected by cfg's type) on the first call and sharing it on later
-  calls for the same wiring. Identity is (TX, RX); both are required (a
-  TX-only or RX-only port is not registry-acquirable -- construct it
-  directly). The public view uses the static-backend policy: `commitBuses()`
-  exists and is a no-op, while logical acquire reports `NOT_IMPLEMENTED` until
-  UART grows a controller-allocation policy.
+  backend selected by the build) on the first call and sharing it on later
+  calls for the same wiring. The TX/RX pair identifies the bus. A single direction or backend-default routing
+  may be used when supported by the provider. The public view uses the static-backend policy:
+  `commitBuses(wait)` is a no-op. Logical acquire accepts hardware-compatible
+  intents and follows the provider's portable acquisition contract.
  */
 class BusView : public bus::BusViewCore<BusTraits> {
 public:
     using bus::BusViewCore<BusTraits>::BusViewCore;
-
-    LogicalBusConfig createBusConfig(Tx tx, Rx rx, types::AllocationIntent intent = {}) const
-    {
-        return {tx, rx, intent};
-    }
-    LogicalBusConfig createBusConfig(Rx rx, Tx tx, types::AllocationIntent intent = {}) const
-    {
-        return {tx, rx, intent};
-    }
 };
 
 /*!

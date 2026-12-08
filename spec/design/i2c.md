@@ -9,48 +9,61 @@ I2C kind の Bus / Accessor / 設定型 / sugar の仕様。 共通基底は [bu
 ```cpp
 namespace m5::hal::v2::i2c {
 
-struct Scl { types::gpio_number_t value; };  // explicit ctor のみ (暗黙変換なし)
-struct Sda { types::gpio_number_t value; };
-
 struct IBusConfig : public bus::IBusConfig {
     types::gpio_number_t pin_scl = -1;  // default invalid
     types::gpio_number_t pin_sda = -1;
-
-    constexpr IBusConfig(Scl, Sda);  // タグ型 ctor (順不同の 2 順列)
-    constexpr IBusConfig(Sda, Scl);
+    constexpr IBusConfig& setPinScl(types::gpio_number_t value) &;
+    constexpr IBusConfig setPinScl(types::gpio_number_t value) &&;
+    // Corresponding setters for SDA.
 };
 
-struct MasterAccessConfig : public bus::IAccessConfig {
-    uint32_t freq                   = 100000;  // Hz
-    uint32_t wire_timeout_ms        = 1000;    // ms (ワイヤ進行の上限。lock は呼び出し引数)
-    uint16_t i2c_addr               = 0;       // 7-bit (上位 9 bit を 0 padding)、 10-bit 時は実 address
-    bool     address_is_10bit       = false;
-    uint8_t  register_address_bytes = 0;       // register アドレス幅 (全 register sugar 共通): 0/1 = 1 byte, 2 = 2 byte
-    bool     use_restart            = true;    // write-then-read で repeated start を使う
+struct MasterAccessConfig : public bus::IWaitAccessConfig {
+    uint32_t freq = 100000;  // Hz
+    std::optional<bus::WaitFor> stall_limit;  // 省略と 0 は別
+    uint16_t address = 0;  // 7-bit または 10-bit のアドレス値
+    bool address_is_10bit = false;
+    uint8_t register_address_bytes = 0;  // 0/1 = 1 byte, 2 = 2 bytes
+    bool use_restart = true;  // write-then-read で repeated start を使う
+    constexpr MasterAccessConfig& setAddress(uint16_t value) &;
+    constexpr MasterAccessConfig setAddress(uint16_t value) &&;
 };
 
 }
 ```
 
-`use_restart` は write-then-read 時の repeated start 制御に使う。 `wire_timeout_ms` の default は 1000ms。 I2C scan 等で短縮したい場合は `IBus::probe(addr, freq, timeout_ms)` の sugar が default 50ms を採用する (下記、 lock とワイヤの両方をこの予算で抑える)。
+セッターの全一覧は [i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) を参照。
+`use_restart` は write-then-read 時の repeated start 制御に使う。`MasterAccessConfig cfg;` で既定設定を作れる。
+`stall_limit` は連続した1回のSCL停止をその時間までは切らない保証であり、バスの確保待ちと独立する。
+`setStallLimit` は、古い C++17 標準ライブラリの `std::optional` で代入を定数式にできないため、実行時に使う。
+省略時は 35 ms（SMBus の clock-low timeout tTIMEOUT の上限）を使う。設定可能な HW では実効上限 H までに制限し、設定値は要求時間以上になる最小の HW 表現へ切り上げる。ビルド全体の既定は `M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US` で変更できる。
+指数型タイマの上限をそのまま使うと、SCL が戻らないときの検出に数十秒かかり、SDK の転送監視もパルス数に比例して長くなる。既定を制限することで、長時間の固着から復旧しやすくする。
+0は省略ではなく即時打切りの要求で、実現できないHWでは `UNSUPPORTED`。
+同じ配線のバスは、確保の待ちが異なる複数のデバイスで共有できる。待ちは各デバイスのアクセス設定に置く。
+確保の待ちと、物理転送に使う停止検出やSDKの安全網は独立する。
+待ちの型・飽和と通信・終了の結果は[bus_accessor.md](bus_accessor.md)を参照。
 
 `register_address_bytes` は **全ての register sugar (`writeRegister`/`readRegister`) が参照する唯一のアドレス幅決定源**。 `0` と `1` は default の 1-byte register address として扱い、 `2` を明示した場合だけ 2-byte register address を big-endian で組み立てる。 それ以外の値は API 契約外で、debug build では assert、 release build では `INVALID_ARGUMENT` を返す。 register 番号の C++ 型 (リテラル / `uint8_t` / `uint16_t` 定数) は wire 幅に影響しない (幅はこの field のみで決まる)。 2-byte address のデバイスはこれを `2` に設定する。
 
-### pin の設定 (タグ型 ctor / フィールド代入)
+### pin の設定
 
-pin の設定手段は 2 つで、 どちらも型安全:
-
-- **タグ型 ctor = 1 行構築の正**: `i2c::BusConfig cfg{i2c::Scl{22}, i2c::Sda{21}};`。 タグの順序は自由 (どちらの順で書いても正しいフィールドに入る)。 タグの ctor は `explicit` で、 整数からの暗黙変換は無い。
-- **フィールド代入 = プログラマブルな構築の正**: `cfg.pin_scl = SCL;`。 条件分岐やループでピンを組み立てる場合はこちら。
-
-タグ無しの positional ctor (`BusConfig{22, 21}`) は**意図的に存在しない**: SCL と SDA は同じ整数型を共有するため、 引数順の取り違えがコンパイルを通ってワイヤ上でだけ壊れる。 タグが役割を型で運ぶ。 タグが要るのは**同型 (`gpio_number_t`) のピン引数同士のみ**で、 型が異なる引数 (`TwoWire*` 等) はオーバーロード解決が型で守るためタグ不要 — variant 固有フィールドはタグ構築後のフィールド代入で設定する。
+ピンの役割をセッターで指定する。`auto cfg = i2c::BusConfig{}.setPinScl(22).setPinSda(21);`。
+SCL と SDA の既定値は `-1`。software、ESP-IDF の portable acquire / init、および remote の動的作成では
+SCL と SDA の両方を指定する。論理取得では固定ピンを補完できる controller の補完後に検査し、
+どちらかが欠けていれば `INVALID_ARGUMENT` を返す。Arduino の所有経路では、両方を省略すると基板の
+既定配線を使い、片方だけ指定すると `INVALID_ARGUMENT` を返す。両方を指定したとき、Espressif 系の
+対応 core は引数付き `begin`、固定配線の core は基板既定の `begin()` を使う。
 
 Framework依存のnative handle / portはportable `IBusConfig`へ置かない。通常取得は全providerで
 `acquire(BusConfig)`に統一し、buildのwinner bindingがproviderを選ぶ。既存native resourceを使う場合だけ、
 対応providerのownership policy overloadを使う。
 
-- Arduino variant: `acquire(cfg, native::borrowed(TwoWire&))`を提供し、caller-owned `TwoWire`を借用する。managed取得は提供しない。coreの`begin()`が`bool`を返す場合の失敗とRX buffer上限の契約はportable取得と同じ。
-- ESP-IDF variant: 現行native取得はgen5 driverの`native::borrowed(NativeMasterBus)`だけ。legacy driverやmanaged native取得へ一般化しない。
+- Arduino variant: `acquire(cfg, native::borrowed(TwoWire&))`を提供し、caller-owned `TwoWire`を借用する。既成のオブジェクトは再初期化せず、ピン指定はメタデータとして扱う。借用時の ESP32 は初期化済みオブジェクトの容量を取得時に記録する。他の core は保証する容量を使う。Arduino は TX と RX の Wire バッファ容量をそれぞれ
+  `MaxAtomicTxBytes` と `MaxAtomicRxBytes` に申告する。TX は prefix を含み、超過は `BUFFER_OVERFLOW`。
+  RX の超過は `INVALID_ARGUMENT`。所有経路で core の `begin()` が失敗を返した場合は `IO_ERROR`。
+- software variant は SCL と SDA に open-drain を使う。内部 pull-up 付きの mode を provider が扱えない場合は
+  open-drain 単独で設定する。両方の線に外付け pull-up を用意する。専用 open-drain mode がない Arduino core は
+  GPIO を High のとき入力へ切り替え、Low のときだけ出力にする。open-drain を実現できないピンは `UNSUPPORTED`。
+- ESP-IDF variant: 現行native取得はgen5 driverの`native::borrowed(NativeMasterBus)`だけ。共有 registry の native 取得でも SCL / SDA の配線メタデータを両方指定する。
   gen5のportable取得はdriverのport自動選択 (`i2c_port=-1`)を使い、空いているHP controllerを選ぶ。特定controllerを
   必須・優先指定する場合はportable configへfieldを足さず、logical allocation APIを使う。gen4 backendはlegacy
   driver制約によりcontroller 0を既定とする。
@@ -58,6 +71,21 @@ Framework依存のnative handle / portはportable `IBusConfig`へ置かない。
 
 provider固有初期化が必要な実装者は`Bus_<variant>::init(...)`を直接使えるが、variant configを
 公開acquireのselectorにはしない。
+
+### 通信成功と終端失敗
+
+通信はデータ授受だけの `result_t<T>` を返す。受信完了後のSTOP失敗でも値を返し、
+明示Accessでは `endAccess()` / `ScopedAccess::finish()` の `result_t<void>` で終端失敗を確認する（`has_value()` / `error()`）。
+一時Accessは後始末の失敗を報告しない。線が使用不能なら、Busは状態を保持し、次の入口で回復を試みる。
+
+- software: 最後のSTOPだけの失敗は受信・送信量を保持する。後続の入口でSCLの解放を確かめ、SDAを解放して確認する。
+  read前のSTOPやデータ段の失敗は通信エラーになる。
+- ESP-IDF gen5: 後続の入口で既存のreset・所有bus再構築・idle確認を再試行する。
+  成功すれば通信し、失敗すれば新しいデータ授受前にその回復エラーを返す。
+- ESP-IDF gen4 / Arduino: SDKがデータ段とSTOPを一括で報告する失敗は通信エラーのまま。
+- remote: peerの終端情報を明示Accessの終了に反映する。物理バスの回復は次のRPCを受けたpeerが行う。
+
+SDKがデータ取得完了を分離して報告しない場合、HALは一括の失敗をそのまま呼び出し元に返す。
 
 ## IBus (Bus 抽象基底)
 
@@ -74,10 +102,8 @@ public:
         data::Sink* dst,
         size_t rx_len);
 
-    result_t<void> probe(
-        uint16_t i2c_addr,
-        uint32_t freq = 100000,
-        uint32_t timeout_ms = 50);
+    result_t<void> probe(uint16_t address);
+    result_t<void> probe(uint16_t address, bus::Wait wait, uint32_t freq = 100000);
 
 protected:
     // 段 A (streaming)。デフォルト実装が Source/Sink を drain して段 B を駆動する。
@@ -102,7 +128,7 @@ protected:
         bus::OperationContext<MasterAccessConfig>& context,
         data::DataSpan chunk);
     virtual result_t<void> endTransferBackend(
-        bus::OperationContext<MasterAccessConfig>& context);
+        bus::OperationContext<MasterAccessConfig>& context, bool aborted);
 
     // 段 C (contiguous 一括)。
     virtual result_t<void> transferContiguousBackend(
@@ -117,8 +143,8 @@ protected:
     // 簡易 probe sugar。
     // Accessor を構築せず単一 device の存在確認ができる短縮 API。
     // 内部で stack-allocated な MasterAccessor を sentinel として組み立て、
-    // 同じ probe path を呼ぶ。 default `timeout_ms = 50` は I2C scan 用途を
-    // 想定 (`MasterAccessConfig` 全体 default の 1000ms とは別)。
+    // 同じ probe path を呼ぶ。 呼出側が選んだ待ちは I2C scan 用途を
+    // 想定して、呼出しごとに必ず明示する。
 };
 
 }
@@ -131,9 +157,10 @@ providerはprotected backend hookをoverrideして実体を供給する (段の�
 `context.config`、診断用ownerは検査済みContextから取得し、raw `IAccessor*`を所有証明として受けない。
 
 I2C masterの`beginOperation`はBus排他と共通runtimeを確立するが、START/STOPやdevice handleを生成しない。
-target address、frequency、wire timeoutは一つの物理transactionに属するため、`transfer`がwireへ触れる前に
+target address、frequency、SCL停止許容は一つの物理transactionに属するため、`transfer`がwireへ触れる前に
 検証・適用する。Arduinoの`setClock/setTimeOut`とESP-IDFのdevice handleはapplied値をcacheし、同じAccess内の
-後続transferで無用な再設定を行わない。このkind固有例外でもrequested ConfigはAccess中に不変である。
+後続transferで無用な再設定を行わない。借用Wireは外部変更を想定して毎回適用し、timeoutは取引終了時に元へ戻す。
+このkind固有例外でもrequested ConfigはAccess中に不変である。
 
 ### transfer の wire semantics
 
@@ -141,7 +168,7 @@ target address、frequency、wire timeoutは一つの物理transactionに属す�
 
 ```
 START
-  ADDR | W   (cfg.i2c_addr + write bit、 ACK 待ち)
+  ADDR | W   (cfg.address + write bit、 ACK 待ち)
   desc.prefix[0..prefix_len]   (ACK 待ち)
   src Source の中身            (peek → advance を繰り返して全部送る、 ACK 待ち)
 [RESTART or STOP]              (write 終了)
@@ -154,7 +181,31 @@ STOP
 - `dst == nullptr` の場合は read phase をスキップ
 - `desc.prefix_len == 0` かつ `src == nullptr` かつ `dst == nullptr` の **全空** = **probe path** として扱う (下記)
 - 成功時の戻り値は **caller data phase の転送量**。`read` / `readRegister` は `dst` Sink に入った受信バイト数、`write` / `writeRegister` は `src` から送った書き込みバイト数を `result_t<size_t>` で返す。 write 系の span 入力は全量送信か error かの二値だが、Source 入力は EOF での自然な short transfer を成功として実送量で返す (滞留 Source との弁別は §backend 実装 seam の transactional underflow 政策)。 例外は remote proxy: atomic 集約は宣言長の全量を要し、EOF/closed でも `BUFFER_UNDERFLOW` で送信前に返す ([remote.md](remote.md) §I2C / SPI atomic transfer が正本)。 `desc.prefix` は数えない (SPI の command/address 相と同じ分離。`readRegister(reg, buf, 4)` の成功は受信した 4 を返す)
-- `MasterAccessConfig::wire_timeout_ms` は **転送 1 回のワイヤ進行の全体上限** (espidf の per-transfer 意味に全 backend を統一)。software はクロックストレッチ個別上限に加えて転送全体デッドラインを持ち、arduino は `Wire::setTimeOut` へ遅延適用する。bus-lock の取得待ちはここに含まれない (`beginAccess` の呼び出し引数)
+- `stall_limit`は連続した1回のSCL停止 (masterがSCLを解放してからHIGHを観測するまで) の許容時間。
+  これを転送全体の時間に混ぜると、短い停止を繰り返す長い転送まで早く切ってしまうため分離する。
+  gen4の `i2c_set_timeout`、gen5の `scl_wait_us`、softwareの1回のストレッチ計時へ適用する。
+  gen4はSDK内部のコマンド割り込み監視とSCL停止検出を使う。gen5はSDKの有限の安全網を計算する。
+  予算は停止しうるパルス数（アドレス・データ1バイトごとに9、開始・終端にも余裕を取る）× 実効stall_limitに、
+  線上時間と20 msの余白を加えた値。開始済みでも、SDKがこの予算以上で停止を報告した場合は `IO_ERROR` を返す。
+  それより早い異常には従来のwireエラー対応を使う。SDKが時間切れとwire異常に同じ状態を使う世代は、経過時間で判定する。
+- `maxStallLimit()` は `result_t<bus::WaitFor>` で実効上限Hを返す。明示値=Hは受理、>HとH不明時の明示値は
+  wire前に `UNSUPPORTED`。固定Hより短い明示値は縮退して通信する。設定可能なHWの量子化による切上げは縮退に数えない。
+  ESP32は20bit/APB 80 MHzでH=13107 us、ESP32-S2は24bit/APB 80 MHzで209715 us。
+  5bit指数型で40 MHzのcontrollerはH=53687091 us。旧ドライバを使うArduino-ESP32 (ESP-IDF 5.4未満) の所有Wireは、
+  明示要求と省略時の既定をgen4と同じくSCLタイマーへ設定する。新ドライバの非空取引はIDF既定2000 usを
+  SoCの表現へ直した固定値 (40 MHz指数型では3276 us)。借用WireのHW設定は不明なので明示値を拒否する。
+  softwareのHは `service::kMaxComparableDelayTicks × 1000000 / fastTickFrequencyHz()` (240 MHzなら8947848 us) であり、
+  クロックに依存する。固定タイマを使う SDK・Wire ではその固定値を使う。設定を把握できない借用ハンドルや
+  SCL 停止の設定 API がない Wire ではベンダ既定を使う。リモートではサーバ側の backend が省略時の値を決める。
+  ESP8266 の所有 Wire は省略時と独立 probe に既定の 35 ms を設定し、明示値は `UNSUPPORTED` を返す。
+  Wire は SCL の待ちが期限に達しても、取引の失敗として返さないことがある。
+- Arduinoは設定可能な `TwoWire` に65535 msのベンダ期限を設定する。ベンダが時間切れを報告した場合は
+  `TIMEOUT_ERROR` を返す。原因を返さない `requestFrom` では従来の受信数からのエラー変換を使う。対応APIのないcoreや設定を元に戻せない借用先では、そのcoreの既定を使う。
+  ベンダ期限を使うArduinoの処理は `IBus::timeoutDegradations()` に物理取引ごとに1回計上する。
+  固定SCL停止値の縮退が同じ取引にあっても加算は1回。
+- remoteの受付予算が満了した要求はwireを始める前に `TIMEOUT_ERROR` を返す。
+  一度開始した送受信は、RESTARTや同じ呼び出し内のSTOP+STARTを含めて最後まで進める。
+  software STOPのSCL停止もデータ段と同じ1回ごとの `stall_limit` で検出する。
 - **master 側の終端責務**: master がバスを放棄するとき (timeout / abort) は、可能な限り
   速やかに定義された終端 (STOP、または stuck な SDA からの回復パルス列 + STOP) を打って
   からエラーを返す契約とする。slave 側はこれを in-band で正確に判定する手段を持たないため、
@@ -179,10 +230,15 @@ STOP
 実装上の注意:
 - variant の `transfer` 実装が「全空だから何もしない」 と短絡してはいけない
 - 必ず wire 上に address+W を送出して ACK / NACK チェック
-- `IBus::probe` / `MasterAccessor::probe` は `result_t<void>`を返し、ACK時success、NACK時
+- `IBus::probe` / `MasterAccessor::probe` は `result_t<void>`を返し、ACK時は操作成功、NACK時は操作の
   `error_t::I2C_NO_ACK`とする。内部transferのtx/rx totalsはいずれも0
 
-`MasterAccessor::probe()` がこの path を sugar として提供する (下記)。
+`MasterAccessor::probe()` と `IBus::probe` は、アドレスと周波数を使う独立操作。
+それぞれの確保待ちは[バス操作の待ち](#バス操作の待ち)を参照。
+accessorの `stall_limit` はこの独立probeには適用しない。一方、通常の全空transfer/read/writeは
+明示 `stall_limit` の契約を保つ。vendor probeを内部利用するなら、その固定Hと比較する。
+設定可能な backend の独立probeは、省略時と同じ既定値を実効上限までに制限して使う。
+ESP-IDF gen5と新ドライバを使うArduino-ESP32のprobeはSDKの固定20000 us設定を使う (SoCのregister幅による切捨ても含む)。
 
 副作用なしの probe (`ADDR|W` + ACK 確認) を打てない controller が存在する (DesignWare 系
 = RP2040 等はゼロ長 write を発行できない)。そのような backend は probe を `UNSUPPORTED` で
@@ -284,11 +340,11 @@ remote proxy) は streaming 性を保ったまま従来どおり動作する。
   buildで選ばれたprovider backendを作る。`i2c::Bus bus; bus.init(cfg);`の直接構築は引き続き可。
 - **portable acquireのidentity projection = `Pins` tagのコアピン`{scl, sda}`**。freqはaccessor設定なので含めず、
   backend/Wire/port も「駆動手段」なので identity ではない。同一ピンを異なる取得policyで
-  再 acquire しても**最初の backend が勝つ** (差し替えは下記 §intent 駆動の HW 割当 の `commitBuses()`
+  再 acquire しても**最初の backend が勝つ** (差し替えは下記 §intent 駆動の HW 割当 の `commitBuses(m5::hal::v2::bus::WaitForever{})`
   経由)。
 
 ```cpp
-auto sp = m5::hal::v2::M5_Hal.I2C.acquire(i2c::BusConfig{i2c::Scl{22}, i2c::Sda{21}});
+auto sp = m5::hal::v2::M5_Hal.I2C.acquire(i2c::BusConfig{}.setPinScl(22).setPinSda(21));
 if (!sp) { /* INVALID_ARGUMENT (pin 未設定) / backend init 失敗 / OUT_OF_RESOURCE (満杯) */ }
 i2c::MasterAccessor dev{sp.value(), acc_cfg};  // shared_ptr直渡しでaccessorがbusをco-own
 ```
@@ -303,10 +359,10 @@ portable `acquire(cfg)`はbuildで選ばれたproviderを使う。これとは�
 (`AllocationIntent`) だが、利用者は kind ヘルパーで書く (マスクは露出しない)。
 
 ```cpp
-i2c::LogicalBusConfig req{i2c::Scl{22}, i2c::Sda{21}, i2c::requireHardware()};  // 配線 + 意図を同時宣言
+i2c::LogicalBusConfig req = i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21).setIntent(i2c::requireHardware());  // 配線 + 意図を同時宣言
 auto sp = M5_Hal.I2C.acquire(req);                    // commit 前は software で即利用可
 // ... 他の配線も acquire(intent) ...
-auto r = M5_Hal.I2C.commitBuses();                    // 一括解決: HW を優先度順に配り、残りは software
+auto r = M5_Hal.I2C.commitBuses(m5::hal::v2::bus::WaitForever{});                    // 一括解決: HW を優先度順に配り、残りは software
 ```
 
 - **意図ヘルパー** ([i2c](../../src/m5_hal/hal/v2/i2c/i2c.hpp)、いずれも `AllocationIntent` を返す):
@@ -317,8 +373,8 @@ auto r = M5_Hal.I2C.commitBuses();                    // 一括解決: HW を優
   内部表現は `AllocationIntent{require, prefer, forbid, controller_id, mode}` で、`HARDWARE` 等は capability
   ビット (software = `HARDWARE` を持たない backend)。`require` と `forbid` が衝突する intent は commit が
   `INVALID_ARGUMENT` で弾く。
-- **解決は明示 `commitBuses()`**。`acquire(LogicalBusConfig)` は miss 時 **software backend で生成**して
-  即利用可能にし intent を記録するだけ。`commitBuses()` が全 live I2C バスを走査し、優先度順 (特定コントローラ
+- **解決は明示 `commitBuses(m5::hal::v2::bus::WaitForever{})`**。`acquire(LogicalBusConfig)` は miss 時 **software backend で生成**して
+  即利用可能にし intent を記録するだけ。`commitBuses(m5::hal::v2::bus::WaitForever{})` が全 live I2C バスを走査し、優先度順 (特定コントローラ
   必須 → HW 必須 → HW/特定コントローラ優先 → 自動) に HW コントローラ (silicon 予算、総数キャップとは別) を
   配る。HW 必須 / 特定コントローラ必須が充足できなければ**副作用前に `OUT_OF_RESOURCE`** (どのバスも中途半端な
   状態に残さない)。優先 / 自動は黙って software へ降格する。controller の tie-break は最小番号で決定的。
@@ -330,7 +386,7 @@ auto r = M5_Hal.I2C.commitBuses();                    // 一括解決: HW を優
   直列化し、snapshot後の更新は進行中のswapには混ぜず**次回commitの入力**になる。計画・pin-domain判定・
   backend factoryにはsnapshotした同じintentを渡すため、一回のcommit内で新旧intentが混在しない。
   re-acquireが返った後に開始したcommitは更新後のintentを必ず見る。kindが異なるcommitは独立である。
-- **付け替え (reassign) は実行時**。intent を上げて (再 `acquire` が intent を再タグ) `commitBuses()` を
+- **付け替え (reassign) は実行時**。intent を上げて (再 `acquire` が intent を再タグ) `commitBuses(m5::hal::v2::bus::WaitForever{})` を
   呼び直すと、論理バスの backend が**バスロック下で hot-swap** される。不変条件: ① HW 必須は **付け替え免疫**
   (現コントローラを保持し続ける) ② HW の受け渡しは「譲る側を software 化 → コントローラをプール返却 →
   受け取る側がプールから確保」の**プール経由 2 ステップ** (2 ロック同時保持を避ける)。進行中の転送がある間は
@@ -351,7 +407,7 @@ LP controllerはopt-inであり、`automatic()`とplain `requireHardware()`で�
 `requireLowPower()` / `preferLowPower()`でLOW_POWER能力を明示するか、`requireController(n)` /
 `preferController(n)`でLP controllerを名指しした場合だけ候補になる。`requireLowPower()`はLPを必須とし、
 `preferLowPower()`はLPを優先して通常のHW controllerへfallbackする。どちらもHW自体は必須なので、
-利用可能なHWが無ければ`commitBuses()`は`OUT_OF_RESOURCE`を返す。
+利用可能なHWが無ければ`commitBuses(m5::hal::v2::bus::WaitForever{})`は`OUT_OF_RESOURCE`を返す。
 
 - **C5/C6型の固定IOMUX**: local ESP-IDF acquireで`requireLowPower()`を指定し、SCL/SDAを両方省略した
   場合だけSoC固定pinを補完する。片方だけの省略または固定pin以外は`INVALID_ARGUMENT`。
@@ -379,38 +435,53 @@ public:
     // 排他制御中 (`inAccess() == true`) は INVALID_STATE で reject する。
     result_t<void> setConfig(const MasterAccessConfig& cfg);
 
-    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    result_t<void> beginAccess();
+    result_t<void> beginAccess(bus::Wait wait);
+    result_t<void> endAccess();
     bool transferBusy();
     result_t<bus::TransferStatus> getLastTransferStatus() const;
 
-    result_t<bus::TransferTotals> transfer(
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(
         const TransferDesc& desc,
         data::ConstDataSpan src,
         data::DataSpan dst);
 
     // 基本形 (canonical): Source/Sink で len バイトを授受。下記 span / raw はこの形への糖衣。
     result_t<size_t> write(data::Source& src, size_t len);
-    result_t<size_t> read(data::Sink& dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
 
     result_t<size_t> write(data::ConstDataSpan src);
-    result_t<size_t> read(data::DataSpan dst);
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
 
     // raw pointer overload: C 配列を直接渡す用途。
     result_t<size_t> write(const uint8_t* src, size_t len);
-    result_t<size_t> read(uint8_t* dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(uint8_t* dst, size_t len);
 
     // register sugar: アドレス幅は register_address_bytes (config) が単一の決定源。
     // reg は値 (任意の整数。0x00 リテラルも uint8_t/uint16_t 定数も可) で、型は幅に無関係。
     result_t<size_t> writeRegister(int reg, data::ConstDataSpan value);
-    result_t<size_t> writeRegister(int reg, uint8_t value);
     result_t<size_t> writeRegister(int reg, const uint8_t* src, size_t len);  // raw pointer
-    result_t<size_t> readRegister(int reg, data::DataSpan dst);
-    result_t<size_t> readRegister(int reg, uint8_t* dst, size_t len);       // raw pointer
-    result_t<uint8_t> readRegister(int reg);
+    [[nodiscard]] result_t<size_t> readRegister(int reg, data::DataSpan dst);
+    [[nodiscard]] result_t<size_t> readRegister(int reg, uint8_t* dst, size_t len);       // raw pointer
     // 基本形 (canonical): register + Source/Sink で len バイトを授受。
     result_t<size_t> writeRegister(int reg, data::Source& src, size_t len);
-    result_t<size_t> readRegister(int reg, data::Sink& dst, size_t len);
+    [[nodiscard]] result_t<size_t> readRegister(int reg, data::Sink& dst, size_t len);
+
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister8(int reg, Value value);
+    [[nodiscard]] result_t<uint8_t> readRegister8(int reg);
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister16BE(int reg, Value value);
+    [[nodiscard]] result_t<uint16_t> readRegister16BE(int reg);
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister16LE(int reg, Value value);
+    [[nodiscard]] result_t<uint16_t> readRegister16LE(int reg);
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister32BE(int reg, Value value);
+    [[nodiscard]] result_t<uint32_t> readRegister32BE(int reg);
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister32LE(int reg, Value value);
+    [[nodiscard]] result_t<uint32_t> readRegister32LE(int reg);
 
     result_t<void> probe();
 
@@ -432,22 +503,28 @@ errorはAccess-wideにlatchせず、backendがbrokenでなければ同じAccess�
 `endAccess`はoutstanding I/O完了とbackend cleanupだけを返し、過去のI/O errorを再返却しない。
 
 - 「失敗した segment を飛ばして続行」「同一 segment のその場リトライ」は許可しない。
-  segment 間に依存が無い操作は、そもそも別 transaction に分ける。
+  segment 間に依存が無い操作は、そもそも別 transfer に分ける。
 - backend (IBus 実装者) の義務: 同期エラーを返す場合は**ワイヤに触れる前に拒否する**。
-  これは transaction の latch 意味論とは独立に、wire 状態の整合を保証するための契約。
-- 不採用案 — pre-flight 拒否は transaction を汚さない (何も起きていないので継続可能とする)
-  案は、segment 単位の戻り値を確認しない呼び出し元に「segment が抜けたのに end は成功」
-  という silent break を許すため退けた。一時的失敗のその場リトライを失うが、
-  チェーン全体の再実行の方が常に意味的に安全。
+  これは latch 意味論とは独立に、wire 状態の整合を保証するための契約。
+- error を latch しない代わりに、各 transfer の戻り値を確認する責務は呼び出し元にある。
+  戻り値を捨てると「途中の transfer が失敗したのに `endAccess` は成功」になる。
 
 ### register sugar の挙動
 
-`writeRegister` / `readRegister` は内部で `TransferDesc` を組み立てて `transfer` に委譲する。 **アドレス幅の決定源は `MasterAccessConfig::register_address_bytes` のみ** (`0`/`1` = 1 byte、`2` = 2 byte、2 byte は big-endian = MSB first)。 register 番号は値であり、 **引数の C++ 型は wire 幅に影響しない** (`readRegister(0x00)` も `static constexpr uint8_t REG = 0xD0;` も同じ経路)。 アドレス幅はデバイス固有の固定属性なので accessor 設定時に一度決める。 register address 組み立て規則・`TransferDesc` ctor 制約は [transfer_desc.md](transfer_desc.md) を参照。
+`writeRegister` / `readRegister` は内部で `TransferDesc` を組み立てて `transfer` に委譲する。 **アドレス幅の決定源は `MasterAccessConfig::register_address_bytes` のみ** (`0`/`1` = 1 byte、`2` = 2 byte、2 byte は big-endian = MSB first)。 register 番号は値であり、 **引数の C++ 型は wire 幅に影響しない** (`readRegister8(0x00)` も `readRegister8(REG)` も同じ経路)。 アドレス幅はデバイス固有の固定属性なので accessor 設定時に一度決める。 register address 組み立て規則・`TransferDesc` ctor 制約は [transfer_desc.md](transfer_desc.md) を参照。
 
-- register 値は幅に対して範囲チェックされる (1-byte device で `> 0xFF` の register は `INVALID_ARGUMENT`)。 未対応の幅は debug で assert、 release で `INVALID_ARGUMENT`。
+- register 番地は番地の幅に対して範囲チェックされる (1-byte device で `> 0xFF` の register は `INVALID_ARGUMENT`)。 未対応の幅は debug で assert、 release で `INVALID_ARGUMENT`。
 - **2-byte address のデバイス (一部 EEPROM / sensor) は `register_address_bytes = 2` を設定する**。 多数派は 1-byte default。 型駆動・呼び出しごとの幅は無いので、 **幅が無言で誤る/呼び出しスタイル間で食い違うことは起きない** (旧 API の「型 sizeof 経路 vs config 経路」フットガンを解消)。
-- value 側のサイズ・バイト順は呼び出し側責任 (`ConstDataSpan`/`DataSpan` または `Source`/`Sink`)。 big/little-endian の value helper は M5UU 層 (`M5UnitComponent`) の役割。
-- **register address 専用の strong type (`RegAddr` 等) は追加しない** — typed register 定数 (`static constexpr uint8_t REG = …;`) が幅を型に持たせる正準経路として既にあり、第三の流派を増やさない。 register address は 1 引数で順序事故が構造的に起きず、 需要が顕在化すれば非 BREAKING で後から追加できる。
+- 値を整数として扱う場合は `writeRegister8` / `readRegister8`、16/32 ビットでは `16BE`、`16LE`、`32BE`、`32LE` を使う。
+  BE は上位バイトから、LE は下位バイトから並べる。書き込みはデータバイト数、読み出しは該当する符号なし整数を返す。
+  書き込みで値の型は推論する。`bool`、列挙型、データ幅より広い整数型はコンパイル時に拒否する。
+  リテラルと算術式のために `int` / `unsigned int` と、32 ビット幅の `long` / `unsigned long` は受け付ける。
+  `uint32_t` がこれらの別名である環境でも、データ幅に収まるか実行時に検査する。
+  大きい十進リテラルが 64 ビット型になる環境では、例えば `3000000000U` のように接尾辞を付けて
+  データ幅に収まる型を選ぶ。
+  負数や表現範囲外の値は送信前に `INVALID_ARGUMENT`、固定幅の読み出しでバイトが足りなければ `IO_ERROR`。
+  バイト列をそのまま扱う場合は接尾辞のない `writeRegister` / `readRegister` を使う。
+- register 定数には `uint8_t` や `uint16_t` も使える。番地の wire 幅はデバイス設定で決める。
 
 ### raw pointer overload の位置付け
 
@@ -470,7 +547,9 @@ SPI 由来で `writeCommand` を探した場合は `write` / `writeRegister` を
 
 `variants::frameworks::software` の I2C master は、 GPIO `Pin` を open-drain 相当で駆動する bit-bang 実装として扱う。 START / STOP / byte write / byte read / transaction の各 service は、 呼び出し元が測った経過 (`ServiceContext::elapsed`、 [service.md](service.md) §時間契約) で **service private の仮想時計**を進めて駆動する。
 
-**転送全体デッドライン (`wire_timeout_ms`) の測定クロック**: 仮想時計は gap-drop ([service.md](service.md)) で実時間より遅れうるため、 デッドラインには使わない。 コア間共有の単調クロック (`service::sharedNowUs()`) で開始時刻との差分により別途判定する (クロックストレッチ個別上限は従来どおり仮想時計上で毎回判定する)。
+**開始待ちと SCL 停止の時計**: 開始前の待ちの残りはコア間共有の単調クロック
+`service::sharedNowUs()` を使う。転送中は service の仮想時計で個々の SCL 停止時間を測る。
+ポールを跨ぐ測定と gap-drop は [service.md](service.md) の時間契約に従う。
 
 内部アルゴリズム (fast tick 変換、 位相維持、 fast path 分岐等) は [i2c.inl](../../src/m5_hal/variants/frameworks/software/hal/i2c/i2c.inl) の実装コメントを正本とする。
 transaction service が公開する開始操作は、 製品の組立て経路で使う address / buffer read-write / STOP に限定する。 START や単発 byte の primitive は各専用 service を直接 test し、 transaction 側に test 専用 dispatch を持たせない。
@@ -497,19 +576,30 @@ caller-owned queueを持つ正準`SlaveAccessor`と、register deviceを表現�
 
 `variants::frameworks::espidf` の I2C master は単一 variant とし、ESP-IDF 世代差は `detail/espidf_version.hpp` の feature detection と backend 実装で吸収する。 `ARDUINO` 定義の有無では無効化しない。 Arduino-on-IDF や ESP-IDF project with Arduino component では arduino / espidf variants が同時に存在しうるため、既定の勝者選択は scan 順に任せ、espidf 実装は suffix 付き実名 (`i2c::Bus_espidf`) で明示利用できる状態を維持する。
 
-ESP-IDF gen5 I2C master backend (`driver/i2c_master.h`) は `freq == 0`、アドレス範囲外、`i2c_master_probe` で表現できない 10-bit probe を driver 呼び出し前に `INVALID_ARGUMENT` として扱う。 10-bit address の通常 transfer は device config 経由で扱い、probe path だけを制限する。
+ESP-IDF gen5 I2C master backend (`driver/i2c_master.h`) は `freq == 0` とアドレス範囲外を driver 呼び出し前に `INVALID_ARGUMENT` とする。範囲内の10-bit addressは、SoCが対応する通常transferだけdevice config経由で扱う。非対応SoCと10-bit probeは `UNSUPPORTED` とする。
 
 通常 transfer は `i2c_master_bus_add_device` で得た device handle を Bus 内に保持し、同じ address / frequency / address bit length / SCL wait 設定の連続アクセスでは再利用する。 `probe()` は scan 用の軽量経路として `i2c_master_probe` を直接使い、device handle cache とは独立させる。 設定が変わった場合や`closeBackend()`ではcached deviceを外してからbus handleを終了する。
 
-`driver/i2c_master.h` が無く `driver/i2c.h` がある ESP-IDF 世代では gen4 master backend (`driver/i2c.h`) を使う。これは Arduino-ESP32 2.x 系のように SPI master driver はあるが gen5 I2C master driver は無い環境で、ESP-IDF I2C variant を明示利用できるようにするためである。 gen4 backend は 7-bit address の master transfer / probe を対象とし、10-bit address は driver 呼び出し前に `INVALID_ARGUMENT` とする。
+`driver/i2c_master.h` が無く `driver/i2c.h` がある ESP-IDF 世代では gen4 master backend (`driver/i2c.h`) を使う。これは Arduino-ESP32 2.x 系のように SPI master driver はあるが gen5 I2C master driver は無い環境で、ESP-IDF I2C variant を明示利用できるようにするためである。 gen4 backend は 7-bit address の master transfer / probe を対象とし、10-bit address は driver 呼び出し前に `UNSUPPORTED` とする。
 
-gen4 / gen5 とも、vendor の blocking 呼び出しへ `wire_timeout_ms` を tick へ直変換して渡さない。FreeRTOS の N tick 待ちは実時間では (N-1)〜N tick しか保証せず、直渡しは健全な配線でも境界で早期打ち切りになりうる。timeout 予算は予想ワイヤ時間 + `wire_timeout_ms` (進行許容) + 2 tick 周期で組む (両 backend の transaction timeout 算出部)。
+gen4 は SDK に無限のタスク待ちを渡し、SDK 自身の割り込み監視とSCL停止タイマを使う。
+gen5 のSDK引数は停止回数、SCLの実効停止上限、線上時間、固定余白から計算する。両者とも線の停止値を共有バスの確保待ちと分離する。
 
-master の SCL クロック (`MasterAccessConfig::freq`) は、ESP ターゲットでフェールセーフ上限 (`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ`、`hal/v2/i2c/master_clock_limit.hpp`) に**クランプ**する。これは spec / バス品質の制限ではなく、過大なクロックで I2C master ペリフェラルが**異常動作** (波形停止・ライン張り付き) に陥り利用者をデバッグ沼に陥れることを防ぐ安全弁である (弱い pull-up による通信不能は利用者の配線責務であり対象外)。上限超過は**エラーにせず最も近い設定可能クロックに丸める** (利用者が上限値を知らなくても「最速を設定」が機能する)。gen4 / gen5 / Arduino-on-ESP の各 master backend に適用し、超過時は `M5_LIB_LOGW` を一度出す。既定はクロスターゲット保守値で、HW 実測済みは ESP32 classic のみ (~1.25MHz 動作 / 1.3MHz で異常動作)。非 ESP ターゲット (software bit-bang は守るべきペリフェラルが無い / 他コアへの Arduino port) は上限 0 = 無効で、`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ` で上書きできる。
+master の SCL クロック (`MasterAccessConfig::freq`) は、ESP ターゲットでフェールセーフ上限 (`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ`、`hal/v2/i2c/master_clock_limit.hpp`) に**クランプ**する。これは spec / バス品質の制限ではなく、過大なクロックで I2C master ペリフェラルが**異常動作** (波形停止・ライン張り付き) に陥り利用者をデバッグ沼に陥れることを防ぐ安全弁である (弱い pull-up による通信不能は利用者の配線責務であり対象外)。上限超過は**エラーにせず最も近い設定可能クロックに丸める** (利用者が上限値を知らなくても「最速を設定」が機能する)。gen4 / gen5 / Arduino-on-ESP の各 master backend に適用し、超過時は `M5HAL_LOGW` を出す (借用 Wire は Access ごとに周波数を設定する)。既定はクロスターゲット保守値で、HW 実測済みは ESP32 classic のみ (~1.25MHz 動作 / 1.3MHz で異常動作)。非 ESP ターゲット (software bit-bang は守るべきペリフェラルが無い / 他コアへの Arduino port) は上限 0 = 無効で、`M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ` で上書きできる。
 
 ## RAII (ScopedAccess) との組み合わせ
 
 各 sugar は内部で `beginAccess` → `transfer` → `endAccess` を行う。 連続アクセスを `ScopedAccess` で外側を囲う一般形は [bus_accessor.md](bus_accessor.md) §利用形 を参照。
+
+## バス操作の待ち
+
+`IBus::probe(uint16_t address)` は、バスを確保するまで無限に待ち、既定の 100 kHz を指定する。
+`IBus::probe(uint16_t address, bus::Wait wait, uint32_t freq = 100000)` で待ちと周波数を指定できる。
+周波数だけ変える場合は `probe(address, bus::WaitForever{}, freq)` を使う。
+`MasterAccessor::probe()` は設定済みのアドレスと周波数を使い、`lock_wait`（既定無限）で確保する。
+取得後は backend 固有の停止検出を使う。
+`beginAccess()` / `ScopedAccess{dev}` / 個々の通信も同じ分離を使う。
+明示の呼出し引数は確保だけを上書きし、`stall_limit` の意味・既定値とは独立する。
 
 ## 関連
 

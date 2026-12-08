@@ -6,13 +6,22 @@
 #ifndef M5_HAL_VARIANTS_FRAMEWORKS_SOFTWARE_HAL_I2C_I2C_INL
 #define M5_HAL_VARIANTS_FRAMEWORKS_SOFTWARE_HAL_I2C_I2C_INL
 
+#include "../../../../../hal/v2/log.hpp"
 #include "i2c.hpp"
 #include <M5Utility.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <new>
 
 namespace m5::variants::frameworks::software::hal::v2::i2c::detail {
+
+inline ::m5::hal::v2::result_t<::m5::hal::v2::bus::WaitFor> maximumStallForClock()
+{
+    const auto hz     = ::m5::hal::v2::service::fastTickFrequencyHz();
+    const auto max_us = static_cast<uint64_t>(::m5::hal::v2::service::kMaxComparableDelayTicks) * 1000000u / hz;
+    return ::m5::hal::v2::bus::WaitFor::us(std::min<uint64_t>(max_us, UINT32_MAX));
+}
 
 ::m5::hal::v2::result_t<MasterTiming> MasterTiming::fromConfig(const ::m5::hal::v2::i2c::MasterAccessConfig& cfg)
 {
@@ -30,9 +39,13 @@ namespace m5::variants::frameworks::software::hal::v2::i2c::detail {
         return m5::stl::make_unexpected(::m5::hal::v2::error::error_t::INVALID_ARGUMENT);
     }
     timing.half_period = static_cast<::m5::hal::v2::service::fast_tick_t>(half);
-    timing.timeout     = (cfg.wire_timeout_ms > (kMaxUsec / kUsecPerMsec))
-                             ? kMaxUsec
-                             : static_cast<::m5::hal::v2::service::fast_tick_t>(cfg.wire_timeout_ms * kUsecPerMsec);
+    auto maximum       = maximumStallForClock();
+    const auto stall   = cfg.stall_limit.value_or(::m5::hal::v2::bus::WaitFor::us(
+        std::min<uint64_t>(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US, maximum->microseconds())));
+    if (!stall.representable() || stall.microseconds() > maximum->microseconds()) {
+        return m5::stl::make_unexpected(::m5::hal::v2::error::error_t::UNSUPPORTED);
+    }
+    timing.timeout = static_cast<::m5::hal::v2::service::fast_tick_t>(stall.microseconds());
     return timing;
 }
 
@@ -758,8 +771,7 @@ private:
 
 uint32_t serviceFastTickFrequencyHz()
 {
-    const static uint32_t frequency_hz = service::fastTickFrequencyHz();
-    return frequency_hz;
+    return service::fastTickFrequencyHz();
 }
 
 service::fast_tick_t serviceNsecToTick(service::tick_nsec_t nsec)
@@ -772,12 +784,9 @@ detail::MasterTiming serviceTimingToTicks(const detail::MasterTiming& timing)
     // Keep detail services generic, but run the synchronous software I2C path
     // in fastTick units so the hot loop does not pay fastTick->nsec conversion.
     const uint32_t frequency_hz = serviceFastTickFrequencyHz();
-    const uint32_t ticks_per_us = (frequency_hz >= 1000000u) ? (frequency_hz / 1000000u) : 1u;
     detail::MasterTiming result;
     result.half_period = serviceNsecToTick(timing.half_period);
-    result.timeout     = (timing.timeout > (service::kMaxComparableDelayTicks / ticks_per_us))
-                             ? service::kMaxComparableDelayTicks
-                             : timing.timeout * ticks_per_us;
+    result.timeout = static_cast<service::fast_tick_t>((uint64_t{timing.timeout} * frequency_hz + 999999u) / 1000000u);
     return result;
 }
 
@@ -803,8 +812,7 @@ public:
     };
 
     TransferState(gpio::Pin& scl, gpio::Pin& sda, const i2c::MasterAccessConfig& cfg, const i2c::TransferDesc& desc,
-                  data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len, const detail::MasterTiming& timing,
-                  uint64_t deadline_budget_us)
+                  data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len, const detail::MasterTiming& timing)
         : _lines{scl, sda},
           _cfg{cfg},
           _header{desc.prefix, desc.prefix_len},
@@ -812,9 +820,7 @@ public:
           _dst{dst},
           _tx_remaining{tx_len},
           _rx_remaining{rx_len},
-          _timing{timing},
-          _deadline_start_us{service::sharedNowUs()},
-          _deadline_budget_us{deadline_budget_us}
+          _timing{timing}
     {
     }
 
@@ -825,33 +831,10 @@ public:
         // elapsed advances it, so no cross-core absolute ticks ever meet.
         _svc_now += ctx.elapsed;
         const service::fast_tick_t now_tick = _svc_now;
-        // Whole-transfer deadline on the SHARED clock, NOT the virtual
-        // timeline: gap-drops make virtual time run late, which is safe for
-        // edge pacing but would delay the wire timeout. Reading the shared
-        // clock costs ~100+ cycles, so amortize by POLL COUNT (first poll,
-        // then every kDeadlinePollStride) — a poll-count stride is immune to
-        // gap-drops, unlike a virtual-time stride. The timeout fires with up
-        // to one stride of slack.
-        const bool deadline_expired = !_stop_after_error && deadlineExpired();
         if (_phase == Phase::Idle) {
             startInitial(now_tick);
         }
         for (;;) {
-            // Once a STOP-after-error is underway, let it run to completion
-            // on the sub-transaction's own timing instead of re-checking the
-            // overall deadline: the deadline is already exceeded at that
-            // point, so an unconditional check here would re-trigger on the
-            // very next iteration and fail before the STOP sub-transaction
-            // (driven by _transaction.service() under Phase::Stop) gets a
-            // chance to run -- silently discarding the recovery this branch
-            // exists to perform.
-            if (!_stop_after_error && deadline_expired) {
-                if (_phase == Phase::Stop) {
-                    fail(error::error_t::TIMEOUT_ERROR);
-                    return service::ServiceResult::Error;
-                }
-                return beginStopAfterError(error::error_t::TIMEOUT_ERROR, now_tick);
-            }
             switch (_phase) {
                 case Phase::AddressWrite:
                 case Phase::Prefix:
@@ -862,9 +845,8 @@ public:
                 case Phase::Stop: {
                     auto r = _transaction.service(now_tick);
                     if (r == service::ServiceResult::Error) {
-                        if (_phase == Phase::Stop) {
-                            fail(_stop_after_error ? _error : _transaction.error());
-                            return service::ServiceResult::Error;
+                        if (_phase == Phase::Stop || _phase == Phase::StopBeforeRead) {
+                            return stopFailed(_transaction.error());
                         }
                         return beginStopAfterError(_transaction.error(), now_tick);
                     }
@@ -901,8 +883,29 @@ public:
     {
         return _phase == Phase::Done;
     }
+    bus::EndState ending() const
+    {
+        return _ending;
+    }
+    error::error_t endingError() const
+    {
+        return _ending_error;
+    }
 
 private:
+    service::ServiceResult stopFailed(error::error_t ending_error)
+    {
+        _ending       = bus::EndState::Stuck;
+        _ending_error = ending_error;
+        // Payload completion precedes the final STOP. A failed STOP must not
+        // discard received data; STOP-before-read still belongs to the operation.
+        if (_phase == Phase::Stop && !_stop_after_error) {
+            _phase = Phase::Done;
+            return service::ServiceResult::Done;
+        }
+        fail(_stop_after_error ? _error : ending_error);
+        return service::ServiceResult::Error;
+    }
     bool haveTx() const
     {
         return _src != nullptr && _tx_remaining > 0 && !_src->eof();
@@ -918,11 +921,12 @@ private:
     }
     uint8_t addressByte(bool read_bit) const
     {
-        return static_cast<uint8_t>((_cfg.i2c_addr << 1) | (read_bit ? 1 : 0));
+        return static_cast<uint8_t>((_cfg.address << 1) | (read_bit ? 1 : 0));
     }
     void beginAddress(bool read_bit, service::fast_tick_t now_tick, Phase phase)
     {
-        _phase = phase;
+        _ending = bus::EndState::Unknown;
+        _phase  = phase;
         _transaction.beginAddress(_lines, _timing, addressByte(read_bit), now_tick);
     }
     void beginStop(service::fast_tick_t now_tick)
@@ -961,8 +965,7 @@ private:
             case Phase::Tx: {
                 auto advanced = _src->advance(_active_tx_len);
                 if (!advanced.has_value()) {
-                    fail(advanced.error());
-                    return service::ServiceResult::Error;
+                    return beginStopAfterError(advanced.error(), now_tick);
                 }
                 _tx_remaining -= _active_tx_len;
                 _totals.tx += _active_tx_len;
@@ -978,8 +981,7 @@ private:
             case Phase::Rx: {
                 auto committed = _dst->commit(_active_rx_len);
                 if (!committed.has_value()) {
-                    fail(committed.error());
-                    return service::ServiceResult::Error;
+                    return beginStopAfterError(committed.error(), now_tick);
                 }
                 _rx_remaining -= _active_rx_len;
                 _totals.rx += _active_rx_len;
@@ -992,6 +994,7 @@ private:
                 return service::ServiceResult::Progress;
             }
             case Phase::Stop:
+                _ending = bus::EndState::Released;
                 if (_stop_after_error) {
                     _phase = Phase::Error;
                     return service::ServiceResult::Error;
@@ -1011,8 +1014,7 @@ private:
         if (haveTx()) {
             auto peeked = _src->peek(_tx_remaining);
             if (!peeked.has_value()) {
-                fail(peeked.error());
-                return service::ServiceResult::Error;
+                return beginStopAfterError(peeked.error(), now_tick);
             }
             auto span = peeked.value().first(_tx_remaining);
             if (span.size > 0) {
@@ -1049,8 +1051,7 @@ private:
     {
         auto reserved = _dst->reserve(_rx_remaining);
         if (!reserved.has_value()) {
-            fail(reserved.error());
-            return service::ServiceResult::Error;
+            return beginStopAfterError(reserved.error(), now_tick);
         }
         auto span = reserved.value().first(_rx_remaining);
         if (span.size == 0) {
@@ -1084,7 +1085,7 @@ private:
     }
 
     PinMasterLineDriver _lines;
-    i2c::MasterAccessConfig _cfg;
+    i2c::MasterAccessConfig _cfg;  // Initialized from the caller by the only constructor.
     data::ConstDataSpan _header{};
     data::Source* _src    = nullptr;
     data::Sink* _dst      = nullptr;
@@ -1092,33 +1093,29 @@ private:
     size_t _rx_remaining  = 0;
     size_t _active_tx_len = 0;
     size_t _active_rx_len = 0;
-    // Amortized shared-clock deadline (see service()): difference-based
-    // comparison against the saved start stays valid even if the shared
-    // clock's backing counter is narrower than 64 bits.
-    static constexpr uint16_t kDeadlinePollStride = 256;
-    bool deadlineExpired()
-    {
-        if (--_deadline_poll_countdown != 0) {
-            return false;
-        }
-        _deadline_poll_countdown = kDeadlinePollStride;
-        return (service::sharedNowUs() - _deadline_start_us) >= _deadline_budget_us;
-    }
-
     detail::MasterTiming _timing;
-    uint64_t _deadline_start_us       = 0;
-    uint64_t _deadline_budget_us      = 0;
-    uint16_t _deadline_poll_countdown = 1;  // first poll checks, then every stride
-    service::fast_tick_t _svc_now     = 0;  // private virtual clock (ctx.elapsed accumulation)
+    service::fast_tick_t _svc_now = 0;  // private virtual clock (ctx.elapsed accumulation)
     detail::MasterTransactionService _transaction;
     bus::TransferTotals _totals{};
-    error::error_t _error  = error::error_t::OK;
-    Phase _phase           = Phase::Idle;
-    bool _stop_after_error = false;
+    error::error_t _error        = error::error_t::OK;
+    Phase _phase                 = Phase::Idle;
+    bool _stop_after_error       = false;
+    bus::EndState _ending        = bus::EndState::NotRun;
+    error::error_t _ending_error = error::error_t::OK;
 };
 
 }  // namespace impl_software
 }  // anonymous namespace
+
+result_t<bus::WaitFor> Bus_software::maxStallLimit() const
+{
+    return impl_software::detail::maximumStallForClock();
+}
+
+IBus::StallLimitQuery Bus_software::dynamicStallLimitQuery() const
+{
+    return &impl_software::detail::maximumStallForClock;
+}
 
 result_t<void> Bus_software::init(const IBusConfig& config)
 {
@@ -1137,25 +1134,41 @@ result_t<void> Bus_software::init(const IBusConfig& config)
     // fast path of `getPin`. Cache the resulting `Pin` into
     // `_pin_scl` / `_pin_sda` so the transfer hot path skips the lookup.
     if (config.pin_scl < 0 || config.pin_sda < 0) {
-        M5_LIB_LOGE("software::i2c::Bus_software::init: pins not set");
+        M5HAL_LOGW("i2c", "Set both SDA and SCL pins for software I2C");
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     auto scl_pin = resources.gpio->tryGetPin(config.pin_scl);
     auto sda_pin = resources.gpio->tryGetPin(config.pin_sda);
     if (!scl_pin.has_value() || !sda_pin.has_value()) {
-        M5_LIB_LOGE("software::i2c::Bus_software::init: pin resolution failed");
+        M5HAL_LOGW("i2c", "Use SDA and SCL pins exposed by this HAL");
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
     }
-    _config  = config;
-    _pin_scl = scl_pin.value();
-    _pin_sda = sda_pin.value();
-    _pin_scl.setMode(types::gpio_mode_t::OutputOpenDrainPullup);
+    _config                  = config;
+    _pin_scl                 = scl_pin.value();
+    _pin_sda                 = sda_pin.value();
+    const auto configureLine = [](gpio::Pin pin) {
+        auto mode = pin.setMode(types::gpio_mode_t::OutputOpenDrainPullup);
+        if (!mode.has_value() && mode.error() == error::error_t::UNSUPPORTED) {
+            // A provider may have open-drain output but no internal pull-up.
+            return pin.setMode(types::gpio_mode_t::OutputOpenDrain);
+        }
+        return mode;
+    };
+    auto mode = configureLine(_pin_scl);
+    if (!mode.has_value()) {
+        (void)teardown();
+        return mode;
+    }
+    mode = configureLine(_pin_sda);
+    if (!mode.has_value()) {
+        (void)teardown();
+        return mode;
+    }
     _pin_scl.writeLow();
-    _pin_sda.setMode(types::gpio_mode_t::OutputOpenDrainPullup);
     _pin_sda.writeLow();
     _pin_scl.writeHigh();
     m5::utility::delayMicroseconds(5);
@@ -1242,7 +1255,9 @@ service::ServiceResult Bus_software::serviceTransfer(const service::ServiceConte
         return gate == GateState::Error ? service::ServiceResult::Error : service::ServiceResult::Done;
     }
 
-    auto result = state->service(ctx);
+    auto result            = state->service(ctx);
+    _transfer_ending       = state->ending();
+    _transfer_ending_error = state->endingError();
     // Terminal order matters: finish() must precede unregisterTransferService().
     // Once _transfer_registered is cleared, a concurrent teardown
     // (teardown/dtor/init) skips the synchronous remove() and may delete the
@@ -1267,6 +1282,17 @@ service::ServiceResult Bus_software::serviceTransfer(const service::ServiceConte
     return result;
 }
 
+result_t<void> Bus_software::recoverAccessBackend(const bus::OperationRuntime&)
+{
+    // A STOP interrupted by a low SCL can leave us driving SDA low.
+    // Release SDA only after SCL is high so that recovery completes the STOP.
+    _pin_scl.writeHigh();
+    if (!_pin_scl.read()) return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
+    _pin_sda.writeHigh();
+    if (!_pin_sda.read()) return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
+    return {};
+}
+
 result_t<void> Bus_software::transferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                              const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
                                              data::Sink* dst, size_t rx_len)
@@ -1277,8 +1303,9 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<i2c::MasterAc
     if (!waited.has_value()) {
         return m5::stl::make_unexpected(waited.error());
     }
-    auto* scl = &_pin_scl;
-    auto* sda = &_pin_sda;
+    context.runtime.ending = bus::EndState::NotRun;
+    auto* scl              = &_pin_scl;
+    auto* sda              = &_pin_sda;
     if (!scl->isValid() || !sda->isValid()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -1286,22 +1313,25 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<i2c::MasterAc
     // request instead of silently truncating the address (which would
     // address the wrong device). Same degradation as the espidf gen4
     // backend.
-    if (cfg.address_is_10bit || cfg.i2c_addr > 0x007Fu) {
+    if (cfg.address > (cfg.address_is_10bit ? 0x03ffu : 0x007fu)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    auto timing = impl_software::detail::MasterTiming::fromConfig(cfg);
+    if (cfg.address_is_10bit) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    auto timing_config   = cfg;
+    const auto admission = bus::remainingWait(context.runtime, service::sharedNowUs());
+    if (!admission.forever() && admission.microseconds() == 0) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    if (desc.isIndependentProbe()) timing_config.stall_limit.reset();
+    auto timing = impl_software::detail::MasterTiming::fromConfig(timing_config);
     if (!timing.has_value()) {
         return m5::stl::make_unexpected(timing.error());
     }
     const auto service_timing = impl_software::serviceTimingToTicks(*timing);
-    // Whole-transfer deadline: cfg.wire_timeout_ms bounds this entire transfer
-    // (espidf-equivalent per-transfer semantics), measured on the shared
-    // cross-core clock inside TransferState. The per-stretch timeout inside
-    // MasterServiceTiming still applies on top (virtual-timeline ticks).
-    const uint64_t deadline_budget_us = static_cast<uint64_t>(cfg.wire_timeout_ms) * 1000u;
-
-    _transfer_state = new (std::nothrow) impl_software::TransferState{
-        *scl, *sda, cfg, desc, src, tx_len, dst, rx_len, service_timing, deadline_budget_us};
+    _transfer_state           = new (std::nothrow)
+        impl_software::TransferState{*scl, *sda, cfg, desc, src, tx_len, dst, rx_len, service_timing};
     if (_transfer_state == nullptr) {
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
@@ -1313,7 +1343,9 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<i2c::MasterAc
     // First poll: a fresh stream has no previous reading to vouch for, so
     // elapsed starts at 0; local_tick anchors any intra-call spin (none in
     // this backend, but the contract is uniform).
-    auto first = serviceTransfer(service::ServiceContext{0, impl_software::serviceNowTick()});
+    auto first                   = serviceTransfer(service::ServiceContext{0, impl_software::serviceNowTick()});
+    context.runtime.ending       = _transfer_ending;
+    context.runtime.ending_error = _transfer_ending_error;
     if (first == service::ServiceResult::Error) {
         const auto err = _transfer_error;
         auto cleared   = clearTransferState();
@@ -1345,66 +1377,71 @@ result_t<void> Bus_software::transferBackend(bus::OperationContext<i2c::MasterAc
 
 result_t<bus::TransferTotals> Bus_software::waitTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)
 {
-    auto* owner     = &bus::OperationSlot::contextOwner(context);
-    const auto& cfg = context.config;
-    (void)cfg;
-    using GateState = service::CompletionGate::State;
-    if (_transfer_gate.state() != GateState::Idle && _transfer_owner != owner) {
-        return m5::stl::make_unexpected(error::error_t::BUSY);
-    }
-    // Yield budget sized to outlast a typical transfer: the sleep phase
-    // quantizes completion latency to the FreeRTOS tick (10 ms at the
-    // IDF-default 100 Hz), so it must stay the priority-inversion liveness
-    // backstop, not the expected path (measured: a short yield
-    // phase doubled the 256-byte exchange median on a 100 Hz-tick build).
-    service::SpinBackoff backoff{50000};
-    // Sole-pumper poll stream: measured per iteration so a task that
-    // migrates cores mid-wait gap-drops (elapsed=0) instead of comparing
-    // ticks from two different cycle counters.
-    service::TickStream pump_stream;
-    while (_transfer_gate.busy()) {
-        if (_transfer_registered.load(std::memory_order_relaxed)) {
-            // Runner-owned state: pump only through runOnce()'s try-lock so
-            // this thread can never poll the same TransferState concurrently
-            // with the runner task (double-pump window at auto-run start).
-            // The wait must eventually BLOCK, not merely yield: taskYIELD()
-            // only yields to READY tasks of the SAME priority.
-            if (localResources().services->autoRunActive()) {
-                backoff.step();
-            } else {
-                auto pumped = localResources().services->runOnce();
-                // BUSY is transient runner contention; a successful false
-                // payload means the pass itself made no progress.
-                if (!pumped.has_value() || !pumped.value()) {
+    auto result = [&]() -> result_t<bus::TransferTotals> {
+        auto* owner     = &bus::OperationSlot::contextOwner(context);
+        const auto& cfg = context.config;
+        (void)cfg;
+        using GateState = service::CompletionGate::State;
+        if (_transfer_gate.state() != GateState::Idle && _transfer_owner != owner) {
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
+        // Yield budget sized to outlast a typical transfer: the sleep phase
+        // quantizes completion latency to the FreeRTOS tick (10 ms at the
+        // IDF-default 100 Hz), so it must stay the priority-inversion liveness
+        // backstop, not the expected path (measured: a short yield
+        // phase doubled the 256-byte exchange median on a 100 Hz-tick build).
+        service::SpinBackoff backoff{50000};
+        // Sole-pumper poll stream: measured per iteration so a task that
+        // migrates cores mid-wait gap-drops (elapsed=0) instead of comparing
+        // ticks from two different cycle counters.
+        service::TickStream pump_stream;
+        while (_transfer_gate.busy()) {
+            if (_transfer_registered.load(std::memory_order_relaxed)) {
+                // Runner-owned state: pump only through runOnce()'s try-lock so
+                // this thread can never poll the same TransferState concurrently
+                // with the runner task (double-pump window at auto-run start).
+                // The wait must eventually BLOCK, not merely yield: taskYIELD()
+                // only yields to READY tasks of the SAME priority.
+                if (localResources().services->autoRunActive()) {
                     backoff.step();
                 } else {
-                    backoff.reset();
+                    auto pumped = localResources().services->runOnce();
+                    // BUSY is transient runner contention; a successful false
+                    // payload means the pass itself made no progress.
+                    if (!pumped.has_value() || !pumped.value()) {
+                        backoff.step();
+                    } else {
+                        backoff.reset();
+                    }
+                }
+            } else {
+                // Unpublished state: this thread is the sole pumper; spin at full
+                // speed to honor the bit-bang half-period schedule (no backoff).
+                const auto s = service::sampleTickWithDomain();
+                if (serviceTransfer(service::ServiceContext{pump_stream.step(s.tick, s.domain), s.tick}) ==
+                    service::ServiceResult::Error) {
+                    break;
                 }
             }
-        } else {
-            // Unpublished state: this thread is the sole pumper; spin at full
-            // speed to honor the bit-bang half-period schedule (no backoff).
-            const auto s = service::sampleTickWithDomain();
-            if (serviceTransfer(service::ServiceContext{pump_stream.step(s.tick, s.domain), s.tick}) ==
-                service::ServiceResult::Error) {
-                break;
-            }
         }
-    }
-    if (_transfer_gate.state() == GateState::Error) {
-        const auto err = _transfer_error;
-        auto cleared   = clearTransferState();
+        if (_transfer_gate.state() == GateState::Error) {
+            const auto err = _transfer_error;
+            auto cleared   = clearTransferState();
+            if (!cleared.has_value()) {
+                return m5::stl::make_unexpected(cleared.error());
+            }
+            return m5::stl::make_unexpected(err);
+        }
+        const auto totals = _transfer_totals;
+        auto cleared      = clearTransferState();
         if (!cleared.has_value()) {
             return m5::stl::make_unexpected(cleared.error());
         }
-        return m5::stl::make_unexpected(err);
-    }
-    const auto totals = _transfer_totals;
-    auto cleared      = clearTransferState();
-    if (!cleared.has_value()) {
-        return m5::stl::make_unexpected(cleared.error());
-    }
-    return totals;
+        return totals;
+    }();
+    context.runtime.ending       = _transfer_ending;
+    context.runtime.ending_error = _transfer_ending_error;
+    return result;
 }
 
 bool Bus_software::transferBusyBackend(bus::OperationContext<i2c::MasterAccessConfig>& context)

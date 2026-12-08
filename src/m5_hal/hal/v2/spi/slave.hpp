@@ -2,6 +2,7 @@
 #ifndef M5_HAL_HAL_V2_SPI_SLAVE_HPP_
 #define M5_HAL_HAL_V2_SPI_SLAVE_HPP_
 
+#include "types.hpp"
 #include "../bus/bus.hpp"
 #include "../error.hpp"
 #include "../service/service.hpp"
@@ -11,23 +12,142 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <utility>
 
 namespace m5::hal::v2::spi {
 
 class SpiSlaveAccessor;
 
 struct SlaveBusConfig : public bus::IBusConfig {
+    bus::Wait end_wait            = bus::detail::kDefaultSlaveEndWait;  ///< Finite cleanup grace.
     types::gpio_number_t pin_clk  = -1;
     types::gpio_number_t pin_mosi = -1;
     types::gpio_number_t pin_miso = -1;
     types::gpio_number_t pin_cs   = -1;
-    uint8_t spi_mode              = 0;
-    uint8_t spi_order             = 0;
+    Mode spi_mode                 = Mode::Mode0;
+    BitOrder bit_order            = BitOrder::MsbFirst;
     int8_t controller             = -1;
     uint8_t tx_fill_byte          = 0x00;
 
     constexpr SlaveBusConfig() : bus::IBusConfig{types::bus_kind_t::SPI}
     {
+    }
+
+    /*! @brief Set the slave cleanup wait. */
+    constexpr SlaveBusConfig& setEndWait(bus::Wait value) &
+    {
+        end_wait = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&
+    {
+        return std::move(setEndWait(value));
+    }
+
+    /*! @brief Set the clock pin. */
+    constexpr SlaveBusConfig& setPinClk(types::gpio_number_t value) &
+    {
+        pin_clk = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinClk(types::gpio_number_t value) &&
+    {
+        return std::move(setPinClk(value));
+    }
+
+    /*! @brief Set the MOSI pin. */
+    constexpr SlaveBusConfig& setPinMosi(types::gpio_number_t value) &
+    {
+        pin_mosi = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinMosi(types::gpio_number_t value) &&
+    {
+        return std::move(setPinMosi(value));
+    }
+
+    /*! @brief Set the MISO pin. */
+    constexpr SlaveBusConfig& setPinMiso(types::gpio_number_t value) &
+    {
+        pin_miso = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinMiso(types::gpio_number_t value) &&
+    {
+        return std::move(setPinMiso(value));
+    }
+
+    /*! @brief Set the chip-select pin. */
+    constexpr SlaveBusConfig& setPinCs(types::gpio_number_t value) &
+    {
+        pin_cs = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinCs(types::gpio_number_t value) &&
+    {
+        return std::move(setPinCs(value));
+    }
+
+    /*! @brief Set the SPI clock polarity and phase mode. */
+    constexpr SlaveBusConfig& setSpiMode(Mode value) &
+    {
+        spi_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setSpiMode(Mode value) &&
+    {
+        return std::move(setSpiMode(value));
+    }
+
+    /*! @brief Set the SPI bit transmission order. */
+    constexpr SlaveBusConfig& setBitOrder(BitOrder value) &
+    {
+        bit_order = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setBitOrder(BitOrder value) &&
+    {
+        return std::move(setBitOrder(value));
+    }
+
+    /*! @brief Set the hardware controller index. */
+    constexpr SlaveBusConfig& setController(int8_t value) &
+    {
+        controller = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setController(int8_t value) &&
+    {
+        return std::move(setController(value));
+    }
+
+    /*! @brief Set the slave TX fill byte. */
+    constexpr SlaveBusConfig& setTxFillByte(uint8_t value) &
+    {
+        tx_fill_byte = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setTxFillByte(uint8_t value) &&
+    {
+        return std::move(setTxFillByte(value));
     }
 };
 
@@ -38,6 +158,45 @@ struct SlaveAccessConfig : public bus::IAccessConfig {
 
     constexpr SlaveAccessConfig() : bus::IAccessConfig{types::bus_kind_t::SPI}
     {
+    }
+
+    /*! @brief Set the maximum SPI slave transaction size in bytes. */
+    constexpr SlaveAccessConfig& setTransactionBytes(uint32_t value) &
+    {
+        transaction_bytes = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveAccessConfig setTransactionBytes(uint32_t value) &&
+    {
+        return std::move(setTransactionBytes(value));
+    }
+
+    /*! @brief Set the slave TX queue mode. */
+    constexpr SlaveAccessConfig& setTxMode(slave::QueueMode value) &
+    {
+        tx_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveAccessConfig setTxMode(slave::QueueMode value) &&
+    {
+        return std::move(setTxMode(value));
+    }
+
+    /*! @brief Set the slave RX queue mode. */
+    constexpr SlaveAccessConfig& setRxMode(slave::QueueMode value) &
+    {
+        rx_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveAccessConfig setRxMode(slave::QueueMode value) &&
+    {
+        return std::move(setRxMode(value));
     }
 };
 
@@ -50,6 +209,9 @@ struct ISlaveBus : public bus::IBus {
     virtual result_t<void> init(const SlaveBusConfig& cfg) = 0;
     result_t<void> beginOperation(bus::OperationContext<SlaveAccessConfig>& context)
     {
+        if (!detail::validModeAndBitOrder(_config.spi_mode, _config.bit_order)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
         auto registered = _operation_slot.registerContext(context, this, _lock_owner);
         if (!registered.has_value()) {
             return registered;
@@ -60,18 +222,19 @@ struct ISlaveBus : public bus::IBus {
         }
         return begun;
     }
-    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig>& context)
+    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig>& context,
+                                const bus::OperationRuntime& close_budget)
     {
         if (!_operation_slot.valid(context, this, _lock_owner)) {
             if (_operation_slot.registered(context, this)) {
                 if (_operation_slot.restoreRegisteredRuntime(context, this, _lock_owner)) {
-                    (void)endOperationBackend(context);
+                    (void)endOperationBackend(context, close_budget);
                 }
                 _operation_slot.invalidate(context);
             }
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
-        auto ended = endOperationBackend(context);
+        auto ended = endOperationBackend(context, close_budget);
         _operation_slot.invalidate(context);
         return ended;
     }
@@ -82,8 +245,10 @@ protected:
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig>& context)
+    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig>& context,
+                                               const bus::OperationRuntime& close_budget)
     {
+        (void)close_budget;
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
@@ -114,14 +279,18 @@ public:
     result_t<void> setConfig(const SlaveAccessConfig& config);
     ISlaveBus& getBus() const;
 
-    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
+    result_t<void> beginAccess();
+    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
+    result_t<void> beginAccess(bus::Wait wait);
+    result_t<void> endAccess();
+    result_t<void> endAccess(bus::Wait wait);
     bool inAccess() const;
 
     result_t<size_t> write(data::ConstDataSpan src);
-    result_t<size_t> read(data::DataSpan dst);
-    size_t readable() const;
-    size_t writable() const;
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
+    [[nodiscard]] size_t readable() const;
+    [[nodiscard]] size_t writable() const;
 
     slave::FrameSinkView txFrames();
     slave::FrameSourceView rxFrames();
@@ -143,6 +312,7 @@ public:
     slave::SlaveEventEndpoint& backendEvents();
 
 private:
+    result_t<void> _beginAccess(std::optional<bus::Wait> wait);
     static slave::SlaveEventInfo probeEventLevel(void* user, uint32_t generation);
 
     bus::OperationContext<SlaveAccessConfig> context_;

@@ -201,6 +201,24 @@ TEST(BlockSource, AddBlockRejectsOverflow)
     bs.releaseAll();
 }
 
+TEST(BlockSource, AddBlockRejectsValidLenAboveUint16Max)
+{
+    mem::Allocator& alloc = mem::defaultAllocator();
+    data::BlockSource bs{alloc};
+
+    auto* b = static_cast<uint8_t*>(alloc.allocate(16, mem::usage_t::Temp));
+    ASSERT_NE(b, nullptr);
+
+    EXPECT_FALSE(bs.addBlock(b, static_cast<size_t>(UINT16_MAX) + 1u));
+    EXPECT_EQ(bs.blockCount(), 0u);
+
+    EXPECT_TRUE(bs.addBlock(b, UINT16_MAX));
+    EXPECT_EQ(bs.blockCount(), 1u);
+    EXPECT_EQ(bs.totalBuffered(), static_cast<size_t>(UINT16_MAX));
+
+    bs.releaseAll();
+}
+
 // ============================================================================
 // BlockSource + buildDataFrame roundtrip
 // ============================================================================

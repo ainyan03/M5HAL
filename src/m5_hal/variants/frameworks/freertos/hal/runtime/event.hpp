@@ -54,7 +54,11 @@ public:
         if (_handle == nullptr) {
             return ::m5::stl::make_unexpected(::m5::hal::v2::error::error_t::INVALID_STATE);
         }
-        if (xSemaphoreTake(_handle, ::m5::hal::v2::detail::timeoutMsToTicksRoundUp(timeout_ms)) != pdTRUE) {
+        auto ticks = ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
+        if (!ticks.has_value()) {
+            return ::m5::stl::make_unexpected(ticks.error());
+        }
+        if (xSemaphoreTake(_handle, *ticks) != pdTRUE) {
             return ::m5::stl::make_unexpected(::m5::hal::v2::error::error_t::TIMEOUT_ERROR);
         }
         // A failed give on an already-latched binary semaphore need not be a

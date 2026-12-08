@@ -129,6 +129,12 @@ lock解放を行う。Accessはnon-nestable。一つのAccessに任意個の外�
 `beginOperationBackend/endOperationBackend`である。Bus・Accessor・generation・live lock owner不一致は
 `INVALID_STATE`。backend endの成否にかかわらず、worker/ISRがquiesceしてhookから戻った後にContext slotを失効する。
 
+slaveの`endAccess()`は`SlaveBusConfig::end_wait`（既定1000 ms）を使い、`endAccess(bus::Wait)`で上書きできる。終了は開始区間とは独立した予算を持つ。終了hookにはconstの終了用
+`bus::OperationRuntime`を別引数で渡し、Accessの開始時刻・予算を書き換えない。
+slaveのAccessorも `bus::ScopedAccess` で利用できる。受付終了の成否を確認するには `finish()` を使う。
+明示の `endAccess(bus::Wait)` に内部表現に収まらない値を渡した場合は `UNSUPPORTED` を返し、
+受付は継続する。表現可能な待ちで再度終了できる。
+
 TX preloadとinactive後のRX drainは許可するため、local `read/write`はAccess外でも使える。Config変更、callback
 交換、queue clear、mode変更はinactiveかつ該当queueが安全な状態でだけ許可する。
 
@@ -141,3 +147,24 @@ backendが要求mode、frame境界、abort、lifetime fenceを正確に実装で
 - [i2c_slave.md](i2c_slave.md)
 - [spi.md](spi.md)
 - [errors.md](errors.md)
+
+## 受付開始の結果
+
+I2C / SPI slave の引数なし `beginAccess()` は、別の受付期間が終わるまでロックが解放されないため、
+一度だけロックを試行する。確保後の準備ではバックエンド固有の有限予算を使う。
+`beginAccess(bus::Wait)` はロックと準備で同じ期限を共有する。明示のゼロもロックは即時試行となる。
+
+| 状況 | `beginAccess()` | `beginAccess(bus::Wait)` |
+|---|---|---|
+| 他タスクがロックを保持 | 即 `BUSY` | 有限待ちが満了すると `TIMEOUT_ERROR` |
+| 同じタスクが別の Accessor でロックを保持 | 即 `INVALID_STATE` | 即 `INVALID_STATE` |
+| 同じ Accessor の二重開始 | `INVALID_STATE` | `INVALID_STATE` |
+| mutex が初期化されていない | `INVALID_STATE` | `INVALID_STATE` |
+| バスが閉じている | `CLOSED` | `CLOSED` |
+| ロック取得後、バックエンド準備が期限切れ | `TIMEOUT_ERROR` | `TIMEOUT_ERROR` |
+
+`bus::ScopedAccess{slave}` は引数なしの `beginAccess()` と同じ結果を返す。待ちを指定した
+`bus::ScopedAccess{slave, wait}` は明示の overload を呼ぶ。
+
+`endAccess()` は `SlaveBusConfig::end_wait`（既定1000 ms）を使い、
+`endAccess(bus::Wait)` で上書きできる。ローカルキューの I/O 待ちは各 I/O 呼び出しで指定する。

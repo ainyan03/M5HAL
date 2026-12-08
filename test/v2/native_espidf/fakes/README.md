@@ -13,14 +13,26 @@ The current consumers are:
 |---|---|---|
 | `test_native_espidf_fake` | I2C slave LL stretch path | [`../test_espidf_i2c_slave/`](../test_espidf_i2c_slave/) |
 | `test_native_espidf_fake_be` | I2C slave LL best-effort path | [`../test_espidf_i2c_slave_be/`](../test_espidf_i2c_slave_be/) |
+| `test_native_espidf_fake_i2c_master_gen4` | I2C master legacy SDK waits and timer policy | [`../test_espidf_i2c_master/`](../test_espidf_i2c_master/) |
+| `test_native_espidf_fake_i2c_master_gen4_xtal` | I2C master legacy XTAL source and exponent timer | [`../test_espidf_i2c_master/`](../test_espidf_i2c_master/) |
+| `test_native_espidf_fake_i2c_master_gen4_c3` | I2C master legacy XTAL with REG_V exponent metadata | [`../test_espidf_i2c_master/`](../test_espidf_i2c_master/) |
+| `test_native_espidf_fake_i2c_master_gen5` | I2C master modern SDK waits and recovery | [`../test_espidf_i2c_master/`](../test_espidf_i2c_master/) |
 | `test_native_espidf_fake_spi_slave` | SPI slave driver lifecycle | [`../test_espidf_spi_slave_lifecycle/`](../test_espidf_spi_slave_lifecycle/) |
+| `test_native_espidf_fake_spi_master` | SPI master queue and RX lend ordering | [`../test_espidf_spi_master_worker/`](../test_espidf_spi_master_worker/) |
 
 Run them from the repository root:
 
 ```sh
 pio test -e test_native_espidf_fake
 pio test -e test_native_espidf_fake_be
+pio test -e test_native_espidf_fake_i2c_master_gen4
+pio test -e test_native_espidf_fake_i2c_master_gen4_xtal
+pio test -e test_native_espidf_fake_i2c_master_gen4_c3
+pio test -e test_native_espidf_fake_i2c_master_gen5
 pio test -e test_native_espidf_fake_spi_slave
+pio test -e test_native_espidf_fake_spi_master
+pio test -e test_native_espidf_fake_usb_uart
+pio test -e test_native_freertos_1khz
 ```
 
 The env definitions and harness macros in [`../../../../platformio.ini`](../../../../platformio.ini)
@@ -80,3 +92,7 @@ wire.
 
 Do not add test-only public accessors to product classes. Expose backend events
 through the fake SDK/driver boundary used by the production implementation.
+
+The USB UART lane compiles the real CDC and Serial-JTAG subclasses against minimal public SDK boundaries and links the native product runtime. It verifies single-call streaming completion and the available TX-drain results, without modeling physical USB traffic.
+
+The mutex boundary lane selects the supported 1 kHz FreeRTOS tick rate and checks that an unrepresentable finite wait is rejected before reaching the semaphore infinite-wait sentinel. Other fake lanes retain 100 Hz.

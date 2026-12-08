@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
 #include <m5_hal/hal/v2/bus/local_backend.hpp>
@@ -42,10 +43,15 @@ public:
 
     result_t<void> endOperationBackend(bus::OperationContext<AccessConfig>& context) override
     {
-        last_owner = &bus::OperationSlot::contextOwner(context);
-        last_cfg   = context.config;
-        ++end_count;
-        return {};
+        auto result = [&]() -> result_t<void> {
+            last_owner = &bus::OperationSlot::contextOwner(context);
+            last_cfg   = context.config;
+            ++end_count;
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 
     result_t<size_t> readBackend(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len) override
@@ -81,7 +87,7 @@ public:
 
     std::vector<uint8_t> samples;
     bus::IAccessor* last_owner = nullptr;
-    AccessConfig last_cfg;
+    AccessConfig last_cfg{};
     size_t begin_count    = 0;
     size_t end_count      = 0;
     size_t read_calls     = 0;
@@ -90,7 +96,7 @@ public:
 
 class InspectableAccessor : public bus::IAccessor {
 public:
-    InspectableAccessor(FakeBus& bus, const AccessConfig& config = {})
+    InspectableAccessor(FakeBus& bus, const AccessConfig& config = AccessConfig{})
         : bus::IAccessor{bus}, _typed_bus{bus}, _context{makeOperationContext(config)}
     {
     }
@@ -139,27 +145,31 @@ result_t<std::unique_ptr<IBus>> makeFakeBackend(const bus::LocalResourceContext&
 namespace {
 namespace v2 = m5::hal::v2;
 
-#define ASSERT_RESULT_OK(expr)                                                                           \
-    do {                                                                                                 \
-        auto result_ok = (expr);                                                                         \
-        ASSERT_TRUE(result_ok.has_value()) << "err=" << m5::hal::v2::error::toString(result_ok.error()); \
+#define ASSERT_RESULT_OK(expr)                                                                     \
+    do {                                                                                           \
+        auto result_ok = (expr);                                                                   \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_ok))                                \
+            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_ok)); \
     } while (false)
 
 TEST(PdmContract, AppendsWireKindWithoutRenumberingExistingKinds)
 {
     EXPECT_EQ(static_cast<uint8_t>(v2::types::bus_kind_t::I2S), 3u);
     EXPECT_EQ(static_cast<uint8_t>(v2::types::bus_kind_t::UART), 4u);
-    EXPECT_EQ(static_cast<uint8_t>(v2::types::bus_kind_t::DAC), 8u);
+    EXPECT_EQ(static_cast<uint8_t>(v2::types::BusKind::Pwm), 5u);
+    EXPECT_EQ(static_cast<uint8_t>(v2::types::BusKind::Gpio), 6u);
+    EXPECT_EQ(static_cast<uint8_t>(v2::types::BusKind::Adc), 7u);
+    EXPECT_EQ(static_cast<uint8_t>(v2::types::BusKind::Dac), 8u);
     EXPECT_EQ(static_cast<uint8_t>(v2::types::bus_kind_t::PDM), 9u);
 }
 
-TEST(PdmContract, TaggedConfigUsesIndependentKindAndPins)
+TEST(PdmContract, PinSettersKeepIndependentKindAndPins)
 {
-    v2::pdm::FakeBusConfig cfg{v2::pdm::Clk{4}, v2::pdm::Din{5}};
+    v2::pdm::FakeBusConfig cfg = v2::pdm::FakeBusConfig{}.setPinClk(4).setPinDin(5);
     EXPECT_EQ(cfg.getBusKind(), v2::types::bus_kind_t::PDM);
     EXPECT_EQ(cfg.pin_clk, 4);
     EXPECT_EQ(cfg.pin_din, 5);
-    v2::pdm::AccessConfig access;
+    v2::pdm::AccessConfig access{};
     EXPECT_EQ(access.getBusKind(), v2::types::bus_kind_t::PDM);
     EXPECT_EQ(access.bits_per_sample, 16);
     EXPECT_EQ(access.channels, 1);
@@ -179,7 +189,7 @@ TEST(PDMCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(inactive_readable.has_value());
     EXPECT_EQ(inactive_readable.error(), v2::error::error_t::INVALID_STATE);
 
-    first.context().runtime.begin(0, 0, v2::bus::OperationMode::Rx);
+    first.context().runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), v2::bus::OperationMode::Rx);
     ASSERT_RESULT_OK(first_bus.lockFor(other));
     auto wrong_accessor = first_bus.beginOperation(first.context());
     ASSERT_FALSE(wrong_accessor.has_value());
@@ -197,6 +207,21 @@ TEST(PDMCheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     EXPECT_EQ(ended.error(), v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(first_bus.read_calls, 0u);
     EXPECT_EQ(first_bus.readable_calls, 0u);
+}
+
+TEST(PDMAccessor, InvalidFormatDoesNotOpenBus)
+{
+    v2::pdm::FakeBus bus;
+    v2::pdm::RxAccessor accessor{bus, v2::pdm::AccessConfig{}.setChannels(2)};
+    auto begun = accessor.beginAccess(v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), v2::error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(bus.begin_count, 0u);
+    auto configured = accessor.setConfig(v2::pdm::AccessConfig{}.setBitsPerSample(8));
+    ASSERT_FALSE(configured.has_value());
+    EXPECT_EQ(configured.error(), v2::error::error_t::INVALID_ARGUMENT);
+    configured = accessor.setConfig(v2::pdm::AccessConfig{});
+    ASSERT_TRUE(configured.has_value()) << v2::error::toString(configured.error());
 }
 
 TEST(PDMCheckedFacade, RejectsCorruptRuntimeAndRecoversSlotAndLock)
@@ -246,10 +271,10 @@ TEST(PdmPortableProvider, RejectsIncompleteWiring)
 TEST(PdmAccessor, ReadAndReadableForwardOwnerAndConfig)
 {
     v2::pdm::FakeBus bus;
-    v2::pdm::FakeBusConfig bus_cfg{v2::pdm::Clk{4}, v2::pdm::Din{5}};
+    v2::pdm::FakeBusConfig bus_cfg = v2::pdm::FakeBusConfig{}.setPinClk(4).setPinDin(5);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     bus.samples = {1, 2, 3, 4};
-    v2::pdm::AccessConfig cfg;
+    v2::pdm::AccessConfig cfg{};
     cfg.sample_rate_hz = 32000;
     v2::pdm::RxAccessor acc{bus, cfg};
 
@@ -269,10 +294,10 @@ TEST(PdmAccessor, ReadAndReadableForwardOwnerAndConfig)
 TEST(PdmAccessor, AccessIsNonNestingAndTracksEachRead)
 {
     v2::pdm::FakeBus bus;
-    v2::pdm::FakeBusConfig bus_cfg{v2::pdm::Clk{6}, v2::pdm::Din{7}};
+    v2::pdm::FakeBusConfig bus_cfg = v2::pdm::FakeBusConfig{}.setPinClk(6).setPinDin(7);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     bus.samples = {1, 2, 3, 4};
-    v2::pdm::RxAccessor acc{bus, {}};
+    v2::pdm::RxAccessor acc{bus, v2::pdm::AccessConfig{}};
     ASSERT_TRUE(acc.beginAccess().has_value());
     auto nested = acc.beginAccess();
     ASSERT_FALSE(nested.has_value());
@@ -297,7 +322,7 @@ TEST(PdmBusView, InternsIdentityAndRejectsConfigDrift)
     v2::bus::LocalPortableProvider<v2::pdm::BusTraits> provider{&v2::pdm::makeFakeBackend};
     backend.registerPortableProvider(provider);
     v2::pdm::BusView view{&backend};
-    v2::pdm::FakeBusConfig first{v2::pdm::Clk{20}, v2::pdm::Din{21}};
+    v2::pdm::FakeBusConfig first = v2::pdm::FakeBusConfig{}.setPinClk(20).setPinDin(21);
     auto a = view.acquire(first);
     ASSERT_TRUE(a.has_value());
     auto b = view.acquire(first);
@@ -313,11 +338,11 @@ TEST(PdmBusView, InternsIdentityAndRejectsConfigDrift)
 
 TEST(PdmBytecode, ConfigHasIndependentLayout)
 {
-    v2::pdm::AccessConfig cfg;
+    v2::pdm::AccessConfig cfg{};
     cfg.sample_rate_hz                          = 48000;
-    cfg.read_timeout_ms                         = 321;
+    cfg.read_timeout                            = m5::hal::v2::bus::WaitFor::ms(321);
     uint8_t bytes[v2::bytecode::kPDMConfigSize] = {};
-    v2::bytecode::detail::encodeConfig(bytes, cfg);
+    v2::bus::WireCodec<v2::pdm::AccessConfig>::encode(bytes, cfg);
     EXPECT_EQ(bytes[0], 0x80u);
     EXPECT_EQ(bytes[1], 0xBBu);
     EXPECT_EQ(bytes[4], 0x41u);
@@ -329,10 +354,10 @@ TEST(PdmBytecode, ConfigHasIndependentLayout)
 TEST(PdmBytecode, RunnerUsesIndependentRxBinding)
 {
     v2::pdm::FakeBus bus;
-    v2::pdm::FakeBusConfig bus_cfg{v2::pdm::Clk{30}, v2::pdm::Din{31}};
+    v2::pdm::FakeBusConfig bus_cfg = v2::pdm::FakeBusConfig{}.setPinClk(30).setPinDin(31);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     bus.samples = {0x10, 0x11, 0x20, 0x21};
-    v2::pdm::RxAccessor accessor{bus, {}};
+    v2::pdm::RxAccessor accessor{bus, v2::pdm::AccessConfig{}};
     v2::bytecode::BytecodeRunner runner;
     ASSERT_TRUE(runner.registerPDM(2, accessor).has_value());
 

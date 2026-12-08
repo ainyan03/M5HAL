@@ -55,22 +55,22 @@ bus::BindingDescriptor makeNativeBinding(const IBusConfig& cfg, bus::NativeToken
 // Return type deduced: MSBFIRST/LSBFIRST are plain int constants on
 // arduino-esp32 but a `BitOrder` enum on arduino-pico (RP2040) — SPISettings'
 // constructor expects whichever type the core actually declared.
-auto spiBitOrder(uint8_t order)
+auto spiBitOrder(BitOrder order)
 {
-    return (order == 0) ? MSBFIRST : LSBFIRST;
+    return (order == BitOrder::MsbFirst) ? MSBFIRST : LSBFIRST;
 }
 
 // Same rationale as spiBitOrder() above: SPI_MODEn's type varies by core.
-auto spiDataMode(uint8_t mode)
+auto spiDataMode(Mode mode)
 {
-    switch (mode & 0x03) {
-        case 0:
+    switch (mode) {
+        case Mode::Mode0:
             return SPI_MODE0;
-        case 1:
+        case Mode::Mode1:
             return SPI_MODE1;
-        case 2:
+        case Mode::Mode2:
             return SPI_MODE2;
-        case 3:
+        case Mode::Mode3:
         default:
             return SPI_MODE3;
     }
@@ -238,6 +238,15 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
 
 result_t<void> Bus_arduino::init(const IBusConfig& config)
 {
+#if (defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)) && (defined(NO_GLOBAL_INSTANCES) || defined(NO_GLOBAL_SPI))
+    // The application can still pass its own native object to the explicit overload.
+    (void)config;
+    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+#else
+    if (config.pin_clk < 0 && (config.pin_mosi >= 0 || config.pin_miso >= 0)) {
+        // The board-default route requires all three pin fields to be unset.
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
 #if !defined(ESP_PLATFORM)
     // Portable SPIClass only guarantees begin() with the board's default bus
     // pins. Do not silently ignore a requested wiring assignment.
@@ -284,6 +293,7 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
         return initialized;
     }
     return {};
+#endif
 }
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::SPIClass> policy)
@@ -398,7 +408,7 @@ result_t<void> Bus_arduino::beginOperationBackend(bus::OperationContext<spi::Mas
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     _spi->beginTransaction(
-        ::SPISettings(cfg.freq, impl_arduino::spiBitOrder(cfg.spi_order), impl_arduino::spiDataMode(cfg.spi_mode)));
+        ::SPISettings(cfg.freq, impl_arduino::spiBitOrder(cfg.bit_order), impl_arduino::spiDataMode(cfg.spi_mode)));
     impl_arduino::setPinOutput(cfg.pin_cs, false);
     const auto dc_pin = cfg.pin_dc >= 0 ? cfg.pin_dc : _config.pin_dc;
     impl_arduino::setDC(dc_pin, 1);
@@ -412,6 +422,7 @@ result_t<void> Bus_arduino::endOperationBackend(bus::OperationContext<spi::Maste
     if (_spi != nullptr) {
         _spi->endTransaction();
     }
+    context.runtime.ending = bus::EndState::Released;
     return {};
 }
 
@@ -435,7 +446,7 @@ result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::Mast
         const bool multi_lane = mode == spi_data_mode_t::DualOutput || mode == spi_data_mode_t::DualIo ||
                                 mode == spi_data_mode_t::QuadOutput || mode == spi_data_mode_t::QuadIo ||
                                 mode == spi_data_mode_t::OctalOutput || mode == spi_data_mode_t::OctalIo;
-        const bool half_duplex = mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithDcPin ||
+        const bool half_duplex = mode == spi_data_mode_t::HalfDuplex || mode == spi_data_mode_t::HalfDuplexWithPinDc ||
                                  mode == spi_data_mode_t::HalfDuplexWithDcBit;
         if (multi_lane || (half_duplex && tx_total > 0 && rx_total > 0)) {
             return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
@@ -447,7 +458,7 @@ result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<spi::Mast
     if (rx_total > 0 && !supportsReceive()) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    if (tx_total > 0 && !supportsTransmit()) {
+    if ((tx_total > 0 || desc.command_bytes > 0 || desc.address_bytes > 0) && !supportsTransmit()) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 

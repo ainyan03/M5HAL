@@ -190,7 +190,7 @@ bool runPhase(unsigned phase, const uint8_t* tx, size_t tx_size, const uint8_t* 
         return false;
     }
 
-    auto begun = slave_accessor.beginAccess(1000);
+    auto begun = slave_accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
     if (!begun.has_value()) {
         ESP_LOGE("i2c_queue", "phase %u beginAccess failed (err=%d)", phase, static_cast<int>(begun.error()));
         return false;
@@ -199,14 +199,14 @@ bool runPhase(unsigned phase, const uint8_t* tx, size_t tx_size, const uint8_t* 
              static_cast<unsigned>(rx_size));
 
     if (!awaitRx(rx_size, kPhaseTimeout)) {
-        (void)slave_accessor.endAccess(kEndTimeout);
+        (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
         return false;
     }
 
     // endAccess fences new address matches and waits only up to this explicit
     // finite budget for the final already-accepted write to reach STOP.
     const uint32_t end_started = m5hal::runtime::millis();
-    auto ended                 = slave_accessor.endAccess(kEndTimeout);
+    auto ended                 = slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
     const uint32_t end_elapsed = m5hal::runtime::millis() - end_started;
     if (!ended.has_value()) {
         ESP_LOGE("i2c_queue", "phase %u endAccess failed after %lu ms (err=%d)", phase,
@@ -323,7 +323,7 @@ bool runTxStreamPhase()
         }
     }
 
-    auto begun = slave_accessor.beginAccess(1000);
+    auto begun = slave_accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
     if (!begun.has_value()) {
         ESP_LOGE("i2c_queue", "phase3 TX-stream beginAccess failed (err=%d)", static_cast<int>(begun.error()));
         return false;
@@ -338,7 +338,7 @@ bool runTxStreamPhase()
     while (tx_enqueued < kStreamLen) {
         const size_t before = tx_enqueued;
         if (!refillStreamTx(tx_enqueued)) {
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         if (tx_enqueued != before && first_refill_ms == 0) {
@@ -349,7 +349,7 @@ bool runTxStreamPhase()
             ESP_LOGE("i2c_queue", "phase3 TX-stream timeout: enqueued=%u underrun=%lu residual=%u",
                      static_cast<unsigned>(tx_enqueued), static_cast<unsigned long>(tx_at_timeout.underrun_count),
                      static_cast<unsigned>(kQueueBytes - slave_accessor.writable()));
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         if (tx_enqueued == before) {
@@ -369,7 +369,7 @@ bool runTxStreamPhase()
         quiet      = (woken.has_value() && *woken) ? 0 : quiet + 1;
     }
 
-    auto ended = slave_accessor.endAccess(kEndTimeout);
+    auto ended = slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
     if (!ended.has_value()) {
         ESP_LOGE("i2c_queue", "phase3 TX-stream endAccess failed (err=%d)", static_cast<int>(ended.error()));
         return false;
@@ -446,7 +446,7 @@ bool runStreamPhase()
 #endif
 
     size_t rx_verified = 0;
-    auto begun         = slave_accessor.beginAccess(1000);
+    auto begun         = slave_accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
     if (!begun.has_value()) {
         ESP_LOGE("i2c_queue", "phase3 beginAccess failed (err=%d)", static_cast<int>(begun.error()));
         return false;
@@ -462,7 +462,7 @@ bool runStreamPhase()
     const uint32_t started = m5hal::runtime::millis();
     for (;;) {
         if (!drainStreamRx(rx_verified)) {
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         if (rx_verified >= kStreamLen) {
@@ -476,7 +476,7 @@ bool runStreamPhase()
                 static_cast<unsigned>(rx_verified), static_cast<unsigned long>(tx_at_timeout.underrun_count),
                 static_cast<unsigned long>(rx_at_timeout.dropped_bytes),
                 static_cast<unsigned>(slave_accessor.writable()), static_cast<unsigned>(slave_accessor.readable()));
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         // Park on the backend's activity seam rather than sleeping a fixed poll
@@ -495,7 +495,7 @@ bool runStreamPhase()
         quiet      = (woken.has_value() && *woken) ? 0 : quiet + 1;
     }
 
-    auto ended = slave_accessor.endAccess(kEndTimeout);
+    auto ended = slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
     if (!ended.has_value()) {
         const auto tx_at_fail = slave_accessor.txStatus();
         const auto rx_at_fail = slave_accessor.rxStatus();
@@ -586,7 +586,7 @@ bool runRxBackpressurePhase()
     (void)slave_accessor.clearTxStatus();
     (void)slave_accessor.clearRxStatus();
 
-    auto begun = slave_accessor.beginAccess(1000);
+    auto begun = slave_accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
     if (!begun.has_value()) {
         ESP_LOGE("i2c_queue", "RX-backpressure beginAccess failed (err=%d)", static_cast<int>(begun.error()));
         return false;
@@ -602,14 +602,14 @@ bool runRxBackpressurePhase()
         if (m5hal::runtime::millis() - started >= kStreamTimeout) {
             ESP_LOGE("i2c_queue", "RX-backpressure caller queue did not fill: readable=%u",
                      static_cast<unsigned>(slave_accessor.readable()));
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         (void)slave_bus.waitForActivity(&slave_accessor, kActivityWaitMs);
     }
     if (!awaitRxBackpressureHold(10000)) {
         ESP_LOGE("i2c_queue", "RX-backpressure backend/SCL hold was not observed");
-        (void)slave_accessor.endAccess(kEndTimeout);
+        (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
         return false;
     }
     ESP_LOGI("i2c_queue", "RX-backpressure hold observed");
@@ -624,7 +624,7 @@ bool runRxBackpressurePhase()
             if (read.error() != m5hal::error::error_t::WOULD_BLOCK) {
                 ESP_LOGE("i2c_queue", "RX-backpressure drain failed at %u (err=%d)", static_cast<unsigned>(verified),
                          static_cast<int>(read.error()));
-                (void)slave_accessor.endAccess(kEndTimeout);
+                (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
                 return false;
             }
         } else {
@@ -633,7 +633,7 @@ bool runRxBackpressurePhase()
                 if (chunk[i] != expected) {
                     ESP_LOGE("i2c_queue", "RX-backpressure mismatch at %u: got=0x%02X expected=0x%02X",
                              static_cast<unsigned>(verified + i), chunk[i], expected);
-                    (void)slave_accessor.endAccess(kEndTimeout);
+                    (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
                     return false;
                 }
             }
@@ -644,7 +644,7 @@ bool runRxBackpressurePhase()
             ESP_LOGE("i2c_queue", "RX-backpressure timeout: verified=%u readable=%u dropped=%lu",
                      static_cast<unsigned>(verified), static_cast<unsigned>(slave_accessor.readable()),
                      static_cast<unsigned long>(status.dropped_bytes));
-            (void)slave_accessor.endAccess(kEndTimeout);
+            (void)slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
             return false;
         }
         if (!read.has_value() || *read == 0) {
@@ -657,7 +657,7 @@ bool runRxBackpressurePhase()
         quiet      = (woken.has_value() && *woken) ? 0 : quiet + 1;
     }
 
-    auto ended = slave_accessor.endAccess(kEndTimeout);
+    auto ended = slave_accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(kEndTimeout));
     if (!ended.has_value()) {
         ESP_LOGE("i2c_queue", "RX-backpressure endAccess failed (err=%d)", static_cast<int>(ended.error()));
         return false;

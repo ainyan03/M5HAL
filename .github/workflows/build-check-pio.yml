@@ -55,7 +55,7 @@ jobs:
           - name: coexistence checks
             envs: -e v0v2_check_esp32_arduino -e v0v2_check_esp32s3_arduino -e v0v2_check_esp32_espidf
           - name: examples build
-            envs: -e HowToUse_I2C_esp32 -e HowToUse_I2C_esp32s3 -e HowToUse_SPI_esp32 -e HowToUse_SPI_esp32s3 -e HowToUse_UART_esp32 -e HowToUse_UART_esp32s3 -e HowToUse_UARTEcho_esp32 -e HowToUse_UARTEcho_esp32s3 -e HowToUse_I2CRegistry_esp32 -e HowToUse_I2CRegistry_esp32s3 -e HowToUse_I2SAudio_esp32s3 -e HowToUse_I2SAudio_esp32 -e HowToUse_Bytecode_esp32 -e HowToUse_Remote_host -e HowToUse_RemoteI2S_host
+            envs: -e HowToUse_I2C_esp32 -e HowToUse_I2C_esp32s3 -e HowToUse_I2C_esp32_espidf -e HowToUse_I2C_host -e HowToUse_I2CBackendSelect_esp32 -e HowToUse_I2CBackendSelect_esp32_espidf -e HowToUse_SPI_esp32 -e HowToUse_SPI_esp32s3 -e HowToUse_SPI_esp32_espidf -e HowToUse_SPI_host -e HowToUse_UART_esp32 -e HowToUse_UART_esp32s3 -e HowToUse_UART_esp32_espidf -e HowToUse_UART_host -e HowToUse_UARTEcho_esp32 -e HowToUse_UARTEcho_esp32s3 -e HowToUse_I2CRegistry_esp32 -e HowToUse_I2CRegistry_esp32s3 -e HowToUse_I2SAudio_esp32s3 -e HowToUse_I2SAudio_esp32 -e HowToUse_Bytecode_esp32 -e HowToUse_Remote_host -e HowToUse_RemoteI2S_host
           - name: build test (API surface verification)
             envs: -e BuildTest_esp32 -e BuildTest_esp32s3 -e BuildTest_host
           # RemoteServer (device firmware) + RemoteTest (host diagnostic).

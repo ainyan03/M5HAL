@@ -50,15 +50,15 @@ public:
 
     // After the owning Hal reconnects, the old session handle is closed while
     // this port remains alive for existing Pin/PortAccess values.  Reads
-    // return the last received cache; writes and mode changes are safe no-ops;
-    // syncRead() reports CLOSED.
+    // return the last received cache; writes are safe no-ops;
+    // setMode() and syncRead() report CLOSED.
 
 protected:
     void _writePinEncoded(uint32_t pin_mask, bool v) override;
     void _writePinEncodedHigh(uint32_t pin_mask) override;
     void _writePinEncodedLow(uint32_t pin_mask) override;
     bool _readPinEncoded(uint32_t pin_mask) override;
-    void _setPinModeEncoded(uint32_t pin_mask, types::gpio_mode_t mode) override;
+    result_t<void> _setPinModeEncoded(uint32_t pin_mask, types::gpio_mode_t mode) override;
     uint32_t _readPortAll() override;
     void _writePortMasked(uint32_t set_mask, uint32_t clear_mask) override;
     types::gpio_local_pin_t _toLocalPin(uint32_t pin_mask) const override;

@@ -48,26 +48,15 @@
 
 namespace m5::hal::v2::remote {
 
-int16_t detail::readI16LE(const uint8_t* p)
-{
-    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-void detail::writeI16LE(uint8_t* p, int16_t value)
-{
-    const auto v = static_cast<uint16_t>(value);
-    p[0]         = static_cast<uint8_t>(v & 0xFFu);
-    p[1]         = static_cast<uint8_t>((v >> 8) & 0xFFu);
-}
-
 namespace detail {
 
-result_t<void> validatePinConfig(data::ConstDataSpan pin_config, size_t min_len)
+template <class Config, class... WireFields>
+result_t<void> decodePinConfig(data::ConstDataSpan pin_config, Config& cfg, WireFields... fields)
 {
-    if (pin_config.size < min_len || pin_config.size > kServerPinConfigMax || pin_config.data == nullptr) {
+    if (pin_config.size > kServerPinConfigMax) {
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
-    return {};
+    return bus::WireCodec<Config>::decode(pin_config, cfg, fields...);
 }
 
 template <typename Slot>
@@ -118,40 +107,43 @@ void notifyPinsClaimed(pins_claimed_fn_t fn, void* ctx, const types::gpio_number
 
 bool sameI2CPins(data::ConstDataSpan cfg, types::gpio_number_t scl, types::gpio_number_t sda)
 {
-    return cfg.size >= 4 && static_cast<types::gpio_number_t>(readI16LE(cfg.data)) == scl &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 2)) == sda;
+    i2c::IBusConfig decoded;
+    return bus::WireCodec<i2c::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_scl == scl &&
+           decoded.pin_sda == sda;
 }
 
 bool sameSPIPins(data::ConstDataSpan cfg, types::gpio_number_t clk, types::gpio_number_t mosi,
                  types::gpio_number_t miso)
 {
-    return cfg.size >= 6 && static_cast<types::gpio_number_t>(readI16LE(cfg.data)) == clk &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 2)) == mosi &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 4)) == miso;
+    spi::IBusConfig decoded;
+    return bus::WireCodec<spi::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_clk == clk &&
+           decoded.pin_mosi == mosi && decoded.pin_miso == miso;
 }
 
 bool sameUARTPins(data::ConstDataSpan cfg, types::gpio_number_t tx, types::gpio_number_t rx)
 {
-    return cfg.size >= 4 && static_cast<types::gpio_number_t>(readI16LE(cfg.data)) == tx &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 2)) == rx;
+    uart::IBusConfig decoded;
+    return bus::WireCodec<uart::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_tx == tx &&
+           decoded.pin_rx == rx;
 }
 
 bool sameI2SPins(data::ConstDataSpan cfg, types::gpio_number_t bclk, types::gpio_number_t ws, types::gpio_number_t dout,
                  types::gpio_number_t din)
 {
-    return cfg.size >= 8 && static_cast<types::gpio_number_t>(readI16LE(cfg.data)) == bclk &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 2)) == ws &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 4)) == dout &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 6)) == din;
+    i2s::IBusConfig decoded;
+    return bus::WireCodec<i2s::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_bclk == bclk &&
+           decoded.pin_ws == ws && decoded.pin_dout == dout && decoded.pin_din == din;
 }
 
 bool samePDMPins(data::ConstDataSpan cfg, types::gpio_number_t clk, types::gpio_number_t din)
 {
-    return cfg.size >= 4 && static_cast<types::gpio_number_t>(readI16LE(cfg.data)) == clk &&
-           static_cast<types::gpio_number_t>(readI16LE(cfg.data + 2)) == din;
+    pdm::IBusConfig decoded;
+    return bus::WireCodec<pdm::IBusConfig>::decode(cfg, decoded).has_value() && decoded.pin_clk == clk &&
+           decoded.pin_din == din;
 }
 
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
+#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_WIRE)
 bool isArduinoWireInUse(const ServerPhysicalBusPool& phys, ::TwoWire* wire)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
@@ -161,6 +153,8 @@ bool isArduinoWireInUse(const ServerPhysicalBusPool& phys, ::TwoWire* wire)
     }
     return false;
 }
+
+#endif
 
 bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
 {
@@ -174,6 +168,7 @@ bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
 
 ::TwoWire* acquireArduinoWireProvider(const ServerPhysicalBusPool& phys)
 {
+#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_WIRE)
     if (!isArduinoWireInUse(phys, &Wire)) {
         return &Wire;
     }
@@ -181,6 +176,9 @@ bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
     if (!isArduinoWireInUse(phys, &Wire1)) {
         return &Wire1;
     }
+#endif
+#else
+    (void)phys;
 #endif
     return nullptr;
 }
@@ -201,9 +199,11 @@ bool isArduinoSPIInUse(const ServerPhysicalBusPool& phys, ::SPIClass* spi)
 
 ::SPIClass* acquireArduinoSPIProvider(const ServerPhysicalBusPool& phys)
 {
+#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_SPI)
     if (!isArduinoSPIInUse(phys, &SPI)) {
         return &SPI;
     }
+#endif
     auto* secondary = secondaryArduinoSPIProvider();
     if (secondary != nullptr && !isArduinoSPIInUse(phys, secondary)) {
         return secondary;
@@ -378,17 +378,12 @@ result_t<int8_t> acquirePhysI2C(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (slot.used) {
             continue;
         }
+        const auto cfg = i2c::BusConfig{}.setPinScl(scl).setPinSda(sda);
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
         auto* wire = acquireArduinoWireProvider(phys);
         if (wire == nullptr) {
             return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
         }
-        i2c::BusConfig cfg{i2c::Scl{scl}, i2c::Sda{sda}};
-#else
-        i2c::BusConfig cfg{i2c::Scl{scl}, i2c::Sda{sda}};
-#endif
-
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
         std::unique_ptr<i2c::IBus> backend{new (std::nothrow) i2c::Bus_arduino()};
         if (!backend) {
             return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
@@ -445,16 +440,12 @@ result_t<int8_t> acquirePhysSPI(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (slot.used) {
             continue;
         }
+        const auto cfg = spi::BusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso);
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
         auto* spi = acquireArduinoSPIProvider(phys);
         if (spi == nullptr) {
             return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
         }
-        spi::BusConfig cfg{spi::Clk{clk}, spi::Mosi{mosi}, spi::Miso{miso}};
-#else
-        spi::BusConfig cfg{spi::Clk{clk}, spi::Mosi{mosi}, spi::Miso{miso}};
-#endif
-#if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_PROVIDER_
         std::unique_ptr<spi::IBus> backend{new (std::nothrow) spi::Bus_arduino()};
         if (!backend) {
             return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
@@ -483,7 +474,7 @@ result_t<int8_t> acquirePhysSPI(ServerPhysicalBusPool& phys, data::ConstDataSpan
 
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_
 result_t<int8_t> acquirePhysUART(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t tx,
-                                 types::gpio_number_t rx, uint8_t port, uint16_t rxsz, uint16_t txsz)
+                                 types::gpio_number_t rx, uint8_t port, size_t rxsz, size_t txsz)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         auto& slot = phys.uart[i];
@@ -510,9 +501,9 @@ result_t<int8_t> acquirePhysUART(ServerPhysicalBusPool& phys, data::ConstDataSpa
         if (slot.used) {
             continue;
         }
-        uart::BusConfig cfg{uart::Tx{tx}, uart::Rx{rx}};
-        cfg.rx_buffer_size = rxsz > 0 ? rxsz : 2048;
-        cfg.tx_buffer_size = txsz > 0 ? txsz : 512;
+        uart::BusConfig cfg = uart::BusConfig{}.setPinTx(tx).setPinRx(rx);
+        cfg.rx_buffer_size  = rxsz > 0 ? rxsz : 2048;
+        cfg.tx_buffer_size  = txsz > 0 ? txsz : 512;
         // The wire cannot express "any port" explicitly; hosts always send 0.
         // Port 0 usually carries the device console, so treat 0 as auto and
         // probe the spare controllers first. An explicit nonzero port is
@@ -551,13 +542,13 @@ result_t<int8_t> acquirePhysUART(ServerPhysicalBusPool& phys, data::ConstDataSpa
 // Needs the std I2S driver (IDF5) — mirror createI2S's guard, not just the
 // espidf one, or arduino-core-2.x builds hit ESP-IDF provider unavailable.
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_ && defined(M5HAL_ESPIDF_I2S_HAS_STD) && M5HAL_ESPIDF_I2S_HAS_STD
-result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t bclk,
-                                types::gpio_number_t ws, types::gpio_number_t dout, types::gpio_number_t din,
-                                uint8_t role, uint8_t txkb, uint8_t rxkb)
+result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config,
+                                const i2s::IBusConfig& decoded)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         auto& slot = phys.i2s[i];
-        if (!slot.used || !sameI2SPins({slot.cfg, slot.cfg_len}, bclk, ws, dout, din)) {
+        if (!slot.used || !sameI2SPins({slot.cfg, slot.cfg_len}, decoded.pin_bclk, decoded.pin_ws, decoded.pin_dout,
+                                       decoded.pin_din)) {
             continue;
         }
         // A slot whose close failed still owns its native resource; handing it
@@ -580,15 +571,10 @@ result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (slot.used) {
             continue;
         }
-        i2s::BusConfig cfg;
-        cfg.pin_bclk       = bclk;
-        cfg.pin_ws         = ws;
-        cfg.pin_dout       = dout;
-        cfg.pin_din        = din;
-        cfg.role           = role ? i2s::IBusConfig::Role::Slave : i2s::IBusConfig::Role::Master;
-        cfg.tx_buffer_size = txkb > 0 ? static_cast<size_t>(txkb) * 1024u : 8192;
-        cfg.rx_buffer_size = rxkb > 0 ? static_cast<size_t>(rxkb) * 1024u : 8192;
-        auto r             = slot.bus.init(cfg);
+        auto cfg = decoded;
+        if (cfg.tx_buffer_size == 0) cfg.tx_buffer_size = 8192;
+        if (cfg.rx_buffer_size == 0) cfg.rx_buffer_size = 8192;
+        auto r = slot.bus.init(cfg);
         if (!r.has_value()) {
             return m5::stl::make_unexpected(r.error());
         }
@@ -603,12 +589,12 @@ result_t<int8_t> acquirePhysI2S(ServerPhysicalBusPool& phys, data::ConstDataSpan
 
 #if M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ESPIDF_PROVIDER_ && defined(M5HAL_ESPIDF_PDM_HAS_RX_PCM) && \
     M5HAL_ESPIDF_PDM_HAS_RX_PCM
-result_t<int8_t> acquirePhysPDM(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config, types::gpio_number_t clk,
-                                types::gpio_number_t din, uint8_t rxkb)
+result_t<int8_t> acquirePhysPDM(ServerPhysicalBusPool& phys, data::ConstDataSpan pin_config,
+                                const pdm::IBusConfig& decoded)
 {
     for (size_t i = 0; i < kServerBusPoolSlots; ++i) {
         auto& slot = phys.pdm[i];
-        if (!slot.used || !samePDMPins({slot.cfg, slot.cfg_len}, clk, din)) {
+        if (!slot.used || !samePDMPins({slot.cfg, slot.cfg_len}, decoded.pin_clk, decoded.pin_din)) {
             continue;
         }
         // A slot whose close failed still owns its native resource; handing it
@@ -630,9 +616,9 @@ result_t<int8_t> acquirePhysPDM(ServerPhysicalBusPool& phys, data::ConstDataSpan
         if (slot.used) {
             continue;
         }
-        pdm::BusConfig cfg{pdm::Clk{clk}, pdm::Din{din}};
-        cfg.rx_buffer_size = rxkb > 0 ? static_cast<size_t>(rxkb) * 1024u : 8192;
-        auto initialized   = slot.bus.init(cfg);
+        auto cfg = decoded;
+        if (cfg.rx_buffer_size == 0) cfg.rx_buffer_size = 8192;
+        auto initialized = slot.bus.init(cfg);
         if (!initialized.has_value()) {
             return m5::stl::make_unexpected(initialized.error());
         }
@@ -666,20 +652,20 @@ result_t<void> ServerPhysicalBusPool::adoptI2C(::TwoWire& wire, types::gpio_numb
     if (!backend) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    i2c::IBusConfig adopted_config{i2c::Scl{scl}, i2c::Sda{sda}};
+    i2c::IBusConfig adopted_config = i2c::IBusConfig{}.setPinScl(scl).setPinSda(sda);
     auto initialized = static_cast<i2c::Bus_arduino*>(backend.get())->init(adopted_config, native::borrowed(wire));
     if (!initialized.has_value()) {
         return m5::stl::make_unexpected(initialized.error());
     }
     auto adopted_backend =
-        slot->bus.adoptBackend(std::move(backend), i2c::LogicalBusConfig{i2c::Scl{scl}, i2c::Sda{sda}});
+        slot->bus.adoptBackend(std::move(backend), i2c::LogicalBusConfig{}.setPinScl(scl).setPinSda(sda));
     if (!adopted_backend.has_value()) {
         return m5::stl::make_unexpected(adopted_backend.error());
     }
 
-    uint8_t cfg[4];
-    detail::writeI16LE(cfg, static_cast<int16_t>(scl));
-    detail::writeI16LE(cfg + 2, static_cast<int16_t>(sda));
+    using Codec = bus::WireCodec<i2c::IBusConfig>;
+    uint8_t cfg[Codec::kSize];
+    (void)Codec::encode({cfg, sizeof(cfg)}, adopted_config);
     detail::storeConfig(*slot, {cfg, sizeof(cfg)});
     slot->adopted      = true;
     slot->refcount     = 0;
@@ -708,21 +694,20 @@ result_t<void> ServerPhysicalBusPool::adoptSPI(::SPIClass& spi, types::gpio_numb
     if (!backend) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    const spi::IBusConfig adopted_config{spi::Clk{clk}, spi::Mosi{mosi}, spi::Miso{miso}};
+    const spi::IBusConfig adopted_config = spi::IBusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso);
     auto initialized = static_cast<spi::Bus_arduino*>(backend.get())->init(adopted_config, native::borrowed(spi));
     if (!initialized.has_value()) {
         return m5::stl::make_unexpected(initialized.error());
     }
     auto adopted_backend = slot->bus.adoptBackend(
-        std::move(backend), spi::LogicalBusConfig{spi::Clk{clk}, spi::Mosi{mosi}, spi::Miso{miso}});
+        std::move(backend), spi::LogicalBusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso));
     if (!adopted_backend.has_value()) {
         return m5::stl::make_unexpected(adopted_backend.error());
     }
 
-    uint8_t cfg[6];
-    detail::writeI16LE(cfg, static_cast<int16_t>(clk));
-    detail::writeI16LE(cfg + 2, static_cast<int16_t>(mosi));
-    detail::writeI16LE(cfg + 4, static_cast<int16_t>(miso));
+    using Codec = bus::WireCodec<spi::IBusConfig>;
+    uint8_t cfg[Codec::kSize];
+    (void)Codec::encode({cfg, sizeof(cfg)}, adopted_config);
     detail::storeConfig(*slot, {cfg, sizeof(cfg)});
     slot->adopted     = true;
     slot->refcount    = 0;
@@ -745,23 +730,28 @@ result_t<void> createI2C(I2CSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     (void)pins_claimed_ctx;
     return m5::stl::make_unexpected(error_t::UNSUPPORTED);
 #else
-    auto valid = detail::validatePinConfig(pin_config, 4);
+    i2c::IBusConfig cfg;
+    auto valid = detail::decodePinConfig(pin_config, cfg);
     if (!valid.has_value()) {
         return valid;
+    }
+    if (cfg.pin_scl < 0 || cfg.pin_sda < 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
     I2CSlot* slot = detail::findFreeBinding(slots);
     if (slot == nullptr) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
 
-    const auto scl = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data));
-    const auto sda = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 2));
+    const auto scl = cfg.pin_scl;
+    const auto sda = cfg.pin_sda;
 
     auto phys_index = detail::acquirePhysI2C(phys, pin_config, scl, sda);
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
+    slot->acc_cfg = i2c::MasterAccessConfig{};
     slot->acc =
         new (slot->acc_buf) i2c::MasterAccessor{phys.i2c[static_cast<size_t>(phys_index.value())].bus, slot->acc_cfg};
     slot->bus_id = bus_id;
@@ -827,24 +817,31 @@ result_t<void> createSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     (void)pins_claimed_ctx;
     return m5::stl::make_unexpected(error_t::UNSUPPORTED);
 #else
-    auto valid = detail::validatePinConfig(pin_config, 6);
+    spi::IBusConfig cfg;
+    auto valid = detail::decodePinConfig(pin_config, cfg);
     if (!valid.has_value()) {
         return valid;
+    }
+    if (cfg.pin_clk < 0) {
+        return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
     SPISlot* slot = detail::findFreeBinding(slots);
     if (slot == nullptr) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
 
-    const auto clk  = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data));
-    const auto mosi = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 2));
-    const auto miso = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 4));
+    const auto clk  = cfg.pin_clk;
+    const auto mosi = cfg.pin_mosi;
+    const auto miso = cfg.pin_miso;
 
     auto phys_index = detail::acquirePhysSPI(phys, pin_config, clk, mosi, miso);
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
+    // The legacy wire configuration has no access budget. The server operator
+    // supplies it explicitly until the protocol carries an interval budget.
+    slot->acc_cfg        = spi::MasterAccessConfig{};
     slot->acc_cfg.pin_cs = -1;
     slot->acc_cfg.freq   = 1000000;
     slot->acc =
@@ -913,7 +910,9 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
     (void)pins_claimed_ctx;
     return m5::stl::make_unexpected(error_t::UNSUPPORTED);
 #else
-    auto valid = detail::validatePinConfig(pin_config, 7);
+    uart::IBusConfig cfg;
+    uint8_t port = 0;
+    auto valid   = detail::decodePinConfig(pin_config, cfg, &port);
     if (!valid.has_value()) {
         return valid;
     }
@@ -921,21 +920,21 @@ result_t<void> createUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t 
     if (slot == nullptr) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    const auto tx       = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data));
-    const auto rx       = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 2));
-    const uint8_t port  = pin_config.data[4];
-    const uint16_t rxsz = static_cast<uint16_t>(pin_config.data[5]) * 256u;
-    const uint16_t txsz = static_cast<uint16_t>(pin_config.data[6]) * 256u;
+    const auto tx = cfg.pin_tx;
+    const auto rx = cfg.pin_rx;
 
-    auto phys_index = detail::acquirePhysUART(phys, pin_config, tx, rx, port, rxsz, txsz);
+    auto phys_index = detail::acquirePhysUART(phys, pin_config, tx, rx, port, cfg.rx_buffer_size, cfg.tx_buffer_size);
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
 
-    slot->acc_cfg.baud_rate             = 115200;
-    slot->acc_cfg.first_byte_timeout_ms = 100;
-    slot->acc_cfg.inter_byte_timeout_ms = 5;
-    slot->acc_cfg.write_timeout_ms      = 200;
+    // The legacy wire configuration has no access budget. The server operator
+    // supplies it explicitly until the protocol carries an interval budget.
+    slot->acc_cfg                    = uart::AccessConfig{};
+    slot->acc_cfg.baud_rate          = 115200;
+    slot->acc_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(100);
+    slot->acc_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(5);
+    slot->acc_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(200);
     slot->acc =
         new (slot->acc_buf) uart::Accessor{phys.uart[static_cast<size_t>(phys_index.value())].bus, slot->acc_cfg};
     slot->bus_id = bus_id;
@@ -992,14 +991,15 @@ result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t
 result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx)
 {
-    auto valid = detail::validatePinConfig(pin_config, 11);
+    i2s::IBusConfig cfg;
+    auto valid = detail::decodePinConfig(pin_config, cfg);
     if (!valid.has_value()) {
         return valid;
     }
-    const auto bclk = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data));
-    const auto ws   = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 2));
-    const auto dout = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 4));
-    const auto din  = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 6));
+    const auto bclk = cfg.pin_bclk;
+    const auto ws   = cfg.pin_ws;
+    const auto dout = cfg.pin_dout;
+    const auto din  = cfg.pin_din;
     if (bclk < 0 || ws < 0 || (dout < 0 && din < 0)) {
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
@@ -1019,11 +1019,7 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
 
-    const auto role = pin_config.data[8];
-    const auto txkb = pin_config.data[9];
-    const auto rxkb = pin_config.data[10];
-
-    auto phys_index = detail::acquirePhysI2S(phys, pin_config, bclk, ws, dout, din, role, txkb, rxkb);
+    auto phys_index = detail::acquirePhysI2S(phys, pin_config, cfg);
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
@@ -1031,11 +1027,14 @@ result_t<void> createI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     // Fallback stream parameters. The remote I2S proxy sends BusConfigure in the
     // same script immediately before each BusStreamTransfer, so caller
     // AccessConfig values override these defaults for real transfers.
-    slot->acc_cfg.sample_rate_hz   = 16000;
-    slot->acc_cfg.bits_per_sample  = 16;
-    slot->acc_cfg.channels         = 2;
-    slot->acc_cfg.write_timeout_ms = 200;
-    slot->acc_cfg.read_timeout_ms  = 200;
+    // The legacy wire configuration has no access budget. The server operator
+    // supplies it explicitly until the protocol carries an interval budget.
+    slot->acc_cfg                 = i2s::AccessConfig{};
+    slot->acc_cfg.sample_rate_hz  = 16000;
+    slot->acc_cfg.bits_per_sample = 16;
+    slot->acc_cfg.channels        = 2;
+    slot->acc_cfg.write_timeout   = m5::hal::v2::bus::WaitFor::ms(200);
+    slot->acc_cfg.read_timeout    = m5::hal::v2::bus::WaitFor::ms(200);
 
     auto& bus = phys.i2s[static_cast<size_t>(phys_index.value())].bus;
     if (dout >= 0 && din >= 0) {
@@ -1117,12 +1116,13 @@ result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bus_id, data::ConstDataSpan pin_config,
                          Server& server, pins_claimed_fn_t pins_claimed_fn, void* pins_claimed_ctx)
 {
-    auto valid = detail::validatePinConfig(pin_config, 5);
+    pdm::IBusConfig cfg;
+    auto valid = detail::decodePinConfig(pin_config, cfg);
     if (!valid.has_value()) {
         return valid;
     }
-    const auto clk = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data));
-    const auto din = static_cast<types::gpio_number_t>(detail::readI16LE(pin_config.data + 2));
+    const auto clk = cfg.pin_clk;
+    const auto din = cfg.pin_din;
     if (clk < 0 || din < 0) {
         return m5::stl::make_unexpected(error_t::INVALID_ARGUMENT);
     }
@@ -1140,14 +1140,17 @@ result_t<void> createPDM(PDMSlot* slots, ServerPhysicalBusPool& phys, uint8_t bu
     if (slot == nullptr) {
         return m5::stl::make_unexpected(error_t::OUT_OF_RESOURCE);
     }
-    auto phys_index = detail::acquirePhysPDM(phys, pin_config, clk, din, pin_config.data[4]);
+    auto phys_index = detail::acquirePhysPDM(phys, pin_config, cfg);
     if (!phys_index.has_value()) {
         return m5::stl::make_unexpected(phys_index.error());
     }
+    // The legacy wire configuration has no access budget. The server operator
+    // supplies it explicitly until the protocol carries an interval budget.
+    slot->acc_cfg                 = pdm::AccessConfig{};
     slot->acc_cfg.sample_rate_hz  = 16000;
     slot->acc_cfg.bits_per_sample = 16;
     slot->acc_cfg.channels        = 1;
-    slot->acc_cfg.read_timeout_ms = 200;
+    slot->acc_cfg.read_timeout    = m5::hal::v2::bus::WaitFor::ms(200);
     auto& bus                     = phys.pdm[static_cast<size_t>(phys_index.value())].bus;
     slot->rx                      = new (slot->rx_buf) pdm::RxAccessor{bus, slot->acc_cfg};
     auto registered               = server.registerPDM(bus_id, *slot->rx);

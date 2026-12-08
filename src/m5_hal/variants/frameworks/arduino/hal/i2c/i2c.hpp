@@ -6,6 +6,8 @@
 #include "../../../../../hal/v2/bus/hal_backend.hpp"
 #include "../../../../../hal/v2/bus/portable_factory.hpp"
 #include "../../../../../hal/v2/i2c/i2c.hpp"
+#include <atomic>
+
 #if __has_include(<Arduino.h>)
 #include <Arduino.h>
 #include <Wire.h>
@@ -19,6 +21,15 @@ template <class Policy>
 struct NativeProvider_arduino;
 
 namespace arduino_i2c_capability_detail {
+
+template <class Wire, class = void>
+struct HasTimeout : std::false_type {};
+template <class Wire>
+struct HasTimeout<Wire, std::void_t<decltype(std::declval<Wire&>().setTimeOut(uint16_t{}))>> : std::true_type {};
+template <class Wire, class = void>
+struct HasGetTimeout : std::false_type {};
+template <class Wire>
+struct HasGetTimeout<Wire, std::void_t<decltype(std::declval<Wire&>().getTimeOut())>> : std::true_type {};
 
 // TwoWire has no portable runtime capacity query. Use each supported core's
 // published default, and stay conservative on an unknown core. Cores with
@@ -78,17 +89,17 @@ public:
     }
     bus::BusCapabilities capabilities(void) const override
     {
-        return bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()}
-            .enable(bus::BusFeature::MasterTransfer)
+        auto builder = bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()};
+        return builder.enable(bus::BusFeature::MasterTransfer)
             .enable(bus::BusFeature::Transmit)
             .enable(bus::BusFeature::Receive)
             .enable(bus::BusFeature::MasterProbe)
-            .setLimit(bus::BusLimit::MaxAtomicTxBytes,
-                      static_cast<uint32_t>(arduino_i2c_capability_detail::wireTxBufferLength()))
-            .setLimit(bus::BusLimit::MaxAtomicRxBytes,
-                      static_cast<uint32_t>(arduino_i2c_capability_detail::wireRxBufferLength()))
+            .setLimit(bus::BusLimit::MaxAtomicTxBytes, static_cast<uint32_t>(txBufferCapacity()))
+            .setLimit(bus::BusLimit::MaxAtomicRxBytes, static_cast<uint32_t>(rxBufferCapacity()))
             .build();
     }
+
+    result_t<bus::WaitFor> maxStallLimit() const override;
 
     ::TwoWire* nativeHandle() const
     {
@@ -117,10 +128,19 @@ protected:
     bus::CloseOutcome closeBackend(void) override;
 
 private:
+    size_t txBufferCapacity() const;
+    size_t rxBufferCapacity() const;
+
+    result_t<void> prepareWire(const i2c::MasterAccessConfig& cfg, uint32_t stall_register);
+    result_t<bus::WaitFor> fixedStallLimit(bool empty_transfer) const;
+    uint32_t _stall_source_hz = 0;
     ::TwoWire* _wire          = nullptr;
-    bool _owns_wire           = false;
-    uint32_t _last_freq       = 0;            // 0 sentinel: no setClock call has been made yet
-    uint32_t _last_timeout_ms = 0xFFFFFFFFu;  // sentinel: no setTimeOut call yet
+    std::atomic<bool> _owns_wire{false};
+    std::atomic<size_t> _borrowed_capacity{0};
+    uint32_t _last_freq             = 0;  // 0 sentinel: no setClock call has been made yet
+    uint32_t _last_timeout_ms       = 0;
+    bool _timeout_applied           = false;
+    uint32_t _last_stretch_limit_us = 0;
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
     bus::NativeToken _native_token{};
 };

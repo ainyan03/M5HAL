@@ -27,7 +27,7 @@ using StubPort = ::m5::hal::v2::gpio::Port_stub;
 TEST(PortSkeleton, PortDirectWriteRead)
 {
     StubPort port{32, 0};
-    port.setMode(5, gpio_mode_t::Output);
+    EXPECT_TRUE(port.setMode(5, gpio_mode_t::Output).has_value());
     port.write(5, true);
     EXPECT_TRUE(port.read(5));
     port.write(5, false);
@@ -42,7 +42,7 @@ TEST(PortSkeleton, PinFactoryWriteRead)
     EXPECT_EQ(pin.getLocalPin(), 7);
     EXPECT_EQ(pin.getPort(), &port);
 
-    pin.setMode(gpio_mode_t::Output);
+    EXPECT_TRUE(pin.setMode(gpio_mode_t::Output).has_value());
     pin.write(true);
     EXPECT_TRUE(pin.read());
     pin.write(false);

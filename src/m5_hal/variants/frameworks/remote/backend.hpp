@@ -57,11 +57,12 @@ public:
                                                             const bus::IBusConfig& cfg) override;
     result_t<std::shared_ptr<bus::IBus>> acquireBusLogical(types::bus_kind_t kind, const bus::ResourceKey& id,
                                                            const bus::AllocationRequest& req) override;
-    result_t<void> commitBuses(types::bus_kind_t kind, uint32_t timeout_ms) override;
+    result_t<void> commitBuses(types::bus_kind_t kind, bus::Wait wait) override;
     result_t<void> closeBus(types::bus_kind_t kind, const bus::ResourceKey& id,
                             const std::shared_ptr<bus::IBus>& expected) override;
 
 private:
+    result_t<void> ensureNegotiated();
     result_t<bus::ResourceKey> sessionResourceKey(types::bus_kind_t kind, const bus::ResourceKey& target) const;
     static uint8_t extractBusId(types::bus_kind_t kind, const std::shared_ptr<bus::IBus>& bus);
     static std::shared_ptr<RemoteBusLease> extractBusLease(types::bus_kind_t kind,
@@ -73,17 +74,16 @@ private:
                                                          const bus::IBusConfig& cfg);
     result_t<std::shared_ptr<bus::IBus>> createRemoteBusFromLogical(types::bus_kind_t kind,
                                                                     data::ConstDataSpan pin_config);
-    result_t<bus::BusCapabilities> sendCreateBus(types::bus_kind_t kind, uint8_t bus_id,
-                                                 data::ConstDataSpan pin_config);
+    result_t<Capabilities::BusEntry> sendCreateBus(types::bus_kind_t kind, uint8_t bus_id,
+                                                   data::ConstDataSpan pin_config);
     void setProxyCapabilities(types::bus_kind_t kind, const std::shared_ptr<bus::IBus>& proxy,
-                              const bus::BusCapabilities& capabilities) const;
+                              const Capabilities::BusEntry& metadata) const;
     result_t<std::shared_ptr<bus::IBus>> makeProxyBus(types::bus_kind_t kind, uint8_t bus_id,
                                                       const bus::IBusConfig& cfg,
                                                       const std::shared_ptr<RemoteBusLease>& bus_lease);
     result_t<std::shared_ptr<bus::IBus>> makeProxyBusFromPinConfig(types::bus_kind_t kind, uint8_t bus_id,
                                                                    data::ConstDataSpan pin_config,
                                                                    const std::shared_ptr<RemoteBusLease>& bus_lease);
-    static types::gpio_number_t readI16LE(const uint8_t* p);
     static result_t<size_t> extractPinConfig(types::bus_kind_t kind, const bus::IBusConfig& cfg, uint8_t* out,
                                              size_t out_size);
     static result_t<size_t> extractPinConfigFromLogical(types::bus_kind_t kind, const void* config, uint8_t* out,

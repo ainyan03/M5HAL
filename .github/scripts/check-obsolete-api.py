@@ -49,7 +49,7 @@ RULES = {
 ALLOWLIST = {
     ("spec/style/legacy_v2_migration.md", "transaction_lifecycle"): frozenset(
         {
-            "| Accessor `beginTransaction()` / `endTransaction()` | `beginAccess(timeout)` / `endAccess(timeout)` | lock、設定、backend開始終了、最後のI/O完了を一つのlifecycleへ統合 |",
+            "| Accessor `beginTransaction()` / `endTransaction()` | `beginAccess()` / `endAccess()` | lock、設定、backend開始終了、最後のI/O完了を一つのlifecycleへ統合 |",
             "| `endTransaction() -> TransferTotals` | 各`transfer`の戻り値 + `getLastTransferStatus()` | `endAccess`はlifecycle結果だけを返す |",
             "| Bus `beginTransaction(owner, cfg)` / public virtual `beginOperation(owner, context)` | non-virtual `beginOperation(context)` / `endOperation(context)` + protected `*Backend` hook | ContextはAccessor-ownedで外部構築・copy不能。raw ownerを渡さず、Config copyを各I/Oで作らない |",
             "| I2C slave `beginTransaction/endTransaction` | (削除。queued `SlaveAccessor::beginAccess/endAccess`へ移行) | 旧wire-frame窓face (`openWireFrame/closeWireFrame`) ごと削除済み |",
@@ -83,6 +83,9 @@ ALLOWLIST = {
     ("spec/design/bus_accessor.md", "scoped_lock"): frozenset(
         {"raw lock APIと`ScopedLock`は公開しない。Busの`transfer` / `waitTransfer`はbackend実装と"}
     ),
+    ("spec/design/bus_accessor.md", "transaction_lifecycle"): frozenset(
+        {"| Arduino SPI / `SPIClass` | `SPIClass::beginTransaction`、転送 API、`SPIClass::endTransaction` | `begin`、`end`、ピン設定。core の内部で周辺回路をどう再設定するかは core の契約による |"}
+    ),
     ("spec/design/uart.md", "transaction_lifecycle"): frozenset(
         {"borrowし、inactiveなら一時 Access を開閉する。旧 `beginTransaction` / `endTransaction` と"}
     ),
@@ -110,6 +113,7 @@ ALLOWLIST_COUNTS = {
     ("spec/style/migration.md", "transaction_lifecycle"): 1,
     ("spec/style/legacy_v2_migration.md", "backend_for"): 1,
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
+    ("spec/design/bus_accessor.md", "transaction_lifecycle"): 1,
     ("spec/design/uart.md", "transaction_lifecycle"): 1,
     ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 4,
@@ -127,6 +131,7 @@ ALLOWLIST_TOKEN_COUNTS = {
     ("spec/style/migration.md", "transaction_lifecycle"): 1,
     ("spec/style/legacy_v2_migration.md", "backend_for"): 1,
     ("spec/design/bus_accessor.md", "scoped_lock"): 1,
+    ("spec/design/bus_accessor.md", "transaction_lifecycle"): 2,
     ("spec/design/uart.md", "transaction_lifecycle"): 2,
     ("src/m5_hal/variants/frameworks/arduino/hal/spi/spi.inl", "transaction_lifecycle"): 2,
     ("spec/style/legacy_v2_migration.md", "retired_slave_wire_surface"): 5,

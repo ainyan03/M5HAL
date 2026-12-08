@@ -33,6 +33,7 @@ struct DataChunk {
     size_t tx = 0;
     size_t rx = 0;
     data::DataSpan rx_lend{};
+    bool awaiting_tx = false;
 };
 
 inline bool chunkUsesBothBuffers(const DataChunk& chunk)
@@ -82,6 +83,9 @@ inline result_t<DataChunk> prepareChunk(data::Source* src, size_t& tx_remaining,
         tx_span = peeked.value().first(minSize(tx_remaining, max_len));
         if (tx_span.size == 0) {
             if (!src->closed()) {
+                if (rx_remaining == 0 && data::detail::SourceReadiness::awaitsRefill(*src)) {
+                    return DataChunk{0, 0, {}, true};
+                }
                 // Transactional underflow policy: an empty peek from a
                 // producer that is still attached is a stall, not a natural
                 // short transfer — completing here would put a silently

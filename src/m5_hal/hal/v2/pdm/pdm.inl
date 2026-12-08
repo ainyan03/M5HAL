@@ -6,6 +6,15 @@
 
 namespace m5::hal::v2::pdm {
 
+namespace {
+
+bool supportsAudioFormat(const AccessConfig& cfg)
+{
+    return cfg.bits_per_sample == 16 && cfg.channels == 1;
+}
+
+}  // namespace
+
 RxAccessor::RxAccessor(IBus& bus, const AccessConfig& access_config)
     : bus::IAccessor{bus}, _context{makeOperationContext(access_config)}
 {
@@ -26,19 +35,39 @@ result_t<void> RxAccessor::setConfig(const AccessConfig& cfg)
     if (inAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    if (!supportsAudioFormat(cfg)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     _context.config = cfg;
     return {};
 }
 
-result_t<void> RxAccessor::beginAccess(uint32_t timeout_ms)
+result_t<void> RxAccessor::beginAccess()
 {
-    return _beginOperationAccess(_context, timeout_ms, bus::OperationMode::Rx,
+    return beginAccess(_context.config.lock_wait);
+}
+
+result_t<void> RxAccessor::beginAccess(bus::Wait wait)
+{
+    if (!supportsAudioFormat(_context.config)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return _beginOperationAccess(_context, wait, bus::OperationMode::Rx,
                                  [&](auto& context) { return getBus().beginOperation(context); });
 }
 
-result_t<void> RxAccessor::endAccess(uint32_t timeout_ms)
+result_t<void> RxAccessor::endAccess()
 {
-    return _endOperationAccess(_context, timeout_ms, [&](auto& context) { return getBus().endOperation(context); });
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult RxAccessor::endAccessInternal()
+{
+    return _endTransferAccess(_context, [&](auto& context) {
+        auto result = getBus().endOperation(context);
+        return bus::detail::observedEndOperation(result.has_value() ? error::error_t::OK : result.error(),
+                                                 context.runtime.ending, context.runtime.ending_error);
+    });
 }
 
 result_t<bus::TransferStatus> RxAccessor::getLastTransferStatus() const
@@ -80,23 +109,14 @@ result_t<size_t> RxAccessor::read(data::Sink& dst, size_t len)
 {
     const bool borrowed = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto read_result = readInCurrentAccess(dst, len);
-    result_t<void> ended{};
-    if (!borrowed) {
-        ended = endAccess();
-    }
-    if (!read_result.has_value()) {
-        return m5::stl::make_unexpected(read_result.error());
-    }
-    if (!ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
-    return read_result.value();
+    if (!borrowed) (void)endAccessInternal();
+    return read_result;
 }
 
 result_t<size_t> RxAccessor::readInCurrentAccess(data::Sink& dst, size_t len)
@@ -118,27 +138,23 @@ result_t<size_t> RxAccessor::readableBytes()
 {
     const bool borrowed = inAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto readable = getBus().readableBytes(_context);
-    result_t<void> ended{};
-    if (!borrowed) {
-        ended = endAccess();
-    }
-    if (!readable.has_value()) {
-        return m5::stl::make_unexpected(readable.error());
-    }
-    if (!ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
-    return readable.value();
+    if (!borrowed) (void)endAccessInternal();
+    return readable;
 }
 
 result_t<void> IBus::beginOperation(bus::OperationContext<AccessConfig>& context)
 {
+    if (!supportsAudioFormat(context.config)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (!context.config.ioWaitsRepresentable()) return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+
     auto registered = _operation_slot.registerContext(context, this, _lock_owner);
     if (!registered.has_value()) {
         return registered;

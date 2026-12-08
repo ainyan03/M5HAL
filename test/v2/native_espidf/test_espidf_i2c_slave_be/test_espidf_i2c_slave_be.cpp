@@ -197,7 +197,7 @@ struct Harness {
             auto on_write_set = acc->setOnWrite(&countingOnWrite, counters);
             EXPECT_TRUE(on_write_set.has_value()) << "err=" << m5::hal::v2::error::toString(on_write_set.error());
         }
-        auto begun = acc->beginAccess(100);
+        auto begun = acc->beginAccess(m5::hal::v2::bus::WaitFor::ms(100));
         if (!begun.has_value()) {
             ADD_FAILURE() << "beginAccess failed: err=" << m5::hal::v2::error::toString(begun.error());
         }
@@ -242,7 +242,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, ByteRxAndEndLifecycle)
 {
     QueueHarness h;
     const unsigned updates_before_begin = fakeHw().update_count;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_GT(fakeHw().update_count, updates_before_begin);
     EXPECT_EQ(fakeHw().slave_address, 0x42u);
     const std::array<uint8_t, 3> wire{0x11, 0x22, 0x33};
@@ -254,7 +254,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, ByteRxAndEndLifecycle)
     EXPECT_EQ(*read, received.size());
     EXPECT_EQ(received, wire);
     const unsigned updates_before_end = fakeHw().update_count;
-    EXPECT_TRUE(h.acc.endAccess(100).has_value());
+    EXPECT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_GT(fakeHw().update_count, updates_before_end);
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
 }
@@ -262,16 +262,16 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, ByteRxAndEndLifecycle)
 TEST(EspidfI2cSlaveBeQueuedHostHarness, EndAccessRxCommitFailureAccountsDroppedBytesAndBreaksAcceptance)
 {
     QueueHarness h;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     const std::array<uint8_t, 3> wire{0x41, 0x42, 0x43};
     primeRxFifo(wire);
     h.bus.testFailNextQueuedRxCommit();
 
-    auto ended = h.acc.endAccess(100);
+    auto ended = h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(h.acc.rxStatus().dropped_bytes, wire.size());
-    EXPECT_FALSE(h.acc.beginAccess(0).has_value());
+    EXPECT_FALSE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, QueuedTxProgressWakesConsumerAfterWritableAdvances)
@@ -280,7 +280,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, QueuedTxProgressWakesConsumerAfterWritab
     std::array<uint8_t, 128> reply{};
     std::iota(reply.begin(), reply.end(), 0);
     ASSERT_TRUE(h.acc.write({reply.data(), reply.size()}).has_value());
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(h.acc.writable(), 0u);
 
     // BE preloads one hardware FIFO. Only observed clock progress may pop
@@ -292,16 +292,16 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, QueuedTxProgressWakesConsumerAfterWritab
     auto woken = h.bus.waitForActivity(&h.acc, 0);
     ASSERT_TRUE(woken.has_value());
     EXPECT_TRUE(*woken);
-    EXPECT_TRUE(h.acc.endAccess(100).has_value());
+    EXPECT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, EndFenceCannotBeReopenedByPendingWorker)
 {
     QueueHarness h;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(fakeHw().slave_address, 0x42u);
     h.bus.testRunWorkerDuringQueuedEnd();
-    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    ASSERT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
     EXPECT_TRUE(fakeHw().slave_address_10bit);
     EXPECT_EQ(fakeHw().int_ena, 0u);
@@ -313,7 +313,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapBindingIsRejectedDuringQueuedAcces
     QueueHarness h;
     const std::array<uint8_t, 3> reply{0x61, 0x62, 0x63};
     ASSERT_TRUE(h.acc.write({reply.data(), reply.size()}).has_value());
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     ASSERT_GE(fakeHw().txfifo_count, reply.size());
     const std::array<uint8_t, 3> queued_prefix{fakeHw().txfifo[0], fakeHw().txfifo[1], fakeHw().txfifo[2]};
 
@@ -325,7 +325,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapBindingIsRejectedDuringQueuedAcces
     EXPECT_EQ(bound.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
     EXPECT_TRUE(std::equal(queued_prefix.begin(), queued_prefix.end(), fakeHw().txfifo));
-    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    ASSERT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding).has_value());
     h.bus.unbindIsrRegMap(&binding);
 }
@@ -344,7 +344,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, OwnedBindingDispatchesBeginToRegMapLifec
     // The bound accessor's beginAccess dispatches to the regmap lifecycle:
     // armed at the real address with the TX FIFO primed from the register map
     // (BE prime -- no stretch to compose under), no worker/bridge involved.
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(fakeHw().slave_address, makeConfig().address);
     EXPECT_FALSE(fakeHw().slave_address_10bit);
     ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
@@ -352,7 +352,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, OwnedBindingDispatchesBeginToRegMapLifec
 
     // endAccess parks and quiesces; the binding itself stays with the caller
     // (unbinding is the accessor's teardown, not the operation's).
-    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    ASSERT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
     EXPECT_TRUE(fakeHw().slave_address_10bit);
     EXPECT_TRUE(h.bus.bindIsrRegMap(&h.acc, &binding).has_value()) << "same-struct re-bind after end";
@@ -390,7 +390,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapAccessorBindsInsideItsOwnAccess)
     SlaveRegMapAccessor acc{bus, DataSpan{reg_file, sizeof(reg_file)}};
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu) << "the construction bind must not arm the comparator";
 
-    ASSERT_TRUE(acc.beginAccess(100).has_value());
+    ASSERT_TRUE(acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_TRUE(acc.inAccess());
     EXPECT_EQ(fakeHw().slave_address, 0x42u);
     EXPECT_FALSE(fakeHw().slave_address_10bit);
@@ -409,14 +409,14 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RegMapAccessorBindsInsideItsOwnAccess)
     EXPECT_EQ(fakeHw().txfifo[0], 0x10) << "pre-write compose inside the Access";
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);
 
-    ASSERT_TRUE(acc.endAccess(100).has_value());
+    ASSERT_TRUE(acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_FALSE(acc.inAccess());
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
     EXPECT_TRUE(fakeHw().slave_address_10bit);
 
     // The binding was released at end and re-binds for the next Access.
-    ASSERT_TRUE(acc.beginAccess(100).has_value());
-    ASSERT_TRUE(acc.endAccess(100).has_value());
+    ASSERT_TRUE(acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+    ASSERT_TRUE(acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, ForeignBindingRefusesByteQueueBegin)
@@ -427,14 +427,14 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, ForeignBindingRefusesByteQueueBegin)
     binding.reg_file = {file.data(), file.size()};
     ASSERT_TRUE(h.bus.bindIsrRegMap(nullptr, &binding).has_value());  // standalone: foreign to h.acc
 
-    auto begun = h.acc.beginAccess(100);
+    auto begun = h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::INVALID_STATE);
 
     // With the binding released the byte-queue lifecycle proceeds normally.
     h.bus.unbindIsrRegMap(&binding);
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
-    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+    ASSERT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, ForeignRegMapBindIsRejectedWhileAnotherBindingIsHeld)
@@ -464,20 +464,20 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, StuckWorkerEndDeletesTaskDetachesAndKeep
 {
     QueueHarness h;
     const uint32_t deleted_before = m5hal_hostharness::deletedTaskCount();
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     h.bus.testHoldQueuedWorkerSession();
-    auto ended = h.acc.endAccess(0);
+    auto ended = h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
     EXPECT_TRUE(h.bus.testQueuedEndpointsDetached());
     EXPECT_FALSE(h.bus.testQueuedProducerTaskPresent());
     EXPECT_EQ(m5hal_hostharness::deletedTaskCount(), deleted_before + 1);
-    EXPECT_FALSE(h.acc.beginAccess(0).has_value());
+    EXPECT_FALSE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     h.bus.testReleaseHeldQueuedWorkerSession();
     ASSERT_TRUE(h.bus.close().has_value());
     ASSERT_TRUE(h.bus.init(makeConfig()).has_value());
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
-    ASSERT_TRUE(h.acc.endAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+    ASSERT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, BeginRollbackStopsStuckWorkerAndDetaches)
@@ -485,7 +485,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, BeginRollbackStopsStuckWorkerAndDetaches
     QueueHarness h;
     const uint32_t deleted_before = m5hal_hostharness::deletedTaskCount();
     h.bus.testFailNextQueuedBeginWithHeldWorker();
-    auto begun = h.acc.beginAccess(100);
+    auto begun = h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_TRUE(h.bus.testQueuedEndpointsDetached());
@@ -503,7 +503,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, FrameOperationIsExplicitlyUnsupported)
     SlaveAccessConfig frame_config;
     frame_config.rx_mode = m5::hal::v2::slave::QueueMode::Frame;
     SlaveAccessor acc{bus, queues.tx(), queues.rx(), segments.storage(), frame_config};
-    auto begun = acc.beginAccess(0);
+    auto begun = acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
     m5hal_hostharness::runCreatedTaskOnNextDelay();
@@ -514,7 +514,7 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, TxIsPoppedOnlyAfterStopAndEarlyNackSuffi
     QueueHarness h;
     const std::array<uint8_t, 4> reply{0xA0, 0xA1, 0xA2, 0xA3};
     ASSERT_TRUE(h.acc.write({reply.data(), reply.size()}).has_value());
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(h.acc.writable(), 128u - reply.size());
     ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
     EXPECT_TRUE(std::equal(reply.begin(), reply.end(), fakeHw().txfifo))
@@ -531,13 +531,13 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, TxIsPoppedOnlyAfterStopAndEarlyNackSuffi
     EXPECT_EQ(fakeHw().txfifo[0], 0xA2);
     EXPECT_EQ(fakeHw().txfifo[1], 0xA3);
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, true);
-    EXPECT_TRUE(h.acc.endAccess(100).has_value());
+    EXPECT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, IdleWriteReplacesFillPreloadBeforeFirstRead)
 {
     QueueHarness h;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     ASSERT_EQ(fakeHw().txfifo[0], 0xFFu);
     const std::array<uint8_t, 3> reply{0x51, 0x52, 0x53};
     ASSERT_TRUE(h.acc.write({reply.data(), reply.size()}).has_value());
@@ -546,13 +546,13 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, IdleWriteReplacesFillPreloadBeforeFirstR
         << std::hex << static_cast<int>(fakeHw().txfifo[0]) << ' ' << static_cast<int>(fakeHw().txfifo[1]) << ' '
         << static_cast<int>(fakeHw().txfifo[2]);
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, true);
-    EXPECT_TRUE(h.acc.endAccess(100).has_value());
+    EXPECT_TRUE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, RxOverflowAccountsBytesAndPersistsBrokenFence)
 {
     QueueHarness h;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     std::array<uint8_t, i2c_dev_t::kFifoLen> batch{};
     std::iota(batch.begin(), batch.end(), uint8_t{0});
     for (size_t i = 0; i < 8; ++i) {
@@ -569,19 +569,19 @@ TEST(EspidfI2cSlaveBeQueuedHostHarness, RxOverflowAccountsBytesAndPersistsBroken
     EXPECT_EQ(fakeHw().rxfifo_count, 0u);
     EXPECT_EQ(fakeHw().slave_address, 0x3FFu);
     EXPECT_EQ(h.acc.rxStatus().dropped_bytes, batch.size() * 2);
-    EXPECT_FALSE(h.acc.endAccess(100).has_value());
-    EXPECT_FALSE(h.acc.beginAccess(0).has_value());
+    EXPECT_FALSE(h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+    EXPECT_FALSE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
 }
 
 TEST(EspidfI2cSlaveBeQueuedHostHarness, BusyEndHardStopsAndKeepsBackendBroken)
 {
     QueueHarness h;
-    ASSERT_TRUE(h.acc.beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     fakeHw().bus_busy = true;
-    auto ended        = h.acc.endAccess(0);
+    auto ended        = h.acc.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
-    EXPECT_FALSE(h.acc.beginAccess(0).has_value());
+    EXPECT_FALSE(h.acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     fakeHw().bus_busy = false;
 }
 
@@ -684,7 +684,7 @@ TEST(EspidfI2cSlaveBeHostHarness, BeginAccessRecoversAfterBusCloseAndReinit)
     primeRxFifo(std::vector<uint8_t>{0x33});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
     EXPECT_EQ(h.acc->pointer(), 0x33);
-    ASSERT_TRUE(h.acc->endAccess(100).has_value());
+    ASSERT_TRUE(h.acc->endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 
     auto closed = h.bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << m5::hal::v2::error::toString(closed.error());
@@ -693,7 +693,7 @@ TEST(EspidfI2cSlaveBeHostHarness, BeginAccessRecoversAfterBusCloseAndReinit)
 
     // The same accessor's fresh beginAccess rebinds and primes the TX FIFO
     // from the retained wire pointer (0x33), not from fill bytes.
-    ASSERT_TRUE(h.acc->beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc->beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     ASSERT_EQ(fakeHw().txfifo_count, i2c_dev_t::kFifoLen);
     EXPECT_EQ(fakeHw().txfifo[0], 0x33) << "beginAccess must prime from the retained wire pointer, not fill bytes";
 
@@ -914,13 +914,13 @@ TEST(EspidfI2cSlaveBeHostHarness, HeldBindingRefusesLaterAccessorUntilEndAccess)
     SlaveRegMapAccessor acc_a{bus, DataSpan{reg_a, sizeof(reg_a)}};
     SlaveRegMapAccessor acc_b{bus, DataSpan{reg_b, sizeof(reg_b)}};
 
-    ASSERT_TRUE(acc_a.beginAccess(100).has_value());
+    ASSERT_TRUE(acc_a.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 
     // acc_b's beginAccess is refused while acc_a holds the Access lock: the
     // fast path keeps serving acc_a's reg_file.
-    auto begun_b = acc_b.beginAccess(0);
+    auto begun_b = acc_b.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun_b.has_value());
-    EXPECT_EQ(begun_b.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(begun_b.error(), m5::hal::v2::error::error_t::INVALID_STATE);
 
     primeRxFifo(std::vector<uint8_t>{0x10});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
@@ -932,8 +932,8 @@ TEST(EspidfI2cSlaveBeHostHarness, HeldBindingRefusesLaterAccessorUntilEndAccess)
 
     // Once acc_a's Access ends, the slot is free: acc_b's beginAccess
     // succeeds and the fast path switches to serving its reg_file.
-    ASSERT_TRUE(acc_a.endAccess(100).has_value());
-    ASSERT_TRUE(acc_b.beginAccess(100).has_value());
+    ASSERT_TRUE(acc_a.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+    ASSERT_TRUE(acc_b.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     primeRxFifo(std::vector<uint8_t>{0x10});
     fireIsr(I2C_RXFIFO_WM_INT_ENA_M, /*is_read=*/false);
     std::vector<uint8_t> want_b(i2c_dev_t::kFifoLen);
@@ -943,7 +943,7 @@ TEST(EspidfI2cSlaveBeHostHarness, HeldBindingRefusesLaterAccessorUntilEndAccess)
     EXPECT_TRUE(std::equal(want_b.begin(), want_b.end(), fakeHw().txfifo))
         << "acc_b's beginAccess binds once acc_a's Access has ended";
     fireIsr(I2C_TRANS_COMPLETE_INT_ENA_M, /*is_read=*/false);  // STOP
-    ASSERT_TRUE(acc_b.endAccess(100).has_value());
+    ASSERT_TRUE(acc_b.endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -969,9 +969,9 @@ TEST(EspidfI2cSlaveBeHostHarness, RebindResetsPerTransactionStateButPointerPersi
 
     // endAccess()/beginAccess() -- the only rebind path left -- resets the
     // binding's per-transaction fields but leaves `pointer` itself alone.
-    ASSERT_TRUE(h.acc->endAccess(100).has_value());
+    ASSERT_TRUE(h.acc->endAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
     EXPECT_EQ(h.acc->pointer(), 0x40) << "pointer persists across the end/begin boundary";
-    ASSERT_TRUE(h.acc->beginAccess(100).has_value());
+    ASSERT_TRUE(h.acc->beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
 
     // The next byte is treated as a FRESH pointer, not data at the stale
     // 0x40 + 1 write offset.

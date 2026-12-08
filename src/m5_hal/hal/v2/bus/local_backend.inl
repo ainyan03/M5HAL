@@ -110,7 +110,9 @@ result_t<std::shared_ptr<IBus>> LocalBackend::acquireBusLogical(types::bus_kind_
     if (!slot.adapter) {
         return m5::stl::make_unexpected(error::error_t::NOT_IMPLEMENTED);
     }
-    auto acquired = busRegistry().acquireOrFind(id, [&]() { return slot.adapter->createLogicalFacade(req); });
+    auto acquired = busRegistry().acquireOrFind(
+        id, [&](const std::shared_ptr<IBus>& existing) { return slot.adapter->checkLogicalReuse(*existing, req); },
+        [&]() { return slot.adapter->createLogicalFacade(req); });
     if (!acquired.has_value()) {
         return acquired;
     }
@@ -127,7 +129,7 @@ result_t<void> LocalBackend::completeLogicalRequest(types::bus_kind_t kind, void
     return slot.adapter->completeLogical(logical_config);
 }
 
-result_t<void> LocalBackend::commitBuses(types::bus_kind_t kind, uint32_t timeout_ms)
+result_t<void> LocalBackend::commitBuses(types::bus_kind_t kind, bus::Wait wait)
 {
     auto& slot = _slots[kindIndex(kind)];
     if (!slot.adapter) {
@@ -137,7 +139,7 @@ result_t<void> LocalBackend::commitBuses(types::bus_kind_t kind, uint32_t timeou
     if (!core) {
         return {};
     }
-    return core->commitBuses(timeout_ms);
+    return core->commitBuses(wait);
 }
 
 uint8_t LocalBackend::hardwareInUse(types::bus_kind_t kind) const

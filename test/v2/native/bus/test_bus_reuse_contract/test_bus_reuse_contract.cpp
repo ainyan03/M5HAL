@@ -55,9 +55,12 @@ protected:
         return {};
     }
 
-    result_t<void> endOperationBackend(bus::OperationContext<i2c::MasterAccessConfig>&) override
+    result_t<void> endOperationBackend(bus::OperationContext<i2c::MasterAccessConfig>& context) override
     {
-        return {};
+        auto result = [&]() -> result_t<void> { return {}; }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 
 public:

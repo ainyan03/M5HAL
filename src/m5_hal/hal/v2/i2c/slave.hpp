@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <utility>
 
 namespace m5::hal::v2::i2c {
 
@@ -86,6 +87,7 @@ struct IsrRegMapBinding {
 };
 
 struct SlaveBusConfig : public bus::IBusConfig {
+    bus::Wait end_wait           = bus::detail::kDefaultSlaveEndWait;  ///< Finite cleanup grace.
     types::gpio_number_t pin_scl = -1;
     types::gpio_number_t pin_sda = -1;
     uint16_t address             = 0;
@@ -103,6 +105,123 @@ struct SlaveBusConfig : public bus::IBusConfig {
     constexpr SlaveBusConfig(void) : bus::IBusConfig{types::bus_kind_t::I2C}
     {
     }
+
+    /*! @brief Set the slave cleanup wait. */
+    constexpr SlaveBusConfig &setEndWait(bus::Wait value) &
+    {
+        end_wait = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&
+    {
+        return std::move(setEndWait(value));
+    }
+
+    /*! @brief Set the SCL pin. */
+    constexpr SlaveBusConfig &setPinScl(types::gpio_number_t value) &
+    {
+        pin_scl = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinScl(types::gpio_number_t value) &&
+    {
+        return std::move(setPinScl(value));
+    }
+
+    /*! @brief Set the SDA pin. */
+    constexpr SlaveBusConfig &setPinSda(types::gpio_number_t value) &
+    {
+        pin_sda = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setPinSda(types::gpio_number_t value) &&
+    {
+        return std::move(setPinSda(value));
+    }
+
+    /*! @brief Set the I2C address. */
+    constexpr SlaveBusConfig &setAddress(uint16_t value) &
+    {
+        address = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setAddress(uint16_t value) &&
+    {
+        return std::move(setAddress(value));
+    }
+
+    /*! @brief Select 10-bit I2C addressing. */
+    constexpr SlaveBusConfig &setAddressIs10Bit(bool value) &
+    {
+        address_is_10bit = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setAddressIs10Bit(bool value) &&
+    {
+        return std::move(setAddressIs10Bit(value));
+    }
+
+    /*! @brief Set the slave TX underrun policy. */
+    constexpr SlaveBusConfig &setTxUnderrun(TxUnderrun value) &
+    {
+        tx_underrun = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setTxUnderrun(TxUnderrun value) &&
+    {
+        return std::move(setTxUnderrun(value));
+    }
+
+    /*! @brief Set the slave TX fill byte. */
+    constexpr SlaveBusConfig &setTxFillByte(uint8_t value) &
+    {
+        tx_fill_byte = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setTxFillByte(uint8_t value) &&
+    {
+        return std::move(setTxFillByte(value));
+    }
+
+    /*! @brief Set the clock-stretch timeout in milliseconds. */
+    constexpr SlaveBusConfig &setStretchTimeoutMs(uint32_t value) &
+    {
+        stretch_timeout_ms = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setStretchTimeoutMs(uint32_t value) &&
+    {
+        return std::move(setStretchTimeoutMs(value));
+    }
+
+    /*! @brief Set the hardware controller index. */
+    constexpr SlaveBusConfig &setController(int8_t value) &
+    {
+        controller = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveBusConfig setController(int8_t value) &&
+    {
+        return std::move(setController(value));
+    }
 };
 
 struct SlaveAccessConfig : public bus::IAccessConfig {
@@ -111,6 +230,32 @@ struct SlaveAccessConfig : public bus::IAccessConfig {
 
     constexpr SlaveAccessConfig() : bus::IAccessConfig{types::bus_kind_t::I2C}
     {
+    }
+
+    /*! @brief Set the slave TX queue mode. */
+    constexpr SlaveAccessConfig &setTxMode(slave::QueueMode value) &
+    {
+        tx_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveAccessConfig setTxMode(slave::QueueMode value) &&
+    {
+        return std::move(setTxMode(value));
+    }
+
+    /*! @brief Set the slave RX queue mode. */
+    constexpr SlaveAccessConfig &setRxMode(slave::QueueMode value) &
+    {
+        rx_mode = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr SlaveAccessConfig setRxMode(slave::QueueMode value) &&
+    {
+        return std::move(setRxMode(value));
     }
 };
 
@@ -147,12 +292,13 @@ struct ISlaveBus : public bus::IBus {
         }
         return begun;
     }
-    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig> &context)
+    result_t<void> endOperation(bus::OperationContext<SlaveAccessConfig> &context,
+                                const bus::OperationRuntime &close_budget)
     {
         if (!_operation_slot.valid(context, this, _lock_owner)) {
             if (_operation_slot.registered(context, this)) {
                 if (_operation_slot.restoreRegisteredRuntime(context, this, _lock_owner)) {
-                    (void)endOperationBackend(context);
+                    (void)endOperationBackend(context, close_budget);
                 }
                 _operation_slot.invalidate(context);
             }
@@ -161,7 +307,7 @@ struct ISlaveBus : public bus::IBus {
         // The backend owns worker/ISR quiescence. Invalidate only after it has
         // returned, including its failure paths, so no retained Context can be
         // mistaken for live authority after Access cleanup releases the lock.
-        auto ended = endOperationBackend(context);
+        auto ended = endOperationBackend(context, close_budget);
         _operation_slot.invalidate(context);
         return ended;
     }
@@ -240,8 +386,10 @@ protected:
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context)
+    virtual result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+                                               const bus::OperationRuntime &close_budget)
     {
+        (void)close_budget;
         (void)context;
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
@@ -364,48 +512,45 @@ public:
     {
         return static_cast<ISlaveBus &>(bus::IAccessor::getBus());
     }
-    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER)
+    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
+    result_t<void> beginAccess()
     {
-        return _beginOperationAccess(_access_context, timeout_ms, bus::OperationMode::Slave,
-                                     [&](auto &context) -> result_t<void> {
-                                         syncBindingFields();
-                                         auto bound = getBus().bindIsrRegMap(this, &_isr_binding);
-                                         if (!bound.has_value()) {
-                                             return bound;
-                                         }
-                                         auto begun = getBus().beginOperation(context);
-                                         if (!begun.has_value()) {
-                                             // A refused begin must not leave a live fast path (no
-                                             // silent mode fallback) -- binds exist only inside an
-                                             // Access, so there is never a prior bind to restore.
-                                             getBus().unbindIsrRegMap(&_isr_binding);
-                                             _isr_bound = false;
-                                             return begun;
-                                         }
-                                         _isr_bound = true;
-                                         return {};
-                                     });
+        return _beginAccess(std::nullopt);
     }
-    result_t<void> endAccess(uint32_t timeout_ms = 1000)
+    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
+    result_t<void> beginAccess(bus::Wait wait)
     {
-        return _endOperationAccess(_access_context, timeout_ms, [&](auto &context) -> result_t<void> {
-            auto ended = getBus().endOperation(context);
-            // The operation parked and quiesced (or hard-stopped and killed
-            // the controller clock) -- either way the ISR no longer touches
-            // the binding; release the slot unconditionally. The wire-side
-            // pointer the engine advanced is carried back into the task-side
-            // _pointer first, so pointer() keeps reporting the wire value
-            // between Accesses (the SPLIT-read contract) -- the binding's own
-            // pointer also persists and re-arms the engine on the next
-            // beginAccess. Read it the same relaxed-atomic way pointer() does:
-            // the quiesce above is what makes a plain read defensible, but
-            // leaving one of the two task-side reads of this field plain invites
-            // the next reader to conclude the atomicity is optional.
-            _pointer = __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED);
-            getBus().unbindIsrRegMap(&_isr_binding);
-            _isr_bound = false;
-            return ended;
-        });
+        return _beginAccess(wait);
+    }
+    result_t<void> endAccess()
+    {
+        return endAccess(getBus().getConfig().end_wait);
+    }
+    result_t<void> endAccess(bus::Wait wait)
+    {
+        auto converted = bus::detail::checkedWaitMilliseconds(wait);
+        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+        const auto timeout_ms = *converted;  // Internal close-hook boundary, in milliseconds.
+
+        return _endOperationAccess(_access_context, timeout_ms,
+                                   [&](auto &context, const bus::OperationRuntime &close_budget) -> result_t<void> {
+                                       auto ended = getBus().endOperation(context, close_budget);
+                                       // The operation parked and quiesced (or hard-stopped and killed
+                                       // the controller clock) -- either way the ISR no longer touches
+                                       // the binding; release the slot unconditionally. The wire-side
+                                       // pointer the engine advanced is carried back into the task-side
+                                       // _pointer first, so pointer() keeps reporting the wire value
+                                       // between Accesses (the SPLIT-read contract) -- the binding's own
+                                       // pointer also persists and re-arms the engine on the next
+                                       // beginAccess. Read it the same relaxed-atomic way pointer() does:
+                                       // the quiesce above is what makes a plain read defensible, but
+                                       // leaving one of the two task-side reads of this field plain invites
+                                       // the next reader to conclude the atomicity is optional.
+                                       _pointer = __atomic_load_n(&_isr_binding.pointer, __ATOMIC_RELAXED);
+                                       getBus().unbindIsrRegMap(&_isr_binding);
+                                       _isr_bound = false;
+                                       return ended;
+                                   });
     }
     bool inAccess(void) const
     {
@@ -468,6 +613,31 @@ public:
     size_t composeReply(data::DataSpan dst, size_t offset = 0);
 
 private:
+    result_t<void> _beginAccess(std::optional<bus::Wait> wait)
+    {
+        return _beginSlaveOperationAccess(_access_context, wait, [&](auto &context) -> result_t<void> {
+            if (!bus::detail::waitFitsMilliseconds(getBus().getConfig().end_wait)) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            syncBindingFields();
+            auto bound = getBus().bindIsrRegMap(this, &_isr_binding);
+            if (!bound.has_value()) {
+                return bound;
+            }
+            auto begun = getBus().beginOperation(context);
+            if (!begun.has_value()) {
+                // A refused begin must not leave a live fast path (no
+                // silent mode fallback) -- binds exist only inside an
+                // Access, so there is never a prior bind to restore.
+                getBus().unbindIsrRegMap(&_isr_binding);
+                _isr_bound = false;
+                return begun;
+            }
+            _isr_bound = true;
+            return {};
+        });
+    }
+
     uint8_t readByte(uint8_t reg) const;
 
     void writeByte(uint8_t reg, uint8_t value);
@@ -586,8 +756,16 @@ public:
 
 protected:
     bus::CloseOutcome closeBackend(void) override;
+
+    bus::WaitFor _slavePreparationWait() const override
+    {
+        // 50 ms gives the service several scheduler ticks to finish a poll and release its mutex.
+        return bus::WaitFor::ms(50);
+    }
+
     result_t<void> beginOperationBackend(bus::OperationContext<SlaveAccessConfig> &context) override;
-    result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context) override;
+    result_t<void> endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+                                       const bus::OperationRuntime &close_budget) override;
 
 private:
     result_t<void> teardownBackend(void);

@@ -5,8 +5,8 @@
 // + std::timed_mutex), so the time assertions use generous lower
 // bounds only (no upper bounds — CI machines stall). Deterministic
 // assertions go through the variant-qualified stub fake. The Bus
-// integration tests pin the BREAKING lock semantics: contention WAITS
-// and fails with TIMEOUT_ERROR (not BUSY), timeout 0 is a try-lock.
+// integration tests distinguish same-task reacquisition (INVALID_STATE)
+// from cross-task contention (TIMEOUT_ERROR); timeout 0 is a try-lock.
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 #include <M5HAL_v2.hpp>
@@ -361,7 +361,7 @@ TEST(RuntimeStubMutex, ContentionFailsImmediately)
     EXPECT_EQ(invalid.error(), ::m5::hal::v2::error::error_t::INVALID_STATE);
 }
 
-// ---- Bus integration (BREAKING: contention -> TIMEOUT_ERROR) ------------
+// ---- Bus integration: task ownership and contention --------------------
 
 struct TestBusConfig : public m5::hal::v2::bus::IBusConfig {
     TestBusConfig(void) : m5::hal::v2::bus::IBusConfig{m5::hal::v2::types::bus_kind_t::I2C}
@@ -402,17 +402,37 @@ struct TestAccessor : public m5::hal::v2::bus::IAccessor {
     TestAccessConfig _cfg;
 };
 
-TEST(BusLock, ContendedTryLockReportsTimeoutError)
+TEST(BusLock, SameTaskTryLockReportsInvalidState)
 {
     TestBus bus;
     TestAccessor a1{bus};
     TestAccessor a2{bus};
 
     ASSERT_TRUE(bus.acquire(a1, 0).has_value());
-    auto r = bus.acquire(a2, 0);  // try-lock: fails immediately under contention
+    auto r = bus.acquire(a2, 0);  // A second accessor cannot reacquire this task's lock.
     ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     ASSERT_TRUE(bus.release(a1).has_value());
+}
+
+TEST(BusLock, ContendedTryLockReportsTimeoutError)
+{
+    TestBus bus;
+    TestAccessor holder{bus}, contender{bus};
+    auto acquired = bus.acquire(holder, 0);
+    ASSERT_TRUE(acquired.has_value()) << m5::hal::v2::error::toString(acquired.error());
+    m5::hal::v2::error::error_t observed = m5::hal::v2::error::error_t::OK;
+    std::thread other([&] {
+        auto result = bus.acquire(contender, 0);
+        if (!result.has_value())
+            observed = result.error();
+        else
+            (void)bus.release(contender);
+    });
+    other.join();
+    EXPECT_EQ(observed, m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    auto released = bus.release(holder);
+    EXPECT_TRUE(released.has_value()) << m5::hal::v2::error::toString(released.error());
 }
 
 TEST(BusLock, ContendedLockWaitsForHolderAcrossTasks)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -40,16 +41,18 @@ TEST(PosixTcpEndpointParse, RejectsOutOfRangeAndOverflowingPorts)
     }
 }
 
-#define ASSERT_OK_RESULT(expr)                                                                    \
-    do {                                                                                          \
-        auto m5hal_result = (expr);                                                               \
-        ASSERT_TRUE(m5hal_result.has_value()) << "err=" << error::toString(m5hal_result.error()); \
+#define ASSERT_OK_RESULT(expr)                                                           \
+    do {                                                                                 \
+        auto m5hal_result = (expr);                                                      \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(m5hal_result))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(m5hal_result)); \
     } while (false)
 
-#define EXPECT_OK_RESULT(expr)                                                                    \
-    do {                                                                                          \
-        auto m5hal_result = (expr);                                                               \
-        EXPECT_TRUE(m5hal_result.has_value()) << "err=" << error::toString(m5hal_result.error()); \
+#define EXPECT_OK_RESULT(expr)                                                           \
+    do {                                                                                 \
+        auto m5hal_result = (expr);                                                      \
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(m5hal_result))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(m5hal_result)); \
     } while (false)
 
 class RemoteTestHal : public Hal {
@@ -58,6 +61,59 @@ public:
     {
     }
 };
+
+// The transport seam counts requests rather than emulating a peer. These
+// assertions are about requests that must stop before they reach the wire.
+class StaticIntentTransportSpy : public bus::IHalBackend {
+public:
+    bus::BusRegistry& busRegistry() override
+    {
+        return _registry;
+    }
+    const bus::BusRegistry& busRegistry() const override
+    {
+        return _registry;
+    }
+    result_t<void> commitBuses(types::bus_kind_t, bus::Wait) override
+    {
+        return {};
+    }
+    result_t<std::shared_ptr<bus::IBus>> acquireBusLogical(types::bus_kind_t, const bus::ResourceKey&,
+                                                           const bus::AllocationRequest&) override
+    {
+        ++requests;
+        return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
+    }
+    unsigned requests = 0;
+
+private:
+    bus::BusRegistry _registry;
+};
+
+TEST(RemoteLogicalAcquire, StaticKindsRejectUnsupportedIntentsBeforeTransport)
+{
+    StaticIntentTransportSpy backend;
+    RemoteTestHal hal{&backend};
+    auto expectRejected = [](auto& view, auto cfg) {
+        cfg.intent.forbid = types::backend_caps::HARDWARE;
+        auto unsupported  = view.acquire(cfg);
+        ASSERT_FALSE(unsupported.has_value());
+        EXPECT_EQ(unsupported.error(), error::error_t::UNSUPPORTED);
+        cfg.intent.require = types::backend_caps::HARDWARE;
+        auto invalid       = view.acquire(cfg);
+        ASSERT_FALSE(invalid.has_value());
+        EXPECT_EQ(invalid.error(), error::error_t::INVALID_ARGUMENT);
+    };
+    expectRejected(hal.UART, uart::LogicalBusConfig{});
+    expectRejected(hal.I2S, i2s::LogicalBusConfig{});
+    expectRejected(hal.PDM, pdm::LogicalBusConfig{});
+    EXPECT_EQ(backend.requests, 0u);
+
+    auto valid = hal.UART.acquire(uart::LogicalBusConfig{});
+    ASSERT_FALSE(valid.has_value());
+    EXPECT_EQ(valid.error(), error::error_t::NOT_CONNECTED);
+    EXPECT_EQ(backend.requests, 1u);
+}
 
 struct ConnectOutcome {
     std::unique_ptr<posix_remote::PosixTcpConnection> conn;
@@ -188,6 +244,12 @@ struct SessionPair {
 
 class RecordingUARTBus : public uart::IBus {
 public:
+    result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override
+    {
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+
     explicit RecordingUARTBus(size_t max_write) : max_write_per_call{max_write}
     {
     }
@@ -298,16 +360,16 @@ TEST_F(TcpRemoteServerE2E, I2CBusCreatesSharePhysicalSlotsAcrossClients)
     RemoteTestHal hal_a{&a.conn->backend()};
     RemoteTestHal hal_b{&b.conn->backend()};
 
-    auto a_bus = hal_a.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto a_bus = hal_a.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(a_bus.has_value()) << "err=" << error::toString(a_bus.error());
-    auto b_bus = hal_b.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto b_bus = hal_b.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(b_bus.has_value()) << "err=" << error::toString(b_bus.error());
 
     EXPECT_EQ(usedI2CSlots(server.physicalPool()), 1u);
     ASSERT_NE(firstUsedI2CSlot(server.physicalPool()), nullptr);
     EXPECT_EQ(firstUsedI2CSlot(server.physicalPool())->refcount, 2u);
 
-    auto b_other = hal_b.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{19}, i2c::Sda{18}});
+    auto b_other = hal_b.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(19).setPinSda(18));
     ASSERT_TRUE(b_other.has_value()) << "err=" << error::toString(b_other.error());
     EXPECT_EQ(usedI2CSlots(server.physicalPool()), 2u);
     EXPECT_NE(findI2CSlotByRefcount(server.physicalPool(), 2), nullptr);
@@ -323,9 +385,9 @@ TEST_F(TcpRemoteServerE2E, TransportDisconnectReleasesLeasesAndKeepsOtherClientA
 
     RemoteTestHal hal_a{&a.conn->backend()};
     RemoteTestHal hal_b{&b.conn->backend()};
-    auto a_bus = hal_a.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto a_bus = hal_a.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(a_bus.has_value()) << "err=" << error::toString(a_bus.error());
-    auto b_bus = hal_b.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto b_bus = hal_b.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(b_bus.has_value()) << "err=" << error::toString(b_bus.error());
     ASSERT_EQ(firstUsedI2CSlot(server.physicalPool())->refcount, 2u);
 
@@ -493,15 +555,15 @@ TEST_F(TcpRemoteServerE2E, HalRemoteToLocalClearsOwnershipAndClosesOldProxy)
     ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
     ASSERT_TRUE(hal.hasRemoteConnection());
 
-    auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(old_bus.has_value()) << "err=" << error::toString(old_bus.error());
 
     ASSERT_OK_RESULT(hal.connect("local"));
     EXPECT_FALSE(hal.hasRemoteConnection());
 
-    auto stale = old_bus.value()->probe(0x08);
-    ASSERT_FALSE(stale.has_value());
-    EXPECT_EQ(stale.error(), error::error_t::CLOSED);
+    auto stale = old_bus.value()->probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(stale));
+    EXPECT_EQ(m5hal_test_support::resultOperation(stale), error::error_t::CLOSED);
 }
 
 TEST_F(TcpRemoteServerE2E, HalReconnectReclaimsRemoteGpioSlotWhenGroupIsFull)
@@ -558,7 +620,7 @@ TEST_F(TcpRemoteServerE2E, HalReconnectRollbackFailureQuarantinesAndPreservesOri
     ASSERT_OK_RESULT(hal.connect(remote_endpoint, cfg));
     ASSERT_TRUE(hal.hasRemoteConnection());
     ASSERT_EQ(hal.Services.size(), 1u);
-    auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{i2c::Scl{22}, i2c::Sda{21}});
+    auto old_bus = hal.I2C.acquire(i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21));
     ASSERT_TRUE(old_bus.has_value()) << "err=" << error::toString(old_bus.error());
 
     using Step = Hal::RemoteAdoptionStep;
@@ -576,9 +638,9 @@ TEST_F(TcpRemoteServerE2E, HalReconnectRollbackFailureQuarantinesAndPreservesOri
     auto idle_pass = hal.Services.runOnce();
     ASSERT_TRUE(idle_pass.has_value()) << "err=" << error::toString(idle_pass.error());
     EXPECT_FALSE(idle_pass.value());
-    auto stale = old_bus.value()->probe(0x08);
-    ASSERT_FALSE(stale.has_value());
-    EXPECT_EQ(stale.error(), error::error_t::CLOSED);
+    auto stale = old_bus.value()->probe(0x08, ::m5::hal::v2::bus::WaitFor::ms(50));
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(stale));
+    EXPECT_EQ(m5hal_test_support::resultOperation(stale), error::error_t::CLOSED);
     auto pumped = hal.pumpRemote();
     ASSERT_FALSE(pumped.has_value());
     EXPECT_EQ(pumped.error(), error::error_t::NOT_CONNECTED);
@@ -675,7 +737,9 @@ TEST_F(TcpRemoteServerE2E, HalReconnectKeepsOldGpioPinStorageClosedAndDistinct)
     // connection is closed, so void operations are no-ops and reads retain
     // the final cache without dereferencing freed connection storage.
     old_pin.write(!old_cached_level);
-    old_pin.setMode(types::GpioMode::Output);
+    auto old_mode = old_pin.setMode(types::GpioMode::Output);
+    ASSERT_FALSE(old_mode.has_value());
+    EXPECT_EQ(old_mode.error(), error::error_t::CLOSED);
     EXPECT_EQ(old_pin.read(), old_cached_level);
     old_port_access.port->writePort(~old_port_cache, old_port_cache);
     EXPECT_EQ(old_port_access.port->readPort(), old_port_cache);
@@ -690,8 +754,8 @@ TEST(TcpRemoteStreamSoak, UartWriteCompletesBeyondCreditDriftWindow)
     uint8_t scratch[remote::kMaxScriptSize];
     remote::Server server{data::DataSpan{scratch, sizeof(scratch)}};
 
-    uart::AccessConfig server_cfg;
-    server_cfg.write_timeout_ms = 1000;
+    uart::AccessConfig server_cfg{};
+    server_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1000);
     RecordingUARTBus sink{101};
     uart::Accessor server_uart{sink, server_cfg};
     auto reg = server.registerUART(0, server_uart);
@@ -716,8 +780,8 @@ TEST(TcpRemoteStreamSoak, UartWriteCompletesBeyondCreditDriftWindow)
     data::MemorySource tx_src{tx_data.data(), tx_data.size()};
     uart::IBusConfig bus_cfg;
     uart::Bus_remote bus{session, 0, bus_cfg};
-    uart::AccessConfig access_cfg;
-    access_cfg.write_timeout_ms = 1000;
+    uart::AccessConfig access_cfg{};
+    access_cfg.write_timeout = m5::hal::v2::bus::WaitFor::ms(1000);
     uart::TxAccessor accessor{bus, access_cfg};
 
     // 520 KiB crosses the historical ~230 KiB credit-drift window while

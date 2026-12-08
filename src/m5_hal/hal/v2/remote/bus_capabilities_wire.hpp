@@ -4,6 +4,8 @@
 
 #include "../bus/capabilities.hpp"
 #include "../data.hpp"
+#include "../bus/wait.hpp"
+#include <optional>
 
 #include <array>
 #include <stddef.h>
@@ -11,18 +13,29 @@
 
 namespace m5::hal::v2::remote::detail {
 
-constexpr uint8_t kBusCapabilitiesWireSchemaVersion = 1;
+constexpr uint8_t kBusCapabilitiesWireSchemaVersion = 2;
 
 constexpr bus::BusFeature kKnownBusFeatures[] = {
-    bus::BusFeature::ManagedAllocation, bus::BusFeature::HardwareBackend, bus::BusFeature::LowPowerBackend,
-    bus::BusFeature::MasterTransfer,    bus::BusFeature::Transmit,        bus::BusFeature::Receive,
-    bus::BusFeature::FullDuplex,        bus::BusFeature::MosiSharedRx,    bus::BusFeature::SlaveByteTx,
-    bus::BusFeature::SlaveByteRx,       bus::BusFeature::SlaveFrameTx,    bus::BusFeature::SlaveFrameRx,
-    bus::BusFeature::ClockStretch,      bus::BusFeature::IsrRegMap,       bus::BusFeature::SlaveRxBackPressure,
+    bus::BusFeature::ManagedAllocation,
+    bus::BusFeature::HardwareBackend,
+    bus::BusFeature::LowPowerBackend,
+    bus::BusFeature::MasterTransfer,
+    bus::BusFeature::Transmit,
+    bus::BusFeature::Receive,
+    bus::BusFeature::FullDuplex,
+    bus::BusFeature::MosiSharedRx,
+    bus::BusFeature::SlaveByteTx,
+    bus::BusFeature::SlaveByteRx,
+    bus::BusFeature::SlaveFrameTx,
+    bus::BusFeature::SlaveFrameRx,
+    bus::BusFeature::ClockStretch,
+    bus::BusFeature::IsrRegMap,
+    bus::BusFeature::SlaveRxBackPressure,
     bus::BusFeature::MasterProbe,
+    bus::BusFeature::MasterStallLimitConfigurable,
 };
 
-// Highest feature ID the v1 wire encoder knows. The table is checked for
+// Highest feature ID the wire encoder knows. The table is checked for
 // uniqueness and bounds rather than density: a retired ID may leave a hole
 // (its value stays reserved on the wire and decodes as skip-and-ignore).
 constexpr uint8_t kMaxKnownBusFeatureId = static_cast<uint8_t>(bus::BusFeature::Count) - 1;
@@ -31,8 +44,9 @@ constexpr uint8_t kMaxKnownBusFeatureId = static_cast<uint8_t>(bus::BusFeature::
 // Removing a known feature requires listing its reserved ID here.
 // 12 = the legacy wire-frame window surface (deleted): an older peer may
 // still send it; the decoder accepts and ignores the ID.
-constexpr std::array<uint8_t, 1> kRetiredBusFeatureIds{
-    static_cast<uint8_t>(bus::BusFeature::RetiredSlaveLegacyWireFrame)};
+constexpr std::array<uint8_t, 2> kRetiredBusFeatureIds{
+    static_cast<uint8_t>(bus::BusFeature::RetiredSlaveLegacyWireFrame),
+    static_cast<uint8_t>(bus::BusFeature::RetiredMasterWireTimeout)};
 
 constexpr bool busFeaturePartitionIsExact()
 {
@@ -73,7 +87,7 @@ constexpr bool busFeaturePartitionIsExact()
     return true;
 }
 static_assert(busFeaturePartitionIsExact(),
-              "Known and retired BusFeature IDs must exactly partition the v1 wire ID range");
+              "Known and retired BusFeature IDs must exactly partition the wire ID range");
 
 constexpr bus::BusLimit kKnownBusLimits[] = {
     bus::BusLimit::MaxFrequencyHz,
@@ -81,15 +95,14 @@ constexpr bus::BusLimit kKnownBusLimits[] = {
     bus::BusLimit::MaxAtomicRxBytes,
     bus::BusLimit::MaxSlaveTransactionBytes,
 };
-static_assert(sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0]) ==
-                  static_cast<size_t>(bus::BusLimit::MaxSlaveTransactionBytes) + 1,
-              "Every public BusLimit ID must be represented by the v1 wire encoder");
+static_assert(sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0]) + 1 == static_cast<size_t>(bus::BusLimit::Count),
+              "Every active BusLimit and the reserved ID 4 must partition the wire IDs");
 
-constexpr size_t kBusCapabilitiesWireHeaderSize         = 7;
-constexpr size_t kBusCapabilitiesWireMaxKnownRecordSize = kBusCapabilitiesWireHeaderSize +
-                                                          sizeof(kKnownBusFeatures) / sizeof(kKnownBusFeatures[0]) +
-                                                          5 * sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0]);
-static_assert(kBusCapabilitiesWireMaxKnownRecordSize == 43,
+constexpr size_t kBusCapabilitiesWireHeaderSize = 7;
+constexpr size_t kBusCapabilitiesWireMaxKnownRecordSize =
+    kBusCapabilitiesWireHeaderSize + sizeof(kKnownBusFeatures) / sizeof(kKnownBusFeatures[0]) +
+    5 * sizeof(kKnownBusLimits) / sizeof(kKnownBusLimits[0]) + 1 + 8;
+static_assert(kBusCapabilitiesWireMaxKnownRecordSize == 53,
               "Bus capability wire size must be updated when known IDs change");
 
 namespace bus_capabilities_wire {
@@ -131,8 +144,12 @@ constexpr uint32_t getU32LE(const uint8_t* src)
 }  // namespace bus_capabilities_wire
 
 /*! @brief Encode one allocation-free Bus capability record into caller storage. */
-inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& capabilities, data::DataSpan output)
+inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& capabilities, data::DataSpan output,
+                                                  std::optional<bus::WaitFor> i2c_stall_limit = std::nullopt)
 {
+    if (i2c_stall_limit && !i2c_stall_limit->representable()) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
     uint8_t feature_count = 0;
     for (const auto feature : kKnownBusFeatures) {
         if (capabilities.supports(feature)) {
@@ -147,7 +164,8 @@ inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& ca
         }
     }
 
-    const size_t required = kBusCapabilitiesWireHeaderSize + feature_count + static_cast<size_t>(limit_count) * 5;
+    const size_t required = kBusCapabilitiesWireHeaderSize + feature_count + static_cast<size_t>(limit_count) * 5 + 1 +
+                            (i2c_stall_limit ? 8 : 0);
     if (output.size < required) {
         return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
     }
@@ -175,12 +193,19 @@ inline result_t<size_t> encodeBusCapabilitiesWire(const bus::BusCapabilities& ca
         bus_capabilities_wire::putU32LE(output.data + offset, value.value());
         offset += 4;
     }
+    output.data[offset++] = i2c_stall_limit ? 1 : 0;
+    if (i2c_stall_limit) {
+        const auto us = i2c_stall_limit->microseconds();
+        for (unsigned shift = 0; shift < 64; shift += 8) output.data[offset++] = static_cast<uint8_t>(us >> shift);
+    }
     return offset;
 }
 
 /*! @brief Decode one exact Bus capability record without allocating. */
-inline result_t<bus::BusCapabilities> decodeBusCapabilitiesWire(data::ConstDataSpan record)
+inline result_t<bus::BusCapabilities> decodeBusCapabilitiesWire(data::ConstDataSpan record,
+                                                                std::optional<bus::WaitFor>* i2c_stall_limit = nullptr)
 {
+    if (i2c_stall_limit != nullptr) i2c_stall_limit->reset();
     if (record.data == nullptr || record.size < kBusCapabilitiesWireHeaderSize) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
     }
@@ -228,8 +253,15 @@ inline result_t<bus::BusCapabilities> decodeBusCapabilitiesWire(data::ConstDataS
         known_limit_values[id] = value;
         builder.setLimit(static_cast<bus::BusLimit>(id), value);
     }
-    if (offset != record.size) {
+    if (offset >= record.size) return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+    const uint8_t present = record.data[offset++];
+    if (present > 1 || record.size - offset != (present ? 8u : 0u)) {
         return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+    }
+    if (present) {
+        uint64_t us = 0;
+        for (unsigned shift = 0; shift < 64; shift += 8) us |= uint64_t{record.data[offset++]} << shift;
+        if (i2c_stall_limit != nullptr) *i2c_stall_limit = bus::WaitFor::us(us);
     }
     return builder.build();
 }

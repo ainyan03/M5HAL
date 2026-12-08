@@ -3,10 +3,15 @@
 #include "M5HAL_v2.hpp"
 
 #include <limits>
+#include "m5_hal/hal/v2/console.inl"
+#include "m5_hal/hal/v2/log.inl"
+#include "m5_hal/hal/v2/diag.inl"
 #include "m5_hal/hal/v2/data/ring.inl"
 #include "m5_hal/hal/v2/data/stream.inl"
 #include "m5_hal/hal/v2/data/mux.inl"
 #include "m5_hal/hal/v2/bus/bus.inl"
+#include "m5_hal/hal/v2/bus/end_result.inl"
+#include "m5_hal/hal/v2/bus/transfer_result.inl"
 #include "m5_hal/hal/v2/bus/allocation_core.inl"
 #include "m5_hal/hal/v2/bus/local_backend.inl"
 #include "m5_hal/hal/v2/service/service.inl"
@@ -81,6 +86,7 @@
 // correctly bound variant must succeed — so we assert /
 // fail fast.
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -97,7 +103,6 @@ uint32_t m5halEspidfHeapCaps(m5::hal::v2::memory::usage_t usage)
         case usage_t::PersistentSlow:
             return MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
-        case usage_t::Temp:
         case usage_t::Persistent:
         default:
             return MALLOC_CAP_DEFAULT;
@@ -106,6 +111,9 @@ uint32_t m5halEspidfHeapCaps(m5::hal::v2::memory::usage_t usage)
 
 void* m5halEspidfMalloc(size_t size, m5::hal::v2::memory::usage_t usage)
 {
+    if (usage == m5::hal::v2::memory::usage_t::Temp) {
+        return m5::hal::v2::memory::detail::allocateEspidfTemp(size);
+    }
     void* ptr = heap_caps_malloc(size, m5halEspidfHeapCaps(usage));
     if (ptr == nullptr && usage == m5::hal::v2::memory::usage_t::PersistentSlow) {
         ptr = heap_caps_malloc(size, MALLOC_CAP_DEFAULT);
@@ -113,8 +121,17 @@ void* m5halEspidfMalloc(size_t size, m5::hal::v2::memory::usage_t usage)
     return ptr;
 }
 
-void* m5halEspidfRealloc(void* ptr, size_t, size_t new_size, m5::hal::v2::memory::usage_t usage)
+void* m5halEspidfRealloc(void* ptr, size_t preserve_size, size_t new_size, m5::hal::v2::memory::usage_t usage)
 {
+    if (usage == m5::hal::v2::memory::usage_t::Temp) {
+        // Keep the old allocation live if an aligned DMA buffer cannot be obtained.
+        void* next = m5halEspidfMalloc(new_size, usage);
+        if (next != nullptr) {
+            std::memcpy(next, ptr, std::min(preserve_size, new_size));
+            heap_caps_free(ptr);
+        }
+        return next;
+    }
     void* next = heap_caps_realloc(ptr, new_size, m5halEspidfHeapCaps(usage));
     if (next == nullptr && usage == m5::hal::v2::memory::usage_t::PersistentSlow) {
         next = heap_caps_realloc(ptr, new_size, MALLOC_CAP_DEFAULT);
@@ -149,6 +166,13 @@ M5HAL_INLINE_V2 namespace v2
         return result;
     }
     }  // namespace remote
+
+    namespace memory {
+    Allocator& defaultAllocator()
+    {
+        return getM5_Hal().Memory;
+    }
+    }  // namespace memory
 
     namespace bus {
     const LocalResourceContext& defaultLocalResources(void)
@@ -189,6 +213,23 @@ M5HAL_INLINE_V2 namespace v2
     namespace i2c {
     result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
     {
+        bus::LocalKindAdapter<BusTraits>::Topology topology{};
+#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
+        topology = controllerTopologyForI2C();
+#endif
+        topology.complete_logical = [](LogicalBusConfig& config) -> result_t<void> {
+#if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_) && M5HAL_ESPIDF_I2C_LP_POOL
+            auto completed = completeLogicalForI2C(config);
+            if (!completed.has_value()) {
+                return completed;
+            }
+#endif
+            // Validate after fixed-pin controllers have resolved omitted pins.
+            if (config.pin_scl < 0 || config.pin_sda < 0) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            }
+            return {};
+        };
         // The ctor resources must NOT carry the connection lifetime: the
         // adapter is owned by the backend, and a strong lifetime inside its
         // `_resources` would make the connection state own itself (the
@@ -197,14 +238,11 @@ M5HAL_INLINE_V2 namespace v2
 #if defined(M5HAL_DETAIL_I2C_HAS_HARDWARE_BACKEND_)
             new (std::nothrow) bus::LocalKindAdapter<BusTraits>{
                 backend.busRegistry(), &makeSoftwareBackendForI2C, &makeHardwareBackendForI2C,
-                hardwareControllerCountForI2C(), controllerTopologyForI2C(), backend.resourceDomain().localResources()}
+                hardwareControllerCountForI2C(), topology, backend.resourceDomain().localResources()}
 #else
-            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
-                                                                &makeSoftwareBackendForI2C,
-                                                                nullptr,
-                                                                0,
-                                                                {},
-                                                                backend.resourceDomain().localResources()}
+            new (std::nothrow)
+                bus::LocalKindAdapter<BusTraits>{backend.busRegistry(), &makeSoftwareBackendForI2C, nullptr, 0,
+                                                 topology, backend.resourceDomain().localResources()}
 #endif
         };
         if (!adapter) {
@@ -228,21 +266,22 @@ M5HAL_INLINE_V2 namespace v2
     namespace spi {
     result_t<void> BusTraits::registerLocal(bus::LocalBackend& backend)
     {
+        bus::LocalKindAdapter<BusTraits>::Topology topology{};
+        topology.complete_logical = [](LogicalBusConfig& config) -> result_t<void> {
+            if (config.pin_clk < 0) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            }
+            return {};
+        };
         std::unique_ptr<bus::LocalKindAdapter<BusTraits>> adapter{
 #if defined(M5HAL_DETAIL_SPI_HAS_HARDWARE_BACKEND_)
-            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
-                                                                &makeSoftwareBackendForSPI,
-                                                                &makeHardwareBackendForSPI,
-                                                                hardwareControllerCountForSPI(),
-                                                                {},
-                                                                backend.resourceDomain().localResources()}
+            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{
+                backend.busRegistry(), &makeSoftwareBackendForSPI, &makeHardwareBackendForSPI,
+                hardwareControllerCountForSPI(), topology, backend.resourceDomain().localResources()}
 #else
-            new (std::nothrow) bus::LocalKindAdapter<BusTraits>{backend.busRegistry(),
-                                                                &makeSoftwareBackendForSPI,
-                                                                nullptr,
-                                                                0,
-                                                                {},
-                                                                backend.resourceDomain().localResources()}
+            new (std::nothrow)
+                bus::LocalKindAdapter<BusTraits>{backend.busRegistry(), &makeSoftwareBackendForSPI, nullptr, 0,
+                                                 topology, backend.resourceDomain().localResources()}
 #endif
         };
         if (!adapter) {

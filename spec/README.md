@@ -14,6 +14,7 @@
 | 目的 | 読むもの |
 |---|---|
 | v2 API を使う | [../README.md](../README.md) の v2 入口 + [`examples/v2/`](../examples/v2/) |
+| 表示・ログ・診断の出力先を設定する | [design/console_log.md](design/console_log.md) |
 | v0からv2に移行する | [style/migration.md](style/migration.md), [design/v0_v2_coexistence.md](design/v0_v2_coexistence.md) |
 | 旧v2 lifecycleから現行へ移行する | [style/legacy_v2_migration.md](style/legacy_v2_migration.md) |
 | Bus / Accessor とinstance capabilityの基本設計を知る | [design/bus_accessor.md](design/bus_accessor.md), [design/bus_capabilities.md](design/bus_capabilities.md), [design/data_io.md](design/data_io.md), [design/transfer_desc.md](design/transfer_desc.md) |
@@ -23,7 +24,7 @@
 | I2C / I2C slave / SPI / UART / I2S / PDM を実装・レビューする | [design/i2c.md](design/i2c.md), [design/i2c_slave.md](design/i2c_slave.md), [design/slave_queue.md](design/slave_queue.md), [design/spi.md](design/spi.md), [design/uart.md](design/uart.md), [design/i2s.md](design/i2s.md), [design/pdm.md](design/pdm.md), [verification.md](verification.md) |
 | 新しい variant を追加する (ポーティング) | [porting_guide/](porting_guide/README.md) (手順レシピ), [design/variants.md](design/variants.md) (設計仕様) |
 | GPIO / variant を実装・レビューする | [design/gpio.md](design/gpio.md), [design/variants.md](design/variants.md), [reference/directory-layout.md](reference/directory-layout.md) |
-| runtime 設備 (time / mutex / task) と Bus 排他の意味論を知る | [design/runtime.md](design/runtime.md), [design/bus_accessor.md](design/bus_accessor.md) §排他制御の意味論 |
+| runtime 設備 (time / mutex / task / event) と Bus 排他の意味論を知る | [design/runtime.md](design/runtime.md), [design/bus_accessor.md](design/bus_accessor.md) §排他制御の意味論 |
 | バックグラウンド実行 (auto-run) の並行性契約を知る | [design/service.md](design/service.md) |
 | ビルド時の挙動を設定する (`M5HAL_CONFIG_*`) | [design/configuration.md](design/configuration.md) |
 | エラーコードの意味と対処を調べる | [design/errors.md](design/errors.md) |

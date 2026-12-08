@@ -55,7 +55,7 @@ public:
         return _serial;
     }
 
-    /*! @brief Reconfiguration-skip count (diagnostic only); see spec/design/uart.md §state mutex. */
+    /*! @brief Reconfiguration-skip count. Borrowed Arduino UARTs always report zero. */
     uint32_t reconfigSkips();
 
 protected:
@@ -79,28 +79,9 @@ protected:
     bus::CloseOutcome closeBackend(void) override;
 
 private:
-    // Reconfiguration quiescence gate (spec/design/uart.md): `owner`/`entered`
-    // identify the calling accessor and the channel it already holds so a
-    // config change different from `_applied_cfg` can be gated through
-    // `uart::IBus::tryAcquireOppositeChannel`. The first apply (`!_begun`)
-    // skips the gate. The gate applies uniformly regardless of `_hw_serial`
-    // (a plain Stream still gates its `setTimeout` + bookkeeping update).
-    result_t<void> applyConfig(bus::IAccessor* owner, Channel entered, const uart::AccessConfig& cfg,
-                               uint32_t timeout_ms);
-    // Actual apply (HardwareSerial::begin / Stream::setTimeout); assumes
-    // `_state_mutex` is already held.
-    result_t<void> applyConfigLocked(const uart::AccessConfig& cfg);
-
     ::Stream* _serial = nullptr;
     bool _hw_serial   = false;
-    bool _begun       = false;
-    bool _attached    = false;
-    uart::AccessConfig _applied_cfg;
-    // Leaf mutex (see uart::IBus class comment) guarding
-    // _serial/_hw_serial/_begun/_attached/_applied_cfg against concurrent
-    // TX/RX access.
     runtime::Mutex _state_mutex;
-    uint32_t _reconfig_skips = 0;  // rejected reconfigures (opposite channel busy); read via reconfigSkips()
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
     bus::NativeToken _native_token{};
 };

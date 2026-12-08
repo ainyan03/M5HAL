@@ -74,7 +74,9 @@ result_t<void> Bus_console::init(FILE* in, FILE* out)
     if (_transport == Transport::None) {
         const uart_port_t port = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
         if (!uart_is_driver_installed(port)) {
-            uart_driver_install(port, 256, 0, 0, nullptr, 0);
+            const auto installed = uart_driver_install(port, 256, 0, 0, nullptr, 0);
+            if (installed != ESP_OK) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            _uart_fifo_only = true;
         }
         _transport = Transport::Uart;
     }
@@ -105,6 +107,9 @@ bus::CloseOutcome Bus_console::teardownBackend(void)
         }
         _delegate.reset();
     }
+#if defined(ESP_PLATFORM)
+    _uart_fifo_only = false;
+#endif
     _file_in   = nullptr;
     _file_out  = nullptr;
     _fd_in     = -1;
@@ -124,9 +129,35 @@ result_t<void> Bus_console::beginOperationBackend(bus::OperationContext<AccessCo
     return _delegate != nullptr ? beginOperationOn(*_delegate, context) : Bus_streaming::beginOperationBackend(context);
 }
 
+result_t<void> Bus_console::recoverAccessBackend(const bus::OperationRuntime& runtime)
+{
+    if (_delegate != nullptr) return recoverAccessOn(*_delegate, runtime);
+    return Bus_streaming::recoverAccessBackend(runtime);
+}
+
 result_t<void> Bus_console::endOperationBackend(bus::OperationContext<AccessConfig>& context)
 {
-    return _delegate != nullptr ? endOperationOn(*_delegate, context) : Bus_streaming::endOperationBackend(context);
+    if (_delegate != nullptr) {
+        return endOperationOn(*_delegate, context);
+    }
+#if defined(ESP_PLATFORM)
+    if (_transport == Transport::Uart && context.runtime.mode == bus::OperationMode::Tx) {
+        const auto status = ::uart_wait_tx_done(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM), portMAX_DELAY);
+        if (status != ESP_OK) {
+            context.runtime.ending = bus::EndState::Unknown;
+            return m5::stl::make_unexpected(status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR
+                                                                      : error::error_t::IO_ERROR);
+        }
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    }
+#endif
+    auto ended = Bus_streaming::endOperationBackend(context);
+    // Direct console writes retain no transaction or deferred output here.
+    if (ended.has_value()) {
+        context.runtime.ending = bus::EndState::NotRun;
+    }
+    return ended;
 }
 
 result_t<size_t> Bus_console::writeBackend(bus::OperationContext<AccessConfig>& context, data::Source* src, size_t len)
@@ -154,14 +185,38 @@ result_t<size_t> Bus_console::rawWrite(const uint8_t* data, size_t len, uint32_t
     switch (_transport) {
         case Transport::Uart: {
             const uart_port_t port = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
-            const int n            = uart_write_bytes(port, data, len);
-            (void)uart_wait_tx_done(port, ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms));
+            if (_uart_fifo_only) {
+                const uint32_t start = runtime::millis();
+                const auto batch     = static_cast<uint32_t>(std::min<size_t>(len, UINT32_MAX));
+                do {
+                    const int written = uart_tx_chars(port, reinterpret_cast<const char*>(data), batch);
+                    if (written < 0) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+                    if (written > 0) return static_cast<size_t>(written);
+                    if (bus::remainingTimeout(start, timeout_ms, runtime::millis()) == 0) break;
+                    runtime::delayMs(1);
+                } while (bus::remainingTimeout(start, timeout_ms, runtime::millis()) != 0);
+                return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+            }
+            auto ticks = ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
+            if (!ticks.has_value()) return m5::stl::make_unexpected(ticks.error());
+            const auto status = ::uart_wait_tx_done(port, *ticks);
+            if (status != ESP_OK)
+                return m5::stl::make_unexpected(status == ESP_ERR_TIMEOUT ? error::error_t::TIMEOUT_ERROR
+                                                                          : error::error_t::IO_ERROR);
+            // The native console's buffer configuration belongs to its owner.
+            // An idle port has room for a byte without guessing its capacity.
+            len = std::min<size_t>(len, 1);
+            // Acceptance and physical drain have different retry boundaries.
+            // Report accepted bytes here; Access end reports the drain outcome.
+            const int n = uart_write_bytes(port, data, len);
+            if (n < 0) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
             return (n > 0) ? static_cast<size_t>(n) : static_cast<size_t>(0);
         }
         default:
             return static_cast<size_t>(0);
     }
 #elif !defined(_WIN32) && !defined(ARDUINO)
+    // Borrowed stdio has no deadline API; changing shared FILE/fd state needs a separate ownership contract.
     (void)timeout_ms;
     size_t done = ::fwrite(data, 1, len, _file_out);
     ::fflush(_file_out);
@@ -182,8 +237,12 @@ result_t<size_t> Bus_console::rawRead(uint8_t* buf, size_t len, uint32_t timeout
 #if defined(ESP_PLATFORM)
     switch (_transport) {
         case Transport::Uart: {
+            auto converted_ticks = ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
+            if (!converted_ticks.has_value()) {
+                return m5::stl::make_unexpected(converted_ticks.error());
+            }
             const uart_port_t port = static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM);
-            const int n = uart_read_bytes(port, buf, len, ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms));
+            const int n            = uart_read_bytes(port, buf, len, *converted_ticks);
             return (n > 0) ? static_cast<size_t>(n) : static_cast<size_t>(0);
         }
         default:

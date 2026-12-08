@@ -25,6 +25,13 @@ using FakeBusConfig = IBusConfig;
 
 class FakeBus : public IBus {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     m5::hal::v2::result_t<void> init(const FakeBusConfig& cfg)
     {
         _config = cfg;  // slice pins/kind for getConfig()
@@ -165,13 +172,13 @@ TEST(UartBusView, StaticPolicyCommitIsNoop)
     v2::test::bus_contract::expectStaticCommitSurface(hal.UART);
 }
 
-TEST(UartBusView, LogicalAcquireSurfaceExistsButIsStaticPolicy)
+TEST(UartBusView, LogicalAcquireSharesPortableBus)
 {
     v2::uart::FakeHal hal;
-    v2::uart::LogicalBusConfig req{v2::uart::Tx{18}, v2::uart::Rx{19}};
-    v2::uart::LogicalBusConfig unset_pin{v2::uart::Tx{-1}, v2::uart::Rx{19}};
+    v2::uart::LogicalBusConfig req       = v2::uart::LogicalBusConfig{}.setPinTx(18).setPinRx(19);
+    v2::uart::LogicalBusConfig unset_pin = v2::uart::LogicalBusConfig{}.setPinTx(-1).setPinRx(19);
 
-    v2::test::bus_contract::expectStaticLogicalAcquireContract(hal.UART, req, unset_pin);
+    v2::test::bus_contract::expectStaticLogicalAcquireContract<v2::uart::BusTraits>(hal.UART, req, unset_pin);
 }
 
 // ---- UART-specific: independent TX / RX channel locks through the facade -----
@@ -185,7 +192,7 @@ TEST(UartBusView, ChannelLocksAreIndependent)
     auto bus   = hal.UART.acquire(cfg);
     ASSERT_TRUE(bus.has_value());
 
-    v2::uart::AccessConfig acc;
+    v2::uart::AccessConfig acc{};
     v2::uart::TxAccessor tx{*bus.value(), acc};
     v2::uart::RxAccessor rx{*bus.value(), acc};
 
@@ -207,7 +214,7 @@ TEST(UartBusViewCoOwn, AccessorOutlivesAcquireTemporary)
     v2::uart::FakeBusConfig cfg;
     cfg.pin_tx = 16;
     cfg.pin_rx = 17;
-    v2::uart::AccessConfig acc;
+    v2::uart::AccessConfig acc{};
 
     // Co-own straight from the acquire temporary (no `*value()` deref).
     v2::uart::TxAccessor tx{hal.UART.acquire(cfg).value(), acc};

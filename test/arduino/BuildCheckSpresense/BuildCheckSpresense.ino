@@ -14,4 +14,4 @@ static_assert(M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID == M5HAL_V2_VARIANT_ID_NONE,
 
 // The sketch is copied into the build tree by arduino-cli, so a relative path
 // cannot reach the repository. The workflow passes -I<repo root> instead.
-#include "examples/v2/BuildTest/BuildTest.cpp"
+#include "test/v2/build_check/BuildTest.cpp"

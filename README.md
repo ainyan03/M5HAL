@@ -6,9 +6,9 @@
 ## Overview
 
 M5HAL is a hardware abstraction layer for M5 products. The stable **v0 API**
-remains the default for existing ESP32 code. The **v2 API** is an opt-in,
-clean-slate API under active development; select it explicitly with
-`<M5HAL_v2.hpp>`.
+remains the default for existing ESP32 code. Use `<M5HAL_v2.hpp>` to opt in
+to the **v2 API** for new code. v2 is under active development and may change
+incompatibly. See the [stability policy](spec/stability.md).
 
 <!-- pair: requirements -->
 ## Requirements
@@ -73,20 +73,19 @@ std::shared_ptr<m5hal::i2c::IBus> i2c_bus;
 
 void setup()
 {
-    m5hal::i2c::BusConfig bus_cfg{
-        m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}};
+    m5hal::i2c::BusConfig bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
 
     auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
-    if (!acquired) return;
+    if (!acquired.has_value()) return;
     i2c_bus = acquired.value();
 
-    m5hal::i2c::MasterAccessConfig dev_cfg;
-    dev_cfg.i2c_addr = 0x76;
-    dev_cfg.freq = 100000;
+    auto dev_cfg = m5hal::i2c::MasterAccessConfig{}
+        .setAddress(0x76)
+        .setFreq(100000);
 
     m5hal::i2c::MasterAccessor dev{i2c_bus, dev_cfg};
-    auto value = dev.readRegister(0x00);
-    if (!value) return;
+    auto value = dev.readRegister8(0x00);
+    if (!value.has_value()) return;
     // Use value.value().
 }
 
@@ -100,6 +99,20 @@ caller initializes them; see the complete
 [`Bus / Accessor specification`](spec/design/bus_accessor.md) for ownership,
 locking, transfer, and lifetime contracts.
 
+
+Call `m5hal::console::begin()` to enable display and leveled logs on the
+platform's default output. See [Console and logging](spec/design/console_log.md)
+for custom destinations and diagnostics.
+
+Communication returns `result_t<T>` for the data operation. Use
+`bus::ScopedAccess` and check `has_value()` before using the acquired Access.
+Check `error()` for acquisition failure and the result of `finish()` for
+cleanup. A one-shot operation returns only its data result. If cleanup
+leaves the bus unusable, the next acquisition attempts recovery. The
+optional `lock_wait` controls acquisition. I/O windows, I2C stall limits
+and slave shutdown have separate settings.
+
+
 <!-- pair: generations -->
 ## API generations and entry headers
 
@@ -111,7 +124,7 @@ available by explicit opt-in. There is no v1 API generation.
 |---|---|---|
 | `<M5HAL.hpp>` | v0 by default | Existing source compatibility |
 | `<M5HAL_v0.hpp>` | `m5::hal::*` (v0) | Explicit v0 selection |
-| `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | Explicit v2 selection |
+| `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | New code |
 
 Non-ESP Arduino targets are v2-only. On v0-supported targets, v0 and v2 entry
 headers may coexist in one translation unit, though selecting one generation

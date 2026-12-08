@@ -3,6 +3,7 @@
 #define M5_HAL_VARIANTS_FRAMEWORKS_ESPIDF_DETAIL_ESP_ERR_MAP_HPP
 
 #include "../../../../hal/v2/error.hpp"
+#include "../../../../hal/v2/bus/acquire_log.hpp"
 
 #include <esp_err.h>
 
@@ -46,6 +47,24 @@ constexpr ::m5::hal::v2::error::error_t mapEspErrCommon(
         default:
             return fallback;
     }
+}
+
+inline void logDriverSetupFailure(const char* driver, ::esp_err_t status, ::m5::hal::v2::error::error_t code)
+{
+    using ::m5::hal::v2::log::Level;
+    switch (::m5::hal::v2::bus::detail::acquireLogLevel(code)) {
+        case Level::Warn:
+            M5HAL_LOGW("bus", "%s rejected the configuration (SDK 0x%x). Check the pins and controller settings",
+                       driver, static_cast<unsigned>(status));
+            break;
+        case Level::Error:
+            M5HAL_LOGE("bus", "%s failed (SDK 0x%x)", driver, static_cast<unsigned>(status));
+            break;
+        default:
+            break;
+    }
+    (void)driver;
+    (void)status;
 }
 
 }  // namespace m5::variants::frameworks::espidf::detail

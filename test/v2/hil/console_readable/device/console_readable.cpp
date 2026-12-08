@@ -12,7 +12,7 @@ namespace m5hal = m5::hal::v2;
 namespace {
 
 m5hal::uart::Bus_console console_bus;
-m5hal::uart::AccessConfig console_config;
+m5hal::uart::AccessConfig console_config{};
 
 }  // namespace
 
@@ -22,10 +22,10 @@ extern "C" void app_main()
         return;
     }
 
-    console_config.baud_rate             = 115200;
-    console_config.first_byte_timeout_ms = 2;
-    console_config.inter_byte_timeout_ms = 1;
-    console_config.write_timeout_ms      = 100;
+    console_config.baud_rate          = 115200;
+    console_config.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(2);
+    console_config.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(1);
+    console_config.write_timeout      = m5::hal::v2::bus::WaitFor::ms(100);
 
     m5hal::uart::RxAccessor rx{console_bus, console_config};
     m5hal::uart::TxAccessor tx{console_bus, console_config};

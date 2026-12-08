@@ -12,7 +12,7 @@ namespace m5::hal::v2::remote::detail {
 // Advertises the local receive capacity as an absolute Credit frame
 // (B3 = grantable frame count) whenever the value changes, or whenever
 // temp pool releases happened since the last successful advertisement.
-// The grant is the minimum of the temp pool free blocks and the
+// The grant is the minimum of the independently allocatable pool blocks and the
 // remaining queue slots of the most congested block-mode stream,
 // saturated at 255. Heap-fallback allocations never count (the pool is
 // the hard bound).
@@ -28,8 +28,7 @@ struct CreditNotifier {
         if (alloc == nullptr) {
             return;
         }
-        const size_t used = alloc->usedBlocks();
-        size_t free       = used < memory::Allocator::tempBlockCount() ? memory::Allocator::tempBlockCount() - used : 0;
+        size_t free        = alloc->freeTempBlocks();
         const size_t slots = dec.blockStreamFreeSlots();
         if (slots < free) {
             free = slots;

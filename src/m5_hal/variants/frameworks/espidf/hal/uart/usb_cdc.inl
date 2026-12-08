@@ -187,40 +187,58 @@ bus::CloseOutcome Bus_espidf_usb_cdc::teardownBackend(void)
         _driver_owned = false;
     }
 
-    _installed = false;
+    _tx_pending_flush = false;
+    _installed        = false;
     resetReadDrainState();
     return bus::CloseOutcome::success();
 }
 
-result_t<size_t> Bus_espidf_usb_cdc::writeBackend(bus::OperationContext<AccessConfig>& context, data::Source* src,
-                                                  size_t len)
+result_t<void> Bus_espidf_usb_cdc::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
-    auto result = Bus_streaming::writeBackend(context, src, len);
-    if (_installed) {
-        esp_err_t err = tinyusb_cdcacm_write_flush(_itf, ticks(context.config.write_timeout_ms));
-        return completeWrite(std::move(result), impl_espidf::mapEspErr(err));
-    }
-    return result;
+    context.runtime.ending = bus::EndState::NotRun;
+    if (context.runtime.mode != bus::OperationMode::Tx || !_tx_pending_flush) return {};
+    // The bytes stay in the native queue on failure. This Access owns the
+    // drain result, so a later Access that writes nothing doesn't replay it.
+    _tx_pending_flush                  = false;
+    context.runtime.ending             = bus::EndState::Unknown;
+    constexpr uint32_t kFlushTimeoutMs = 1000;
+    auto converted                     = ticks(kFlushTimeoutMs);
+    if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+    const auto flushed = impl_espidf::mapEspErr(tinyusb_cdcacm_write_flush(_itf, *converted));
+    if (error::isError(flushed)) return m5::stl::make_unexpected(flushed);
+    context.runtime.ending = bus::EndState::Released;
+    return {};
 }
 
 result_t<size_t> Bus_espidf_usb_cdc::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
-    if (!_installed) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    if (!_installed) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    const uint32_t started_ms = runtime::millis();
+    for (;;) {
+        const size_t queued = tinyusb_cdcacm_write_queue(_itf, data, len);
+        if (queued != 0) {
+            _tx_pending_flush = true;
+            // Prompt a short packet to start without waiting for its final
+            // drain. Access end observes the drain result separately.
+            (void)tinyusb_cdcacm_write_flush(_itf, 0);
+            return queued;
+        }
+        auto remaining = bus::remainingTimeout(started_ms, timeout_ms, runtime::millis());
+        if (remaining == 0) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        auto converted = ticks(remaining);
+        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+        const auto flushed = impl_espidf::mapEspErr(tinyusb_cdcacm_write_flush(_itf, *converted));
+        if (error::isError(flushed)) return m5::stl::make_unexpected(flushed);
+        runtime::delayMs(1);
     }
-    const size_t queued = tinyusb_cdcacm_write_queue(_itf, data, len);
-    if (queued == 0) {
-        return static_cast<size_t>(0);
-    }
-    esp_err_t flush_err = tinyusb_cdcacm_write_flush(_itf, ticks(timeout_ms));
-    // The queue already owns this prefix. Completion failure is reconciled by
-    // write() after the base loop advances Source by the accepted byte count.
-    (void)flush_err;
-    return queued;
 }
 
 result_t<size_t> Bus_espidf_usb_cdc::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)
 {
+    auto converted_ticks = ticks(timeout_ms);
+    if (!converted_ticks.has_value()) {
+        return m5::stl::make_unexpected(converted_ticks.error());
+    }
     if (!_installed) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -232,7 +250,7 @@ result_t<size_t> Bus_espidf_usb_cdc::rawRead(uint8_t* buf, size_t len, uint32_t 
     if (rx_size > 0) {
         return rx_size;
     }
-    if (_rx_sem != nullptr && xSemaphoreTake(_rx_sem, ticks(timeout_ms)) == pdTRUE) {
+    if (_rx_sem != nullptr && xSemaphoreTake(_rx_sem, *converted_ticks) == pdTRUE) {
         err = tinyusb_cdcacm_read(_itf, buf, len, &rx_size);
         if (err != ESP_OK && err != ESP_FAIL) {
             return m5::stl::make_unexpected(impl_espidf::mapEspErr(err));

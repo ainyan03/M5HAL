@@ -8,6 +8,8 @@
 
 #if defined(ESP_PLATFORM)
 
+#include "../../../../../frameworks/espidf/detail/gpio_mode.hpp"
+
 #include "../../../../../../hal/v2/types.hpp"
 
 #include <stdint.h>
@@ -117,25 +119,9 @@ inline PinHandle pin(gpio_number_t num)
     return h;
 }
 
-inline bool setMode(PinHandle h, gpio_mode_t mode)
+inline ::m5::hal::v2::result_t<void> setMode(PinHandle h, gpio_mode_t mode)
 {
-    if (!h.isValid()) {
-        return false;
-    }
-    namespace bits      = ::m5::hal::v2::types::gpio_mode_bits;
-    const uint8_t value = static_cast<uint8_t>(mode);
-
-    gpio_config_t cfg = {};
-    cfg.pin_bit_mask  = 1ULL << static_cast<uint8_t>(h.num);
-    cfg.intr_type     = GPIO_INTR_DISABLE;
-    cfg.pull_up_en    = (value & bits::pull_up) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-    cfg.pull_down_en  = (value & bits::pull_down) ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
-
-    cfg.mode = GPIO_MODE_INPUT;
-    if (value & bits::output) {
-        cfg.mode = (value & bits::open_drain) ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT;
-    }
-    return gpio_config(&cfg) == ESP_OK;
+    return ::m5::variants::frameworks::espidf::detail::setGpioMode(h.num, mode);
 }
 
 }  // namespace m5::variants::platforms::espressif::esp32::hal::v2::gpio::lowlevel

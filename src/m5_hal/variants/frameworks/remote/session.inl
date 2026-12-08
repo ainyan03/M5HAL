@@ -53,6 +53,12 @@ result_t<void> RemoteSession::request(data::ConstDataSpan script)
 
 result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_seq)
 {
+    return request(script, out_seq, nullptr);
+}
+
+result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_seq, const data::LimitedSource* activity)
+{
+    _last_request_enqueued = false;
     if (script.size > frame::kMaxPayload) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -60,7 +66,6 @@ result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_s
     if (out_seq != nullptr) {
         *out_seq = seq;
     }
-    _last_request_enqueued = false;
     if (auto queued = _enc->writeFrame(frame::Kind::Request, seq, script); !queued.has_value()) {
         return m5::stl::make_unexpected(queued.error());
     }
@@ -69,7 +74,7 @@ result_t<void> RemoteSession::request(data::ConstDataSpan script, uint8_t* out_s
     if (!flushed.has_value()) {
         return m5::stl::make_unexpected(flushed.error());
     }
-    return awaitResponse(seq, frame::Kind::Response);
+    return awaitResponse(seq, frame::Kind::Response, activity);
 }
 
 result_t<void> RemoteSession::requestNoResponse(data::ConstDataSpan script)
@@ -101,8 +106,13 @@ result_t<void> RemoteSession::hello()
     if (!flushed.has_value()) {
         return m5::stl::make_unexpected(flushed.error());
     }
-    auto resp = awaitResponse(seq, frame::Kind::HelloResp);
+    auto resp          = awaitResponse(seq, frame::Kind::HelloResp);
+    _peer_wait_outcome = false;
     if (resp.has_value()) {
+        auto caps = detail::decodeHelloCaps(lastResponse());
+        if (!caps.has_value()) return m5::stl::make_unexpected(caps.error());
+        _peer_interval_limit_ms = caps->server_max_interval_ms;
+        _peer_wait_outcome      = true;
         // A fresh session handshake supersedes any in-flight timeout
         // resync state from the previous connection.
         clearAllQuarantine();
@@ -291,15 +301,16 @@ void RemoteSession::sendCreditIfChanged()
     _credit.pump(*_enc, *_dec);
 }
 
-result_t<void> RemoteSession::awaitResponse(uint8_t seq, frame::Kind want_kind)
+result_t<void> RemoteSession::awaitResponse(uint8_t seq, frame::Kind want_kind, const data::LimitedSource* activity)
 {
-    _got_response        = false;
-    _got_error           = false;
-    _awaiting_seq        = seq;
-    _awaiting_kind       = want_kind;
-    const uint32_t start = static_cast<uint32_t>(m5::utility::millis());
+    _got_response          = false;
+    _got_error             = false;
+    _awaiting_seq          = seq;
+    _awaiting_kind         = want_kind;
+    uint32_t last_progress = static_cast<uint32_t>(m5::utility::millis());
+    size_t tx_remaining    = activity != nullptr ? activity->remaining() : 0;
     for (;;) {
-        if (static_cast<uint32_t>(m5::utility::millis()) - start > _config.response_timeout_ms) {
+        if (static_cast<uint32_t>(m5::utility::millis()) - last_progress > _config.response_timeout_ms) {
             return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
         }
         auto pumped = pumpWire();
@@ -318,6 +329,10 @@ result_t<void> RemoteSession::awaitResponse(uint8_t seq, frame::Kind want_kind)
         }
         if (_got_error) {
             return m5::stl::make_unexpected(_last_error);
+        }
+        if (activity != nullptr && tx_remaining != activity->remaining()) {
+            tx_remaining  = activity->remaining();
+            last_progress = static_cast<uint32_t>(m5::utility::millis());
         }
     }
 }

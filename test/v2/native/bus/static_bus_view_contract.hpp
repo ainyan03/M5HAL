@@ -10,23 +10,39 @@ namespace m5::hal::v2::test::bus_contract {
 template <class View>
 void expectStaticCommitSurface(View& view)
 {
-    EXPECT_TRUE(view.commitBuses().has_value());
+    EXPECT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(view.hardwareInUse(), 0u);
 }
 
-template <class View, class LogicalConfig>
+template <class Traits, class View, class LogicalConfig>
 void expectStaticLogicalAcquireContract(View& view, LogicalConfig valid_req, LogicalConfig unset_pin_req)
 {
-    auto r = view.acquire(valid_req);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), error::error_t::NOT_IMPLEMENTED);
+    auto portable = view.acquire(Traits::portableConfig(valid_req));
+    ASSERT_TRUE(portable.has_value()) << error::toString(portable.error());
+    auto logical = view.acquire(valid_req);
+    ASSERT_TRUE(logical.has_value()) << error::toString(logical.error());
+    EXPECT_EQ(logical->get(), portable->get());
 
-    // Identity preserves unset pin roles; the static backend, not BusView,
-    // decides whether it can create such a bus. This backend offers no logical
-    // creation at all, so both requests reach the same NOT_IMPLEMENTED result.
+    LogicalConfig hardware = valid_req;
+    hardware.intent.require = types::backend_caps::HARDWARE;
+    auto required = view.acquire(hardware);
+    ASSERT_TRUE(required.has_value()) << error::toString(required.error());
+    EXPECT_EQ(required->get(), portable->get());
+
+    auto unset_pins = view.acquire(Traits::portableConfig(unset_pin_req));
     auto unset_pin = view.acquire(unset_pin_req);
-    ASSERT_FALSE(unset_pin.has_value());
-    EXPECT_EQ(unset_pin.error(), error::error_t::NOT_IMPLEMENTED);
+    ASSERT_EQ(unset_pin.has_value(), unset_pins.has_value());
+    if (unset_pins.has_value()) {
+        EXPECT_EQ(unset_pin->get(), unset_pins->get());
+    } else {
+        EXPECT_EQ(unset_pin.error(), unset_pins.error());
+    }
+
+    LogicalConfig software = valid_req;
+    software.intent.forbid = types::backend_caps::HARDWARE;
+    auto conflicting = view.acquire(software);
+    ASSERT_FALSE(conflicting.has_value());
+    EXPECT_EQ(conflicting.error(), error::error_t::UNSUPPORTED);
 
     LogicalConfig invalid_intent  = valid_req;
     invalid_intent.intent.require = types::backend_caps::HARDWARE;

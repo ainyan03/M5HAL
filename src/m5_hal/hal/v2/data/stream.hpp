@@ -48,8 +48,8 @@ namespace m5::hal::v2::data {
 struct StreamReader {
     virtual ~StreamReader() = default;
 
-    virtual m5::hal::v2::result_t<size_t> read(DataSpan dst)  = 0;
-    virtual m5::hal::v2::result_t<size_t> readableBytes(void) = 0;
+    [[nodiscard]] virtual m5::hal::v2::result_t<size_t> read(DataSpan dst)  = 0;
+    [[nodiscard]] virtual m5::hal::v2::result_t<size_t> readableBytes(void) = 0;
 };
 
 /*!
@@ -99,7 +99,7 @@ struct StreamWriter {
   Works on any `StreamReader`; `uart::RxAccessor::readUntil` wraps this
   in a single RX channel-lock window.
  */
-m5::hal::v2::result_t<size_t> readUntil(StreamReader& reader, uint8_t delim, DataSpan dst);
+[[nodiscard]] m5::hal::v2::result_t<size_t> readUntil(StreamReader& reader, uint8_t delim, DataSpan dst);
 
 /*!
   @brief Adapter that exposes a `StreamReader` as a `Source`.

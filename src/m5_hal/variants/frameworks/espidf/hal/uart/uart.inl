@@ -8,6 +8,7 @@
 #if defined(ESP_PLATFORM)
 
 #include <esp_err.h>
+#include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
 
 #include "../../../../../hal/v2/diag.hpp"
@@ -58,7 +59,7 @@ inline bool sameConfig(const uart::AccessConfig& lhs, const uart::AccessConfig& 
            lhs.parity == rhs.parity && lhs.invert == rhs.invert;
 }
 
-inline ::TickType_t ticks(uint32_t timeout_ms)
+inline result_t<::TickType_t> ticks(uint32_t timeout_ms)
 {
     return ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
 }
@@ -97,7 +98,8 @@ result_t<void> Bus_espidf::initWithPort(const IBusConfig& config, ::uart_port_t 
         }
     }
 
-    {
+    esp_err_t status   = ESP_OK;
+    const auto install = [&]() -> result_t<void> {
         auto locked = _state_mutex.lock(types::TIMEOUT_FOREVER);
         if (!locked.has_value()) {
             return m5::stl::make_unexpected(locked.error());
@@ -109,7 +111,8 @@ result_t<void> Bus_espidf::initWithPort(const IBusConfig& config, ::uart_port_t 
 
         const int rx_size = static_cast<int>(_config.rx_buffer_size == 0 ? 256 : _config.rx_buffer_size);
         const int tx_size = static_cast<int>(_config.tx_buffer_size);
-        auto mapped       = impl_espidf::mapEspErr(::uart_driver_install(_port, rx_size, tx_size, 0, nullptr, 0));
+        status            = ::uart_driver_install(_port, rx_size, tx_size, 0, nullptr, 0);
+        auto mapped       = impl_espidf::mapEspErr(status);
         if (error::isError(mapped)) {
             return m5::stl::make_unexpected(mapped);
         }
@@ -123,6 +126,15 @@ result_t<void> Bus_espidf::initWithPort(const IBusConfig& config, ::uart_port_t 
         (void)::uart_set_rx_full_threshold(_port, 64);
         _installed  = true;
         _configured = false;
+        return {};
+    }();
+    // A synchronous log handler may take _state_mutex to read diagnostics.
+    if (!install.has_value()) {
+        if (status != ESP_OK) {
+            ::m5::variants::frameworks::espidf::detail::logDriverSetupFailure("uart_driver_install", status,
+                                                                              install.error());
+        }
+        return install;
     }
 
     auto initialized = markInitializationSucceeded(false);
@@ -169,64 +181,90 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<uart::Acc
 {
     const Channel entered = context.runtime.mode == bus::OperationMode::Tx ? Channel::Tx : Channel::Rx;
     return applyConfig(operationOwner(context), entered, context.config,
-                       bus::remainingTimeout(context.runtime, runtime::millis()));
+                       bus::remainingTimeout(context.runtime, service::sharedNowUs()));
+}
+
+result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime& runtime)
+{
+    const auto wait = bus::remainingTimeout(runtime, service::sharedNowUs());
+    auto ticks      = ::m5::hal::v2::detail::timeoutMsToTicks(wait);
+    if (!ticks.has_value()) return m5::stl::make_unexpected(ticks.error());
+    const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *ticks));
+    if (error::isError(drained)) return m5::stl::make_unexpected(drained);
+    return {};
 }
 
 result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
 {
     if (context.runtime.mode != bus::OperationMode::Tx) {
+        context.runtime.ending = bus::EndState::NotRun;
         return {};
     }
-    const auto mapped = impl_espidf::mapEspErr(
-        ::uart_wait_tx_done(_port, impl_espidf::ticks(bus::remainingTimeout(context.runtime, runtime::millis()))));
-    if (error::isError(mapped)) {
-        return m5::stl::make_unexpected(mapped);
+
+    // Keep ownership until the accepted bytes leave the UART. The Access
+    // start budget cannot cancel them or allow a reconfiguration mid-frame.
+    const auto drained = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, portMAX_DELAY));
+    if (error::isError(drained)) {
+        context.runtime.ending       = bus::EndState::Stuck;
+        context.runtime.ending_error = drained;
+        return m5::stl::make_unexpected(drained);
     }
+    context.runtime.ending = bus::EndState::Released;
     return {};
 }
 
 result_t<void> Bus_espidf::applyConfig(bus::IAccessor* owner, Channel entered, const uart::AccessConfig& cfg,
                                        uint32_t timeout_ms)
 {
-    auto locked = _state_mutex.lock(timeout_ms);
-    if (!locked.has_value()) {
-        return m5::stl::make_unexpected(locked.error());
-    }
-    runtime::ScopedUnlock state_unlock{_state_mutex};
+    const char* reason = nullptr;
+    unsigned skips     = 0;
+    auto result        = [&]() -> result_t<void> {
+        auto locked = _state_mutex.lock(timeout_ms);
+        if (!locked.has_value()) {
+            return m5::stl::make_unexpected(locked.error());
+        }
+        runtime::ScopedUnlock state_unlock{_state_mutex};
 
-    if (!_installed || cfg.baud_rate == 0 || cfg.data_bits < 5 || cfg.data_bits > 8 ||
-        (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-    }
-    if (!_configured) {
-        // First apply on a fresh driver install: no other owner can be
-        // mid-transfer yet (spec/design/uart.md), so no quiescence gate.
-        return applyConfigLocked(cfg);
-    }
-    if (impl_espidf::sameConfig(_applied_cfg, cfg)) {
-        return {};
-    }
+        if (!_installed || cfg.baud_rate == 0 || cfg.data_bits < 5 || cfg.data_bits > 8 ||
+            (cfg.stop_bits != 1 && cfg.stop_bits != 2)) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        if (!_configured) {
+            // First apply on a fresh driver install: no other owner can be
+            // mid-transfer yet (spec/design/uart.md), so no quiescence gate.
+            return applyConfigLocked(cfg);
+        }
+        if (impl_espidf::sameConfig(_applied_cfg, cfg)) {
+            return {};
+        }
 
-    if (owner == nullptr) {
-        // A reconfigure without an accessor identity cannot prove quiescence.
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: no accessor identity (skips=%u)", static_cast<unsigned>(_reconfig_skips));
-        return {};
-    }
+        if (owner == nullptr) {
+            // The public beginOperation path checks the owner before dispatch.
+            // Internal reconfiguration still needs it to prove quiescence.
+            skips  = ++_reconfig_skips;
+            reason = "no accessor identity";
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
 
-    // Reconfigure: apply only when the opposite channel is quiescent for
-    // `owner` (spec/design/uart.md; IBus::tryAcquireOppositeChannel is the
-    // sanctioned exception to the channel-lock -> state-mutex ordering).
-    auto& ibus = static_cast<IBus&>(owner->getBus());
-    auto grant = ibus.tryAcquireOppositeChannel(owner, entered);
-    if (!grant.granted) {
-        ++_reconfig_skips;
-        M5HAL_DIAG("uart reconfig rejected: opposite channel busy (skips=%u)", static_cast<unsigned>(_reconfig_skips));
-        return m5::stl::make_unexpected(error::error_t::BUSY);
+        // Reconfigure: apply only when the opposite channel is quiescent for
+        // `owner` (spec/design/uart.md; IBus::tryAcquireOppositeChannel is the
+        // sanctioned exception to the channel-lock -> state-mutex ordering).
+        auto& ibus = static_cast<IBus&>(owner->getBus());
+        auto grant = ibus.tryAcquireOppositeChannel(owner, entered);
+        if (!grant.granted) {
+            skips  = ++_reconfig_skips;
+            reason = "opposite channel busy";
+            return m5::stl::make_unexpected(error::error_t::BUSY);
+        }
+        auto applied = applyConfigLocked(cfg);
+        ibus.releaseOppositeChannel(owner, grant);
+        return applied;
+    }();
+    if (reason != nullptr) {
+        M5HAL_DIAG("uart reconfig rejected: %s (skips=%u)", reason, skips);
     }
-    auto applied = applyConfigLocked(cfg);
-    ibus.releaseOppositeChannel(owner, grant);
-    return applied;
+    (void)skips;
+    return result;
 }
 
 result_t<void> Bus_espidf::applyConfigLocked(const uart::AccessConfig& cfg)
@@ -264,17 +302,53 @@ result_t<void> Bus_espidf::applyConfigLocked(const uart::AccessConfig& cfg)
 
 result_t<size_t> Bus_espidf::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
-    (void)timeout_ms;
-    const int written = ::uart_write_bytes(_port, data, len);
-    if (written < 0) {
-        return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+    if (len == 0) return size_t{0};
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+    if (_config.tx_buffer_size != 0) {
+        // The driver exposes no bounded ring-buffer submission in older
+        // SDKs. Once the previous batch has drained, a small batch fits
+        // including the driver's event headers and alignment.
+        auto converted = impl_espidf::ticks(timeout_ms);
+        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+        const auto status = impl_espidf::mapEspErr(::uart_wait_tx_done(_port, *converted));
+        if (error::isError(status)) return m5::stl::make_unexpected(status);
+        const size_t batch = std::min(len, std::max<size_t>(1, _config.tx_buffer_size / 4));
+        const int written  = ::uart_write_bytes(_port, data, batch);
+        if (written < 0) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        return static_cast<size_t>(written);
     }
-    return static_cast<size_t>(written);
+#endif
+
+    const uint32_t started_ms = runtime::millis();
+    do {
+        int written = 0;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        if (_config.tx_buffer_size != 0) {
+            size_t available  = 0;
+            const auto status = impl_espidf::mapEspErr(::uart_get_tx_buffer_free_size(_port, &available));
+            if (error::isError(status)) return m5::stl::make_unexpected(status);
+            if (available != 0) written = ::uart_write_bytes(_port, data, std::min(available, len));
+        } else
+#endif
+        {
+            const auto batch = static_cast<uint32_t>(std::min<size_t>(len, UINT32_MAX));
+            written          = ::uart_tx_chars(_port, reinterpret_cast<const char*>(data), batch);
+        }
+        if (written < 0) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        if (written > 0) return static_cast<size_t>(written);
+        if (bus::remainingTimeout(started_ms, timeout_ms, runtime::millis()) == 0) break;
+        runtime::delayMs(1);
+    } while (bus::remainingTimeout(started_ms, timeout_ms, runtime::millis()) != 0);
+    return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
 }
 
 result_t<size_t> Bus_espidf::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)
 {
-    const int rd = ::uart_read_bytes(_port, buf, len, impl_espidf::ticks(timeout_ms));
+    auto converted_ticks = impl_espidf::ticks(timeout_ms);
+    if (!converted_ticks.has_value()) {
+        return m5::stl::make_unexpected(converted_ticks.error());
+    }
+    const int rd = ::uart_read_bytes(_port, buf, len, *converted_ticks);
     if (rd < 0) {
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }

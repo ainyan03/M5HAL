@@ -23,9 +23,9 @@
 // sketch; the device side uses RemoteServer, not this file.
 // =============================================================================
 
-#if !defined(ARDUINO)
-
 #include <M5HAL_v2.hpp>
+
+#if M5HAL_FRAMEWORK_HAS_POSIX
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +59,7 @@ static bool autoDiscover(const char** out_path)
 // ---------------------------------------------------------------------------
 static void scanI2C(m5hal::Hal& hal)
 {
-    auto cfg = hal.I2C.createBusConfig(m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21});
+    auto cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
     auto bus = hal.I2C.acquire(cfg);
     if (!bus.has_value()) {
         ::printf("  I2C acquire failed: %s (%d)\n", m5hal::error::toString(bus.error()), static_cast<int>(bus.error()));
@@ -94,19 +94,17 @@ static void scanI2C(m5hal::Hal& hal)
     }
 
     // Read register 0x00 from the first device. Target address and clock live
-    // in the accessor config; readRegister wraps its own bus transaction (the
+    // in the accessor config; readRegister8 wraps its own bus transaction (the
     // same pattern as the local I2C example).
     {
-        m5hal::i2c::MasterAccessConfig acc_cfg;
-        acc_cfg.i2c_addr = first_addr;
-        acc_cfg.freq     = 100000;
+        auto acc_cfg = m5hal::i2c::MasterAccessConfig{}.setAddress(first_addr).setFreq(100000);
         m5hal::i2c::MasterAccessor acc{bus.value(), acc_cfg};
 
-        auto reg = acc.readRegister(0x00);  // 1-byte register-address default
+        auto reg = acc.readRegister8(0x00);  // 1-byte register-address default
         if (reg.has_value()) {
             ::printf("  [0x%02X] reg 0x00 = 0x%02X\n", first_addr, reg.value());
         } else {
-            ::printf("  [0x%02X] readRegister failed: %s\n", first_addr, m5hal::error::toString(reg.error()));
+            ::printf("  [0x%02X] readRegister8 failed: %s\n", first_addr, m5hal::error::toString(reg.error()));
         }
     }
 
@@ -212,4 +210,4 @@ int main(int argc, char* argv[])
     return 0;
 }
 
-#endif  // !ARDUINO
+#endif  // M5HAL_FRAMEWORK_HAS_POSIX

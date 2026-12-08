@@ -2,8 +2,8 @@
 // =============================================================================
 // M5HAL — HowToUseUART
 //
-// Minimal UART Bus / Accessor sketch. USB Serial is used for logs, while
-// Serial1 is handed to M5HAL as the UART bus.
+// Minimal UART Bus / Accessor sketch. On Arduino, USB Serial is used for logs
+// and Serial1 is lent to M5HAL as the UART bus.
 //
 // Pin defaults match a common M5Stack Core Port-C style wiring:
 //   TX=17, RX=16
@@ -13,7 +13,12 @@
 // bytes echoed back through the loopback.
 // =============================================================================
 
+#if defined(ARDUINO)
 #include <Arduino.h>
+#elif defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 #include <M5HAL_v2.hpp>
 
 #include <memory>
@@ -24,6 +29,10 @@ namespace m5hal = m5::hal::v2;
 constexpr int PIN_UART_TX = 17;
 constexpr int PIN_UART_RX = 16;
 
+#ifndef M5HAL_EXAMPLE_UART_DEVICE
+#define M5HAL_EXAMPLE_UART_DEVICE "/dev/ttyUSB0"
+#endif
+
 #ifndef M5HAL_EXAMPLE_UART_BAUD_RATE
 #define M5HAL_EXAMPLE_UART_BAUD_RATE 115200
 #endif
@@ -31,11 +40,10 @@ constexpr int PIN_UART_RX = 16;
 // Shared owner, assigned in setup().
 // For ownership model details, see HowToUse/I2C and README.
 std::shared_ptr<m5hal::uart::IBus> uart_bus;
-m5hal::uart::AccessConfig acc_cfg;
 
-// Accessors constructed once, reused (preferred for frequent I/O).
-m5hal::uart::TxAccessor uart_tx;
-m5hal::uart::RxAccessor uart_rx;
+// Reuse one accessor for TX and RX. With separate tasks, give each task its
+// own TxAccessor or RxAccessor on the same bus.
+m5hal::uart::Accessor uart;
 
 bool uart_ready         = false;
 uint32_t tx_counter     = 0;
@@ -43,31 +51,49 @@ uint32_t last_send_msec = 0;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    Serial.printf("%s failed: %s (%d)\n", label, m5hal::error::toString(error), static_cast<int>(error));
+    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
 
 static void writeLine(const char* text)
 {
-    auto r = uart_tx.write(reinterpret_cast<const uint8_t*>(text), strlen(text));
-    if (!r.has_value()) {
-        printError("uart write", r.error());
-        return;
+    // Outside an explicit scope, write opens and closes TX access for this
+    // call. A successful write reports the bytes accepted by the driver.
+    const size_t len = strlen(text);
+    auto written     = uart.write(reinterpret_cast<const uint8_t*>(text), len);
+    if (written.has_value()) {
+        m5hal::console::printf("uart write: %u of %u bytes accepted\n", static_cast<unsigned>(written.value()),
+                               static_cast<unsigned>(len));
+    } else {
+        printError("uart write", written.error());
     }
-    Serial.printf("uart write: %u bytes\n", static_cast<unsigned>(r.value()));
 }
 
-// To consume received bytes as a `data::Source` (or feed the TX side as a
-// `data::Sink`), wrap the accessor with the StreamSource / StreamSink
-// adapters — see the UARTEcho example and spec/design/data_io.md.
+static void writeLineAndWaitForTx(const char* text)
+{
+    // Use a TX-only scope when you need to confirm that the accepted bytes
+    // went out on the wire. finish() waits for the provider to drain TX and
+    // reports the cleanup result separately from write().
+    m5hal::bus::ScopedAccess scope{uart.tx()};
+    if (!scope.has_value()) {
+        printError("uart TX begin", scope.error());
+        return;
+    }
+    writeLine(text);
+    auto ended = scope.finish();
+    if (!ended.has_value()) printError("uart TX finish", ended.error());
+}
+
+// Adapt uart.rx() to a data::Source with StreamSource or uart.tx() to a
+// data::Sink with StreamSink. See UARTEcho and spec/design/data_io.md.
 static void readEcho(void)
 {
-    auto readable = uart_rx.readableBytes();
+    auto readable = uart.readableBytes();
     if (!readable.has_value()) {
         printError("uart readableBytes", readable.error());
         return;
     }
     if (readable.value() == 0) {
-        Serial.println("uart read: no bytes (connect TX to RX for loopback)");
+        m5hal::console::print("uart read: no bytes (connect TX to RX for loopback)\n");
         return;
     }
 
@@ -77,15 +103,15 @@ static void readEcho(void)
         want = sizeof(rx);
     }
 
-    auto r = uart_rx.read(rx, want);
+    auto r = uart.read(rx, want);
     if (!r.has_value()) {
         printError("uart read", r.error());
         return;
     }
 
-    Serial.printf("uart read: %u bytes: ", static_cast<unsigned>(r.value()));
-    Serial.write(rx, r.value());
-    Serial.println();
+    m5hal::console::printf("uart read: %u bytes: ", static_cast<unsigned>(r.value()));
+    m5hal::console::write(rx, r.value());
+    m5hal::console::print("\n");
 }
 
 // Line-oriented protocols (NMEA sentences, AT command responses, ...):
@@ -96,88 +122,107 @@ static void readEcho(void)
 static void readLine(void)
 {
     uint8_t line[80] = {};
-    auto r           = uart_rx.readUntil('\n', line, sizeof(line));
+    auto r           = uart.readUntil('\n', line, sizeof(line));
     if (!r.has_value()) {
         printError("uart readUntil", r.error());
         return;
     }
     const size_t n = r.value();
     if (n == 0) {
-        Serial.println("uart readUntil: no line yet");
+        m5hal::console::print("uart readUntil: no line yet\n");
     } else if (line[n - 1] == '\n') {
-        Serial.printf("uart line (%u bytes): ", static_cast<unsigned>(n));
-        Serial.write(line, n);
+        m5hal::console::printf("uart line (%u bytes): ", static_cast<unsigned>(n));
+        m5hal::console::write(line, n);
     } else {
-        Serial.printf("uart partial line (%u bytes, no delimiter yet)\n", static_cast<unsigned>(n));
+        m5hal::console::printf("uart partial line (%u bytes, no delimiter yet)\n", static_cast<unsigned>(n));
     }
 }
 
 void setup()
 {
-    Serial.begin(115200);
-    delay(300);
-    Serial.println();
-    Serial.println("M5HAL HowToUseUART");
-    Serial.printf("TX=%d RX=%d baud=%u\n", PIN_UART_TX, PIN_UART_RX,
-                  static_cast<unsigned>(M5HAL_EXAMPLE_UART_BAUD_RATE));
-    Serial.println("Connect TX to RX to see loopback bytes.");
+    (void)m5hal::console::begin();
+    m5hal::runtime::delayMs(300);
+    m5hal::console::print("\n");
+    m5hal::console::print("M5HAL HowToUseUART\n");
+#if M5HAL_FRAMEWORK_HAS_POSIX
+    m5hal::console::printf("device=%s baud=%u\n", M5HAL_EXAMPLE_UART_DEVICE,
+                           static_cast<unsigned>(M5HAL_EXAMPLE_UART_BAUD_RATE));
+#else
+    m5hal::console::printf("TX=%d RX=%d baud=%u\n", PIN_UART_TX, PIN_UART_RX,
+                           static_cast<unsigned>(M5HAL_EXAMPLE_UART_BAUD_RATE));
+#endif
+    m5hal::console::print("Connect TX to RX to see loopback bytes.\n");
 
-    // Tag-typed pins: either order is correct (no swapped-pin accidents).
-    m5hal::uart::BusConfig bus_cfg{m5hal::uart::Tx{PIN_UART_TX}, m5hal::uart::Rx{PIN_UART_RX}};
+    m5hal::uart::BusConfig bus_cfg;
+#if !M5HAL_FRAMEWORK_HAS_POSIX
+    bus_cfg.setPinTx(PIN_UART_TX).setPinRx(PIN_UART_RX);
+#endif
 
-    // Arduino has no portable default UART object, so select the caller-owned
-    // HardwareSerial through the same acquire name with an explicit policy.
+#if defined(ARDUINO)
+    // The lending code configures the native UART before sharing it.
+#if defined(ARDUINO_ARCH_ESP32)
+    Serial1.begin(M5HAL_EXAMPLE_UART_BAUD_RATE, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX);
+#else
+    Serial1.begin(M5HAL_EXAMPLE_UART_BAUD_RATE, SERIAL_8N1);
+#endif
     auto acquired = m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::borrowed(Serial1));
+#elif M5HAL_FRAMEWORK_HAS_POSIX
+    auto acquired =
+        m5hal::M5_Hal.UART.acquire(bus_cfg, m5hal::native::managed(m5hal::uart::NativePath{M5HAL_EXAMPLE_UART_DEVICE}));
+#else
+    // Keep UART0 available for the ESP-IDF console.
+    auto device      = std::make_shared<m5hal::uart::Bus_espidf>();
+    auto initialized = device->init(bus_cfg, m5hal::native::managed(m5hal::uart::NativePort{UART_NUM_1}));
+    if (!initialized.has_value()) {
+        printError("uart bus init", initialized.error());
+        return;
+    }
+    m5hal::result_t<std::shared_ptr<m5hal::uart::IBus> > acquired{
+        std::shared_ptr<m5hal::uart::IBus>{std::move(device)}};
+#endif
     if (!acquired.has_value()) {
         printError("uart bus acquire", acquired.error());
         return;
     }
     uart_bus = acquired.value();
 
-    acc_cfg.baud_rate             = M5HAL_EXAMPLE_UART_BAUD_RATE;
-    acc_cfg.first_byte_timeout_ms = 20;
-    acc_cfg.inter_byte_timeout_ms = 5;
-    acc_cfg.write_timeout_ms      = 100;
+    auto acc_cfg = m5hal::uart::AccessConfig{}
+                       .setBaudRate(M5HAL_EXAMPLE_UART_BAUD_RATE)
+                       // Wait for the first byte, then for each subsequent byte. On timeout,
+                       // a read succeeds with the bytes received so far, including zero.
+                       .setFirstByteTimeout(m5hal::bus::WaitFor::ms(20))
+                       .setInterByteTimeout(m5hal::bus::WaitFor::ms(5))
+                       // Wait for TX buffer space. On timeout, write returns the bytes accepted
+                       // so far, or TIMEOUT_ERROR if it accepted zero bytes.
+                       .setWriteTimeout(m5hal::bus::WaitFor::ms(100));
 
-    // Bind the reused accessors to the acquired bus once, reporting the exact
-    // setup stage if the bus or configuration is rejected.
-    auto tx_bind = uart_tx.bind(*uart_bus);
-    if (!tx_bind.has_value()) {
-        printError("uart TX bind", tx_bind.error());
+    auto bound = uart.bind(*uart_bus);
+    if (!bound.has_value()) {
+        printError("uart bind", bound.error());
         return;
     }
-    auto tx_config = uart_tx.setConfig(acc_cfg);
-    if (!tx_config.has_value()) {
-        printError("uart TX config", tx_config.error());
-        return;
-    }
-    auto rx_bind = uart_rx.bind(*uart_bus);
-    if (!rx_bind.has_value()) {
-        printError("uart RX bind", rx_bind.error());
-        return;
-    }
-    auto rx_config = uart_rx.setConfig(acc_cfg);
-    if (!rx_config.has_value()) {
-        printError("uart RX config", rx_config.error());
+    auto configured = uart.setConfig(acc_cfg);
+    if (!configured.has_value()) {
+        printError("uart config", configured.error());
         return;
     }
 
     uart_ready = true;
-    writeLine("M5HAL UART hello\r\n");
-    delay(20);
+    writeLineAndWaitForTx("M5HAL UART hello\r\n");
+    m5hal::runtime::delayMs(20);
     readEcho();
 }
 
 void loop()
 {
     if (!uart_ready) {
-        delay(1000);
+        m5hal::runtime::delayMs(1000);
         return;
     }
 
-    const uint32_t now = millis();
+    const uint32_t now = m5hal::runtime::millis();
     if (now - last_send_msec < 2000) {
-        delay(10);
+        m5hal::runtime::delayMs(10);
         return;
     }
     last_send_msec = now;
@@ -185,10 +230,39 @@ void loop()
     char line[48] = {};
     snprintf(line, sizeof(line), "M5HAL UART count=%lu\r\n", static_cast<unsigned long>(tx_counter++));
     writeLine(line);
-    delay(20);
+    m5hal::runtime::delayMs(20);
     if ((tx_counter % 2) == 0) {
         readEcho();  // raw bytes: whatever arrived so far
     } else {
         readLine();  // one line via readUntil (delimiter included)
     }
 }
+
+#if !defined(ARDUINO) && defined(ESP_PLATFORM)
+extern "C" {
+void loopTask(void*)
+{
+    setup();
+    for (;;) {
+        loop();
+    }
+}
+
+void app_main()
+{
+    constexpr auto loop_core = portNUM_PROCESSORS > 1 ? 1 : 0;
+    if (xTaskCreatePinnedToCore(loopTask, "loopTask", 8192, nullptr, 1, nullptr, loop_core) != pdPASS) {
+        (void)m5hal::console::begin();
+        printError("xTaskCreatePinnedToCore", m5hal::error::error_t::OUT_OF_RESOURCE);
+    }
+}
+}
+#elif M5HAL_FRAMEWORK_HAS_POSIX
+int main()
+{
+    setup();
+    for (;;) {
+        loop();
+    }
+}
+#endif

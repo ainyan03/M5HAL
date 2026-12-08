@@ -26,7 +26,7 @@ void expectThreeBusAllocationThenThirdPromotion(View& view, MakeReq make_req)
     EXPECT_EQ(middle.value()->backendKind(), kManagedSw);
     EXPECT_EQ(third.value()->backendKind(), kManagedSw);
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(internal.value()->backendKind(), kManagedHw);
     EXPECT_EQ(internal.value()->controllerId(), 0);
     EXPECT_EQ(middle.value()->backendKind(), kManagedHw);
@@ -41,7 +41,7 @@ void expectThreeBusAllocationThenThirdPromotion(View& view, MakeReq make_req)
     ASSERT_TRUE(third_again.has_value());
     EXPECT_EQ(third_again.value().get(), third.value().get());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(third.value()->backendKind(), kManagedHw);
     EXPECT_EQ(middle.value()->backendKind(), kManagedSw);
     EXPECT_EQ(internal.value()->backendKind(), kManagedHw);
@@ -62,7 +62,7 @@ void expectRequireOverSubscriptionFailsWithoutHalfChange(View& view, MakeReq mak
     ASSERT_TRUE(b.has_value());
     ASSERT_TRUE(c.has_value());
 
-    auto r = view.commitBuses();
+    auto r = view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), error::error_t::OUT_OF_RESOURCE);
     EXPECT_EQ(a.value()->backendKind(), kManagedSw);
@@ -76,12 +76,12 @@ void expectNoHardwareFactoryKeepsEverythingSoftware(View& view, MakeReq make_req
 {
     auto prefer = view.acquire(make_req(0, kManagedPrefer));
     ASSERT_TRUE(prefer.has_value());
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(prefer.value()->backendKind(), kManagedSw);
 
     auto require = view.acquire(make_req(1, kManagedRequire));
     ASSERT_TRUE(require.has_value());
-    auto r = view.commitBuses();
+    auto r = view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), error::error_t::OUT_OF_RESOURCE);
 }
@@ -92,7 +92,7 @@ void expectRequireControllerClaimsSpecificController(View& view, MakeReq make_re
     auto a = view.acquire(make_req(0, bus::requireController(1)));
     ASSERT_TRUE(a.has_value());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(a.value()->backendKind(), kManagedHw);
     EXPECT_EQ(a.value()->controllerId(), 1);
 }
@@ -105,7 +105,7 @@ void expectSoftwareForbidKeepsHardwareOff(View& view, MakeReq make_req)
     ASSERT_TRUE(forced.has_value());
     ASSERT_TRUE(needs.has_value());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(forced.value()->backendKind(), kManagedSw);
     EXPECT_EQ(needs.value()->backendKind(), kManagedHw);
     EXPECT_EQ(view.hardwareInUse(), 1u);
@@ -117,7 +117,7 @@ void expectPreferControllerTakesRequestedWhenFree(View& view, MakeReq make_req)
     auto a = view.acquire(make_req(0, bus::preferController(1)));
     ASSERT_TRUE(a.has_value());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(a.value()->backendKind(), kManagedHw);
     EXPECT_EQ(a.value()->controllerId(), 1);
 }
@@ -130,7 +130,7 @@ void expectPreferControllerFallsBackWhenTaken(View& view, MakeReq make_req)
     ASSERT_TRUE(pinned.has_value());
     ASSERT_TRUE(pref.has_value());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(pinned.value()->controllerId(), 1);
     EXPECT_EQ(pref.value()->backendKind(), kManagedHw);
     EXPECT_EQ(pref.value()->controllerId(), 0);
@@ -186,7 +186,7 @@ void expectDeterministicTieBreakLowestController(View& view, MakeReq make_req)
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
 
-    ASSERT_TRUE(view.commitBuses().has_value());
+    ASSERT_TRUE(view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(first.value()->controllerId(), 0);
     EXPECT_EQ(second.value()->controllerId(), 1);
 }

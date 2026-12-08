@@ -56,8 +56,8 @@ private:
     i2s_chan_handle_t _rx_handle = nullptr;
     int8_t _controller           = -1;
     bool _configured             = false;
-    AccessConfig _applied_cfg;
-    size_t _dma_capacity = 0;
+    AccessConfig _applied_cfg    = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<AccessConfig>();
+    size_t _dma_capacity         = 0;
     std::atomic<size_t> _dma_available{0};
     bus::StreamingRxState _rx_drain_state;
 };

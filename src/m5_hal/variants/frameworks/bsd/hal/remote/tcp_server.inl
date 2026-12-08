@@ -200,7 +200,7 @@ void BsdTcpRemoteServer::teardownSlot(ConnectionSlot& slot)
         // than propagated. The physical pool outlives this slot and keeps any
         // slot whose close failed quarantined, so the next connection cannot
         // re-acquire it.
-        auto released = slot.pool.releaseAll();
+        auto released = slot.handler.resetConnection();
         if (!released.has_value()) {
             M5HAL_DIAG("slot teardown: bus release failed err=%d", static_cast<int>(released.error()));
         }
@@ -209,13 +209,13 @@ void BsdTcpRemoteServer::teardownSlot(ConnectionSlot& slot)
         slot.adapter()->~RemoteServerAdapter();
         slot.adapter_ok = false;
     }
-    slot.dec.setFrameHandler(nullptr, nullptr);
-    slot.enc.releaseAll();
-    slot.dec.releaseAll();
     if (slot.server_ok) {
         slot.server()->~Server();
         slot.server_ok = false;
     }
+    slot.dec.setFrameHandler(nullptr, nullptr);
+    slot.enc.releaseAll();
+    slot.dec.releaseAll();
     slot.stream.close();
     slot.pool    = ServerBusPool{};
     slot.handler = RemoteServerHandler{};

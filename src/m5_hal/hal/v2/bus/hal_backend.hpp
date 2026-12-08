@@ -178,9 +178,9 @@ struct IHalBackend {
     /*!
       @brief Resolve every live bus of one kind from its pending intent.
       @param kind Bus kind to commit (no-op for kinds without an allocator).
-      @param timeout_ms Commit deadline in milliseconds.
+      @param wait Explicit finite or infinite commit wait.
      */
-    virtual result_t<void> commitBuses(types::bus_kind_t kind, uint32_t timeout_ms) = 0;
+    virtual result_t<void> commitBuses(types::bus_kind_t kind, bus::Wait wait) = 0;
 
     /*!
       @brief Close a bus and retire it from the registry.

@@ -96,8 +96,8 @@ public:
     result_t<void> cancelFrame(I2cSegmentToken& token);
     result_t<I2cFrameSegmentsView> peekSegments(uint8_t count) const;
     result_t<void> popSegments(uint8_t count);
-    size_t readable() const;
-    size_t writable() const;
+    [[nodiscard]] size_t readable() const;
+    [[nodiscard]] size_t writable() const;
     bool hasReservation() const;
     result_t<void> cancelReservation();
     result_t<void> setGeneration(uint32_t generation);
@@ -151,7 +151,7 @@ class I2cFrameSourceView {
 public:
     I2cFrameSourceView() = default;
 
-    result_t<I2cFrameView> peekFrame() const;
+    [[nodiscard]] result_t<I2cFrameView> peekFrame() const;
     result_t<void> popFrame();
     size_t readableFrames() const;
 

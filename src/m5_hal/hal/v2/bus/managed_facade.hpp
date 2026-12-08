@@ -26,8 +26,8 @@
   kinds (i2c / spi / uart / i2s / pdm) derive from:
 
   - `FacadeCore<Traits>` — the shared `Bus` spine: backend ownership + `init` +
-    `close` + the query mirror. It only needs a Traits with `IBus`,
-    `IBusConfig`.
+    `close` + the query mirror. Its Traits provide `IBus`, `IBusConfig`,
+    and `MANAGED_ALLOCATION`.
 
   The master kinds (i2c / spi) extend the facade with the intent +
   hot-swap surface:
@@ -37,9 +37,8 @@
     and the swap-under-lock seam the allocation resolver drives).
 
   A kind derives a thin `Bus` from these and supplies a `Traits` struct (see
-  `i2c::BusTraits`). BusView is now a plain class in each kind header,
-  delegating to `bus::IHalBackend`; the public type names (`i2c::Bus`, ...)
-  stay exactly what callers and the compiler see.
+  `i2c::BusTraits`). The per-kind BusViews share `BusViewCore<Traits>`,
+  which delegates to `bus::IHalBackend`.
  */
 namespace m5::hal::v2::bus {
 
@@ -67,7 +66,7 @@ snapshotFacadeCapabilities(const std::atomic<uint32_t>& sequence, const std::ato
         builder = BusCapabilitiesBuilder{};
         builder.setRawFeatureMask(features.load(std::memory_order_relaxed));
         const auto present = limit_present.load(std::memory_order_relaxed);
-        for (uint8_t i = 0; i < 4; ++i) {
+        for (uint8_t i = 0; i < static_cast<uint8_t>(BusLimit::Count); ++i) {
             builder.setRawLimit(i, (present & (uint32_t{1} << i)) != 0, limits[i].load(std::memory_order_relaxed));
         }
         builder.setGeneration(generation.load(std::memory_order_relaxed));
@@ -87,9 +86,8 @@ snapshotFacadeCapabilities(const std::atomic<uint32_t>& sequence, const std::ato
   struct (e.g. `i2c::BusTraits`) next to its `Bus`. The members split by
   facade capability:
 
-  - `FacadeCore<Traits>` (every kind's `Bus` spine) needs only `IBus` and
-    `IBusConfig`. A kind whose `Bus` derives `FacadeCore`
-    directly (uart / i2s) supplies a minimal Traits with just those three.
+  - `FacadeCore<Traits>` needs `IBus`, `IBusConfig`, and `MANAGED_ALLOCATION`.
+    Its `MANAGED_ALLOCATION` flag describes whether the kind supports allocation.
   - `ManagedBusFacade<Traits>` (master kinds) additionally needs
     `MasterAccessConfig`, `MasterAccessor`, `TransferDesc`, `LogicalBusConfig`,
     `applyAdopt`, and `fillLogical`.
@@ -112,12 +110,13 @@ snapshotFacadeCapabilities(const std::atomic<uint32_t>& sequence, const std::ato
       struct Bus;                                           // forward; the facade
       using BusType            = Bus;                        // BusView / LocalKindAdapter
 
+      static constexpr bool MANAGED_ALLOCATION = true;
       static constexpr types::bus_kind_t      KIND          = types::bus_kind_t::I2C;
       static constexpr types::backend_caps_t  CAPS_HARDWARE = i2c::caps::HARDWARE;
 
       static void applyAdopt(IBusConfig& cfg, const LogicalBusConfig& logical);  // logical -> _config pins
       static void fillLogical(LogicalBusConfig& out, const IBusConfig& cfg);     // _config pins -> logical
-      static ResourceKey identityFromConfig(const IBusConfig& cfg);              // BusView typed path
+      static ResourceKey identityFromConfig(const IBusConfig& cfg);              // BusView portable path
       static ResourceKey identityFromLogical(const LogicalBusConfig& req);       // BusView logical path
   };
   @endcode
@@ -289,9 +288,8 @@ protected:
 
       The runtime facade owns the Access lifecycle lock / accessor binding and delegates
       only the data path to its current backend. Most kind-specific facade
-      methods share the same guard: no backend means the operation is not
-      implemented yet; otherwise invoke the backend method. Keeping that shape
-      here avoids re-spelling it in every kind facade.
+      methods share the same guard: return UNSUPPORTED when no backend is
+      attached, otherwise invoke its operation.
      */
     template <class Fn>
     auto forwardBackend(Fn&& fn) -> decltype(fn(std::declval<IBus&>()))
@@ -301,6 +299,18 @@ protected:
             return m5::stl::make_unexpected(m5::hal::v2::error::error_t::UNSUPPORTED);
         }
         return fn(*b);
+    }
+
+    result_t<void> recoverAccessBackend(const OperationRuntime& runtime) override
+    {
+        return forwardBackend([&](IBus& backend) { return this->recoverAccessOn(backend, runtime); });
+    }
+
+    // Kind-specific diagnostic state must follow the same backend lifetime
+    // boundary. Implementations copy values or bind facade-owned counters;
+    // query readers must never retain the swappable backend pointer.
+    virtual void cacheKindBackendMetadata(IBus*)
+    {
     }
 
     // Mirror the live backend's query metadata into the facade atomics. Called
@@ -329,9 +339,10 @@ protected:
             _q_controller.store(bus::IBus::controllerId(), std::memory_order_release);
             _q_maxfreq.store(bus::IBus::maxFrequency(), std::memory_order_release);
         }
+        cacheKindBackendMetadata(_backend.get());
         _q_features.store(detail::BusCapabilitiesBuilder::featureMask(caps), std::memory_order_relaxed);
         _q_limit_present.store(detail::BusCapabilitiesBuilder::limitPresentMask(caps), std::memory_order_relaxed);
-        for (uint8_t i = 0; i < 4; ++i) {
+        for (uint8_t i = 0; i < static_cast<uint8_t>(BusLimit::Count); ++i) {
             _q_limits[i].store(detail::BusCapabilitiesBuilder::limitValue(caps, i), std::memory_order_relaxed);
         }
         if (bump_generation) {
@@ -354,7 +365,7 @@ private:
     std::atomic<uint32_t> _q_sequence{0};
     std::atomic<uint32_t> _q_features{0};
     std::atomic<uint32_t> _q_limit_present{0};
-    std::atomic<uint32_t> _q_limits[4]{};
+    std::atomic<uint32_t> _q_limits[static_cast<uint8_t>(BusLimit::Count)]{};
 };
 
 /*!
@@ -398,7 +409,7 @@ struct ManagedBusFacade : public FacadeCore<Traits>, public IManagedBus {
       the view builds the backend through a factory and hands it here, where
       the facade caches the wiring (for `getConfig`/`probe`) and records the
       acquire intent for the commit-time resolver. Marks the bus as
-      intent-managed so `commitBuses()` may reassign it.
+      intent-managed so `commitBuses(wait)` may reassign it.
      */
     result_t<void> adoptBackend(std::unique_ptr<IBus> backend, const LogicalBusConfig& logical)
     {
@@ -431,10 +442,10 @@ struct ManagedBusFacade : public FacadeCore<Traits>, public IManagedBus {
     /*!
       @brief Whether this bus opted into intent-driven management.
 
-      Only buses acquired through the logical path (`acquire(LogicalBusConfig)`)
-      are managed; a bus pinned to a specific backend through the typed
-      `acquire<CfgT>` / `init<CfgT>` route is NOT managed, so `commitBuses()`
-      leaves its explicitly chosen backend untouched (it never had an intent).
+      Logical acquire records an intent and marks the facade as managed.
+      Portable acquire and direct initialization initially adopt the selected
+      provider. A later logical acquire of the same wiring may opt into
+      management, at which point `commitBuses(wait)` can reassign the backend.
      */
     bool managed(void) const override
     {
@@ -446,9 +457,9 @@ struct ManagedBusFacade : public FacadeCore<Traits>, public IManagedBus {
 
       The commit-time resolver acts on the latest intent, so promoting a bus
       to `requireHardware()` (or demoting to `software()`) is a logical
-      re-acquire followed by `commitBuses()`. `AllocationCore` calls this hook
+      re-acquire followed by `commitBuses(wait)`. `AllocationCore` calls this hook
       under the same short lock used to snapshot a commit's intents;
-      re-tagging also marks a typed-created facade intent-managed. An update
+      re-tagging also marks a portable-acquired facade intent-managed. An update
       after the snapshot belongs to the next commit.
      */
 private:
@@ -522,38 +533,41 @@ public:
     template <class MakeBackend, class RollbackBackend>
     result_t<void> swapBackendWith(uint32_t timeout_ms, bool allow_null, MakeBackend&& make, RollbackBackend&& rollback)
     {
-        MasterAccessConfig sentinel_cfg;
+        auto sentinel_cfg = MasterAccessConfig{};
         MasterAccessor sentinel{*this, sentinel_cfg};
-        return bus::guarded([&] { return this->acquireAccessLock(sentinel, timeout_ms); },
-                            [&]() -> result_t<void> {
-                                if (this->_backend) {
-                                    const auto outcome = this->closeOwnedBackend(*this->_backend);
-                                    if (outcome.disposition != CloseDisposition::Success) {
-                                        if (outcome.disposition == CloseDisposition::PartialOrUnknown) {
-                                            // The sentinel already owns the Access mutex. Mark
-                                            // the facade quarantined before guarded() releases
-                                            // that mutex, so no later Access can observe the
-                                            // uncertain backend as live.
-                                            this->quarantineLifecycleAfterPartialTeardown();
-                                        }
-                                        return m5::stl::make_unexpected(outcome.error_code);
-                                    }
-                                    this->_backend.reset();
-                                }
-                                bus::IBus* raw = make();  // init() runs here, under the lock, old backend already gone
-                                if (raw == nullptr && !allow_null) {
-                                    // The new backend could not be built and the old one is
-                                    // already closed: try to reconstruct it instead of
-                                    // leaving the bus backend-less.
-                                    this->_backend.reset(static_cast<IBus*>(rollback()));
-                                    this->_cacheBackendMeta(true);
-                                    return m5::stl::make_unexpected(m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
-                                }
-                                this->_backend.reset(static_cast<IBus*>(raw));
-                                this->_cacheBackendMeta(true);
-                                return {};
-                            },
-                            [&] { return this->releaseAccessLock(sentinel); });
+        return bus::detail::guardedResult(
+            [&] { return this->acquireAccessLock(sentinel, timeout_ms); },
+            [&]() -> result_t<void> {
+                if (this->_backend) {
+                    const auto outcome = this->closeOwnedBackend(*this->_backend);
+                    if (outcome.disposition != CloseDisposition::Success) {
+                        if (outcome.disposition == CloseDisposition::PartialOrUnknown) {
+                            // The sentinel already owns the Access mutex. Mark
+                            // the facade quarantined before guardedResult() releases
+                            // that mutex, so no later Access can observe the
+                            // uncertain backend as live.
+                            this->quarantineLifecycleAfterPartialTeardown();
+                        }
+                        return m5::stl::make_unexpected(outcome.error_code);
+                    }
+                    this->_backend.reset();
+                }
+                bus::IBus* raw = make();  // init() runs here, under the lock, old backend already gone
+                if (raw == nullptr && !allow_null) {
+                    // The new backend could not be built and the old one is
+                    // already closed: try to reconstruct it instead of
+                    // leaving the bus backend-less.
+                    this->_backend.reset(static_cast<IBus*>(rollback()));
+                    this->resetWireState();
+                    this->_cacheBackendMeta(true);
+                    return m5::stl::make_unexpected(m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
+                }
+                this->_backend.reset(static_cast<IBus*>(raw));
+                this->resetWireState();
+                this->_cacheBackendMeta(true);
+                return {};
+            },
+            [&] { return this->releaseAccessLock(sentinel); });
     }
 
     /*!
@@ -590,9 +604,12 @@ public:
       through a factory (`swapBackendWith`) so init() happens after the old
       close.
      */
-    result_t<void> swapBackend(std::unique_ptr<bus::IBus> new_backend,
-                               uint32_t timeout_ms = types::TIMEOUT_FOREVER) override
+    result_t<void> swapBackend(std::unique_ptr<bus::IBus> new_backend, Wait wait) override
     {
+        auto converted = detail::checkedWaitMilliseconds(wait);
+        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+        const auto timeout_ms = *converted;
+
         if (!new_backend) {
             return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_ARGUMENT);
         }
@@ -612,15 +629,19 @@ public:
       software. A kind whose placeholder is always a software backend never
       reaches this path, so its behaviour is unchanged.
      */
-    result_t<void> swapPending(uint32_t timeout_ms = types::TIMEOUT_FOREVER) override
+    result_t<void> swapPending(Wait wait) override
     {
+        auto converted = detail::checkedWaitMilliseconds(wait);
+        if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+        const auto timeout_ms = *converted;
+
         return swapBackendWith(timeout_ms, /*allow_null=*/true, []() -> bus::IBus* { return nullptr; });
     }
 
 private:
     // Acquire intent, recorded for the commit-time resolver.
     types::AllocationIntent _intent{};  // capability-based allocation request
-    bool _managed = false;              // true => commitBuses() may reassign (logical acquire only)
+    bool _managed = false;              // true => commitBuses(wait) may reassign (logical acquire only)
 };
 
 }  // namespace m5::hal::v2::bus

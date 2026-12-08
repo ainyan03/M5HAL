@@ -32,7 +32,7 @@ constexpr int PIN_UART_RX = 3;  // UART0 RX (USB bridge) on classic ESP32
 constexpr uint32_t BAUD = M5HAL_HIL_UART_ECHO_BAUD_RATE;
 
 m5hal::uart::Bus_arduino uart_bus;
-m5hal::uart::AccessConfig uart_cfg;
+m5hal::uart::AccessConfig uart_cfg{};
 
 }  // namespace
 
@@ -44,20 +44,20 @@ void setup()
     //
     // Enlarge the RX/TX ring buffer (vs the Arduino default 256) so a high-baud
     // burst is absorbed while the echo loop drains it: at 3 Mbaud a 512-byte
-    // burst arrives in ~1.7 ms and would overflow a 256-byte RX ring. The arduino
-    // UART variant honors IBusConfig.{rx,tx}_buffer_size (applied before its
-    // lazy begin()), so no direct Serial.setRxBufferSize() is needed.
+    // burst arrives in ~1.7 ms and would overflow a 256-byte RX ring. The lending code
+    // sets the buffer sizes before starting Serial.
     m5hal::uart::BusConfig bus_cfg;
-    bus_cfg.pin_tx         = PIN_UART_TX;
-    bus_cfg.pin_rx         = PIN_UART_RX;
-    bus_cfg.rx_buffer_size = 2048;
-    bus_cfg.tx_buffer_size = 2048;
+    bus_cfg.pin_tx = PIN_UART_TX;
+    bus_cfg.pin_rx = PIN_UART_RX;
+    Serial.setRxBufferSize(2048);
+    Serial.setTxBufferSize(2048);
+    Serial.begin(BAUD, SERIAL_8N1, bus_cfg.pin_rx, bus_cfg.pin_tx);
     (void)uart_bus.init(bus_cfg, m5hal::native::borrowed(Serial));
 
-    uart_cfg.baud_rate             = BAUD;
-    uart_cfg.first_byte_timeout_ms = 2;
-    uart_cfg.inter_byte_timeout_ms = 1;
-    uart_cfg.write_timeout_ms      = 100;
+    uart_cfg.baud_rate          = BAUD;
+    uart_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(2);
+    uart_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(1);
+    uart_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(100);
 }
 
 void loop()

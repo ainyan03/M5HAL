@@ -54,9 +54,10 @@ protected:
     {
         return _regs->read(encoded_num);
     }
-    void _setPinModeEncoded(uint32_t encoded_num, ::m5::hal::v2::types::gpio_mode_t mode) override
+    ::m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t encoded_num,
+                                                     ::m5::hal::v2::types::gpio_mode_t mode) override
     {
-        lowlevel::setMode(lowlevel::pin(_toLocalPin(encoded_num)), mode);
+        return lowlevel::setMode(lowlevel::pin(_toLocalPin(encoded_num)), mode);
     }
     uint32_t _readPortAll() override
     {

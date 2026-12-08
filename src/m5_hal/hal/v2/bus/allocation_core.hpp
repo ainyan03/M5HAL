@@ -50,7 +50,7 @@ public:
       @brief Re-tag one managed bus, serialized against commit intent snapshots.
 
       A logical re-acquire is excluded only from the short intent-snapshot
-      phase of `commitBuses()`. An update that lands after that snapshot is
+      phase of `commitBuses(wait)`. An update that lands after that snapshot is
       intentionally deferred to the next commit; the current pass threads its
       captured intent through planning and backend construction.
      */
@@ -66,13 +66,13 @@ public:
       promote hot-swap. A software-less kind's placeholder is null, so a
       demoted bus becomes pending instead of software.
      */
-    result_t<void> commitBuses(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
+    result_t<void> commitBuses(bus::Wait wait);
 
     /*!
       @brief Claim a hardware controller OUTSIDE the intent resolver.
 
       For a caller with no `IManagedBus` of its own (e.g. a standalone
-      slave), not the master `acquire()`/`commitBuses()` path. Resolution
+      slave), not the master `acquire()`/`commitBuses(wait)` path. Resolution
       mirrors the resolver's own rules, restricted to the bus-independent
       part (capability + opt-in; there is no bus to run the pin-domain hook
       against): `Require(id)` claims exactly `id` (`OUT_OF_RESOURCE` if busy,
@@ -81,7 +81,7 @@ public:
       default, `intent == {}`) claims the lowest-numbered eligible free
       controller. `forbid & HARDWARE` or an invalid intent is
       `INVALID_ARGUMENT` (a claim is defined as hardware occupancy). A
-      claimed controller survives `commitBuses()`'s `releaseAll()` rebuild
+      claimed controller survives `commitBuses(wait)`'s `releaseAll()` rebuild
       (see `HwControllerPool::releaseAll`) and is reserved out of the
       resolver's `used[]` set for the whole commit. Call only while the
       caller holds no Access or protocol-frame claim for this kind: a concurrent

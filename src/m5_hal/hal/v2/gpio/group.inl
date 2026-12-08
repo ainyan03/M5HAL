@@ -417,6 +417,9 @@ bool GPIOGroup::enterSinkDispatch(WatchSink& cb, void*& ctx)
         _sink_inflight.fetch_add(1, std::memory_order_relaxed);
     }
     const auto id = runtime::currentTaskId();
+    // Unknown identities cannot occupy an empty slot. The inflight counter
+    // still fences unregister until this dispatch has finished.
+    if (id == nullptr) return true;
     service::SpinBackoff backoff;
     for (;;) {
         bool claimed = false;
@@ -439,7 +442,7 @@ void GPIOGroup::exitSinkDispatch()
 {
     const auto id = runtime::currentTaskId();
     for (size_t i = 0; i < kMaxSinkDispatchers; ++i) {
-        if (_sink_dispatch_tasks[i].load(std::memory_order_relaxed) == id) {
+        if (id != nullptr && _sink_dispatch_tasks[i].load(std::memory_order_relaxed) == id) {
             _sink_dispatch_tasks[i].store(nullptr, std::memory_order_relaxed);
             break;
         }
@@ -451,7 +454,7 @@ void GPIOGroup::waitSinkIdle()
 {
     const auto id = runtime::currentTaskId();
     for (size_t i = 0; i < kMaxSinkDispatchers; ++i) {
-        if (_sink_dispatch_tasks[i].load(std::memory_order_acquire) == id) {
+        if (id != nullptr && _sink_dispatch_tasks[i].load(std::memory_order_acquire) == id) {
             return;  // self-unregister (R6): the calling task is itself mid-dispatch
         }
     }

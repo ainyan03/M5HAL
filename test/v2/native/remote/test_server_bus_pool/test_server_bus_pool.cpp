@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
@@ -13,10 +14,11 @@ namespace {
 
 using namespace m5::hal::v2;
 
-#define EXPECT_OK_RESULT(expr)                                                                    \
-    do {                                                                                          \
-        auto m5hal_result = (expr);                                                               \
-        ASSERT_TRUE(m5hal_result.has_value()) << "err=" << error::toString(m5hal_result.error()); \
+#define EXPECT_OK_RESULT(expr)                                                           \
+    do {                                                                                 \
+        auto m5hal_result = (expr);                                                      \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(m5hal_result))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(m5hal_result)); \
     } while (false)
 
 void expectError(const result_t<void>& r, error::error_t expected)
@@ -204,7 +206,7 @@ TEST_F(ServerBusPoolPhysicalSharing, FailedCloseQuarantinesThePhysicalSlotInstea
     // so an accessor of our own standing on the physical bus is enough to
     // make the pool's close fail for real.
     auto* phys_slot = const_cast<remote::PhysI2CSlot*>(firstUsedI2CSlot(phys));
-    i2c::MasterAccessConfig hold_cfg;
+    i2c::MasterAccessConfig hold_cfg{};
     i2c::MasterAccessor holder{phys_slot->bus, hold_cfg};
     EXPECT_OK_RESULT(holder.beginAccess());
 

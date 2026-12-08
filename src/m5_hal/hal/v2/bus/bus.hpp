@@ -15,24 +15,72 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <utility>
+#include <type_traits>
 
 namespace m5::hal::v2::gpio {
 class GPIOGroup;
 }
 namespace m5::hal::v2::service {
 class ServiceRunner;
-}
+uint64_t sharedNowUs();
+}  // namespace m5::hal::v2::service
 namespace m5::hal::v2::memory {
 class Allocator;
 }
 
+namespace m5::hal::v2::i2c {
+struct MasterAccessor;
+}
+namespace m5::hal::v2::spi {
+struct MasterAccessor;
+}
+namespace m5::hal::v2::uart {
+struct TxAccessor;
+struct RxAccessor;
+class Bus_posix;
+class Bus_arduino;
+class Bus_remote;
+class Bus_espidf;
+}  // namespace m5::hal::v2::uart
+namespace m5::hal::v2::i2s {
+struct TxAccessor;
+struct RxAccessor;
+class Bus_remote;
+class Bus_espidf;
+}  // namespace m5::hal::v2::i2s
+namespace m5::hal::v2::pdm {
+struct RxAccessor;
+class Bus_espidf;
+}  // namespace m5::hal::v2::pdm
+namespace m5::hal::v2::remote {
+struct I2CSlot;
+struct SPISlot;
+struct UARTSlot;
+struct I2SSlot;
+struct PDMSlot;
+}  // namespace m5::hal::v2::remote
 /*!
   @namespace m5::hal::v2::bus
   @brief IBus / IAccessor abstractions shared by every kind (I2C, SPI, ...).
  */
 namespace m5::hal::v2::bus {
 
+namespace detail {
+// Internal callers preserve wire metadata and the existing transfer folding.
+// Public endAccess/finish return only the projected operation error.
+struct AccessEnd {
+    template <class Accessor>
+    static EndResult finish(Accessor& accessor)
+    {
+        return accessor.endAccessInternal();
+    }
+};
+}  // namespace detail
+
+template <class Traits>
+struct ManagedBusFacade;
 class BusRegistry;
 struct IHalBackend;
 struct ResourceKey;
@@ -56,6 +104,9 @@ const LocalResourceContext& defaultLocalResources(void);
 struct IBus;
 struct IAccessConfig;
 struct IAccessor;
+namespace detail {
+class ScopedReceiptInterval;
+}
 
 /*! @brief How much backend state a failed close may have changed. */
 enum class CloseDisposition : uint8_t { Success, NoMutation, PartialOrUnknown };
@@ -248,7 +299,7 @@ private:
   point) by convention.
  */
 struct IBusConfig {
-    types::bus_kind_t bus_kind;  ///< Kind tag (`I2C`, `SPI`, ...). Set by the derived ctor.
+    types::bus_kind_t bus_kind;  ///< Fixed by the derived constructor; dispatch relies on this type discriminator.
     types::bus_kind_t getBusKind(void) const
     {
         return bus_kind;
@@ -264,14 +315,47 @@ protected:
 /*!
   @brief Marker base for per-call transfer metadata.
 
-  Each bus kind defines its own derivation (`i2c::ITransferDesc`,
-  `spi::ITransferDesc`, etc.) carrying prefix bytes and per-transfer
+  Each master bus kind defines its own derivation (`i2c::TransferDesc`
+  and `spi::TransferDesc`) carrying prefix bytes and per-transfer
   flags. This base has no virtual hook and no `getBusKind` — it exists
   only as a typed anchor.
  */
 struct ITransferDesc {};
 
 //-------------------------------------------------------------------------
+namespace detail {
+struct AccessConfigFactory {
+private:
+    friend struct ::m5::hal::v2::i2c::MasterAccessor;
+    friend struct ::m5::hal::v2::spi::MasterAccessor;
+    friend struct ::m5::hal::v2::uart::TxAccessor;
+    friend struct ::m5::hal::v2::uart::RxAccessor;
+    friend class ::m5::hal::v2::uart::Bus_posix;
+    friend class ::m5::hal::v2::uart::Bus_arduino;
+    friend class ::m5::hal::v2::uart::Bus_remote;
+    friend class ::m5::hal::v2::uart::Bus_espidf;
+    friend struct ::m5::hal::v2::i2s::TxAccessor;
+    friend struct ::m5::hal::v2::i2s::RxAccessor;
+    friend class ::m5::hal::v2::i2s::Bus_remote;
+    friend class ::m5::hal::v2::i2s::Bus_espidf;
+    friend struct ::m5::hal::v2::pdm::RxAccessor;
+    friend class ::m5::hal::v2::pdm::Bus_espidf;
+    friend struct ::m5::hal::v2::remote::I2CSlot;
+    friend struct ::m5::hal::v2::remote::SPISlot;
+    friend struct ::m5::hal::v2::remote::UARTSlot;
+    friend struct ::m5::hal::v2::remote::I2SSlot;
+    friend struct ::m5::hal::v2::remote::PDMSlot;
+    template <class Traits>
+    friend struct ::m5::hal::v2::bus::ManagedBusFacade;
+    template <class Config>
+    static constexpr Config unconfigured()
+    {
+        Config config;
+        config._configured = false;
+        return config;
+    }
+};
+}  // namespace detail
 /*!
   @brief Abstract base for accessor-side (per-target) configuration.
 
@@ -279,16 +363,36 @@ struct ITransferDesc {};
   returns a field that the derived ctor forwards to this base ctor.
  */
 struct IAccessConfig {
-    types::bus_kind_t bus_kind;
-    types::bus_kind_t getBusKind(void) const
+    types::bus_kind_t bus_kind;  ///< Fixed by the derived constructor for dispatch.
+    types::bus_kind_t getBusKind() const
     {
         return bus_kind;
     }
 
 protected:
-    explicit constexpr IAccessConfig(types::bus_kind_t k) : bus_kind{k}
+    explicit constexpr IAccessConfig(types::bus_kind_t kind) : bus_kind{kind}
     {
     }
+};
+
+/*! @brief Master and stream access configuration with an ownership wait. */
+struct IWaitAccessConfig : public IAccessConfig {
+    Wait lock_wait = detail::kDefaultLockWait;
+
+    /*! @brief Return whether the accessor's configuration was supplied by the caller. */
+    bool configured() const
+    {
+        return _configured;
+    }
+
+protected:
+    explicit constexpr IWaitAccessConfig(types::bus_kind_t kind) : IAccessConfig{kind}
+    {
+    }
+
+private:
+    friend struct detail::AccessConfigFactory;
+    bool _configured = true;
 };
 
 //-------------------------------------------------------------------------
@@ -383,7 +487,7 @@ protected:
 
       Must not be called while an access window is open — the open
       window holds the previous bus's lock. Derivations enforce that
-      (`bind` returns `INVALID_ARGUMENT`) before delegating here.
+      (`bind` returns `INVALID_STATE`) before delegating here.
 
       `bind` takes the bus by reference, so the accessor borrows it without
       owning it: any prior co-ownership (`_owner`, from a shared_ptr ctor) is
@@ -400,12 +504,34 @@ protected:
     }
 
     template <class Context, class BeginHook>
-    result_t<void> _beginOperationAccess(Context& context, uint32_t timeout_ms, OperationMode mode,
-                                         BeginHook&& begin_hook);
+    result_t<void> _beginOneShot(Context& context, BeginHook&& begin)
+    {
+        const auto started_us = service::sharedNowUs();
+        auto begun            = begin();
+        if (begun.has_value()) context.runtime.limitQueueWait(started_us, context.config.lock_wait);
+        return begun;
+    }
+
+    template <class Context, class BeginHook>
+    result_t<void> _beginSlaveOperationAccess(Context& context, std::optional<Wait> wait, BeginHook&& begin_hook);
+
+    template <class Context, class BeginHook>
+    result_t<void> _beginOperationAccess(Context& context, Wait wait, OperationMode mode, BeginHook&& begin_hook);
 
     template <class Context, class LockHook, class UnlockHook, class BeginHook>
-    result_t<void> _beginOperationAccess(Context& context, uint32_t timeout_ms, OperationMode mode,
-                                         LockHook&& lock_hook, UnlockHook&& unlock_hook, BeginHook&& begin_hook);
+    result_t<void> _beginOperationAccess(Context& context, Wait wait, OperationMode mode, LockHook&& lock_hook,
+                                         UnlockHook&& unlock_hook, BeginHook&& begin_hook,
+                                         const OperationRuntime* interval = nullptr,
+                                         bool use_slave_preparation_wait  = false);
+
+    template <class Context, class BeginHook>
+    result_t<void> _beginOperationAccess(Context& context, uint32_t timeout_ms, OperationMode mode, BeginHook&& hook)
+    {
+        if (timeout_ms == types::TIMEOUT_FOREVER) {
+            return _beginOperationAccess(context, Wait{WaitForever{}}, mode, std::forward<BeginHook>(hook));
+        }
+        return _beginOperationAccess(context, Wait{WaitFor::ms(timeout_ms)}, mode, std::forward<BeginHook>(hook));
+    }
 
     template <class Context, class EndHook>
     result_t<void> _endOperationAccess(Context& context, uint32_t timeout_ms, EndHook&& end_hook);
@@ -413,6 +539,11 @@ protected:
     template <class Context, class EndHook, class UnlockHook>
     result_t<void> _endOperationAccess(Context& context, uint32_t timeout_ms, EndHook&& end_hook,
                                        UnlockHook&& unlock_hook);
+
+    template <class Context, class EndHook, class UnlockHook>
+    EndResult _endTransferAccess(Context& context, EndHook&& end_hook, UnlockHook&& unlock_hook);
+    template <class Context, class EndHook>
+    EndResult _endTransferAccess(Context& context, EndHook&& end_hook);
 
     bool _inOperationAccess() const
     {
@@ -427,7 +558,41 @@ protected:
     // nullptr unless this accessor is one half of a combined accessor (see
     // lockPeer() above).
     IAccessor* _lock_peer = nullptr;
+
+private:
+    friend class detail::ScopedReceiptInterval;
+    const OperationRuntime* _receipt_interval = nullptr;
 };
+
+namespace detail {
+// The remote protocol owns an interval beginning at receipt, rather than at
+// local acquisition. Preserve that cap without changing the public lock wait.
+class ScopedReceiptInterval {
+public:
+    ScopedReceiptInterval(IAccessor& accessor, const OperationRuntime& interval)
+        : _accessor{accessor}, _previous{accessor._receipt_interval}
+    {
+        _accessor._receipt_interval = &interval;
+    }
+    ~ScopedReceiptInterval()
+    {
+        _accessor._receipt_interval = _previous;
+    }
+    ScopedReceiptInterval(const ScopedReceiptInterval&)            = delete;
+    ScopedReceiptInterval& operator=(const ScopedReceiptInterval&) = delete;
+
+    static void rebase(IAccessor& accessor, OperationRuntime& runtime, uint64_t start, Wait budget)
+    {
+        const auto* receipt = accessor._receipt_interval;
+        runtime.started_us  = receipt != nullptr ? receipt->started_us : start;
+        runtime.budget      = receipt != nullptr ? receipt->budget : budget;
+    }
+
+private:
+    IAccessor& _accessor;
+    const OperationRuntime* _previous;
+};
+}  // namespace detail
 
 //-------------------------------------------------------------------------
 /*!
@@ -475,7 +640,7 @@ public:
     // Those overloads cannot be represented by one kind-generic virtual init;
     // direct concrete/facade buses therefore declare non-virtual init methods.
     // The result_t return matches other fallible public commands, so callers
-    // use `if (auto r = bus.init(cfg); !r) ...` uniformly.
+    // use `if (auto r = bus.init(cfg); !r.has_value()) ...` uniformly.
 
     // Backend query API. These describe HOW the bus is
     // currently driven, so a holder can react to a hot-swap (e.g. a
@@ -598,6 +763,13 @@ protected:
     virtual result_t<void> acquireAccessLock(IAccessor& owner, uint32_t timeout_ms = types::TIMEOUT_FOREVER);
     virtual result_t<void> releaseAccessLock(IAccessor& owner);
 
+    // Finite preparation allowance for slave backends without a tighter bound.
+    // 100 ms leaves several scheduler ticks for internal work on the usual RTOS configurations.
+    virtual WaitFor _slavePreparationWait() const
+    {
+        return WaitFor::ms(100);
+    }
+
     /*!
       @brief Access-poison for an unknown lock state (a mutex unlock failed).
 
@@ -616,61 +788,165 @@ protected:
         _access_broken.store(true, std::memory_order_release);
     }
 
+    void markWireStuck();
+    void resetWireState();
+    result_t<void> recoverAccess(OperationRuntime& runtime);
+    virtual result_t<void> recoverAccessBackend(const OperationRuntime& runtime);
+    static result_t<void> recoverAccessOn(IBus& backend, const OperationRuntime& runtime)
+    {
+        return backend.recoverAccessBackend(runtime);
+    }
+
     runtime::Mutex _mutex;             // always embedded; backs the Access lock
     IAccessor* _lock_owner = nullptr;  // nullptr = not currently locked
+    std::atomic<void*> _lock_task{nullptr};
 
 private:
     friend struct IAccessor;
     std::atomic<bool> _access_broken{false};
+    // Bit 0 is the unusable state. The generation protects a new failure
+    // from being cleared by a recovery on another channel already in flight.
+    std::atomic<uint32_t> _wire_state{0};
 };
 
+template <class Context, class EndHook, class UnlockHook>
+EndResult IAccessor::_endTransferAccess(Context& context, EndHook&& end_hook, UnlockHook&& unlock_hook)
+{
+    if (!_operation_active) {
+        return EndResult::failure(error::error_t::INVALID_STATE, EndState::NotRun);
+    }
+    context.runtime.beginClose();
+    context.runtime.ending       = EndState::Unknown;
+    context.runtime.ending_error = error::error_t::OK;
+    context.runtime.stage        = TransferStage::Unknown;
+    auto ended                   = detail::combineEndResults(end_hook(context), context.runtime.peer_end);
+    // Publish before releasing ownership so the next Access sees the failure
+    // before it can perform I/O. The completed data transfer is safe to keep.
+    if (ended.ending() == EndState::Stuck) _bus->markWireStuck();
+    _operation_active = false;
+    auto unlocked     = unlock_hook();
+    if (!unlocked.has_value()) {
+        const auto unlock_end = EndResult::failure(error::error_t::OK, EndState::Stuck, unlocked.error());
+        context.runtime.state |= OperationStateFlags::Broken;
+        _bus->markAccessBroken();
+        return detail::combineEndResults(ended, unlock_end);
+    }
+    return ended;
+}
+template <class Context, class EndHook>
+EndResult IAccessor::_endTransferAccess(Context& context, EndHook&& end_hook)
+{
+    return _endTransferAccess(context, std::forward<EndHook>(end_hook), [&] { return _bus->releaseAccessLock(*this); });
+}
+
 template <class Context, class BeginHook>
-result_t<void> IAccessor::_beginOperationAccess(Context& context, uint32_t timeout_ms, OperationMode mode,
-                                                BeginHook&& begin_hook)
+result_t<void> IAccessor::_beginSlaveOperationAccess(Context& context, std::optional<Wait> wait, BeginHook&& begin_hook)
+{
+    if (wait.has_value()) {
+        return _beginOperationAccess(context, *wait, OperationMode::Slave, std::forward<BeginHook>(begin_hook));
+    }
+    // Another listening period holds the lock until its owner stops reception, so try once.
+    return _beginOperationAccess(
+        context, WaitFor::us(0), OperationMode::Slave,
+        [&](uint32_t timeout_ms) -> result_t<void> {
+            auto locked = _bus->acquireAccessLock(*this, timeout_ms);
+            if (!locked.has_value() && locked.error() == error::error_t::TIMEOUT_ERROR) {
+                return m5::stl::make_unexpected(error::error_t::BUSY);
+            }
+            return locked;
+        },
+        [&] { return _bus->releaseAccessLock(*this); }, std::forward<BeginHook>(begin_hook), nullptr, true);
+}
+
+template <class Context, class BeginHook>
+result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, OperationMode mode, BeginHook&& begin_hook)
 {
     return _beginOperationAccess(
-        context, timeout_ms, mode, [&](uint32_t remaining_ms) { return _bus->acquireAccessLock(*this, remaining_ms); },
+        context, wait, mode, [&](uint32_t remaining_ms) { return _bus->acquireAccessLock(*this, remaining_ms); },
         [&] { return _bus->releaseAccessLock(*this); }, std::forward<BeginHook>(begin_hook));
 }
 
 template <class Context, class LockHook, class UnlockHook, class BeginHook>
-result_t<void> IAccessor::_beginOperationAccess(Context& context, uint32_t timeout_ms, OperationMode mode,
-                                                LockHook&& lock_hook, UnlockHook&& unlock_hook, BeginHook&& begin_hook)
+result_t<void> IAccessor::_beginOperationAccess(Context& context, Wait wait, OperationMode mode, LockHook&& lock_hook,
+                                                UnlockHook&& unlock_hook, BeginHook&& begin_hook,
+                                                const OperationRuntime* interval, bool use_slave_preparation_wait)
 {
     if (_operation_active) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    if constexpr (std::is_base_of_v<IWaitAccessConfig, std::decay_t<decltype(context.config)>>) {
+        M5HAL_ASSERT(context.config.configured(), "accessor has no valid configuration (setConfig() first)");
+        if (!context.config.configured()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
     }
     M5HAL_ASSERT(_bus != nullptr, "accessor is not bound to a bus (bind() it first)");
     if (_bus == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    context.runtime.begin(runtime::millis(), timeout_ms, mode);
+    OperationRuntime acquisition;
+    acquisition.begin(interval != nullptr ? interval->started_us : service::sharedNowUs(),
+                      interval != nullptr ? interval->budget : wait, mode);
+    if (!detail::waitFitsMilliseconds(acquisition.budget) ||
+        (_receipt_interval != nullptr && !detail::waitFitsMilliseconds(_receipt_interval->budget))) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
     if (_bus->accessBroken()) {
         context.runtime.state |= OperationStateFlags::Broken;
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
 
-    auto locked = lock_hook(remainingTimeout(context.runtime, runtime::millis()));
+    context.runtime.begin(service::sharedNowUs(), WaitForever{}, mode);
+    context.runtime.stage = TransferStage::Lock;
+    auto lock_ms          = remainingTimeout(acquisition, service::sharedNowUs());
+    if (_receipt_interval != nullptr) {
+        const auto receipt_ms = remainingTimeout(*_receipt_interval, service::sharedNowUs());
+        if (receipt_ms == 0) return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        if (lock_ms == types::TIMEOUT_FOREVER || receipt_ms < lock_ms) lock_ms = receipt_ms;
+    }
+    auto locked = lock_hook(lock_ms);
     if (!locked.has_value()) {
         return locked;
     }
-    if (_bus->accessBroken()) {
-        auto unlocked = unlock_hook();
-        context.runtime.state |= OperationStateFlags::Broken;
-        if (!unlocked.has_value()) {
-            _bus->markAccessBroken();
-        }
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    auto begun = begin_hook(context);
-    if (!begun.has_value()) {
+    auto roll_back = [&](error::error_t status) -> result_t<void> {
         auto unlocked = unlock_hook();
         if (!unlocked.has_value()) {
             context.runtime.state |= OperationStateFlags::Broken;
+            context.runtime.ending       = EndState::Stuck;
+            context.runtime.ending_error = unlocked.error();
             _bus->markAccessBroken();
         }
-        return begun;
+        return m5::stl::make_unexpected(status);
+    };
+    if (_bus->accessBroken()) {
+        context.runtime.state |= OperationStateFlags::Broken;
+        return roll_back(error::error_t::INVALID_STATE);
     }
+    if (_receipt_interval != nullptr && remainingTimeout(*_receipt_interval, service::sharedNowUs()) == 0) {
+        return roll_back(error::error_t::TIMEOUT_ERROR);
+    }
+    // An implicit slave start gets a separate backend budget after the lock.
+    // Explicit waits share their deadline with backend preparation.
+    const auto now             = service::sharedNowUs();
+    context.runtime.started_us = now;
+    context.runtime.budget =
+        use_slave_preparation_wait ? _bus->_slavePreparationWait() : remainingWait(acquisition, now);
+    if (_receipt_interval != nullptr) {
+        context.runtime.budget = detail::shorterWait(context.runtime.budget, remainingWait(*_receipt_interval, now));
+    }
+    auto recovered = _bus->recoverAccess(context.runtime);
+    if (!recovered.has_value()) return roll_back(recovered.error());
+
+    context.runtime.stage = TransferStage::Begin;
+    auto begun            = begin_hook(context);
+    if (!begun.has_value()) {
+        if (context.runtime.ending == EndState::Stuck) _bus->markWireStuck();
+        return roll_back(begun.error());
+    }
+    // Local I/O has no Access-wide deadline. Retain only the received
+    // protocol admission cap where an older peer supplied one.
+    detail::ScopedReceiptInterval::rebase(*this, context.runtime, service::sharedNowUs(), WaitForever{});
+    context.runtime.stage = TransferStage::Unknown;
     context.runtime.state |= OperationStateFlags::BackendStarted;
     _operation_active = true;
     return {};
@@ -690,18 +966,32 @@ result_t<void> IAccessor::_endOperationAccess(Context& context, uint32_t timeout
     if (!_operation_active) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    context.runtime.beginClose(runtime::millis(), timeout_ms);
-    auto ended        = end_hook(context);
+    context.runtime.beginClose();
+    // Slave lifecycles retain their separately chosen close budget. Keep the
+    // Access origin immutable and pass this stack-owned budget down explicitly.
+    OperationRuntime close_budget;
+    const Wait wait = timeout_ms == types::TIMEOUT_FOREVER ? Wait{WaitForever{}} : Wait{WaitFor::ms(timeout_ms)};
+    close_budget.begin(service::sharedNowUs(), wait, OperationMode::Slave);
+    close_budget.beginClose();
+    auto ended = [&] {
+        if constexpr (std::is_invocable_v<EndHook, Context&, const OperationRuntime&>) {
+            return end_hook(context, close_budget);
+        } else {
+            return end_hook(context);
+        }
+    }();
     _operation_active = false;
     auto unlocked     = unlock_hook();
     if (!unlocked.has_value()) {
+        context.runtime.ending       = EndState::Stuck;
+        context.runtime.ending_error = unlocked.error();
         context.runtime.state |= OperationStateFlags::Broken;
         _bus->markAccessBroken();
     }
     if (!ended.has_value()) {
-        return ended;
+        return detail::accessEndResult(ended);
     }
-    return unlocked;
+    return detail::accessEndResult(unlocked);
 }
 
 //-------------------------------------------------------------------------
@@ -712,30 +1002,33 @@ result_t<void> IAccessor::_endOperationAccess(Context& context, uint32_t timeout
   lifecycle is called by static dispatch. `IAccessor` intentionally has no
   type-erased lifecycle because it cannot carry a bus-kind `OperationContext`.
   Use CTAD:
-  `ScopedAccess guard{tx_accessor};` deduces the accessor type. Master /
-  single-channel accessors deduce to themselves and behave exactly as before.
+  `ScopedAccess guard{tx_accessor};` deduces the accessor type. This also
+  works with slave accessors that expose the same lifecycle. Call `finish()`
+  to observe the result. The destructor closes an active Access and discards
+  the result. For asynchronous SPI TX, declare buffers and Sources before
+  the guard or call `finish()` while they are still alive.
 
   Sugar methods borrow an already-active Access instead of opening a nested
   one. Both move and copy are deleted because the scope is not meant to
-  outlive its lexical block. An acquisition failure is observed via
-  `has_error()` / `error()`.
-
-  Polarity: success = `scope.ok()` (== `!scope.has_error()`). There is
-  deliberately no `operator bool` - "truthy scope = acquired" and
-  "truthy = has error" are both plausible readings, so the check must
-  spell the polarity out; `ok()` makes the positive check explicit.
-  `error()` is `OK` exactly when `has_error()` is false.
+  outlive its lexical block. Use `has_value()` to check whether the guard
+  owns an active Access. The check is explicit. `error()` reports the
+  acquisition result, and `finish()` reports the result of closing the Access.
+  A refused close leaves the guard responsible while the accessor remains in Access.
  */
 template <class Accessor>
 class ScopedAccess {
 public:
-    explicit ScopedAccess(Accessor& accessor, uint32_t timeout_ms = types::TIMEOUT_FOREVER) : _accessor{&accessor}
+    template <class A = Accessor,
+              std::enable_if_t<std::is_same_v<decltype(std::declval<A&>().endAccess()), result_t<void>>, int> = 0>
+    explicit ScopedAccess(Accessor& accessor) : _accessor{&accessor}
     {
-        auto r = _accessor->beginAccess(timeout_ms);
-        if (!r.has_value()) {
-            _error    = r.error();
-            _accessor = nullptr;  // dtor will not call endAccess
-        }
+        captureBegin(_accessor->beginAccess());
+    }
+    template <class A = Accessor,
+              std::enable_if_t<std::is_same_v<decltype(std::declval<A&>().endAccess()), result_t<void>>, int> = 0>
+    ScopedAccess(Accessor& accessor, Wait wait) : _accessor{&accessor}
+    {
+        captureBegin(_accessor->beginAccess(wait));
     }
     ~ScopedAccess()
     {
@@ -748,44 +1041,48 @@ public:
     ScopedAccess(ScopedAccess&&)                 = delete;
     ScopedAccess& operator=(ScopedAccess&&)      = delete;
 
-    result_t<void> finish(uint32_t timeout_ms = 1000)
+    result_t<void> finish()
     {
         if (_accessor == nullptr) {
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
-        auto ended = endWithTimeout(*_accessor, timeout_ms, 0);
-        _accessor  = nullptr;
-        if (!ended.has_value()) {
-            _error = ended.error();
+        auto ended = detail::accessEndResult(_accessor->endAccess());
+        if (!stillInAccess(*_accessor, 0)) {
+            _accessor = nullptr;
         }
         return ended;
     }
 
-    bool has_error(void) const
+    /*! @brief Check whether this guard still owns the Access it acquired. */
+    bool has_value() const
     {
-        return error::isError(_error);
+        return _accessor != nullptr;
     }
-    /*! @brief Success view: `true` when the scope acquired (== `!has_error()`). */
-    bool ok(void) const
-    {
-        return !has_error();
-    }
+    /*! @brief Return the acquisition error (always negative), or OK if acquisition succeeded. */
     m5::hal::v2::error::error_t error(void) const
     {
         return _error;
     }
 
 private:
-    template <class T>
-    static auto endWithTimeout(T& accessor, uint32_t timeout_ms, int) -> decltype(accessor.endAccess(timeout_ms))
+    template <class A>
+    static auto stillInAccess(A& accessor, int) -> decltype(static_cast<bool>(accessor.inAccess()))
     {
-        return accessor.endAccess(timeout_ms);
+        return static_cast<bool>(accessor.inAccess());
     }
 
-    template <class T>
-    static result_t<void> endWithTimeout(T& accessor, uint32_t, long)
+    // Lifecycle-only types can still use the guard with the original close behavior.
+    static bool stillInAccess(Accessor&, long)
     {
-        return accessor.endAccess();
+        return false;
+    }
+
+    void captureBegin(const result_t<void>& result)
+    {
+        if (!result.has_value()) {
+            _error    = detail::accessFailureCode(result.error());
+            _accessor = nullptr;
+        }
     }
 
     Accessor* _accessor                = nullptr;
@@ -799,16 +1096,18 @@ private:
   `hal.<KIND>.acquire(cfg)`. `BusGroup` is a utility for upper layers
   (board-support packages) that want to publish slot-numbered wiring.
 
-  The HAL neither creates nor owns buses — the user does (the v2
-  ownership model). What a board-support layer still needs is a place
-  to PUBLISH its wiring: "slot 1 is the SD bus, slot 2 is the LCD bus".
-  A `BusGroup` is that place, one per kind on `M5_Hal` (`M5_Hal.SPI`,
-  ...), with the same shape as `GPIOGroup::addGPIO`:
+  A board-support layer can keep a separate `BusGroup` to publish
+  references to the buses it already owns.
 
   @code
-  static m5::hal::v2::spi::Bus spi_bus;             // user-owned
-  M5_Hal.SPI.addBus(&spi_bus, 1);                   // publish
-  auto* bus = M5_Hal.SPI.getBus(1);                 // look up (nullptr = empty)
+  static m5::hal::v2::spi::Bus spi_bus;
+  static m5::hal::v2::spi::BusGroup buses;
+  auto published = buses.addBus(&spi_bus, 1);
+  if (!published.has_value()) {
+      // Report published.error().
+      return;
+  }
+  auto* bus = buses.getBus(1);  // nullptr for an empty slot
   @endcode
 
   - **Aliasing is natural**: registering the SAME pointer in several
@@ -883,21 +1182,20 @@ private:
     BusT* _slots[kSlotCount] = {};
 };
 
+namespace detail {
 /*!
   @brief Run `body` bracketed by `begin` / `end` with the shared
          release-error policy.
 
-  The policy every accessor sugar method follows: a `begin` failure
-  returns immediately (nothing to release), the `body` error wins over
-  an `end` error, but a clean body must not hide a broken release —
-  depth-counter corruption would otherwise go unnoticed. `end` always
-  runs once `begin` succeeded, even when the body failed.
+  Used by backend replacement. A `begin` failure returns immediately.
+  Once `begin` succeeds, `end` always runs. Prefer a `body` error, otherwise
+  report a failed `end` so callers can observe an unsuccessful unlock.
 
   All three callables return a `result_t`; the body's result type is
   the call's result type.
  */
 template <typename BeginFn, typename BodyFn, typename EndFn>
-auto guarded(BeginFn&& begin, BodyFn&& body, EndFn&& end) -> decltype(body())
+auto guardedResult(BeginFn&& begin, BodyFn&& body, EndFn&& end) -> decltype(body())
 {
     auto b = begin();
     if (!b.has_value()) {
@@ -913,6 +1211,8 @@ auto guarded(BeginFn&& begin, BodyFn&& body, EndFn&& end) -> decltype(body())
     }
     return result;
 }
+
+}  // namespace detail
 
 }  // namespace m5::hal::v2::bus
 

@@ -43,8 +43,9 @@ protected:
     {
         return encoded_num < 32 && ((_levels >> encoded_num) & 1u) != 0;
     }
-    void _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
+    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
     {
+        return {};
     }
     v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -283,7 +284,7 @@ protected:
     RecordingPort _port{_log};
     RecordingGPIO _gpio{_port};
     v2::spi::Bus_software _bus;
-    v2::spi::MasterAccessConfig _mcfg;
+    v2::spi::MasterAccessConfig _mcfg{};
 };
 
 TEST_F(SoftwareSpiPolicy, StalledSourceAbortsWithUnderflow)
@@ -321,7 +322,7 @@ TEST_F(SoftwareSpiPolicy, HalfDuplexZeroLendSinkDegradesToWriteOnly)
     // The zero-lend degrade fires right at the half-duplex tx->rx phase
     // boundary (enterRxPhase happens inside the same acquireChunk call).
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -341,7 +342,7 @@ TEST_F(SoftwareSpiPolicy, FullDuplexShortLendSinkReceivesAllOverlapBytes)
     ShortLendSink sink{2};
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     // Paired clipping: the short lend re-reserves per chunk, so the sink
@@ -367,7 +368,7 @@ TEST_F(SoftwareSpiPolicy, FullDuplexZeroLendSinkDegradesToWriteOnly)
     ShortLendSink sink{0};
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -387,7 +388,7 @@ TEST_F(SoftwareSpiPolicy, CommitErrorStillAdvancesClockedTx)
     FailingCommitSink sink;
 
     v2::bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(v2::spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);

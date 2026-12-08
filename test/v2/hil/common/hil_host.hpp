@@ -63,11 +63,11 @@ inline uint32_t baudEnv(uint32_t fallback = 115200)
 // A timing profile generous enough to cover the echo round-trip latency.
 inline uart::AccessConfig ioConfig(uint32_t baud)
 {
-    uart::AccessConfig cfg;
-    cfg.baud_rate             = baud;
-    cfg.first_byte_timeout_ms = 300;
-    cfg.inter_byte_timeout_ms = 50;
-    cfg.write_timeout_ms      = 500;
+    uart::AccessConfig cfg{};
+    cfg.baud_rate          = baud;
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(300);
+    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(50);
+    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(500);
     return cfg;
 }
 
@@ -123,11 +123,11 @@ inline bool openSynced(uart::Bus_posix& bus, const char* port, uint32_t baud)
         (void)::ioctl(fd, TIOCMBIC, &bits);
     }
 
-    uart::AccessConfig sync_cfg;
-    sync_cfg.baud_rate             = baud;
-    sync_cfg.first_byte_timeout_ms = 150;
-    sync_cfg.inter_byte_timeout_ms = 30;
-    sync_cfg.write_timeout_ms      = 300;
+    uart::AccessConfig sync_cfg{};
+    sync_cfg.baud_rate          = baud;
+    sync_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(150);
+    sync_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(30);
+    sync_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(300);
     uart::TxAccessor tx{bus, sync_cfg};
     uart::RxAccessor rx_dev{bus, sync_cfg};
 

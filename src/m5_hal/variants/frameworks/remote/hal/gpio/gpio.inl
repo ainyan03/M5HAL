@@ -74,10 +74,10 @@ bool Port_remote::_readPinEncoded(uint32_t pin_mask)
     return (_cached.load(std::memory_order_relaxed) & pin_mask) != 0;
 }
 
-void Port_remote::_setPinModeEncoded(uint32_t pin_mask, types::gpio_mode_t mode)
+result_t<void> Port_remote::_setPinModeEncoded(uint32_t pin_mask, types::gpio_mode_t mode)
 {
     if (_session == nullptr) {
-        return;
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto local    = _toLocalPin(pin_mask);
     auto gpio_num = types::makeGpioNumber(_device_slot, local);
@@ -90,12 +90,18 @@ void Port_remote::_setPinModeEncoded(uint32_t pin_mask, types::gpio_mode_t mode)
         r = enc.end();
     }
     if (!r.has_value()) {
-        return;
+        return r;
     }
     remote::RemoteSessionHandle::Lease lease{*_session};
-    if (lease) {
-        (void)lease.session().request({script_buf, script.written()});
+    if (!lease) {
+        return m5::stl::make_unexpected(lease.error());
     }
+    auto& session = lease.session();
+    auto sent     = session.request({script_buf, script.written()});
+    if (!sent.has_value()) {
+        return m5::stl::make_unexpected(sent.error());
+    }
+    return remote::detail::decodeResponseStatus(session.lastResponse());
 }
 
 uint32_t Port_remote::_readPortAll()

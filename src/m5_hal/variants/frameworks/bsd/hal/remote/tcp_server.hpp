@@ -28,6 +28,8 @@ class BsdTcpRemoteServer {
 public:
     static constexpr size_t kMaxConnections = M5HAL_CONFIG_REMOTE_TCP_MAX_CONNECTIONS;
 
+    /// Create or bind per-connection accessors when registering static buses.
+    /// Multiple connections may share a physical bus through separate accessors.
     using connection_setup_fn_t = result_t<void> (*)(void* ctx, Server& server);
 
     ~BsdTcpRemoteServer();
@@ -40,6 +42,8 @@ public:
       @brief Register a per-connection setup callback, run right after a
       new `Server` is constructed for an accepted socket (e.g. to call
       `server.setGPIOGroup(...)`).
+
+      Static SPI registrations must use accessors dedicated to that connection.
 
       `activateSlot()` calls `wireConnection()` after this callback returns,
       which (re-)installs the built-in `ServerBusPool::handler` as the

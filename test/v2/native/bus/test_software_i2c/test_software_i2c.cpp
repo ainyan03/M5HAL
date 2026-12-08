@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 // Scaffolding for the software (bit-bang) I2C bus native gtest.
 // `RecordingPort` (a minimal `gpio::IPort` that records caller events
 // in order) plus tests that confirm `software::Bus::init` and the
@@ -46,16 +47,18 @@
 
 namespace {
 
-#define ASSERT_SERVICE_OK(expression)                                                                \
-    do {                                                                                             \
-        const auto result_ = (expression);                                                           \
-        ASSERT_TRUE(result_.has_value()) << "err=" << m5::hal::v2::error::toString(result_.error()); \
+#define ASSERT_SERVICE_OK(expression)                                                            \
+    do {                                                                                         \
+        const auto result_ = (expression);                                                       \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                                \
+            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_SERVICE_OK(expression)                                                                \
-    do {                                                                                             \
-        const auto result_ = (expression);                                                           \
-        EXPECT_TRUE(result_.has_value()) << "err=" << m5::hal::v2::error::toString(result_.error()); \
+#define EXPECT_SERVICE_OK(expression)                                                            \
+    do {                                                                                         \
+        const auto result_ = (expression);                                                       \
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(result_))                                \
+            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_SERVICE_RUN(expression, expected_progress)                                            \
@@ -87,13 +90,7 @@ m5::hal::v2::result_t<m5::hal::v2::bus::TransferTotals> transferThroughAccessor(
         return m5::stl::make_unexpected(begun.error());
     }
     auto transferred = accessor.transfer(desc, src, tx_len, dst, rx_len);
-    auto ended       = accessor.endAccess();
-    if (!transferred.has_value()) {
-        return transferred;
-    }
-    if (!ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
+    (void)accessor.endAccess();
     return transferred;
 }
 
@@ -160,10 +157,11 @@ protected:
                            m5::hal::v2::types::gpio_mode_t::Input});
         return _read_value;
     }
-    void _setPinModeEncoded(uint32_t encoded_num, m5::hal::v2::types::gpio_mode_t mode) override
+    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t encoded_num, m5::hal::v2::types::gpio_mode_t mode) override
     {
         _events.push_back(
             {static_cast<m5::hal::v2::types::gpio_number_t>(encoded_num), EventKind::SetMode, false, mode});
+        return {};
     }
     m5::hal::v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -298,7 +296,7 @@ TEST(SoftwareI2CMasterTiming, ConvertsFreqToNsecHalfPeriod)
 {
     using m5::variants::frameworks::software::hal::v2::i2c::detail::MasterTiming;
 
-    m5::hal::v2::i2c::MasterAccessConfig cfg;
+    m5::hal::v2::i2c::MasterAccessConfig cfg{};
 
     cfg.freq      = 100000;
     auto standard = MasterTiming::fromConfig(cfg);
@@ -320,23 +318,58 @@ TEST(SoftwareI2CMasterTiming, RejectsInvalidFreqAndStoresTimeoutUsec)
 {
     using m5::variants::frameworks::software::hal::v2::i2c::detail::MasterTiming;
 
-    m5::hal::v2::i2c::MasterAccessConfig cfg;
+    m5::hal::v2::i2c::MasterAccessConfig cfg{};
 
     cfg.freq          = 0;
     auto invalid_freq = MasterTiming::fromConfig(cfg);
     ASSERT_FALSE(invalid_freq.has_value());
     EXPECT_EQ(invalid_freq.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 
-    cfg.freq            = 100000;
-    cfg.wire_timeout_ms = 5000;
-    auto long_timeout   = MasterTiming::fromConfig(cfg);
+    cfg.freq          = 100000;
+    cfg.stall_limit   = ::m5::hal::v2::bus::WaitFor::ms(5000);
+    auto long_timeout = MasterTiming::fromConfig(cfg);
     ASSERT_TRUE(long_timeout.has_value());
     EXPECT_EQ(long_timeout->timeout, 5000000u);
 
-    cfg.wire_timeout_ms = 0xFFFFFFFFu;
-    auto max_timeout    = MasterTiming::fromConfig(cfg);
-    ASSERT_TRUE(max_timeout.has_value());
-    EXPECT_EQ(max_timeout->timeout, MasterTiming::kMaxUsec);
+    cfg.stall_limit  = ::m5::hal::v2::bus::WaitFor::ms(0xFFFFFFFFu);
+    auto max_timeout = MasterTiming::fromConfig(cfg);
+    ASSERT_FALSE(max_timeout.has_value());
+    EXPECT_EQ(max_timeout.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+}
+
+TEST(SoftwareI2CMasterTiming, StallLimitIsIndependentAndOmissionDefaultsToThirtyFiveMilliseconds)
+{
+    using namespace m5::variants::frameworks::software::hal::v2::i2c::detail;
+    namespace bus = m5::hal::v2::bus;
+    m5::hal::v2::i2c::Bus_software backend;
+    auto maximum = backend.maxStallLimit();
+    ASSERT_TRUE(maximum.has_value()) << m5::hal::v2::error::toString(maximum.error());
+    m5::hal::v2::i2c::MasterAccessConfig cfg{};
+    cfg.stall_limit = *maximum;
+    auto equal      = MasterTiming::fromConfig(cfg);
+    ASSERT_TRUE(equal.has_value()) << m5::hal::v2::error::toString(equal.error());
+    EXPECT_EQ(equal->timeout, maximum->microseconds());
+    cfg.stall_limit = bus::WaitFor::us(maximum->microseconds() + 1);
+    auto above      = MasterTiming::fromConfig(cfg);
+    ASSERT_FALSE(above.has_value());
+    EXPECT_EQ(above.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
+    cfg.stall_limit.reset();
+    auto omitted = MasterTiming::fromConfig(cfg);
+    ASSERT_TRUE(omitted.has_value()) << m5::hal::v2::error::toString(omitted.error());
+    // Omitted stall_limit follows the SMBus tTIMEOUT upper bound (35 ms).
+    constexpr uint32_t kDefaultUs = M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US;
+    static_assert(kDefaultUs == 35000u, "native tests build with the shipped default");
+    EXPECT_EQ(omitted->timeout, kDefaultUs);
+    FakeMasterLineDriver lines;
+    lines.scl_read_high = false;
+    MasterServiceTiming clock;
+    clock.reset(0);
+    EXPECT_EQ(clock.waitClockHigh(lines, *omitted, kDefaultUs - 1), MasterServiceTiming::ClockWaitResult::Waiting);
+    EXPECT_EQ(clock.waitClockHigh(lines, *omitted, kDefaultUs), MasterServiceTiming::ClockWaitResult::Timeout);
+    cfg.stall_limit = bus::WaitFor::us(0);
+    auto immediate  = MasterTiming::fromConfig(cfg);
+    ASSERT_TRUE(immediate.has_value()) << m5::hal::v2::error::toString(immediate.error());
+    EXPECT_EQ(clock.waitClockHigh(lines, *immediate, 0), MasterServiceTiming::ClockWaitResult::Timeout);
 }
 
 TEST(SoftwareI2CMasterStartCondition, AdvancesByNsecTicks)
@@ -879,10 +912,10 @@ TEST(SoftwareIBus, TransferRecordsPinEventsViaPrefix)
     EXPECT_FALSE(scl_port.events().empty());
     EXPECT_FALSE(sda_port.events().empty());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x68;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x68;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     // The prefix bytes go directly into the `TransferDesc` inline buffer.
     m5::hal::v2::i2c::TransferDesc desc;
@@ -914,8 +947,8 @@ TEST(SoftwareIBus, TransferRejectsInvalidFrequency)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(rec.scl(), rec.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr = 0x68;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address  = 0x68;
     acc_cfg.freq     = 0;
 
     auto r = transferThroughAccessor(bus, acc_cfg, m5::hal::v2::i2c::TransferDesc{}, nullptr, 0, nullptr, 0);
@@ -935,10 +968,10 @@ TEST(SoftwareIBus, TransferRecordsPinEventsViaSource)
     auto init_result = bus.init(bus_cfg);
     EXPECT_TRUE(init_result.has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x68;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x68;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     // Push tx bytes through a MemorySource to exercise the Source path.
     const uint8_t tx_bytes[] = {0xBB, 0xCC};
@@ -971,10 +1004,10 @@ TEST(SoftwareIBus, ProbeProducesWireActivity)
     auto init_result = bus.init(bus_cfg);
     EXPECT_TRUE(init_result.has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
@@ -1008,13 +1041,13 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareAcksProbe)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
     auto r = accessor.probe();
-    EXPECT_TRUE(r.has_value());
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
 }
 
 TEST(SoftwareIBus, AccessorTransferWaitsForItsOwnCompletion)
@@ -1037,19 +1070,19 @@ TEST(SoftwareIBus, AccessorTransferWaitsForItsOwnCompletion)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t tx[] = {0x10, 0x11, 0x12, 0x13};
     ASSERT_TRUE(accessor.beginAccess().has_value());
     auto totals = accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{tx, sizeof(tx)},
                                     m5::hal::v2::data::DataSpan{});
-    ASSERT_TRUE(totals.has_value());
-    EXPECT_EQ(totals->tx, sizeof(tx));
-    EXPECT_EQ(totals->rx, size_t{0});
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->tx, sizeof(tx));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->rx, size_t{0});
     EXPECT_FALSE(accessor.transferBusy());
     EXPECT_EQ(m5::hal::v2::M5_Hal.Services.size(), 0u);
     EXPECT_TRUE(accessor.endAccess().has_value());
@@ -1077,21 +1110,21 @@ TEST(SoftwareIBus, AccessorTransferFailsWhenServiceRunnerIsFull)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t tx[] = {0x10, 0x11, 0x12, 0x13};
     ASSERT_TRUE(accessor.beginAccess().has_value());
     auto started = accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{tx, sizeof(tx)},
                                      m5::hal::v2::data::DataSpan{});
-    ASSERT_FALSE(started.has_value());
-    EXPECT_EQ(started.error(), m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(started));
+    EXPECT_EQ(m5hal_test_support::resultOperation(started), m5::hal::v2::error::error_t::OUT_OF_RESOURCE);
     EXPECT_FALSE(accessor.transferBusy());
 
-    EXPECT_TRUE(accessor.endAccess().has_value());
+    auto ended = accessor.endAccess();
     EXPECT_EQ(m5::hal::v2::M5_Hal.Services.size(), m5::hal::v2::service::ServiceRunner::kMaxServices);
     (void)fillers;
 }
@@ -1116,10 +1149,10 @@ TEST(SoftwareIBus, ConsecutiveAccessorTransfersReturnIndividualTotals)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t first[]  = {0x20, 0x21};
@@ -1129,13 +1162,13 @@ TEST(SoftwareIBus, ConsecutiveAccessorTransfersReturnIndividualTotals)
     auto first_totals =
         accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{first, sizeof(first)},
                           m5::hal::v2::data::DataSpan{});
-    ASSERT_TRUE(first_totals.has_value());
-    EXPECT_EQ(first_totals->tx, sizeof(first));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(first_totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(first_totals)->tx, sizeof(first));
     auto second_totals =
         accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{second, sizeof(second)},
                           m5::hal::v2::data::DataSpan{});
-    ASSERT_TRUE(second_totals.has_value());
-    EXPECT_EQ(second_totals->tx, sizeof(second));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(second_totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(second_totals)->tx, sizeof(second));
     EXPECT_TRUE(accessor.endAccess().has_value());
     EXPECT_EQ(m5::hal::v2::M5_Hal.Services.size(), 0u);
     EXPECT_EQ(responder.received(), std::vector<uint8_t>({0x20, 0x21, 0x30}));
@@ -1206,10 +1239,10 @@ TEST(SoftwareIBus, StalledSourceAbortsWithUnderflowAfterStop)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t payload[] = {0x51, 0x52};
@@ -1217,8 +1250,8 @@ TEST(SoftwareIBus, StalledSourceAbortsWithUnderflowAfterStop)
 
     const size_t stops_before = slave.stopCount();
     auto written              = accessor.write(source, 5);
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), m5::hal::v2::error::error_t::BUFFER_UNDERFLOW);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultOperation(written), m5::hal::v2::error::error_t::BUFFER_UNDERFLOW);
     // The stall was detected mid-transaction (ADDR|W and the first chunk
     // already clocked out), so the abort must still terminate the open
     // transaction with STOP (§master 側の終端責務) -- the slave observes
@@ -1247,10 +1280,10 @@ TEST(SoftwareIBus, ClosedShortSourceIsANaturalShortWrite)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t payload[] = {0x61, 0x62};
@@ -1260,8 +1293,8 @@ TEST(SoftwareIBus, ClosedShortSourceIsANaturalShortWrite)
     // that runs dry is a natural short transfer -- success with the actual
     // sent count, mirroring test_i2c_seam's ShortSourceTruncatesTotals.
     auto written = accessor.write(source, 5);
-    ASSERT_TRUE(written.has_value());
-    EXPECT_EQ(written.value(), sizeof(payload));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), sizeof(payload));
     EXPECT_EQ(responder.received(), std::vector<uint8_t>({0x61, 0x62}));
 }
 
@@ -1461,10 +1494,10 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareReceivesWriteBytes)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     const uint8_t tx_bytes[] = {0x12, 0x34};
     m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
@@ -1497,11 +1530,11 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareSupportsWriteThenReadWithRestart)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+    acc_cfg.use_restart = true;
 
     uint8_t rx_bytes[2] = {};
     m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx_bytes, sizeof(rx_bytes)}};
@@ -1536,10 +1569,10 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareSupportsReadOnly)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     uint8_t rx_bytes[2] = {};
     m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx_bytes, sizeof(rx_bytes)}};
@@ -1576,11 +1609,11 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareSupportsWriteThenReadWithoutRestart)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = false;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+    acc_cfg.use_restart = false;
 
     uint8_t rx_bytes[2] = {};
     m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx_bytes, sizeof(rx_bytes)}};
@@ -1613,15 +1646,15 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareNacksAddressMismatch)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x43;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x43;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     auto r = accessor.probe();
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::I2C_NO_ACK);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultOperation(r), m5::hal::v2::error::error_t::I2C_NO_ACK);
     EXPECT_TRUE(slave.received().empty());
 }
 
@@ -1646,10 +1679,10 @@ TEST(SoftwareIBus, VirtualSlaveBusesShareBusByAddress)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x43;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x43;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     const uint8_t tx_bytes[] = {0x33, 0x44};
     m5::hal::v2::data::MemorySource tx_src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
@@ -1685,10 +1718,10 @@ TEST(SoftwareIBus, VirtualSlaveBusSoftwareObservesFinalReadNack)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     uint8_t rx_bytes[2] = {};
     m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx_bytes, sizeof(rx_bytes)}};
@@ -1740,10 +1773,10 @@ TEST(QueuedSoftwareI2cSlave, LongMasterWriteRoundTripsThroughQueuedRx)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(kStreamWireTimeoutMs);
 
     // 256 distinct-ish bytes (value != index so a misordered/wrapped store is
     // caught positionally).
@@ -1784,10 +1817,10 @@ TEST(QueuedSoftwareI2cSlave, VeryLongMasterWriteHasNoPerTransactionLimit)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(kStreamWireTimeoutMs);
 
     std::vector<uint8_t> payload(kStreamLen);
     for (size_t i = 0; i < payload.size(); ++i) {
@@ -1833,10 +1866,10 @@ TEST(QueuedSoftwareI2cSlave, LongMasterReadStreamsReplyThroughQueuedTx)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = kStreamWireTimeoutMs;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(kStreamWireTimeoutMs);
 
     std::vector<uint8_t> rx(kReplyLen);
     m5::hal::v2::data::MemorySink rx_sink{m5::hal::v2::data::DataSpan{rx.data(), rx.size()}};
@@ -1873,17 +1906,17 @@ TEST(SoftwareI2CMasterSourceSink, WriteSourceSendsBytes)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t tx_bytes[] = {0x12, 0x34};
     m5::hal::v2::data::MemorySource src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
 
     auto r = accessor.write(src, sizeof(tx_bytes));
-    ASSERT_TRUE(r.has_value());  // result_t<size_t>: this test only needs success.
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));  // result_t<size_t>: this test only needs success.
 
     const std::vector<uint8_t> expected{0x12, 0x34};
     EXPECT_EQ(slave.received(), expected);
@@ -1908,18 +1941,18 @@ TEST(SoftwareI2CMasterSourceSink, ReadSinkReceivesBytes)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     uint8_t rx_buf[2] = {};
     m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx_buf, sizeof(rx_buf)}};
 
     auto r = accessor.read(sink, sizeof(rx_buf));
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(*r, size_t{2});
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), size_t{2});
     EXPECT_EQ(rx_buf[0], 0xDE);
     EXPECT_EQ(rx_buf[1], 0xAD);
 }
@@ -1941,10 +1974,10 @@ TEST(SoftwareI2CMasterSourceSink, WriteRegisterTypedSourceSendsPrefix)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     static constexpr uint8_t REG = 0xF4;
@@ -1952,7 +1985,7 @@ TEST(SoftwareI2CMasterSourceSink, WriteRegisterTypedSourceSendsPrefix)
     m5::hal::v2::data::MemorySource src{m5::hal::v2::data::ConstDataSpan{payload, sizeof(payload)}};
 
     auto r = accessor.writeRegister(REG, src, sizeof(payload));
-    ASSERT_TRUE(r.has_value());  // result_t<size_t>: this test only needs success.
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));  // result_t<size_t>: this test only needs success.
 
     // Wire carries: register prefix then payload bytes.
     const std::vector<uint8_t> expected{REG, 0xAA, 0xBB};
@@ -1976,10 +2009,10 @@ TEST(SoftwareI2CMasterSourceSink, WriteRegisterLiteralSourceSendsPrefix)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     const uint8_t payload[] = {0xCC, 0xDD};
@@ -1987,7 +2020,7 @@ TEST(SoftwareI2CMasterSourceSink, WriteRegisterLiteralSourceSendsPrefix)
 
     // Signed-literal overload: address width from register_address_bytes (default 0 → 1 byte).
     auto r = accessor.writeRegister(0xA0, src, sizeof(payload));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
 
     const std::vector<uint8_t> expected{0xA0, 0xCC, 0xDD};
     EXPECT_EQ(slave.received(), expected);
@@ -2013,11 +2046,11 @@ TEST(SoftwareI2CMasterSourceSink, ReadRegisterTypedSinkReceivesData)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+    acc_cfg.use_restart = true;
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     static constexpr uint8_t REG = 0x10;
@@ -2025,8 +2058,8 @@ TEST(SoftwareI2CMasterSourceSink, ReadRegisterTypedSinkReceivesData)
     m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx_buf, sizeof(rx_buf)}};
 
     auto r = accessor.readRegister(REG, sink, sizeof(rx_buf));
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(*r, size_t{2});
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), size_t{2});
 
     // Responder observes the register address byte in the write phase.
     const std::vector<uint8_t> expected_written{REG};
@@ -2054,11 +2087,11 @@ TEST(SoftwareI2CMasterSourceSink, ReadRegisterLiteralSinkReceivesData)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    acc_cfg.use_restart     = true;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+    acc_cfg.use_restart = true;
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     uint8_t rx_buf[2] = {};
@@ -2066,8 +2099,8 @@ TEST(SoftwareI2CMasterSourceSink, ReadRegisterLiteralSinkReceivesData)
 
     // Signed-literal overload: address width from register_address_bytes (default 0 → 1 byte).
     auto r = accessor.readRegister(0x20, sink, sizeof(rx_buf));
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(*r, size_t{2});
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), size_t{2});
 
     const std::vector<uint8_t> expected_written{0x20};
     EXPECT_EQ(responder.received(), expected_written);
@@ -2092,10 +2125,10 @@ TEST(SoftwareI2CMasterSourceSink, WriteCapsBytesAtLen)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     // Source has 8 bytes; the len cap must limit the wire to exactly 4.
@@ -2103,7 +2136,7 @@ TEST(SoftwareI2CMasterSourceSink, WriteCapsBytesAtLen)
     m5::hal::v2::data::MemorySource src{m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}};
 
     auto r = accessor.write(src, 4);
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
 
     // Only the first 4 bytes reach the wire; the remaining 4 are not sent.
     const std::vector<uint8_t> expected{0x00, 0x01, 0x02, 0x03};
@@ -2130,10 +2163,10 @@ TEST(SoftwareI2CMasterSourceSink, ReadCapsBytesAtLen)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     // Sink has 8-byte backing; the len cap must stop the master after 4 bytes.
@@ -2141,8 +2174,8 @@ TEST(SoftwareI2CMasterSourceSink, ReadCapsBytesAtLen)
     m5::hal::v2::data::MemorySink sink{m5::hal::v2::data::DataSpan{rx_buf, sizeof(rx_buf)}};
 
     auto r = accessor.read(sink, 4);
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(*r, size_t{4});
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), size_t{4});
 
     // Exactly 4 bytes committed into the backing buffer.
     EXPECT_EQ(sink.written(), size_t{4});
@@ -2188,10 +2221,10 @@ TEST(SoftwareI2CMasterSourceSink, ReadWithShortReserveSinkReceivesAllBytesAcross
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     // 8-byte backing buffer for a RingFIFO sink. Pre-position the write
@@ -2214,8 +2247,9 @@ TEST(SoftwareI2CMasterSourceSink, ReadWithShortReserveSinkReceivesAllBytesAcross
     // contiguous bytes remaining before the ring wraps (a "short
     // reserve"), forcing TransferState into a second chunk.
     auto r = accessor.read(ring.sink(), tx_bytes.size());
-    ASSERT_TRUE(r.has_value()) << "err=" << m5::hal::v2::error::toString(r.error());
-    EXPECT_EQ(*r, tx_bytes.size());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r)) << "err="
+                               << m5::hal::v2::error::toString(m5hal_test_support::resultError(r));
+    EXPECT_EQ(*m5hal_test_support::resultValuePointer(r), tx_bytes.size());
 
     // Drain the ring and confirm every requested byte arrived, in order,
     // across the (necessarily two) chunks.
@@ -2487,16 +2521,51 @@ TEST(SoftwareIBus, VirtualOpenDrainBusReportsTimeoutWhenSclHeldLow)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = 1;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(1);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    auto r = accessor.probe();
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    auto begun = accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << ::m5::hal::v2::error::toString(begun.error());
+    auto r = accessor.write(m5::hal::v2::data::ConstDataSpan{});
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultError(r), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(accessor.transferBusy());
+    auto ended = accessor.endAccess();
+    EXPECT_EQ(m5hal_test_support::resultError(ended), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(m5::hal::v2::M5_Hal.Services.size(), 0u);
+}
+
+TEST(SoftwareIBus, DefaultStallStillBoundsWireAndStopCleanup)
+{
+    using namespace service_proto;
+
+    ScopedServiceRunnerClear clear_services;
+    VirtualOpenDrainBus lines;
+    lines.slavePullSclLow(true);
+
+    VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
+    VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
+    ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
+
+    m5::hal::v2::i2c::Bus_software bus;
+    ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
+
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address  = 0x42;
+    acc_cfg.freq     = 100000;
+    m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
+
+    auto begun = accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << ::m5::hal::v2::error::toString(begun.error());
+    auto r = accessor.write(m5::hal::v2::data::ConstDataSpan{});
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultError(r), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_FALSE(accessor.transferBusy());
+    auto ended = accessor.endAccess();
+    EXPECT_EQ(m5hal_test_support::resultError(ended), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(m5::hal::v2::M5_Hal.Services.size(), 0u);
 }
 
@@ -2514,15 +2583,30 @@ TEST(SoftwareIBus, VirtualOpenDrainBusReportsBusErrorWhenSdaHeldLowAtStop)
     m5::hal::v2::i2c::Bus_software bus;
     ASSERT_TRUE(bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    auto r = accessor.probe();
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::I2C_BUS_ERROR);
+    auto begun = accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << m5::hal::v2::error::toString(begun.error());
+    uint8_t value = 0xFF;
+    auto r = accessor.read(&value, 1);
+    ASSERT_TRUE(r.has_value()) << m5::hal::v2::error::toString(r.error());
+    EXPECT_EQ(r.value(), 1u);
+    EXPECT_EQ(value, 0u);
+    auto ended = accessor.endAccess();
+    EXPECT_EQ(m5hal_test_support::resultError(ended), m5::hal::v2::error::error_t::I2C_BUS_ERROR);
+    m5::hal::v2::i2c::MasterAccessor next{bus, acc_cfg};
+    const auto blocked = next.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error(), m5::hal::v2::error::error_t::I2C_BUS_ERROR);
+    lines.slavePullSdaLow(false);
+    const auto recovered = next.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
+    ASSERT_TRUE(recovered.has_value()) << m5::hal::v2::error::toString(recovered.error());
+    const auto finished = next.endAccess();
+    ASSERT_TRUE(finished.has_value()) << m5::hal::v2::error::toString(finished.error());
 }
 
 // ---------------------------------------------------------------------------
@@ -2548,56 +2632,66 @@ public:
         const m5::hal::v2::i2c::TransferDesc& desc, m5::hal::v2::data::Source* tx, size_t tx_len,
         m5::hal::v2::data::Sink* rx, size_t rx_len) override
     {
-        auto* owner     = &m5::hal::v2::bus::OperationSlot::contextOwner(context);
-        const auto& cfg = context.config;
-        ++transfer_count;
-        last_cfg                        = cfg;
-        last_desc                       = desc;
-        last_tx_was_set                 = (tx != nullptr);
-        last_rx_was_set                 = (rx != nullptr);
-        last_owner_in_transaction       = false;
-        last_owner_in_transaction_known = (owner != nullptr);
-        if (owner != nullptr) {
-            last_owner_in_transaction = static_cast<const m5::hal::v2::i2c::MasterAccessor*>(owner)->inAccess();
-        }
-        last_totals.clear();
-        if (tx) {
-            // Drain the tx source and stash the bytes into the observation buffer.
-            size_t remaining = tx_len;
-            while (!tx->eof() && remaining > 0) {
-                auto peeked = tx->peek(remaining);
-                if (!peeked.has_value() || peeked.value().size == 0) break;
-                auto span = peeked.value().first(remaining);
-                for (size_t i = 0; i < span.size && tx_recorded.size() < 32; ++i) {
-                    tx_recorded.push_back(span.data[i]);
-                }
-                auto adv = tx->advance(span.size);
-                if (!adv.has_value()) break;
-                remaining -= span.size;
-                last_totals.tx += span.size;
+        auto result = [&]() -> m5::hal::v2::result_t<void> {
+            auto* owner     = &m5::hal::v2::bus::OperationSlot::contextOwner(context);
+            const auto& cfg = context.config;
+            ++transfer_count;
+            last_cfg                        = cfg;
+            last_desc                       = desc;
+            last_tx_was_set                 = (tx != nullptr);
+            last_rx_was_set                 = (rx != nullptr);
+            last_owner_in_transaction       = false;
+            last_owner_in_transaction_known = (owner != nullptr);
+            if (owner != nullptr) {
+                last_owner_in_transaction = static_cast<const m5::hal::v2::i2c::MasterAccessor*>(owner)->inAccess();
             }
-        }
-        if (rx && rx_len > 0) {
-            auto rsv = rx->reserve(rx_len);
-            if (rsv.has_value() && rsv.value().size > 0) {
-                auto span = rsv.value().first(rx_len);
-                // Fill every byte with `fake_rx_byte`.
-                for (size_t i = 0; i < span.size; ++i) {
-                    span.data[i] = fake_rx_byte;
+            last_totals.clear();
+            if (tx) {
+                // Drain the tx source and stash the bytes into the observation buffer.
+                size_t remaining = tx_len;
+                while (!tx->eof() && remaining > 0) {
+                    auto peeked = tx->peek(remaining);
+                    if (!peeked.has_value() || peeked.value().size == 0) break;
+                    auto span = peeked.value().first(remaining);
+                    for (size_t i = 0; i < span.size && tx_recorded.size() < 32; ++i) {
+                        tx_recorded.push_back(span.data[i]);
+                    }
+                    auto adv = tx->advance(span.size);
+                    if (!adv.has_value()) break;
+                    remaining -= span.size;
+                    last_totals.tx += span.size;
                 }
-                (void)rx->commit(span.size);
-                last_totals.rx += span.size;
             }
-        }
-        return {};
+            if (rx && rx_len > 0) {
+                auto rsv = rx->reserve(rx_len);
+                if (rsv.has_value() && rsv.value().size > 0) {
+                    auto span = rsv.value().first(rx_len);
+                    if (fake_rx.data != nullptr) span = span.first(fake_rx.size);
+                    for (size_t i = 0; i < span.size; ++i) {
+                        span.data[i] = fake_rx.data != nullptr ? fake_rx.data[i] : fake_rx_byte;
+                    }
+                    (void)rx->commit(span.size);
+                    last_totals.rx += span.size;
+                }
+            }
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
     m5::hal::v2::result_t<m5::hal::v2::bus::TransferTotals> waitTransferBackend(
         m5::hal::v2::bus::OperationContext<m5::hal::v2::i2c::MasterAccessConfig>& context) override
     {
-        (void)context;
-        auto totals = last_totals;
-        last_totals.clear();
-        return totals;
+        auto result = [&]() -> m5::hal::v2::result_t<m5::hal::v2::bus::TransferTotals> {
+            (void)context;
+            auto totals = last_totals;
+            last_totals.clear();
+            return totals;
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 
     const m5::hal::v2::bus::IAccessor* lockOwner(void) const
@@ -2614,7 +2708,7 @@ public:
         return releaseAccessLock(owner);
     }
     size_t transfer_count = 0;
-    m5::hal::v2::i2c::MasterAccessConfig last_cfg;
+    m5::hal::v2::i2c::MasterAccessConfig last_cfg{};
     m5::hal::v2::i2c::TransferDesc last_desc;
     bool last_tx_was_set                 = false;
     bool last_rx_was_set                 = false;
@@ -2623,14 +2717,15 @@ public:
     m5::hal::v2::bus::TransferTotals last_totals;
     std::vector<uint8_t> tx_recorded;
     uint8_t fake_rx_byte = 0;
+    m5::hal::v2::data::ConstDataSpan fake_rx{};
 };
 
 m5::hal::v2::i2c::MasterAccessConfig makeAcc(uint16_t addr)
 {
-    m5::hal::v2::i2c::MasterAccessConfig acc;
-    acc.i2c_addr        = addr;
-    acc.freq            = 100000;
-    acc.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc{};
+    acc.address     = addr;
+    acc.freq        = 100000;
+    acc.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     return acc;
 }
 
@@ -2650,7 +2745,7 @@ TEST(BusLock, LockSetsOwnerUnlockClears)
     EXPECT_EQ(bus.lockOwner(), nullptr);
 }
 
-TEST(BusLock, SecondLockTimesOut)
+TEST(BusLock, SameTaskSecondLockIsRejected)
 {
     StubBus bus;
     auto acc_cfg = makeAcc(0x10);
@@ -2659,11 +2754,10 @@ TEST(BusLock, SecondLockTimesOut)
 
     ASSERT_TRUE(bus.testAcquire(a1).has_value());
 
-    // The default timeout now waits forever; pass a small finite budget
-    // so the contention check stays deterministic.
+    // A task cannot wait for the lock it already owns through another accessor.
     auto r = bus.testAcquire(a2, 10);
     EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.lockOwner(), &a1);  // The owner is unchanged.
 
     (void)bus.testRelease(a1);
@@ -2727,8 +2821,8 @@ TEST(AccessorAccess, EndAccessWithoutBeginFails)
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     auto r = accessor.endAccess();
-    EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultOperation(r), m5::hal::v2::error::error_t::INVALID_STATE);
 }
 
 TEST(AccessorAccess, TransfersInsideAccessKeepLockAndReturnPerIoTotals)
@@ -2746,18 +2840,18 @@ TEST(AccessorAccess, TransfersInsideAccessKeepLockAndReturnPerIoTotals)
                                m5::hal::v2::data::DataSpan{});
     auto r = accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{},
                                m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
-    EXPECT_TRUE(w.has_value());
-    EXPECT_TRUE(r.has_value());
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(w));
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.transfer_count, 2u);
     EXPECT_EQ(bus.lockOwner(), &accessor);
     EXPECT_TRUE(accessor.inAccess());
 
-    ASSERT_TRUE(w.has_value());
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(w->tx, sizeof(tx));
-    EXPECT_EQ(w->rx, 0u);
-    EXPECT_EQ(r->tx, 0u);
-    EXPECT_EQ(r->rx, sizeof(rx));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(w));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(w)->tx, sizeof(tx));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(w)->rx, 0u);
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(r)->tx, 0u);
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(r)->rx, sizeof(rx));
     ASSERT_TRUE(accessor.endAccess().has_value());
     EXPECT_EQ(bus.lockOwner(), nullptr);
 }
@@ -2773,7 +2867,7 @@ TEST(AccessorBind, UnboundThenBindRunsNormally)
     ASSERT_TRUE(accessor.bind(bus).has_value());
     EXPECT_TRUE(accessor.isBound());
 
-    ASSERT_TRUE(accessor.beginAccess(10).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10)).has_value());
     EXPECT_EQ(bus.lockOwner(), &accessor);
     ASSERT_TRUE(accessor.endAccess().has_value());
     EXPECT_EQ(bus.lockOwner(), nullptr);
@@ -2788,7 +2882,7 @@ TEST(AccessorBind, RebindMovesToTheNewBus)
     ASSERT_TRUE(accessor.bind(bus_a).has_value());
     ASSERT_TRUE(accessor.bind(bus_b).has_value());  // rebind outside a window is fine
 
-    ASSERT_TRUE(accessor.beginAccess(10).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10)).has_value());
     EXPECT_EQ(bus_b.lockOwner(), &accessor);
     EXPECT_EQ(bus_a.lockOwner(), nullptr);
     (void)accessor.endAccess();
@@ -2800,7 +2894,7 @@ TEST(AccessorBind, BindIsRejectedWhileAWindowIsOpen)
     StubBus bus_b;
     m5::hal::v2::i2c::MasterAccessor accessor{bus_a, makeAcc(0x10)};
 
-    ASSERT_TRUE(accessor.beginAccess(10).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10)).has_value());
     auto r = accessor.bind(bus_b);
     EXPECT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_STATE);
@@ -2814,7 +2908,7 @@ TEST(AccessorBind, BindIsRejectedWhileAWindowIsOpen)
 TEST(AccessorBindDeathTest, UnboundWindowOpenAssertsInDebug)
 {
     m5::hal::v2::i2c::MasterAccessor accessor{makeAcc(0x10)};  // never bound
-    EXPECT_DEATH({ (void)accessor.beginAccess(10); }, "not bound to a bus");
+    EXPECT_DEATH({ (void)accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10)); }, "not bound to a bus");
 }
 
 TEST(ScopedAccess, AcquiresAndReleasesAtScopeExit)
@@ -2825,8 +2919,7 @@ TEST(ScopedAccess, AcquiresAndReleasesAtScopeExit)
 
     {
         m5::hal::v2::bus::ScopedAccess scope{accessor};
-        EXPECT_FALSE(scope.has_error());
-        EXPECT_TRUE(scope.ok());  // positive view == !has_error()
+        EXPECT_TRUE(scope.has_value());
         EXPECT_EQ(bus.lockOwner(), &accessor);
         EXPECT_TRUE(accessor.inAccess());
     }
@@ -2841,20 +2934,19 @@ TEST(ScopedAccess, FailureLeavesBusUnlocked)
     m5::hal::v2::i2c::MasterAccessor blocker{bus, acc_cfg};
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    ASSERT_TRUE(blocker.beginAccess(10).has_value());
+    ASSERT_TRUE(blocker.beginAccess(::m5::hal::v2::bus::WaitFor::ms(10)).has_value());
 
     {
-        // Finite budget: the default would wait forever on the blocker.
-        m5::hal::v2::bus::ScopedAccess scope{accessor, 10};
-        EXPECT_TRUE(scope.has_error());
-        EXPECT_FALSE(scope.ok());  // positive view == !has_error()
-        EXPECT_EQ(scope.error(), m5::hal::v2::error::error_t::TIMEOUT_ERROR);
+        // Same-task ownership conflicts fail immediately, including through RAII.
+        m5::hal::v2::bus::ScopedAccess scope{accessor, ::m5::hal::v2::bus::WaitFor::ms(10)};
+        EXPECT_FALSE(scope.has_value());
+        EXPECT_EQ(scope.error(), m5::hal::v2::error::error_t::INVALID_STATE);
         EXPECT_FALSE(accessor.inAccess());
     }
     // The blocker's lock must not be unlocked accidentally by the failed scope's dtor.
     EXPECT_EQ(bus.lockOwner(), &blocker);
 
-    (void)blocker.endAccess(10);
+    (void)blocker.endAccess();
 }
 
 TEST(AccessorCoreTransfer, RequiresOpenAccess)
@@ -2866,8 +2958,8 @@ TEST(AccessorCoreTransfer, RequiresOpenAccess)
     EXPECT_EQ(bus.lockOwner(), nullptr);
     auto r = accessor.transfer(m5::hal::v2::i2c::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{},
                                m5::hal::v2::data::DataSpan{});
-    EXPECT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_STATE);
+    EXPECT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultOperation(r), m5::hal::v2::error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.transfer_count, 0u);
     EXPECT_FALSE(accessor.inAccess());
     EXPECT_EQ(bus.lockOwner(), nullptr);
@@ -2882,7 +2974,7 @@ TEST(AccessorSugar, WriteLocksDuringCallAndReturnsTx)
     const uint8_t tx[] = {0x12, 0x34};
     EXPECT_EQ(bus.lockOwner(), nullptr);
     auto r = accessor.write(m5::hal::v2::data::ConstDataSpan{tx, sizeof(tx)});
-    EXPECT_TRUE(r.has_value());
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.transfer_count, 1u);
     EXPECT_TRUE(bus.last_owner_in_transaction_known);
     EXPECT_TRUE(bus.last_owner_in_transaction);
@@ -2899,8 +2991,8 @@ TEST(AccessorSugar, ReadReturnsItsRxCount)
 
     uint8_t rx[3] = {};
     auto r        = accessor.read(m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), sizeof(rx));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(r)), sizeof(rx));
     EXPECT_EQ(bus.transfer_count, 1u);
     EXPECT_TRUE(bus.last_owner_in_transaction_known);
     EXPECT_TRUE(bus.last_owner_in_transaction);
@@ -2915,7 +3007,7 @@ TEST(AccessorSugar, WriteInsideScopedAccessOnlyLocksOnce)
 
     {
         m5::hal::v2::bus::ScopedAccess scope{accessor};
-        ASSERT_FALSE(scope.has_error());
+        ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
         EXPECT_EQ(bus.lockOwner(), &accessor);
 
         // The sugar borrows the outer access and keeps the bus lock alive.
@@ -2923,8 +3015,8 @@ TEST(AccessorSugar, WriteInsideScopedAccessOnlyLocksOnce)
         const uint8_t tx2[] = {0x34};
         auto r1             = accessor.write(m5::hal::v2::data::ConstDataSpan{tx1, sizeof(tx1)});
         auto r2             = accessor.write(m5::hal::v2::data::ConstDataSpan{tx2, sizeof(tx2)});
-        EXPECT_TRUE(r1.has_value());
-        EXPECT_TRUE(r2.has_value());
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(r1));
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(r2));
         EXPECT_EQ(bus.transfer_count, 2u);
         EXPECT_TRUE(bus.last_owner_in_transaction_known);
         EXPECT_TRUE(bus.last_owner_in_transaction);
@@ -3011,19 +3103,81 @@ TEST(AccessorRegister, WriteRegisterSendsPrefixAndValue)
     auto acc_cfg = makeAcc(0x10);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    // Recommended style: declare register addresses as typed
-    // constants. `uint8_t` / `uint16_t` spell the wire width out.
+    // The accessor config determines the register address width.
     static constexpr uint8_t REG_CTRL = 0xF4;
     static constexpr uint8_t VAL_MODE = 0x27;
 
-    auto r = accessor.writeRegister(REG_CTRL, VAL_MODE);
-    EXPECT_TRUE(r.has_value());
+    auto r = accessor.writeRegister8(REG_CTRL, VAL_MODE);
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 1);
     EXPECT_EQ(bus.last_desc.prefix[0], REG_CTRL);
     EXPECT_TRUE(bus.last_tx_was_set);
     EXPECT_FALSE(bus.last_rx_was_set);
     ASSERT_EQ(bus.tx_recorded.size(), 1u);
     EXPECT_EQ(bus.tx_recorded[0], VAL_MODE);
+}
+
+TEST(AccessorRegister, NamedWritesCheckRangeBeforeTransferAndEncodeByteOrder)
+{
+    namespace v2 = m5::hal::v2;
+    StubBus bus;
+    auto cfg = makeAcc(0x10).setRegisterAddressBytes(2).setLockWait(v2::bus::WaitFor::ms(50));
+    v2::i2c::MasterAccessor accessor{bus, cfg};
+
+    for (auto rejected : {accessor.writeRegister8(0x1234, 0x1234), accessor.writeRegister8(0x1234, -1),
+                          accessor.writeRegister8(0x1234, 0x100u), accessor.writeRegister16BE(0x1234, 0x10000),
+                          accessor.writeRegister32LE(0x1234, -1)}) {
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), v2::error::error_t::INVALID_ARGUMENT);
+    }
+    EXPECT_EQ(bus.transfer_count, 0u);
+
+    const auto check = [&](auto result, std::initializer_list<uint8_t> encoded) {
+        ASSERT_TRUE(result.has_value()) << v2::error::toString(result.error());
+        EXPECT_EQ(*result, encoded.size());
+        EXPECT_EQ(bus.tx_recorded, std::vector<uint8_t>(encoded));
+        EXPECT_EQ(bus.last_desc.prefix_len, 2);
+        EXPECT_EQ(bus.last_desc.prefix[0], 0x12);
+        EXPECT_EQ(bus.last_desc.prefix[1], 0x34);
+        bus.tx_recorded.clear();
+    };
+    check(accessor.writeRegister8(0x1234, 0x1C), {0x1C});
+    check(accessor.writeRegister8(0x1234, 0x1Cu), {0x1C});
+    const unsigned int status = 0x1255u;
+    check(accessor.writeRegister8(0x1234, status & 0xFF), {0x55});
+    check(accessor.writeRegister8(0x1234, 'M'), {static_cast<uint8_t>('M')});
+    check(accessor.writeRegister(0x1234, v2::data::ConstDataSpan{}), {});
+    const uint8_t byte = 0xE9;
+    check(accessor.writeRegister8(0x1234, byte), {0xE9});
+    check(accessor.writeRegister16BE(0x1234, 0xABCD), {0xAB, 0xCD});
+    check(accessor.writeRegister16LE(0x1234, uint16_t{0xABCD}), {0xCD, 0xAB});
+    check(accessor.writeRegister32BE(0x1234, uint32_t{0xFEDCBA98}), {0xFE, 0xDC, 0xBA, 0x98});
+    check(accessor.writeRegister32LE(0x1234, uint32_t{0xFEDCBA98}), {0x98, 0xBA, 0xDC, 0xFE});
+    check(accessor.writeRegister32BE(0x1234, 3000000000U), {0xB2, 0xD0, 0x5E, 0x00});
+}
+
+TEST(AccessorRegister, NamedReadsDecodeByteOrderAndRejectShortValues)
+{
+    namespace v2 = m5::hal::v2;
+    StubBus bus;
+    const uint8_t bytes[] = {0xFE, 0xDC, 0xBA, 0x98};
+    bus.fake_rx           = {bytes, sizeof(bytes)};
+    auto cfg              = makeAcc(0x10).setLockWait(v2::bus::WaitFor::ms(50));
+    v2::i2c::MasterAccessor accessor{bus, cfg};
+    const auto check = [&](auto result, auto expected) {
+        static_assert(std::is_same_v<std::decay_t<decltype(*result)>, decltype(expected)>);
+        ASSERT_TRUE(result.has_value()) << v2::error::toString(result.error());
+        EXPECT_EQ(*result, expected);
+    };
+    check(accessor.readRegister8(0x12), uint8_t{0xFE});
+    check(accessor.readRegister16BE(0x12), uint16_t{0xFEDC});
+    check(accessor.readRegister16LE(0x12), uint16_t{0xDCFE});
+    check(accessor.readRegister32BE(0x12), uint32_t{0xFEDCBA98});
+    check(accessor.readRegister32LE(0x12), uint32_t{0x98BADCFE});
+    bus.fake_rx         = {bytes, 1};
+    const auto rejected = accessor.readRegister16BE(0x12);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), v2::error::error_t::IO_ERROR);
 }
 
 TEST(AccessorRegister, ReadRegisterReturnsSinkContents)
@@ -3034,9 +3188,9 @@ TEST(AccessorRegister, ReadRegisterReturnsSinkContents)
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     static constexpr uint8_t REG_ID = 0xD0;
-    auto r                          = accessor.readRegister(REG_ID);
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), 0x60);
+    auto r                          = accessor.readRegister8(REG_ID);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(r)), 0x60);
     EXPECT_EQ(bus.last_desc.prefix_len, 1);
     EXPECT_EQ(bus.last_desc.prefix[0], REG_ID);
     EXPECT_FALSE(bus.last_tx_was_set);
@@ -3053,7 +3207,7 @@ TEST(AccessorRegister, ReadRegisterSpanFillsSink)
     static constexpr uint8_t REG_DATA = 0xF7;
     uint8_t buf[4]                    = {0, 0, 0, 0};
     auto r                            = accessor.readRegister(REG_DATA, m5::hal::v2::data::DataSpan{buf, sizeof(buf)});
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     for (auto b : buf) {
         EXPECT_EQ(b, 0xAB);
     }
@@ -3069,9 +3223,9 @@ TEST(AccessorRegister, LiteralReadRegisterUsesOneByteByDefault)
     EXPECT_EQ(acc_cfg.register_address_bytes, 0);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    auto r = accessor.readRegister(0xD0);
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), 0x60);
+    auto r = accessor.readRegister8(0xD0);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(r)), 0x60);
     EXPECT_EQ(bus.last_desc.prefix_len, 1);
     EXPECT_EQ(bus.last_desc.prefix[0], 0xD0);
 }
@@ -3084,8 +3238,8 @@ TEST(AccessorRegister, LiteralWriteRegisterUsesConfiguredTwoByteAddress)
     static constexpr uint8_t VAL_WRITE = 0xA5;
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    auto r = accessor.writeRegister(0x1234, VAL_WRITE);
-    ASSERT_TRUE(r.has_value());
+    auto r = accessor.writeRegister8(0x1234, VAL_WRITE);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0x12);
     EXPECT_EQ(bus.last_desc.prefix[1], 0x34);
@@ -3099,15 +3253,15 @@ TEST(AccessorRegister, LiteralReadRegisterRejectsValueTooLargeForConfiguredWidth
     auto acc_cfg = makeAcc(0x76);
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
-    auto r = accessor.readRegister(0x1234);
-    ASSERT_FALSE(r.has_value());
-    EXPECT_EQ(r.error(), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
+    auto r = accessor.readRegister8(0x1234);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ(m5hal_test_support::resultError(r), m5::hal::v2::error::error_t::INVALID_ARGUMENT);
 }
 
 // 2-byte register addresses (think large-capacity devices such as
 // EEPROMs). Verifies that the wire convention stays big-endian
 // (MSB first).
-TEST(AccessorRegister, WriteRegister16IsBigEndian)
+TEST(AccessorRegister, WriteRegisterUsesBigEndianTwoByteAddress)
 {
     StubBus bus;
     auto acc_cfg                   = makeAcc(0x50);  // Imaginary EEPROM target at 0x50.
@@ -3117,8 +3271,8 @@ TEST(AccessorRegister, WriteRegister16IsBigEndian)
     static constexpr uint16_t REG_PAGE = 0x1234;
     static constexpr uint8_t VAL       = 0xAB;
 
-    auto r = accessor.writeRegister(REG_PAGE, VAL);
-    EXPECT_TRUE(r.has_value());
+    auto r = accessor.writeRegister8(REG_PAGE, VAL);
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0x12);  // MSB first
     EXPECT_EQ(bus.last_desc.prefix[1], 0x34);
@@ -3126,7 +3280,7 @@ TEST(AccessorRegister, WriteRegister16IsBigEndian)
     EXPECT_EQ(bus.tx_recorded[0], VAL);
 }
 
-TEST(AccessorRegister, ReadRegister16IsBigEndian)
+TEST(AccessorRegister, ReadRegisterUsesBigEndianTwoByteAddress)
 {
     StubBus bus;
     bus.fake_rx_byte               = 0x5A;
@@ -3135,9 +3289,9 @@ TEST(AccessorRegister, ReadRegister16IsBigEndian)
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     static constexpr uint16_t REG_PAGE = 0xABCD;
-    auto r                             = accessor.readRegister(REG_PAGE);
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r.value(), 0x5A);
+    auto r                             = accessor.readRegister8(REG_PAGE);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(r)), 0x5A);
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0xAB);  // MSB first
     EXPECT_EQ(bus.last_desc.prefix[1], 0xCD);
@@ -3154,7 +3308,7 @@ TEST(AccessorRegister, ReadRegister16SpanFillsSink)
     static constexpr uint16_t REG_PAGE = 0x0100;
     uint8_t buf[3]                     = {};
     auto r                             = accessor.readRegister(REG_PAGE, m5::hal::v2::data::DataSpan{buf, sizeof(buf)});
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0x01);
     EXPECT_EQ(bus.last_desc.prefix[1], 0x00);
@@ -3170,7 +3324,7 @@ TEST(AccessorProbe, ProbeSendsEmptyTransfer)
     m5::hal::v2::i2c::MasterAccessor accessor{bus, acc_cfg};
 
     auto r = accessor.probe();
-    EXPECT_TRUE(r.has_value());
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 0);
     EXPECT_FALSE(bus.last_tx_was_set);
     EXPECT_FALSE(bus.last_rx_was_set);
@@ -3199,7 +3353,7 @@ TEST(AccessorRaw, WriteRawSendsTxBytes)
 
     const uint8_t payload[] = {0xDE, 0xAD, 0xBE, 0xEF};
     auto r                  = accessor.write(payload, sizeof(payload));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 0);
     EXPECT_TRUE(bus.last_tx_was_set);
     EXPECT_FALSE(bus.last_rx_was_set);
@@ -3218,7 +3372,7 @@ TEST(AccessorRaw, ReadRawFillsBuffer)
 
     uint8_t buf[5] = {0, 0, 0, 0, 0};
     auto r         = accessor.read(buf, sizeof(buf));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 0);
     EXPECT_FALSE(bus.last_tx_was_set);
     EXPECT_TRUE(bus.last_rx_was_set);
@@ -3236,7 +3390,7 @@ TEST(AccessorRaw, WriteRegisterRawSendsPrefixAndValues)
     static constexpr uint8_t REG_DATA = 0xF7;
     const uint8_t payload[]           = {0x10, 0x20, 0x30};
     auto r                            = accessor.writeRegister(REG_DATA, payload, sizeof(payload));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 1);
     EXPECT_EQ(bus.last_desc.prefix[0], REG_DATA);
     ASSERT_EQ(bus.tx_recorded.size(), sizeof(payload));
@@ -3255,7 +3409,7 @@ TEST(AccessorRaw, ReadRegisterRawFillsBuffer)
     static constexpr uint8_t REG_DATA = 0xF7;
     uint8_t buf[6]                    = {};
     auto r                            = accessor.readRegister(REG_DATA, buf, sizeof(buf));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 1);
     EXPECT_EQ(bus.last_desc.prefix[0], REG_DATA);
     for (auto b : buf) {
@@ -3274,7 +3428,7 @@ TEST(AccessorRaw, WriteRegister16RawIsBigEndian)
     static constexpr uint16_t REG_PAGE = 0xABCD;
     const uint8_t payload[]            = {0x11, 0x22};
     auto r                             = accessor.writeRegister(REG_PAGE, payload, sizeof(payload));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0xAB);  // MSB first
     EXPECT_EQ(bus.last_desc.prefix[1], 0xCD);
@@ -3294,7 +3448,7 @@ TEST(AccessorRaw, ReadRegister16RawIsBigEndian)
     static constexpr uint16_t REG_PAGE = 0x0100;
     uint8_t buf[3]                     = {};
     auto r                             = accessor.readRegister(REG_PAGE, buf, sizeof(buf));
-    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.last_desc.prefix_len, 2);
     EXPECT_EQ(bus.last_desc.prefix[0], 0x01);
     EXPECT_EQ(bus.last_desc.prefix[1], 0x00);
@@ -3433,7 +3587,7 @@ TEST(AccessorSetConfig, ReplacesConfigOutsideAccess)
     // The next transfer must observe the new cfg (`probe` internally
     // follows `accessor.transfer` -> `bus.transfer`).
     (void)accessor.probe();
-    EXPECT_EQ(bus.last_cfg.i2c_addr, 0x20);
+    EXPECT_EQ(bus.last_cfg.address, 0x20);
 }
 
 TEST(AccessorSetConfig, RejectsWhenInAccess)
@@ -3454,39 +3608,36 @@ TEST(AccessorSetConfig, RejectsWhenInAccess)
     // (the rejected `setConfig` must leave the config untouched).
     (void)accessor.endAccess();
     (void)accessor.probe();
-    EXPECT_EQ(bus.last_cfg.i2c_addr, 0x10);
+    EXPECT_EQ(bus.last_cfg.address, 0x10);
 }
 
 TEST(BusProbe, SendsEmptyTransferWithGivenAddress)
 {
     StubBus bus;
-    auto r = bus.probe(0x42);
-    EXPECT_TRUE(r.has_value());
+    auto r = bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50));
+    EXPECT_TRUE(m5hal_test_support::resultCompleted(r));
     EXPECT_EQ(bus.transfer_count, 1u);
     EXPECT_EQ(bus.last_desc.prefix_len, 0);
     EXPECT_FALSE(bus.last_tx_was_set);
     EXPECT_FALSE(bus.last_rx_was_set);
-    EXPECT_EQ(bus.last_cfg.i2c_addr, 0x42);
+    EXPECT_EQ(bus.last_cfg.address, 0x42);
 }
 
 TEST(BusProbe, UsesDefaultFreqAndShortTimeout)
 {
     StubBus bus;
-    (void)bus.probe(0x42);
-    // `Bus::probe(addr)`'s scan-oriented defaults: `freq = 100000` Hz,
-    // `timeout = 50` ms. The short timeout is deliberately different
-    // from `MasterAccessConfig`'s default of 1000 ms — scan loops
-    // shouldn't pay one second per NACK.
+    (void)bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50));
+    // The argument limits acquisition; line-stall handling is backend-specific.
     EXPECT_EQ(bus.last_cfg.freq, 100000u);
-    EXPECT_EQ(bus.last_cfg.wire_timeout_ms, 50u);
+    EXPECT_EQ(bus.last_cfg.lock_wait.microseconds(), 50000u);
 }
 
 TEST(BusProbe, AcceptsCustomFreqAndTimeout)
 {
     StubBus bus;
-    (void)bus.probe(0x42, 400000, 200);
+    (void)bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(200), 400000);
     EXPECT_EQ(bus.last_cfg.freq, 400000u);
-    EXPECT_EQ(bus.last_cfg.wire_timeout_ms, 200u);
+    EXPECT_EQ(bus.last_cfg.lock_wait.microseconds(), 200000u);
 }
 
 TEST(BusProbe, ReleasesLockAfterCall)
@@ -3497,56 +3648,39 @@ TEST(BusProbe, ReleasesLockAfterCall)
     // `nullptr` (the sentinel's dtor has released the lock); if this
     // breaks, every subsequent caller times out.
     StubBus bus;
-    (void)bus.probe(0x42);
+    (void)bus.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50));
     EXPECT_EQ(bus.lockOwner(), nullptr);
 }
 
 }  // namespace spec_polish_a2
 
 // ---------------------------------------------------------------------------
-// Tag-pin constructors. One-line construction with strong-typed
-// pin tags (`Scl` / `Sda`) — either argument order lands on the right
-// field, an untagged positional call stays a compile error, and the
-// the portable BusConfig alias exposes the same constructors.
-// ---------------------------------------------------------------------------
-
-namespace s20_tag_pin_ctor {
-
+// Pin setters can build configurations at compile time.
+namespace config_setters {
 namespace i2c   = m5::hal::v2::i2c;
 namespace types = m5::hal::v2::types;
 
-// The construction contract is compile-time; pin the load-bearing
-// parts with static_asserts so a regression fails the build, not a run.
-static_assert(std::is_constructible<i2c::IBusConfig, i2c::Scl, i2c::Sda>::value, "tag ctor (Scl, Sda)");
-static_assert(std::is_constructible<i2c::IBusConfig, i2c::Sda, i2c::Scl>::value, "tag ctor (Sda, Scl)");
-static_assert(!std::is_constructible<i2c::IBusConfig, int, int>::value, "no untagged positional ctor");
-static_assert(!std::is_convertible<types::gpio_number_t, i2c::Scl>::value, "tags take no implicit integer");
-static_assert(std::is_constructible<i2c::BusConfig, i2c::Scl, i2c::Sda>::value,
-              "portable config exposes the tag ctors");
-static_assert(!std::is_constructible<i2c::BusConfig, i2c::Sda, i2c::Sda>::value, "no duplicate-tag ctor");
+static_assert(!std::is_constructible_v<i2c::IBusConfig, int, int>);
 
-TEST(IBusConfig, TagCtorEitherOrderLandsOnTheRightField)
+TEST(IBusConfig, PinSettersCanChainInEitherOrder)
 {
-    constexpr i2c::IBusConfig a{i2c::Scl{22}, i2c::Sda{21}};
-    constexpr i2c::IBusConfig b{i2c::Sda{21}, i2c::Scl{22}};
+    constexpr i2c::IBusConfig a = i2c::IBusConfig{}.setPinScl(22).setPinSda(21);
+    constexpr i2c::IBusConfig b = i2c::IBusConfig{}.setPinSda(21).setPinScl(22);
     EXPECT_EQ(a.pin_scl, 22);
     EXPECT_EQ(a.pin_sda, 21);
     EXPECT_EQ(b.pin_scl, 22);
     EXPECT_EQ(b.pin_sda, 21);
 }
 
-TEST(IBusConfig, TagCtorKeepsTheBusKind)
+TEST(IBusConfig, PinSettersKeepTheBusKind)
 {
-    constexpr i2c::IBusConfig cfg{i2c::Scl{22}, i2c::Sda{21}};
+    constexpr i2c::IBusConfig cfg = i2c::IBusConfig{}.setPinScl(22).setPinSda(21);
     EXPECT_EQ(cfg.getBusKind(), types::bus_kind_t::I2C);
 }
 
-TEST(IBusConfig, TagConstructedPortableConfigInitsTheBus)
+TEST(IBusConfig, SetterConfiguredPortableConfigInitsTheBus)
 {
-    // Equivalent to the field-assignment path of
-    // `FieldAssignedGpioNumbersResolveViaGPIOGroup`, through the portable tag
-    // constructor.
-    i2c::BusConfig cfg{i2c::Scl{21}, i2c::Sda{22}};
+    i2c::BusConfig cfg = i2c::BusConfig{}.setPinScl(21).setPinSda(22);
     EXPECT_EQ(cfg.pin_scl, 21);
     EXPECT_EQ(cfg.pin_sda, 22);
 
@@ -3556,7 +3690,7 @@ TEST(IBusConfig, TagConstructedPortableConfigInitsTheBus)
     (void)bus.close();
 }
 
-}  // namespace s20_tag_pin_ctor
+}  // namespace config_setters
 
 // ===========================================================================
 // SlaveRegMapAccessor Access lifecycle on the software backend
@@ -3580,7 +3714,7 @@ TEST(SlaveRegMapAccessorAccess, BeginAccessWithoutFastPathFailsInsteadOfSilentFa
     m5::hal::v2::i2c::SlaveBus_software bus;
     uint8_t regs[16] = {};
     m5::hal::v2::i2c::SlaveRegMapAccessor rm{bus, m5::hal::v2::data::DataSpan{regs, sizeof(regs)}};
-    auto begun = rm.beginAccess(50);
+    auto begun = rm.beginAccess(m5::hal::v2::bus::WaitFor::ms(50));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), m5::hal::v2::error::error_t::UNSUPPORTED);
     EXPECT_FALSE(rm.inAccess());
@@ -3618,10 +3752,10 @@ TEST(I2cBusFacade, DelegatesAccessorTransferToBackend)
     EXPECT_EQ(facade.getConfig().pin_scl, gpio.scl());
     EXPECT_EQ(facade.getConfig().pin_sda, gpio.sda());
 
-    m5::hal::v2::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = 0x42;
-    acc_cfg.freq            = 100000;
-    acc_cfg.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    m5::hal::v2::i2c::MasterAccessConfig acc_cfg{};
+    acc_cfg.address     = 0x42;
+    acc_cfg.freq        = 100000;
+    acc_cfg.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
 
     // Accessor binds to the FACADE; the transaction locks the facade and
     // transfer delegates to the backend.
@@ -3631,9 +3765,9 @@ TEST(I2cBusFacade, DelegatesAccessorTransferToBackend)
     auto transfer =
         dev.transfer(m5::hal::v2::i2c::TransferDesc{uint8_t{0xAB}},
                      m5::hal::v2::data::ConstDataSpan{tx_bytes, sizeof(tx_bytes)}, m5::hal::v2::data::DataSpan{});
-    ASSERT_TRUE(transfer.has_value());
-    EXPECT_EQ(transfer->tx, sizeof(tx_bytes));
-    EXPECT_EQ(transfer->rx, 0u);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(transfer)->tx, sizeof(tx_bytes));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(transfer)->rx, 0u);
     ASSERT_TRUE(dev.endAccess().has_value());
 
     // The slave received prefix + payload -> the wire was driven through the
@@ -3666,8 +3800,8 @@ TEST(I2cBusFacade, ProbeRoutesThroughFacade)
 
     // probe() is inherited from i2c::IBus: it builds a stack accessor bound to
     // the facade, so it goes through the facade's lock + delegated transfer.
-    EXPECT_TRUE(facade.probe(0x42).has_value());   // slave ACKs
-    EXPECT_FALSE(facade.probe(0x21).has_value());  // no device -> NACK
+    EXPECT_TRUE(facade.probe(0x42, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());   // slave ACKs
+    EXPECT_FALSE(facade.probe(0x21, ::m5::hal::v2::bus::WaitFor::ms(50)).has_value());  // no device -> NACK
 }
 
 TEST(I2cBusFacade, RepeatedCloseReportsClosedWithoutRepeatingTeardown)
@@ -3752,16 +3886,16 @@ TEST(QueuedSoftwareI2cSlave, WireAcceptanceIsScopedToAccess)
     ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
     v2::i2c::Bus_software master_bus;
     ASSERT_TRUE(master_bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-    v2::i2c::MasterAccessConfig master_config;
-    master_config.i2c_addr        = 0x42;
-    master_config.freq            = 100000;
-    master_config.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    v2::i2c::MasterAccessConfig master_config{};
+    master_config.address     = 0x42;
+    master_config.freq        = 100000;
+    master_config.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     v2::i2c::MasterAccessor master{master_bus, master_config};
 
     EXPECT_FALSE(master.probe().has_value());
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     EXPECT_TRUE(master.probe().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.endAccess().has_value());
     EXPECT_FALSE(master.probe().has_value());
 }
 
@@ -3775,8 +3909,8 @@ TEST(QueuedSoftwareI2cSlave, LifecycleIsSerializedAgainstAutoRunPoll)
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     ASSERT_SERVICE_OK(runner.startAutoRun());
     for (size_t i = 0; i < 100; ++i) {
-        ASSERT_TRUE(slave.accessor.beginAccess(100).has_value());
-        ASSERT_TRUE(slave.accessor.endAccess(100).has_value());
+        ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(100)).has_value());
+        ASSERT_TRUE(slave.accessor.endAccess().has_value());
     }
     EXPECT_SERVICE_OK(runner.stopAutoRun());
     EXPECT_FALSE(lines.sda_low.load(std::memory_order_relaxed));
@@ -3795,7 +3929,7 @@ TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)
     QueuedSoftwareSlaveEndpoint<8, 8, 0, 2, 4> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     const uint8_t reply[] = {0xDE, 0xAD};
     ASSERT_TRUE(slave.accessor.write({reply, sizeof(reply)}).has_value());
 
@@ -3804,20 +3938,20 @@ TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)
     ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
     v2::i2c::Bus_software master_bus;
     ASSERT_TRUE(master_bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-    v2::i2c::MasterAccessConfig master_config;
-    master_config.i2c_addr        = 0x42;
-    master_config.freq            = 100000;
-    master_config.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
-    master_config.use_restart     = true;
+    v2::i2c::MasterAccessConfig master_config{};
+    master_config.address     = 0x42;
+    master_config.freq        = 100000;
+    master_config.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
+    master_config.use_restart = true;
     v2::i2c::MasterAccessor master{master_bus, master_config};
     uint8_t received[2] = {};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer(v2::i2c::TransferDesc{uint8_t{0x10}}, {}, {received, sizeof(received)});
-    ASSERT_TRUE(transfer.has_value()) << v2::error::toString(transfer.error());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
     EXPECT_EQ(received[0], 0xDE);
     EXPECT_EQ(received[1], 0xAD);
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.endAccess().has_value());
 
     auto frame = slave.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << v2::error::toString(frame.error());
@@ -3837,7 +3971,7 @@ TEST(QueuedSoftwareI2cSlave, ExactWriteRestartReadFramePersistsAfterEnd)
     ASSERT_TRUE(slave.accessor.rxFrames().popFrame().has_value());
 
     auto stopped_probe = master.probe();
-    EXPECT_FALSE(stopped_probe.has_value());
+    EXPECT_FALSE(m5hal_test_support::resultCompleted(stopped_probe));
 }
 
 TEST(QueuedSoftwareI2cSlave, FrameOverflowPreservesPrefixAndExactWireLength)
@@ -3852,24 +3986,24 @@ TEST(QueuedSoftwareI2cSlave, FrameOverflowPreservesPrefixAndExactWireLength)
     QueuedSoftwareSlaveEndpoint<1, 1, 0, 1, 1> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
     ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
     v2::i2c::Bus_software master_bus;
     ASSERT_TRUE(master_bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-    v2::i2c::MasterAccessConfig master_config;
-    master_config.i2c_addr        = 0x42;
-    master_config.freq            = 100000;
-    master_config.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    v2::i2c::MasterAccessConfig master_config{};
+    master_config.address     = 0x42;
+    master_config.freq        = 100000;
+    master_config.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     v2::i2c::MasterAccessor master{master_bus, master_config};
     const uint8_t tail[] = {0xA1, 0xA2};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer(v2::i2c::TransferDesc{uint8_t{0xA0}}, {tail, sizeof(tail)}, {});
-    ASSERT_TRUE(transfer.has_value()) << v2::error::toString(transfer.error());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.endAccess().has_value());
 
     auto frame = slave.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << v2::error::toString(frame.error());
@@ -3894,24 +4028,24 @@ TEST(QueuedSoftwareI2cSlave, ByteRxModeUsesLocalReadWithoutFrameCursor)
     QueuedSoftwareSlaveEndpoint<1, 4, 0, 0, 0> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
     ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
     v2::i2c::Bus_software master_bus;
     ASSERT_TRUE(master_bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-    v2::i2c::MasterAccessConfig master_config;
-    master_config.i2c_addr        = 0x42;
-    master_config.freq            = 100000;
-    master_config.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    v2::i2c::MasterAccessConfig master_config{};
+    master_config.address     = 0x42;
+    master_config.freq        = 100000;
+    master_config.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     v2::i2c::MasterAccessor master{master_bus, master_config};
     const uint8_t payload[] = {1, 2, 3};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer({}, {payload, sizeof(payload)}, {});
-    ASSERT_TRUE(transfer.has_value()) << v2::error::toString(transfer.error());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.endAccess().has_value());
     uint8_t drained[3] = {};
     auto read          = slave.accessor.read({drained, sizeof(drained)});
     ASSERT_TRUE(read.has_value()) << v2::error::toString(read.error());
@@ -3932,24 +4066,24 @@ TEST(QueuedSoftwareI2cSlave, ReadUnderrunUsesFillAndMarksObservedFrame)
     QueuedSoftwareSlaveEndpoint<2, 1, 0, 1, 1> slave{lines, 0x42, slave_config};
     ASSERT_SERVICE_OK(runner.add(slave.bus));
     lines.setRunner(&runner);
-    ASSERT_TRUE(slave.accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
 
     VirtualI2CPort scl_port{lines, VirtualI2CPort::Line::SCL};
     VirtualI2CPort sda_port{lines, VirtualI2CPort::Line::SDA};
     ScopedVirtualI2CGPIO gpio{scl_port, sda_port};
     v2::i2c::Bus_software master_bus;
     ASSERT_TRUE(master_bus.init(makeSoftwareBusConfig(gpio.scl(), gpio.sda())).has_value());
-    v2::i2c::MasterAccessConfig master_config;
-    master_config.i2c_addr        = 0x42;
-    master_config.freq            = 100000;
-    master_config.wire_timeout_ms = M5HAL_TEST_WIRE_TIMEOUT_MS;
+    v2::i2c::MasterAccessConfig master_config{};
+    master_config.address     = 0x42;
+    master_config.freq        = 100000;
+    master_config.stall_limit = ::m5::hal::v2::bus::WaitFor::ms(M5HAL_TEST_WIRE_TIMEOUT_MS);
     v2::i2c::MasterAccessor master{master_bus, master_config};
     uint8_t received[2] = {};
     ASSERT_TRUE(master.beginAccess().has_value());
     auto transfer = master.transfer({}, {}, {received, sizeof(received)});
-    ASSERT_TRUE(transfer.has_value()) << v2::error::toString(transfer.error());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(transfer)) << v2::error::toString(m5hal_test_support::resultError(transfer));
     ASSERT_TRUE(master.endAccess().has_value());
-    ASSERT_TRUE(slave.accessor.endAccess(0).has_value());
+    ASSERT_TRUE(slave.accessor.endAccess().has_value());
     EXPECT_EQ(received[0], 0xFF);
     EXPECT_EQ(received[1], 0xFF);
     EXPECT_GT(slave.accessor.txStatus().underrun_count, 0u);
@@ -3970,7 +4104,7 @@ TEST(QueuedSoftwareI2cSlave, TxFrameModeFailsExplicitlyBeforeAcceptance)
     v2::i2c::SlaveAccessConfig config;
     config.tx_mode = v2::slave::QueueMode::Frame;
     QueuedSoftwareSlaveEndpoint<2, 2, 1, 1, 1> slave{lines, 0x42, config};
-    auto begun = slave.accessor.beginAccess(0);
+    auto begun = slave.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), v2::error::error_t::UNSUPPORTED);
     EXPECT_FALSE(slave.accessor.inAccess());

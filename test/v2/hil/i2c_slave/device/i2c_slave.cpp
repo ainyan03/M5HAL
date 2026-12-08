@@ -153,7 +153,7 @@ extern "C" void app_main(void)
     if (!acc.setOnRead(&onReadRegister, nullptr).has_value()) {
         ESP_LOGE("i2c_slave", "setOnRead refused -- fixture would serve raw bytes, not the onRead oracle");
     }
-    auto begun = acc.beginAccess(1000);
+    auto begun = acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
     if (!begun.has_value()) {
         for (;;) {
             ESP_LOGE("i2c_slave", "beginAccess failed (err=%d) -- the address is parked, nothing will ACK",
@@ -178,7 +178,7 @@ extern "C" void app_main(void)
             reinit_done = true;
             ESP_LOGI("i2c_slave", "diag reinit: begin (t=%lu ms)",
                      static_cast<unsigned long>(m5hal::runtime::millis()));
-            auto end_result = acc.endAccess(1000);
+            auto end_result = acc.endAccess(m5::hal::v2::bus::WaitFor::ms(1000));
             if (!end_result.has_value()) {
                 ESP_LOGE("i2c_slave", "diag reinit: endAccess failed (err=%d)", static_cast<int>(end_result.error()));
             }
@@ -202,7 +202,7 @@ extern "C" void app_main(void)
             // one register -- an acceptable trade because confirming the reinit
             // fired outweighs the single-byte content-preservation check.
             reg_file[0xF0] = 0xA5;
-            auto rearmed = acc.beginAccess(1000);
+            auto rearmed   = acc.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000));
             if (!rearmed.has_value()) {
                 ESP_LOGE("i2c_slave", "diag reinit: beginAccess failed (err=%d) -- nothing will ACK from here",
                          static_cast<int>(rearmed.error()));

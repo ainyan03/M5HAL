@@ -35,6 +35,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<AccessConfig>& context) override;
 
 public:

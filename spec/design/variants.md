@@ -14,7 +14,7 @@
 |---|---|---|
 | **platform variant** | MCU や ホスト OS の物理層に直接依存。 ビルドごとに 1 つだけ選ばれる | `espressif/esp32` (ESP32 family 統合) |
 | **framework variant** | ソフトウェア抽象層 (Arduino SDK, ESP-IDF, POSIX, ソフト実装、 リモート等) に依存。 複数共存可能 | `arduino`, `espidf`, `posix`, `software`, `stub` |
-| **stub variant** | 常時末尾フォールバック。 実装済みの no-op 具象だけを申告する (現行は GPIO) | `frameworks/stub/` |
+| **stub variant** | 常時末尾フォールバック。 実装済みの no-op 具象だけを申告する (現行は GPIO と runtime) | `frameworks/stub/` |
 
 kind別overrideがない場合、複数 variant が同じ HAL kind を申告すると **scan 順で最初に申告した variant**
 が勝者となり、無印名 (`i2c::BusConfig` 等) の型 alias を得る。`M5HAL_CONFIG_VARIANT_<KIND>`へ
@@ -31,7 +31,7 @@ selection policyの全面分離は、複数の同格providerを動的な規則�
 
 ```
 1. platform variant      (M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH 経由で動的 include)
-2. freertos framework    (M5HAL_FRAMEWORK_HAS_FREERTOS のとき。 OS 基本プリミティブ: Mutex, Task)
+2. freertos framework    (M5HAL_FRAMEWORK_HAS_FREERTOS のとき。 OS 基本プリミティブ: Mutex, Task, Event)
 3. arduino framework     (M5HAL_FRAMEWORK_HAS_ARDUINO のとき)
 4. espidf framework      (M5HAL_FRAMEWORK_HAS_ESPIDF のとき。 Arduino と併存可)
 5. posix framework       (M5HAL_FRAMEWORK_HAS_POSIX のとき = 素の POSIX host。 UART のみ申告)
@@ -271,9 +271,9 @@ static_assert(M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARD
               "this sketch assumes the arduino I2C variant");
 
 // 選択結果による条件コンパイル (native provider を直接指定する場合など)
-m5hal::i2c::BusConfig cfg;
-cfg.pin_scl = SCL;
-cfg.pin_sda = SDA;
+auto cfg = m5hal::i2c::BusConfig{}
+    .setPinScl(SCL)
+    .setPinSda(SDA);
 #if M5HAL_V2_SELECTED_VARIANT_I2C == M5HAL_V2_VARIANT_ID_FRAMEWORK_ARDUINO
 auto bus = M5_Hal.I2C.acquire(cfg, m5hal::native::borrowed(Wire));
 #else
@@ -358,30 +358,31 @@ UART `SerialConfig`だけを専用分岐で使う。
   `Input` 系modeを使う
 - SPRESENSEのNuttX socketはsemantics未検証のためBSD TCP transportを無効とする。SubCore、audio、
   multicore、peripheral実動作は対象外である
-- UART の `SERIAL_*` フォーマット定数は、 非 ESP32 コアではコアが macro として定義する分
-  だけを使い、未定義の組み合わせを`INVALID_ARGUMENT`で拒否する。信号反転はarduino-esp32と
-  ESP8266だけが対応する。この契約は`HardwareSerial`束縛時だけで、plain `Stream`には適用しない
-  ([uart.md](uart.md) §variants)
+- 借用 UART の速度、`SERIAL_*` フォーマット、反転、RX/TX バッファは貸し手が設定する。
+  M5HAL 側の `AccessConfig` で線路設定の適用や照合を行わない ([uart.md](uart.md) §variants)。
+- UNO R4 の Arduino core は専用モードで high-side の PMOS を選ぶため、`OutputOpenDrain` は方向切り替えで
+  Low 駆動と解放を行う。同 core の内部 pull-down は `UNSUPPORTED`。Spresense は `pinMode(OUTPUT)` で出力を
+  いったん無効にするため、その後の `digitalWrite(LOW)` で Low を駆動する。
 - remote bus server (`hal/v2/remote/server_bus_pool.*`) は引き続き arduino-esp32 専用
   (SPIClass のコア別レイアウト差、 ESP-IDF 専用 API に依存するため)。 非 ESP32 Arduino コアでは
   無効化 (`M5_HAL_REMOTE_SERVER_BUS_POOL_HAS_ARDUINO_BUS_CONFIG_` が ESP_PLATFORM 必須)
 - ESP8266 固有の縮退 (コアのペリフェラル実能力に追従):
-  - GPIO の pulldown は GPIO16 のみ (`INPUT_PULLDOWN_16`)。 他 pin は素の `INPUT` へ縮退
-    (OUTPUT+pull 欠落と同じ縮退ポリシー)
+  - GPIO16 は `INPUT_PULLDOWN_16` と方向切り替えによる open-drain に対応する。GPIO16 の内部 pull-up と、
+    ほかのピンの内部 pull-down は `UNSUPPORTED`
   - `TwoWire::end()` が存在しないため、 I2C の`closeBackend()`はペリフェラルを構成したまま残す
     (`begin()` が再初期化する)
-  - UART の RX バッファ malloc はコアの `begin()` 内で行われ、 失敗するとポートが不能のまま
-    残る (`HardwareSerial::operator bool()` が false)。 M5HAL は `begin()` 後にこれを検査し
-    `OUT_OF_RESOURCE` を返す (成功扱いにしない)。 `rx_buffer_size` は指定があれば
-    `setRxBufferSize()` で反映する (TX は FIFO+blocking のため `tx_buffer_size` は適用対象なし)
+  - 貸し手の UART `begin()` が済んでいるかを `HardwareSerial::operator bool()` で確認する。
+    開始前や `begin()` が確保に失敗した場合は `INVALID_STATE` を返す。
   - lx106のatomic RMWはM5HALが使う演算だけinterrupt-mask実装で提供し、未提供演算はlink errorとする
   - M5Utilityの`TL_ASSERT`はlx106 newlibとの互換性のためno-opとなる
-- 非ESP32 ArduinoのI2C `wire_timeout_ms`とSCL / SDA指定は適用されない。ただしESP8266のpin指定は
+- Arduino I2Cは `Wire::setTimeOut` を利用できる場合に65535 msのベンダ期限を設定し、利用できないcoreではcoreの既定を使う。
+  ベンダ期限の処理は `timeoutDegradations()` に計上する。明示したSCL停止許容はHが不明なら`UNSUPPORTED`で拒否する。SCL / SDA指定はESP32以外では適用されない。ただしESP8266のpin指定は
   適用する。SPIは指定pinを適用できない場合に`UNSUPPORTED`を返す
 - native resourceは`acquire(config, native::borrowed(resource))`を提供する。Arduino core間で生成・
   破棄契約を統一できないためmanaged取得は`UNSUPPORTED`とする
 - RP2040 / RP2350のcore1からM5HALを使う構成は未検証であり、allocator / serviceの保護を保証しない
-- SAMD51 / STM32のCMSIS `DAC` / `ADC` macroとの衝突を避けるため、`types.hpp`はこれらを`#undef`する
+- `BusKind::Adc` と `BusKind::Dac` の名前は STM32 / SAMD51 の CMSIS `ADC` / `DAC` レジスタマクロと共存する。
+  周辺機能名の `Pwm` と `Gpio` にも同じ UpperCamelCase 規約を用いる。
 
 ## 追加方法
 
@@ -402,6 +403,12 @@ framework variant、HAL kind、chip capabilityの追加手順とチェックリ�
 | frameworks | `software/` | software bit-bang による I2C / SPI の framework 中立具象 |
 | frameworks | `stub/` | 実装済み kind の no-op / フェイク fallback (現行は GPIO と runtime、 test 用) |
 | platforms | `espressif/esp32/` | ESP32 family (`esp32` / `s2` / `s3` / `c2` / `c3` / `c5` / `c6` / `c61` / `h2` / `p4`) のレジスタ直叩き具象 |
+
+## 32 bit Arduino 時計の制約
+
+ESP32 以外で 32 bit の `micros()` から時計を拡張する実装は、隣接するサンプル間で
+1 周以上 (約 71 分) 経過すると、その全周回数を復元できない。長時間休止した Access の期限判定は
+この制約を受ける。解消には継続的に進む 64 bit 時計、または周期的な周回記録を行う基盤が必要である。
 
 ## 関連
 

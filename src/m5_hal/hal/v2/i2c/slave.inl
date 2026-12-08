@@ -155,7 +155,7 @@ service::IService *SlaveBus_software::service()
 
 result_t<void> SlaveBus_software::beginOperationBackend(bus::OperationContext<SlaveAccessConfig> &context)
 {
-    const uint32_t remaining = bus::remainingTimeout(context.runtime, runtime::millis());
+    const uint32_t remaining = bus::remainingTimeout(context.runtime, service::sharedNowUs());
     auto locked              = _queued_mutex.lock(remaining);
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
@@ -196,12 +196,13 @@ result_t<void> SlaveBus_software::beginOperationBackend(bus::OperationContext<Sl
     return {};
 }
 
-result_t<void> SlaveBus_software::endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context)
+result_t<void> SlaveBus_software::endOperationBackend(bus::OperationContext<SlaveAccessConfig> &context,
+                                                      const bus::OperationRuntime &close_budget)
 {
     auto &accessor = operationOwner(context);
     service::SpinBackoff backoff;
     for (;;) {
-        const uint32_t remaining = bus::remainingTimeout(context.runtime, runtime::millis());
+        const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
         auto locked              = _queued_mutex.lock(types::TIMEOUT_FOREVER);
         if (!locked.has_value()) {
             return m5::stl::make_unexpected(locked.error());

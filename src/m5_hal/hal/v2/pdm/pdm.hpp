@@ -2,6 +2,7 @@
 #ifndef M5_HAL_PDM_PDM_HPP_
 #define M5_HAL_PDM_PDM_HPP_
 
+#include "../bus/wire_codec.hpp"
 #include "../bus/bus.hpp"
 #include "../bus/bus_view.hpp"
 #include "../bus/managed_facade.hpp"
@@ -10,24 +11,9 @@
 
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace m5::hal::v2::pdm {
-
-/*! @brief Strong-typed PDM clock output pin. */
-struct Clk {
-    constexpr explicit Clk(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
-
-/*! @brief Strong-typed PDM data input pin. */
-struct Din {
-    constexpr explicit Din(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
 
 /*!
   @brief PDM RX wiring and DMA configuration.
@@ -45,11 +31,92 @@ struct IBusConfig : public bus::IBusConfig {
     constexpr IBusConfig() : bus::IBusConfig{types::bus_kind_t::PDM}
     {
     }
-    constexpr IBusConfig(Clk clk, Din din)
-        : bus::IBusConfig{types::bus_kind_t::PDM}, pin_clk{clk.value}, pin_din{din.value}
+
+    /*! @brief Set the clock pin. */
+    constexpr IBusConfig& setPinClk(types::gpio_number_t value) &
     {
+        pin_clk = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinClk(types::gpio_number_t value) &&
+    {
+        return std::move(setPinClk(value));
+    }
+
+    /*! @brief Set the data input pin. */
+    constexpr IBusConfig& setPinDin(types::gpio_number_t value) &
+    {
+        pin_din = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinDin(types::gpio_number_t value) &&
+    {
+        return std::move(setPinDin(value));
+    }
+
+    /*! @brief Set the receive buffer size in bytes. */
+    constexpr IBusConfig& setRxBufferSize(size_t value) &
+    {
+        rx_buffer_size = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setRxBufferSize(size_t value) &&
+    {
+        return std::move(setRxBufferSize(value));
     }
 };
+
+}  // namespace m5::hal::v2::pdm
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<pdm::IBusConfig> {
+    using Config                        = pdm::IBusConfig;
+    static constexpr size_t kSize       = 5;
+    static constexpr size_t kBufferUnit = 1024;
+
+    static result_t<size_t> encode(data::DataSpan dst, const Config& cfg)
+    {
+        if (dst.data == nullptr || dst.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+        }
+        wire::putI16(dst.data, cfg.pin_clk);
+        wire::putI16(dst.data + 2, cfg.pin_din);
+        dst.data[4] = wire::bufferUnits<kBufferUnit>(cfg.rx_buffer_size);
+        return kSize;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        cfg.pin_clk        = wire::getI16(src.data);
+        cfg.pin_din        = wire::getI16(src.data + 2);
+        cfg.rx_buffer_size = static_cast<size_t>(src.data[4]) * kBufferUnit;
+        return {};
+    }
+
+private:
+    // This tracks both wire fields and fields intentionally kept local.
+    struct ConfigLayout : IBusConfig {
+        decltype(Config::pin_clk) pin_clk;
+        decltype(Config::pin_din) pin_din;
+        decltype(Config::rx_buffer_size) rx_buffer_size;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::pdm {
 
 /*! @brief Variant-independent portable PDM bus configuration. */
 using BusConfig = IBusConfig;
@@ -59,24 +126,189 @@ struct LogicalBusConfig {
     types::gpio_number_t pin_din = -1;
     types::AllocationIntent intent{};
 
-    constexpr LogicalBusConfig() = default;
-    constexpr LogicalBusConfig(Clk clk, Din din, types::AllocationIntent in = {})
-        : pin_clk{clk.value}, pin_din{din.value}, intent{in}
+    constexpr LogicalBusConfig()
     {
+    }
+
+    /*! @brief Set the clock pin. */
+    constexpr LogicalBusConfig& setPinClk(types::gpio_number_t value) &
+    {
+        pin_clk = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinClk(types::gpio_number_t value) &&
+    {
+        return std::move(setPinClk(value));
+    }
+
+    /*! @brief Set the data input pin. */
+    constexpr LogicalBusConfig& setPinDin(types::gpio_number_t value) &
+    {
+        pin_din = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinDin(types::gpio_number_t value) &&
+    {
+        return std::move(setPinDin(value));
+    }
+
+    /*! @brief Set the bus allocation intent. */
+    constexpr LogicalBusConfig& setIntent(types::AllocationIntent value) &
+    {
+        intent = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setIntent(types::AllocationIntent value) &&
+    {
+        return std::move(setIntent(value));
     }
 };
 
 /*! @brief Per-read PCM format and timeout. Only 16-bit mono is accepted. */
-struct AccessConfig : public bus::IAccessConfig {
-    uint32_t sample_rate_hz  = 16000;
-    uint32_t read_timeout_ms = 1000;
-    uint8_t bits_per_sample  = 16;
-    uint8_t channels         = 1;
+struct AccessConfig : public bus::IWaitAccessConfig {
+    uint32_t sample_rate_hz = 16000;
+    bus::Wait read_timeout  = bus::WaitFor::ms(1000);
+    uint8_t bits_per_sample = 16;
+    uint8_t channels        = 1;
 
-    constexpr AccessConfig() : bus::IAccessConfig{types::bus_kind_t::PDM}
+    // Checked before configuring a backend; finite waits never saturate.
+    constexpr bool ioWaitsRepresentable() const
+    {
+        return bus::detail::waitFitsMilliseconds(read_timeout);
+    }
+
+    constexpr AccessConfig() : bus::IWaitAccessConfig{types::bus_kind_t::PDM}
     {
     }
+
+    /*! @brief Set the bus or channel acquisition wait. */
+    constexpr AccessConfig& setLockWait(bus::Wait value) &
+    {
+        lock_wait = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setLockWait(bus::Wait value) &&
+    {
+        return std::move(setLockWait(value));
+    }
+
+    /*! @brief Set the sample rate in Hz. */
+    constexpr AccessConfig& setSampleRateHz(uint32_t value) &
+    {
+        sample_rate_hz = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setSampleRateHz(uint32_t value) &&
+    {
+        return std::move(setSampleRateHz(value));
+    }
+
+    /*! @brief Set the wait for received data. */
+    constexpr AccessConfig& setReadTimeout(bus::Wait value) &
+    {
+        read_timeout = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setReadTimeout(bus::Wait value) &&
+    {
+        return std::move(setReadTimeout(value));
+    }
+
+    /*! @brief Set the number of bits per audio sample (16). */
+    constexpr AccessConfig& setBitsPerSample(uint8_t value) &
+    {
+        bits_per_sample = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setBitsPerSample(uint8_t value) &&
+    {
+        return std::move(setBitsPerSample(value));
+    }
+
+    /*! @brief Set the number of audio channels (currently 1). */
+    constexpr AccessConfig& setChannels(uint8_t value) &
+    {
+        channels = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr AccessConfig setChannels(uint8_t value) &&
+    {
+        return std::move(setChannels(value));
+    }
 };
+
+}  // namespace m5::hal::v2::pdm
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<pdm::AccessConfig> {
+    using Config                               = pdm::AccessConfig;
+    static constexpr size_t kSize              = 10;
+    static constexpr size_t kReadTimeoutOffset = 4;
+    static_assert(kReadTimeoutOffset + 4 <= kSize, "pdm field must fit the config payload");
+
+    // The destination must have room for kSize bytes.
+    static void encode(uint8_t* dst, const Config& cfg)
+    {
+        wire::putU32(dst, cfg.sample_rate_hz);
+        wire::putU32(dst + kReadTimeoutOffset, bus::detail::waitMilliseconds(cfg.read_timeout));
+        dst[8] = cfg.bits_per_sample;
+        dst[9] = cfg.channels;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        }
+        decodePrefix(src, cfg);
+        return {};
+    }
+
+    // BusConfigure historically applies only the fields present in a short payload.
+    static void decodePrefix(data::ConstDataSpan src, Config& cfg)
+    {
+        wire::FieldReader r{src};
+        (void)(r.u32(cfg.sample_rate_hz) && r.u32(cfg.read_timeout) && r.u8(cfg.bits_per_sample) && r.u8(cfg.channels));
+    }
+
+    static bool timeoutsExceed(data::ConstDataSpan src, uint32_t limit)
+    {
+        return wire::u32FieldExceeds(src, kReadTimeoutOffset, limit);
+    }
+
+private:
+    // Revisit this codec if the config grows. This mirrors the current ABI
+    // with the target's member types and alignment, including local base state.
+    struct ConfigLayout : IWaitAccessConfig {
+        decltype(Config::sample_rate_hz) sample_rate_hz;
+        decltype(Config::read_timeout) read_timeout;
+        decltype(Config::bits_per_sample) bits_per_sample;
+        decltype(Config::channels) channels;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::pdm {
 
 struct IBus;
 
@@ -84,7 +316,7 @@ struct IBus;
 struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     RxAccessor(IBus& bus, const AccessConfig& access_config);
     RxAccessor(std::shared_ptr<IBus> bus, const AccessConfig& access_config);
-    RxAccessor() : _context{makeOperationContext(AccessConfig{})}
+    RxAccessor() : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<AccessConfig>())}
     {
     }
     explicit RxAccessor(const AccessConfig& access_config) : _context{makeOperationContext(access_config)}
@@ -98,17 +330,24 @@ struct RxAccessor : public bus::IAccessor, public data::StreamReader {
     }
     IBus& getBus() const;
     [[nodiscard]] result_t<void> setConfig(const AccessConfig& cfg);
-    [[nodiscard]] result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    [[nodiscard]] result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    [[nodiscard]] result_t<void> beginAccess();
+    [[nodiscard]] result_t<void> beginAccess(bus::Wait wait);
+    [[nodiscard]] result_t<void> endAccess();
+
+private:
+    friend struct bus::detail::AccessEnd;
+    bus::EndResult endAccessInternal();
+
+public:
     bool inAccess() const
     {
         return _inOperationAccess();
     }
     result_t<bus::TransferStatus> getLastTransferStatus() const;
-    result_t<size_t> read(data::DataSpan dst_bytes) override;
-    result_t<size_t> read(data::Sink& dst, size_t len);
-    result_t<size_t> read(uint8_t* dst, size_t len);
-    result_t<size_t> readableBytes() override;
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst_bytes) override;
+    [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
+    [[nodiscard]] result_t<size_t> read(uint8_t* dst, size_t len);
+    [[nodiscard]] result_t<size_t> readableBytes() override;
 
 private:
     result_t<size_t> readInCurrentAccess(data::Sink& dst, size_t len);
@@ -126,8 +365,8 @@ struct IBus : public bus::IBus {
     }
     result_t<void> beginOperation(bus::OperationContext<AccessConfig>& context);
     result_t<void> endOperation(bus::OperationContext<AccessConfig>& context);
-    result_t<size_t> read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len);
-    result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
+    [[nodiscard]] result_t<size_t> read(bus::OperationContext<AccessConfig>& context, data::Sink* dst, size_t len);
+    [[nodiscard]] result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
 
 protected:
     virtual result_t<void> beginOperationBackend(bus::OperationContext<AccessConfig>& context);
@@ -185,6 +424,10 @@ struct BusTraits {
     {
         return bus::ResourceKey::fromPins(KIND, {cfg.pin_clk, cfg.pin_din});
     }
+    static IBusConfig portableConfig(const LogicalBusConfig& req)
+    {
+        return IBusConfig{}.setPinClk(req.pin_clk).setPinDin(req.pin_din);
+    }
     static bus::ResourceKey identityFromLogical(const LogicalBusConfig& cfg)
     {
         return bus::ResourceKey::fromPins(KIND, {cfg.pin_clk, cfg.pin_din});
@@ -223,11 +466,6 @@ protected:
 class BusView : public bus::BusViewCore<BusTraits> {
 public:
     using bus::BusViewCore<BusTraits>::BusViewCore;
-
-    LogicalBusConfig createBusConfig(Clk clk, Din din, types::AllocationIntent intent = {}) const
-    {
-        return {clk, din, intent};
-    }
 };
 
 using BusGroup = bus::BusGroup<IBus>;

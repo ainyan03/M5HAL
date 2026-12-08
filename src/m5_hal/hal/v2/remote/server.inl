@@ -14,25 +14,24 @@ using remote_error_t = m5::hal::v2::error::error_t;
 
 namespace detail {
 
-inline uint32_t getU32LE(const uint8_t* p)
-{
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
+using bus::wire::getU32;
+using bus::wire::putU32;
 
-inline void putU32LE(uint8_t* p, uint32_t value)
+bool targetsBus(uint8_t opcode)
 {
-    p[0] = static_cast<uint8_t>(value);
-    p[1] = static_cast<uint8_t>(value >> 8);
-    p[2] = static_cast<uint8_t>(value >> 16);
-    p[3] = static_cast<uint8_t>(value >> 24);
-}
-
-// Read a u32 config field at `off` inside `cfg` when present; tolerant
-// configs may legitimately be shorter (bytecode.md, tolerant decode).
-inline bool u32FieldExceeds(data::ConstDataSpan cfg, size_t off, uint32_t limit)
-{
-    return (cfg.size >= off + 4) && (getU32LE(cfg.data + off) > limit);
+    using bytecode::OpCode;
+    switch (static_cast<OpCode>(opcode)) {
+        case OpCode::BusCreate:
+        case OpCode::BusConfigure:
+        case OpCode::BusWait:
+        case OpCode::BusBeginTransaction:
+        case OpCode::BusEndTransaction:
+        case OpCode::BusTransfer:
+        case OpCode::BusStreamTransfer:
+            return true;
+        default:
+            return false;
+    }
 }
 
 }  // namespace detail
@@ -51,6 +50,7 @@ void Server::checkScratch()
 
 void Server::initRunnerHooks()
 {
+    _runner.setIntervalCap(accessWaitLimit());
     _runner.setStreamTransferHandler(&streamTransferThunk, this);
     _runner.setCapabilityRxCeiling(_config.max_transfer_rx < kMaxTransferRx ? _config.max_transfer_rx
                                                                             : static_cast<uint32_t>(kMaxTransferRx));
@@ -131,6 +131,9 @@ result_t<void> Server::handleBusCreate(bool create, types::bus_kind_t kind, uint
     if (_bus_create_app_fn == nullptr) {
         return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
     }
+    if (!create && _pending_stream.active && kind == _pending_stream.kind && bus_id == _pending_stream.bus_id) {
+        abortPendingStream();
+    }
     auto r = _bus_create_app_fn(_bus_create_app_ctx, create, kind, bus_id, pin_config);
     if (!r.has_value()) {
         return r;
@@ -182,6 +185,10 @@ result_t<void> Server::handleStreamTransfer(const bytecode::BytecodeRunner::Stre
     if (!_in_frame_request || _current_enc == nullptr || _current_dec == nullptr) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
     }
+    auto interval = _runner.pendingInterval(desc.kind, desc.bus_id);
+    if (!interval.has_value()) return m5::stl::make_unexpected(interval.error());
+    if (!interval->forever() && interval->microseconds() == 0)
+        return m5::stl::make_unexpected(remote_error_t::TIMEOUT_ERROR);
     if (desc.meta.size > sizeof(_pending_stream.meta)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
@@ -193,59 +200,71 @@ result_t<void> Server::handleStreamTransfer(const bytecode::BytecodeRunner::Stre
                                            actual_tx, actual_rx);
     }
 
-    if (desc.tx_len > 0 || desc.rx_len > 0) {
-        if (_pending_stream.active) {
-            M5HAL_DIAG("stream busy bus_id=%u stream_id=%u (already active)", static_cast<unsigned>(desc.bus_id),
-                       static_cast<unsigned>(desc.stream_id));
-            return m5::stl::make_unexpected(remote_error_t::BUSY);
-        }
-        data::Source* rx_src = nullptr;
-        if (desc.tx_len > 0) {
-            rx_src = _current_dec->createBlockStream(desc.stream_id);
-            if (rx_src == nullptr) {
-                return m5::stl::make_unexpected(remote_error_t::OUT_OF_RESOURCE);
-            }
-        }
-
-        _pending_stream           = PendingStreamTransfer{};
-        _pending_stream.active    = true;
-        _pending_stream.seq       = _current_seq;
-        _pending_stream.kind      = desc.kind;
-        _pending_stream.bus_id    = desc.bus_id;
-        _pending_stream.stream_id = desc.stream_id;
-        _pending_stream.tx_len    = desc.tx_len;
-        _pending_stream.rx_len    = desc.rx_len;
-        _pending_stream.rx_src    = rx_src;
-        _pending_stream.dec       = desc.tx_len > 0 ? _current_dec : nullptr;
-        _pending_stream.meta_size = desc.meta.size;
-        _pending_stream.status    = remote_error_t::OK;
-        if (desc.meta.size != 0) {
-            ::memcpy(_pending_stream.meta, desc.meta.data, desc.meta.size);
-        }
-        M5HAL_DIAG("stream begin bus_id=%u kind=%u stream_id=%u tx=%u rx=%u", static_cast<unsigned>(desc.bus_id),
-                   static_cast<unsigned>(desc.kind), static_cast<unsigned>(desc.stream_id),
-                   static_cast<unsigned>(desc.tx_len), static_cast<unsigned>(desc.rx_len));
-        _defer_current_response = true;
-        return {};
+    if (_pending_stream.active) {
+        return m5::stl::make_unexpected(remote_error_t::BUSY);
     }
+    const bool spi_tx = desc.kind == types::bus_kind_t::SPI;
+    if (spi_tx && (desc.tx_len == 0 || desc.rx_len != 0)) {
+        return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+    }
+    if (spi_tx && _current_dec->source(desc.stream_id) != nullptr) {
+        return m5::stl::make_unexpected(remote_error_t::BUSY);
+    }
+    data::Source* rx_src = nullptr;
+    if (desc.tx_len > 0) {
+        rx_src = _current_dec->createBlockStream(desc.stream_id);
+        if (rx_src == nullptr) {
+            return m5::stl::make_unexpected(remote_error_t::OUT_OF_RESOURCE);
+        }
+    }
+
+    auto& stream     = _pending_stream;
+    stream           = PendingStreamTransfer{};
+    stream.active    = true;
+    stream.seq       = _current_seq;
+    stream.kind      = desc.kind;
+    stream.bus_id    = desc.bus_id;
+    stream.stream_id = desc.stream_id;
+    stream.tx_len    = desc.tx_len;
+    stream.rx_len    = desc.rx_len;
+    stream.rx_src    = rx_src;
+    stream.dec       = desc.tx_len > 0 ? _current_dec : nullptr;
+    if (spi_tx) {
+        // This ID was unused, so createBlockStream made a BlockSource.
+        // Its temporary EOF must not finish the SPI transfer mid-request.
+        stream.spi_source.emplace(*static_cast<data::BlockSource*>(rx_src), desc.tx_len);
+        auto started =
+            _runner.startSpiStream(desc.bus_id, desc.meta, *stream.spi_source, desc.tx_len, stream.owns_spi_access);
+        if (!started.has_value()) {
+            abortPendingStream();
+            return m5::stl::make_unexpected(started.error());
+        }
+        stream.spi_accessor = *started;
+    } else if (desc.meta.size != 0) {
+        stream.meta_size = desc.meta.size;
+        ::memcpy(stream.meta, desc.meta.data, desc.meta.size);
+    }
+    _defer_current_response = true;
     return {};
 }
 
-result_t<void> Server::writeDeferredResponse(data::MuxFrameEncoder& enc, uint8_t seq, remote_error_t status,
-                                             size_t actual_tx, size_t actual_rx)
+result_t<void> Server::writeDeferredResponse(data::MuxFrameEncoder& enc, const PendingStreamTransfer& stream)
 {
-    if ((seq & 0x80) != 0) {
+    if ((stream.seq & 0x80) != 0) {
         return {};
     }
     uint8_t resp_buf[frame::kMaxPayload];
     data::MemorySink resp_sink{resp_buf, sizeof(resp_buf)};
     bytecode::BytecodeEncoder resp{resp_sink};
     uint8_t totals[8];
-    detail::putU32LE(totals, static_cast<uint32_t>(actual_tx));
-    detail::putU32LE(totals + 4, static_cast<uint32_t>(actual_rx));
+    detail::putU32(totals, static_cast<uint32_t>(stream.tx_consumed));
+    detail::putU32(totals + 4, static_cast<uint32_t>(stream.rx_produced));
     auto r = resp.storeData(kDefaultStoreId, {totals, sizeof(totals)});
     if (r.has_value()) {
-        r = error::isError(status) ? resp.reportError(status, 0) : resp.reportComplete(status);
+        r = error::isError(stream.status) ? resp.reportError(stream.status, 0) : resp.reportComplete(stream.status);
+    }
+    if (r.has_value()) {
+        r = resp.reportOutcome(stream.outcome);
     }
     if (r.has_value()) {
         r = resp.end();
@@ -253,35 +272,100 @@ result_t<void> Server::writeDeferredResponse(data::MuxFrameEncoder& enc, uint8_t
     if (!r.has_value()) {
         return m5::stl::make_unexpected(r.error());
     }
-    if (auto queued = enc.writeFrame(frame::Kind::Response, seq, {resp_buf, resp_sink.written()});
+    if (auto queued = enc.writeFrame(frame::Kind::Response, stream.seq, {resp_buf, resp_sink.written()});
         !queued.has_value()) {
         return m5::stl::make_unexpected(queued.error());
     }
     return {};
 }
 
-result_t<void> Server::completePendingStream(data::MuxFrameEncoder& enc, remote_error_t status)
+void Server::cancelPendingSpiInput()
 {
-    if (!_pending_stream.active) {
-        return {};
+    auto& stream = _pending_stream;
+    stream.spi_source->close(false);
+    stream.dec->discardBlockStream(stream.stream_id);
+}
+
+void Server::finishPendingSpi(remote_error_t status, remote_error_t drain_error)
+{
+    auto& stream = _pending_stream;
+    if (error::isError(status) || error::isError(drain_error)) {
+        cancelPendingSpiInput();
+    } else {
+        stream.spi_source->close();
     }
-    const uint8_t seq       = _pending_stream.seq;
-    const uint8_t stream_id = _pending_stream.stream_id;
-    const size_t actual_tx  = _pending_stream.tx_consumed;
-    const size_t actual_rx  = _pending_stream.rx_produced;
-    auto* dec               = _pending_stream.dec;
-    if (dec != nullptr) {
-        dec->destroyStream(stream_id);
+    auto transfer       = stream.spi_accessor->getLastTransferStatus();
+    const bool complete = transfer.has_value() && transfer->completion == bus::CompletionLevel::Complete;
+    auto ended          = bus::EndResult::notRun();
+    // Join with the Source and mux queue still alive. endAccess releases CS
+    // after the backend has reclaimed its queued DMA descriptors. Successful
+    // streams can leave a peer-owned Access open for its next operation.
+    if (stream.owns_spi_access || error::isError(status) || error::isError(drain_error) || !complete ||
+        transfer->totals.tx != stream.tx_len) {
+        ended    = _runner.finishSpiStream(stream.bus_id, *stream.spi_accessor, drain_error);
+        transfer = stream.spi_accessor->getLastTransferStatus();
     }
-    _pending_stream         = PendingStreamTransfer{};
-    _defer_current_response = false;
-    return writeDeferredResponse(enc, seq, status, actual_tx, actual_rx);
+    stream.tx_consumed = 0;
+    if (transfer.has_value() && transfer->completion == bus::CompletionLevel::Complete) {
+        stream.tx_consumed = transfer->totals.tx;
+    }
+    if (!error::isError(status)) {
+        if (transfer.has_value() && error::isError(transfer->error)) {
+            status = transfer->error;
+        } else if (error::isError(ended.operation())) {
+            status = ended.operation();
+        } else if (stream.tx_consumed != stream.tx_len) {
+            status = remote_error_t::BUFFER_UNDERFLOW;
+        }
+    }
+    stream.status = status;
+    stream.outcome =
+        bus::TransferResult<void>::failure(status, ended.ending(), bus::TransferStage::Data, ended.endingError());
+    stream.spi_accessor = nullptr;
+    stream.spi_source.reset();
+}
+
+result_t<void> Server::completePendingStream(data::MuxFrameEncoder& enc, remote_error_t status,
+                                             remote_error_t drain_error)
+{
+    auto& stream = _pending_stream;
+    if (!stream.active) return {};
+    if (stream.spi_accessor != nullptr) {
+        finishPendingSpi(status, drain_error);
+    } else {
+        stream.status  = status;
+        stream.outcome = _runner.executionOutcome(status);
+    }
+    if (stream.dec != nullptr) {
+        stream.dec->destroyStream(stream.stream_id);
+        stream.dec    = nullptr;
+        stream.rx_src = nullptr;
+    }
+    // A UART TX timeout after a confirmed prefix may finish as short success.
+    if (status == remote_error_t::OK && stream.tx_consumed != 0 &&
+        stream.outcome.operation() == remote_error_t::TIMEOUT_ERROR) {
+        stream.outcome = bus::TransferResult<void>::failure(remote_error_t::OK, stream.outcome.ending(),
+                                                            stream.outcome.stage(), stream.outcome.endingError());
+    }
+    stream.response_pending = true;
+    return flushPendingStreamResponse(enc);
+}
+
+result_t<void> Server::flushPendingStreamResponse(data::MuxFrameEncoder& enc)
+{
+    if ((_pending_stream.seq & 0x80) == 0 && enc.output().blockCount() >= data::BlockSource::kMaxBlocks) return {};
+    auto sent = writeDeferredResponse(enc, _pending_stream);
+    if (sent.has_value()) abortPendingStream();
+    return sent;
 }
 
 void Server::abortPendingStream()
 {
     if (!_pending_stream.active) {
         return;
+    }
+    if (_pending_stream.spi_accessor != nullptr) {
+        finishPendingSpi(remote_error_t::CLOSED);
     }
     if (_pending_stream.dec != nullptr) {
         _pending_stream.dec->destroyStream(_pending_stream.stream_id);
@@ -290,15 +374,58 @@ void Server::abortPendingStream()
     _defer_current_response = false;
 }
 
+Server::~Server()
+{
+    abortPendingStream();
+}
+
 result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
 {
     if (!_pending_stream.active) {
         return {};
     }
+    if (_pending_stream.response_pending) return flushPendingStreamResponse(enc);
     if (!_pending_stream.has_progress_time) {
         _pending_stream.last_progress_ms  = now_ms;
         _pending_stream.has_progress_time = true;
     }
+    auto waitForProgress = [&]() -> result_t<void> {
+        const uint32_t idle_ms = now_ms - _pending_stream.last_progress_ms;
+        if (idle_ms <= _pending_stream_timeout_ms) return {};
+        M5HAL_DIAG("stream timeout bus_id=%u stream_id=%u elapsed_ms=%u limit_ms=%u",
+                   static_cast<unsigned>(_pending_stream.bus_id), static_cast<unsigned>(_pending_stream.stream_id),
+                   static_cast<unsigned>(idle_ms), static_cast<unsigned>(_pending_stream_timeout_ms));
+        if (_pending_stream.spi_accessor != nullptr) {
+            cancelPendingSpiInput();
+            _pending_stream.spi_draining = true;
+            _pending_stream.status       = remote_error_t::TIMEOUT_ERROR;
+            return {};
+        }
+        return completePendingStream(enc, remote_error_t::TIMEOUT_ERROR);
+    };
+    if (_pending_stream.spi_accessor != nullptr) {
+        auto drained = spi::detail::DeferredTx::poll(*_pending_stream.spi_accessor);
+        if (!drained.has_value()) {
+            return completePendingStream(enc, _pending_stream.status, drained.error());
+        }
+        if (*drained) {
+            return completePendingStream(enc, _pending_stream.status);
+        }
+        if (_pending_stream.spi_draining) {
+            return {};
+        }
+        const auto consumed = _pending_stream.spi_source->consumed();
+        if (consumed != _pending_stream.tx_consumed) {
+            _pending_stream.tx_consumed      = consumed;
+            _pending_stream.last_progress_ms = now_ms;
+        }
+        return waitForProgress();
+    }
+    auto interval = _runner.pendingInterval(_pending_stream.kind, _pending_stream.bus_id);
+    if (!interval.has_value()) return completePendingStream(enc, interval.error());
+    if (_pending_stream.tx_consumed == 0 && _pending_stream.rx_produced == 0 && !interval->forever() &&
+        interval->microseconds() == 0)
+        return completePendingStream(enc, remote_error_t::TIMEOUT_ERROR);
     while (_pending_stream.tx_consumed < _pending_stream.tx_len ||
            _pending_stream.rx_produced < _pending_stream.rx_len) {
         data::ConstDataSpan tx_chunk{};
@@ -314,15 +441,7 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
                 return completePendingStream(enc, p.error());
             }
             if (p.value().size == 0) {
-                if (static_cast<uint32_t>(now_ms - _pending_stream.last_progress_ms) > _pending_stream_timeout_ms) {
-                    M5HAL_DIAG("stream timeout bus_id=%u stream_id=%u elapsed_ms=%u limit_ms=%u",
-                               static_cast<unsigned>(_pending_stream.bus_id),
-                               static_cast<unsigned>(_pending_stream.stream_id),
-                               static_cast<unsigned>(now_ms - _pending_stream.last_progress_ms),
-                               static_cast<unsigned>(_pending_stream_timeout_ms));
-                    return completePendingStream(enc, remote_error_t::TIMEOUT_ERROR);
-                }
-                return {};
+                return waitForProgress();
             }
             tx_chunk = p.value();
         }
@@ -338,18 +457,30 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
                                    ? 0
                                    : (remaining_rx < sizeof(rx_buf) ? remaining_rx : sizeof(rx_buf));
         if (want_rx != 0 && enc.output().blockCount() + 1 >= data::BlockSource::kMaxBlocks) {
-            return {};
+            return waitForProgress();
         }
-        size_t actual_tx = 0;
-        size_t actual_rx = 0;
+        size_t actual_tx   = 0;
+        size_t actual_rx   = 0;
+        const bool started = _pending_stream.tx_consumed != 0 || _pending_stream.rx_produced != 0;
+        // After admission, chunk-to-chunk waiting shares the stream's
+        // existing progress timeout rather than revisiting the start wait.
+        const uint32_t idle_ms = now_ms - _pending_stream.last_progress_ms;
+        const bus::Wait continuation_wait{
+            bus::WaitFor::ms(idle_ms < _pending_stream_timeout_ms ? _pending_stream_timeout_ms - idle_ms : 1)};
+        const bus::Wait* chunk_wait = started ? &continuation_wait : nullptr;
         result_t<void> r;
         if (_pending_stream.kind == types::bus_kind_t::UART && !need_tx && _pending_stream.rx_produced != 0) {
-            r = _runner.uartReadContinuationChunk(_pending_stream.bus_id, data::DataSpan{rx_buf, want_rx}, actual_rx);
+            r = _runner.uartReadContinuationChunk(_pending_stream.bus_id, data::DataSpan{rx_buf, want_rx}, actual_rx,
+                                                  chunk_wait);
         } else {
             r = _runner.streamTransferChunk(_pending_stream.kind, _pending_stream.bus_id, pendingMeta(), tx_chunk,
-                                            data::DataSpan{rx_buf, want_rx}, actual_tx, actual_rx);
+                                            data::DataSpan{rx_buf, want_rx}, actual_tx, actual_rx, chunk_wait);
         }
-        if (!r.has_value()) {
+        if (!r.has_value() && r.error() == remote_error_t::TIMEOUT_ERROR &&
+            _pending_stream.kind == types::bus_kind_t::UART && need_tx && _pending_stream.tx_consumed != 0) {
+            return completePendingStream(enc, remote_error_t::OK);
+        }
+        if (!r.has_value() && error::isError(_runner.executionOutcome(r.error()).operation())) {
             return completePendingStream(enc, r.error());
         }
         if (actual_tx > tx_chunk.size || actual_rx > want_rx) {
@@ -372,18 +503,26 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
             _pending_stream.last_progress_ms = now_ms;
         }
 
-        // A UART receive timeout is a successful short read. Its actual
-        // count terminates the logical request; retrying would restart the
-        // first/inter-byte timeout and turn read() into an exact transfer.
-        // TX remains an exact stream operation because the host Source has
-        // already advanced as Data frames cross the wire; the server keeps
-        // accepting a positive short prefix until the transmitted stream is
-        // exhausted.
+        if (!r.has_value()) return completePendingStream(enc, r.error());
+        const auto outcome = _runner.executionOutcome(remote_error_t::OK);
+        const auto ended   = bus::detail::observedEnd(remote_error_t::OK, outcome.ending(), outcome.endingError());
+        if (!bus::detail::accessEndResult(ended).has_value()) {
+            // Preserve the accepted counts and return the peer's ending.
+            // Starting another chunk could reuse a bus that failed to close.
+            return completePendingStream(enc, remote_error_t::OK);
+        }
+
+        // A short receive, including zero on I/O timeout, completes RX.
+        // Retain the actual count and let any remaining TX finish.
+        if (want_rx != 0 && actual_rx < want_rx) {
+            _pending_stream.rx_len = _pending_stream.rx_produced;
+        }
+        if (_pending_stream.tx_consumed == _pending_stream.tx_len &&
+            _pending_stream.rx_produced == _pending_stream.rx_len) {
+            break;
+        }
+        // UART TX stays ordered before RX, even across Data frames.
         if (_pending_stream.kind == types::bus_kind_t::UART) {
-            const bool short_rx = want_rx != 0 && actual_rx < want_rx;
-            if (short_rx) {
-                return completePendingStream(enc, _pending_stream.status);
-            }
             if (_pending_stream.tx_consumed >= _pending_stream.tx_len &&
                 _pending_stream.rx_produced < _pending_stream.rx_len) {
                 return {};
@@ -391,15 +530,7 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
         }
         if (actual_tx == 0) {
             if (actual_rx == 0) {
-                if (static_cast<uint32_t>(now_ms - _pending_stream.last_progress_ms) > _pending_stream_timeout_ms) {
-                    M5HAL_DIAG("stream timeout bus_id=%u stream_id=%u elapsed_ms=%u limit_ms=%u",
-                               static_cast<unsigned>(_pending_stream.bus_id),
-                               static_cast<unsigned>(_pending_stream.stream_id),
-                               static_cast<unsigned>(now_ms - _pending_stream.last_progress_ms),
-                               static_cast<unsigned>(_pending_stream_timeout_ms));
-                    return completePendingStream(enc, remote_error_t::TIMEOUT_ERROR);
-                }
-                return {};
+                return waitForProgress();
             }
             if (need_tx) {
                 return {};
@@ -416,9 +547,6 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
 
     if (_pending_stream.tx_consumed >= _pending_stream.tx_len &&
         _pending_stream.rx_produced >= _pending_stream.rx_len) {
-        if (enc.output().blockCount() >= data::BlockSource::kMaxBlocks) {
-            return {};
-        }
         return completePendingStream(enc, _pending_stream.status);
     }
     return {};
@@ -426,8 +554,8 @@ result_t<void> Server::poll(data::MuxFrameEncoder& enc, uint32_t now_ms)
 
 result_t<void> Server::registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc)
 {
-    if (acc.getConfig().wire_timeout_ms > _config.max_bus_timeout_ms) {
-        return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
+    if (!acc.getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
     }
     auto r = _runner.registerI2C(bus_id, acc);
     if (!r.has_value()) {
@@ -438,6 +566,9 @@ result_t<void> Server::registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc)
 
 result_t<void> Server::registerSPI(uint8_t bus_id, spi::MasterAccessor& acc)
 {
+    if (!acc.getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
     auto r = _runner.registerSPI(bus_id, acc);
     if (!r.has_value()) {
         return r;
@@ -447,9 +578,24 @@ result_t<void> Server::registerSPI(uint8_t bus_id, spi::MasterAccessor& acc)
 
 result_t<void> Server::registerUART(uint8_t bus_id, uart::Accessor& acc)
 {
+    if (!(acc.tx().getConfig().ioWaitsRepresentable() && acc.rx().getConfig().ioWaitsRepresentable()))
+        return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!acc.tx().getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
+    if (!acc.rx().getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
     const auto& cfg = acc.getConfig();
-    if (cfg.first_byte_timeout_ms > _config.max_bus_timeout_ms ||
-        cfg.inter_byte_timeout_ms > _config.max_bus_timeout_ms || cfg.write_timeout_ms > _config.max_bus_timeout_ms) {
+    if ((!bus::detail::waitFitsMilliseconds(acc.rx().getConfig().first_byte_timeout) ||
+         bus::detail::waitMilliseconds(acc.rx().getConfig().first_byte_timeout) > _config.max_bus_timeout_ms) ||
+        (!bus::detail::waitFitsMilliseconds(acc.rx().getConfig().inter_byte_timeout) ||
+         bus::detail::waitMilliseconds(acc.rx().getConfig().inter_byte_timeout) > _config.max_bus_timeout_ms) ||
+        (!bus::detail::waitFitsMilliseconds(acc.rx().getConfig().write_timeout) ||
+         bus::detail::waitMilliseconds(acc.rx().getConfig().write_timeout) > _config.max_bus_timeout_ms) ||
+        (!bus::detail::waitFitsMilliseconds(cfg.write_timeout) ||
+         bus::detail::waitMilliseconds(cfg.write_timeout) > _config.max_bus_timeout_ms)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerUART(bus_id, acc);
@@ -461,8 +607,20 @@ result_t<void> Server::registerUART(uint8_t bus_id, uart::Accessor& acc)
 
 result_t<void> Server::registerI2S(uint8_t bus_id, i2s::Accessor& acc)
 {
+    if (!(acc.tx().getConfig().ioWaitsRepresentable() && acc.rx().getConfig().ioWaitsRepresentable()))
+        return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!acc.tx().getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
+    if (!acc.rx().getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
     const auto& cfg = acc.getConfig();
-    if (cfg.write_timeout_ms > _config.max_bus_timeout_ms || cfg.read_timeout_ms > _config.max_bus_timeout_ms) {
+    if ((!bus::detail::waitFitsMilliseconds(cfg.write_timeout) ||
+         bus::detail::waitMilliseconds(cfg.write_timeout) > _config.max_bus_timeout_ms) ||
+        (!bus::detail::waitFitsMilliseconds(acc.rx().getConfig().read_timeout) ||
+         bus::detail::waitMilliseconds(acc.rx().getConfig().read_timeout) > _config.max_bus_timeout_ms)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerI2S(bus_id, acc);
@@ -474,8 +632,14 @@ result_t<void> Server::registerI2S(uint8_t bus_id, i2s::Accessor& acc)
 
 result_t<void> Server::registerI2S(uint8_t bus_id, i2s::TxAccessor& acc)
 {
+    if (!(acc.getConfig().ioWaitsRepresentable())) return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!acc.getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
     const auto& cfg = acc.getConfig();
-    if (cfg.write_timeout_ms > _config.max_bus_timeout_ms) {
+    if ((!bus::detail::waitFitsMilliseconds(cfg.write_timeout) ||
+         bus::detail::waitMilliseconds(cfg.write_timeout) > _config.max_bus_timeout_ms)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerI2S(bus_id, acc);
@@ -487,8 +651,14 @@ result_t<void> Server::registerI2S(uint8_t bus_id, i2s::TxAccessor& acc)
 
 result_t<void> Server::registerI2S(uint8_t bus_id, i2s::RxAccessor& acc)
 {
+    if (!(acc.getConfig().ioWaitsRepresentable())) return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!acc.getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
     const auto& cfg = acc.getConfig();
-    if (cfg.read_timeout_ms > _config.max_bus_timeout_ms) {
+    if ((!bus::detail::waitFitsMilliseconds(cfg.read_timeout) ||
+         bus::detail::waitMilliseconds(cfg.read_timeout) > _config.max_bus_timeout_ms)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerI2S(bus_id, acc);
@@ -500,7 +670,13 @@ result_t<void> Server::registerI2S(uint8_t bus_id, i2s::RxAccessor& acc)
 
 result_t<void> Server::registerPDM(uint8_t bus_id, pdm::RxAccessor& acc)
 {
-    if (acc.getConfig().read_timeout_ms > _config.max_bus_timeout_ms) {
+    if (!(acc.getConfig().ioWaitsRepresentable())) return m5::stl::make_unexpected(remote_error_t::UNSUPPORTED);
+
+    if (!acc.getConfig().configured()) {
+        return m5::stl::make_unexpected(remote_error_t::INVALID_STATE);
+    }
+    if ((!bus::detail::waitFitsMilliseconds(acc.getConfig().read_timeout) ||
+         bus::detail::waitMilliseconds(acc.getConfig().read_timeout) > _config.max_bus_timeout_ms)) {
         return m5::stl::make_unexpected(remote_error_t::INVALID_ARGUMENT);
     }
     auto r = _runner.registerPDM(bus_id, acc);
@@ -538,10 +714,16 @@ remote_error_t Server::prescan(data::ConstDataSpan script, size_t& offset) const
             offset = instr_at;
             return remote_error_t::INVALID_ARGUMENT;
         }
+        if (_pending_stream.active && payload.size >= 2 && detail::targetsBus(opcode) &&
+            payload.data[0] == static_cast<uint8_t>(_pending_stream.kind) &&
+            payload.data[1] == _pending_stream.bus_id) {
+            offset = instr_at;
+            return remote_error_t::BUSY;
+        }
 
         if (opcode == static_cast<uint8_t>(bytecode::OpCode::DelayMs)) {
             if (payload.size >= 4) {
-                delay_total += detail::getU32LE(payload.data);
+                delay_total += detail::getU32(payload.data);
                 if (delay_total > _config.max_delay_ms) {
                     M5HAL_DIAG("script rejected offset=%zu reason=delay-budget delay_total=%llu limit_ms=%u", instr_at,
                                static_cast<unsigned long long>(delay_total),
@@ -554,33 +736,22 @@ remote_error_t Server::prescan(data::ConstDataSpan script, size_t& offset) const
             if (payload.size >= 2) {
                 const data::ConstDataSpan cfg{payload.data + 2, payload.size - 2};
                 bool exceeded = false;
-                // Field offsets: bytecode.hpp BusConfigure config payload
-                // layout (shared with encodeConfig).
                 switch (static_cast<types::bus_kind_t>(payload.data[0])) {
                     case types::bus_kind_t::I2C:
-                        exceeded = detail::u32FieldExceeds(cfg, bytecode::kI2CConfigWireTimeoutOffset,
-                                                           _config.max_bus_timeout_ms);
+                        // Stall tolerance is independent of the server's
+                        // interval ceiling. The selected backend validates H.
                         break;
                     case types::bus_kind_t::UART:
-                        exceeded = detail::u32FieldExceeds(cfg, bytecode::kUARTConfigFirstByteTimeoutOffset,
-                                                           _config.max_bus_timeout_ms) ||
-                                   detail::u32FieldExceeds(cfg, bytecode::kUARTConfigInterByteTimeoutOffset,
-                                                           _config.max_bus_timeout_ms) ||
-                                   detail::u32FieldExceeds(cfg, bytecode::kUARTConfigWriteTimeoutOffset,
-                                                           _config.max_bus_timeout_ms);
+                        exceeded = bus::WireCodec<uart::AccessConfig>::timeoutsExceed(cfg, _config.max_bus_timeout_ms);
                         break;
                     case types::bus_kind_t::I2S:
-                        exceeded = detail::u32FieldExceeds(cfg, bytecode::kI2SConfigWriteTimeoutOffset,
-                                                           _config.max_bus_timeout_ms) ||
-                                   detail::u32FieldExceeds(cfg, bytecode::kI2SConfigReadTimeoutOffset,
-                                                           _config.max_bus_timeout_ms);
+                        exceeded = bus::WireCodec<i2s::AccessConfig>::timeoutsExceed(cfg, _config.max_bus_timeout_ms);
                         break;
                     case types::bus_kind_t::PDM:
-                        exceeded = detail::u32FieldExceeds(cfg, bytecode::kPDMConfigReadTimeoutOffset,
-                                                           _config.max_bus_timeout_ms);
+                        exceeded = bus::WireCodec<pdm::AccessConfig>::timeoutsExceed(cfg, _config.max_bus_timeout_ms);
                         break;
-                    // SPI carries no wire-time field; its Access lock/close
-                    // budgets are call arguments rather than config fields.
+                    // SPI carries no access interval in its wire configuration;
+                    // the server operator supplies that budget.
                     default:
                         break;
                 }
@@ -611,28 +782,30 @@ remote_error_t Server::prescan(data::ConstDataSpan script, size_t& offset) const
             }
         } else if (opcode == static_cast<uint8_t>(bytecode::OpCode::BusStreamTransfer)) {
             // payload: [kind:1][bus_id:1][stream_id:1][meta_size:1][tx_len:4LE][rx_len:4LE][meta]
-            // Transactional buses cannot preserve one-transfer wire semantics
-            // when a stream is delivered in several chunks (I2C would repeat
-            // START/prefix; SPI would repeat command/address/dummy phases).
-            // Reject legacy/raw clients before any bus side effect; current
-            // clients use the bounded inline BusTransfer opcode instead.
+            // SPI TX preserves the command and CS scope only with a backend
+            // that can resume one transfer as the decoder receives more Data.
             if (payload.size >= 12) {
-                const auto kind = static_cast<types::bus_kind_t>(payload.data[0]);
-                const bool nonempty =
-                    detail::getU32LE(payload.data + 4) != 0 || detail::getU32LE(payload.data + 8) != 0;
-                if (nonempty && (kind == types::bus_kind_t::I2C || kind == types::bus_kind_t::SPI)) {
-                    M5HAL_DIAG("script rejected offset=%zu reason=non-atomic-stream-transfer kind=%u", instr_at,
-                               static_cast<unsigned>(payload.data[0]));
+                const auto kind   = static_cast<types::bus_kind_t>(payload.data[0]);
+                const auto tx_len = detail::getU32(payload.data + 4);
+                const auto rx_len = detail::getU32(payload.data + 8);
+                if ((tx_len != 0 || rx_len != 0) && kind == types::bus_kind_t::I2C) {
                     offset = instr_at;
                     return remote_error_t::UNSUPPORTED;
+                }
+                if ((tx_len != 0 || rx_len != 0) && kind == types::bus_kind_t::SPI) {
+                    const auto* accessor = _runner.spiStreamAccessor(payload.data[1]);
+                    if (rx_len != 0 || accessor == nullptr || !spi::detail::DeferredTx::supported(accessor->getBus())) {
+                        offset = instr_at;
+                        return remote_error_t::UNSUPPORTED;
+                    }
                 }
             }
             // Any stream transfer that defers the response (tx or rx
             // pending) must be the script's last instruction: the deferred
             // Response carries only Report*, so response slots stored by a
             // later instruction would be silently dropped.
-            if ((payload.size >= 8 && detail::getU32LE(payload.data + 4) > 0) ||
-                (payload.size >= 12 && detail::getU32LE(payload.data + 8) > 0)) {
+            if ((payload.size >= 8 && detail::getU32(payload.data + 4) > 0) ||
+                (payload.size >= 12 && detail::getU32(payload.data + 8) > 0)) {
                 stream_must_end = true;
             }
         }
@@ -678,6 +851,8 @@ result_t<remote_error_t> Server::processScript(data::ConstDataSpan script, data:
         // the policy error and the offending instruction's offset.
         bytecode::BytecodeEncoder enc{dst};
         auto e = enc.reportError(outcome.status, outcome.offset);
+        if (e.has_value())
+            e = enc.reportOutcome(bus::TransferResult<void>::failure(outcome.status, bus::EndState::NotRun));
         if (e.has_value()) {
             e = enc.end();
         }

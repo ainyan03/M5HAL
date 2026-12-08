@@ -15,20 +15,38 @@ WAV 等のコンテナ解釈・デコード・ミキシングは上位 (アプ�
 
 - `i2s::BusConfig` は master / slave とも **BCLK と WS を必須**とし、TX の DOUT または
   RX の DIN を最低1本必要とする。BCLK / WS のどちらかが負値、または DOUT / DIN が
-  ともに負値なら、`init()` / typed `acquire()` / remote `BusCreate` は
+  ともに負値なら、`init()` / portable `acquire()` / remote `BusCreate` は
   `INVALID_ARGUMENT` で拒否する。エラーを初回 I/O まで遅延させない。
 - MCLK は任意で、`-1` は無効を表す。
 - この `i2s` API は BCLK / WS を持つ standard I2S 専用であり、WS を持たない PDM を
   mode 分岐として受け入れない。PDM は公開 API / bus kind を分離し、物理的な I2S
   controller の占有だけを standard I2S と共有する。PDM側の契約は [pdm.md](pdm.md) を参照。
 
+公開AccessConfigは既定値で構築できる。確保の待ちは `lock_wait` を使う。
+`beginAccess()`は設定の`lock_wait`（既定無限）で確保し、`beginAccess(bus::Wait)`は確保だけを上書きする。`endAccess()`は待ち引数なしで
+`result_t<void>`を返す。`has_value()` / `error()`で終了の成否を確かめる。
+終了時の未完了I/O待ちのエラーを優先し、なければ後始末のエラーを返す。
+`ScopedAccess::finish()` も同じ結果を返す。取得直後は `has_value()` で区間の保持を確認し、失敗時は `error()` を読む。
+転送APIは`result_t`でデータ授受の結果を返す。一時Accessはデータ授受の結果だけを返す。バスが使用不能なら次の取得時に回復を試みる。
+送受信結果はDMAとの間で授受したバイト数を表し、Access ownerの解放は後始末に属する。
+DMAの `write_timeout` / `read_timeout` は既存のI/O待ちに使う。remoteの応答期限は [remote.md](remote.md) を参照。
+共通契約は[bus_accessor.md](bus_accessor.md)を参照。
+
+ESP-IDF では有限の DMA 待ちを tick 位相を補ったミリ秒で SDK に渡す。指定が tick の範囲を超えるか、
+SDK の `pdMS_TO_TICKS` の乗算が桁あふれする場合は `UNSUPPORTED`。
+明示の `bus::WaitForever{}` は SDK の慣例に従い `portMAX_DELAY` を渡す。
+SDK はこの値にも `pdMS_TO_TICKS` を適用するため、32 bit 乗算では DMA キュー待ちが
+100 Hz で約 11.9 時間、1 kHz で約 71 分で満了する。
+満了時、TX は受理済みのバイト数を返し、非空の要求で進捗がゼロなら `TIMEOUT_ERROR`。
+RX はゼロを含む短い正常読取を返す。
+
 ## write の意味論
 
 I2S の最も重要な契約 — Audio 層実装者が最初に必要とする前提。
 
-- 戻り値は **受理できたバイト数** (DMA バッファへコピーできた量)。`write_timeout_ms` 内に
-  全量を受理できなければ短い戻りになるが、これは**正常** (uart の short read と同じ思想)。
-  `write_timeout_ms = 0` は non-blocking (いま入る分だけ受理)。
+- 戻り値は **受理できたバイト数** (DMA バッファへコピーできた量)。`write_timeout` 内に
+  一部を受理して待ちが満了した場合は短い成功となる。空でない書き込みで受理が0のまま満了すると
+  `TIMEOUT_ERROR` を返す。`write_timeout = 0` はその場で一度空きを試す。
 - **Source の空 peek (供給待ち) も正常な短転送**: 受理済み量で戻る。transaction 系の
   `BUFFER_UNDERFLOW` とは対照の streaming 契約で、弁別と共有 drain 機構は
   [uart.md](uart.md) §write semantics (`bus/transfer_drain.hpp` streaming 系) が正本。
@@ -59,12 +77,14 @@ I2S の最も重要な契約 — Audio 層実装者が最初に必要とする�
   - 入力の与え方: フレーム整列したバイト列を渡すのが基本 (16bit stereo なら 4 byte
     単位)。整列していない端数を渡しても上記契約により音声は壊れない
 
+PCM は16ビット、チャンネル数は1 (mono) または2 (interleaved stereo)。その他の値は `setConfig` または `beginAccess` で `INVALID_ARGUMENT` を返す。
+
 ## read の意味論 (RX)
 
 write の鏡像。RX チャネル (`pin_din` 配線時) の DMA が取り込んだ PCM を読み出す。
 
-- 戻り値は **読み出せたバイト数** (DMA から sink へ渡せた量)。`read_timeout_ms` 内に満たせ
-  なければ短い戻り (連続ストリームゆえ short read は正常)。`read_timeout_ms = 0` は non-blocking。
+- 戻り値は **読み出せたバイト数** (DMA から sink へ渡せた量)。`read_timeout` 内に満たせ
+  なければ短い戻り (連続ストリームゆえ short read は正常)。`read_timeout = 0` は non-blocking。
 - `readableBytes()` は「いまブロックせず read できる量」(DMA 取込済み未排出のバイト数)。
 - **overrun はエラーにしない**: 読み手が遅れて DMA が最古ディスクリプタを上書きしても、
   欠落として静かに継続する (underrun を無音で継続するのと対称の縮退)。
@@ -92,14 +112,14 @@ struct IBus : bus::IBus {
     result_t<void> endOperation(bus::OperationContext<AccessConfig>& context);
     result_t<size_t> write(bus::OperationContext<AccessConfig>& context,
                            data::Source* tx, size_t len);
-    result_t<size_t> writableBytes(bus::OperationContext<AccessConfig>& context);
-    result_t<size_t> read(bus::OperationContext<AccessConfig>& context,
+    [[nodiscard]] result_t<size_t> writableBytes(bus::OperationContext<AccessConfig>& context);
+    [[nodiscard]] result_t<size_t> read(bus::OperationContext<AccessConfig>& context,
                           data::Sink* rx, size_t len);
-    result_t<bus::TransferTotals> transfer(
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(
         bus::OperationContext<AccessConfig>& tx_context,
         bus::OperationContext<AccessConfig>& rx_context,
         data::Source* tx, size_t tx_len, data::Sink* rx, size_t rx_len);
-    result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
+    [[nodiscard]] result_t<size_t> readableBytes(bus::OperationContext<AccessConfig>& context);
 
 protected:
     // providerの派生点。上記non-virtual入口でContext検査後にだけ呼ばれる。
@@ -140,9 +160,8 @@ struct Accessor;  // TX + RX 束ね (全二重を 1 つで)
   RX→TX。子 accessor が直接 Access 中なら複合開始を `INVALID_STATE` で拒否する。
 - 各 `write` / `read` / 複合 `transfer` は個別の `result_t` を返し、成功・short transfer・失敗を
   `getLastTransferStatus()` でも直近1件として取得できる。Access 全体の totals は集計しない。
-- temporary AccessでTX body成功後の`endOperation`だけが失敗した場合、`write`はlifecycle errorを返すが、
-  bodyの`TransferStatus`は成功のまま保持し、受理済みbyte数を`partialWriteAccepted()`でも公開する。
-  `StreamSink`等の上流はこの値をretry boundaryとして既送信prefixを再送しない。
+- TXの受理済みバイトは個別I/Oの結果と状態で確認する。明示Accessの終了エラーは `endAccess()` /
+  `ScopedAccess::finish()` で確認する。
 - fallible SinkのRX commit errorでは、受理済みprefixをstatusへ残し、未受理tailをBus内に保持して
   次回readの先頭で配送する。pending中は旧sample formatのbyteを新設定へ混ぜないため再構成を拒否し、
   successful close / re-initでpendingを破棄する。error statusのprefix会計はbyte単位であり、
@@ -154,7 +173,8 @@ struct Accessor;  // TX + RX 束ね (全二重を 1 つで)
 
 - **portable acquireのidentity projection = `Pins` tagのBCLK / WS / DOUT / DIN**。MCLK / buffer size / role は identity 外だが、
   同一 identity の acquire で食い違う場合は `INVALID_STATE` を返す (既存 bus は再構成しない)。
-- I2S backend は **espidf のみ提供** (software/host では未提供)。
+- ローカルの I2S backend は ESP-IDF が提供する。remote の I2S proxy はリモート側の I2S backend を使う。
+  remote の動的取得は `pin_mclk` の既定値 `-1` 以外を `UNSUPPORTED` で拒否する。
 - I2S は **static-backend policy** ([bus_accessor.md](bus_accessor.md) §UART / I2S / PDM: static-backend policy 参照)。
 - 直接構築 (`i2s::Bus bus; bus.init(cfg);`) も可。
 
@@ -166,7 +186,7 @@ PDMとの物理controller共有規則は [pdm.md](pdm.md) §standard I2Sとのco
 | 構造体 | 内容 | 所有 |
 |---|---|---|
 | `IBusConfig` | pins (bclk / ws / dout / din / mclk)、`tx_buffer_size` / `rx_buffer_size` (各方向 DMA 総量の目安)、`role` (Master / Slave、既定 Master・identity 外) | bus を生成・登録する側 (device) |
-| `AccessConfig` | `sample_rate_hz` / `bits_per_sample` (当面 16) / `channels` (論理PCM形状: 1=mono, 2=L/R interleaved stereo) / `write_timeout_ms` / `read_timeout_ms` | アクセスする側 |
+| `AccessConfig` | `sample_rate_hz` / `bits_per_sample` / `channels` (論理PCM形状: 1=mono, 2=L/R interleaved stereo) / `write_timeout` / `read_timeout` | アクセスする側 |
 
 `AccessConfig` は accessor 内の `OperationContext` が値として保持する。backend は
 `beginOperation` で要求設定を適用し、同じ Access 内の個々の I/O では再構成しない。DMA channel は
@@ -181,11 +201,10 @@ reconfigure (sample rate / channels 変更) の境界で in-flight バッファ�
 reconfigure するユースケースでのみ顕在化するため、既知トレードオフとして受容する
 (fix にはプロトコルレベルの事前通知機構が要り、変更の割に効果が薄いと判断)。
 
-コア配線ピンは **タグ型 ctor** で与えられる: `BusConfig{i2s::Bclk{34}, i2s::Ws{33}, i2s::Dout{13}}`
-(TX-only の標準形)。i2c / spi / uart と同じく順序取り違えがコンパイルエラーになる。**チャネルは
-pin 駆動**: `pin_dout` 設定で TX、`pin_din` 設定で RX、両方で全二重。`pin_din` (RX) / `pin_mclk` /
-`rx_buffer_size` / `role` は構築後にフィールド代入する (`role` は wiring でないので identity 外)。
-variant config は `using IBusConfig::IBusConfig;` でこのタグ ctor を継承する。
+コア配線ピンはセッターで指定する。送信のみの構成は `BusConfig{}.setPinBclk(34).setPinWs(33).setPinDout(13)`。
+BCLK、WS、および DOUT または DIN の少なくとも一方が必要で、欠けると `INVALID_ARGUMENT` を返す。
+`setPinDout` で TX、`setPinDin` で RX、両方を指定すると全二重になる。
+必要に応じて `setPinMclk`、`setRxBufferSize`、`setRole` を使う。クロック方向の `role` は identity 外。
 
 ## variant 規定
 
@@ -218,3 +237,6 @@ variant config は `using IBusConfig::IBusConfig;` でこのタグ ctor を継�
 channel count / timeout を Access 開始時に server 側 accessor へ反映する。個々の wire RPC は
 session gate の都合で短く完結し、現行 protocol は server 側の物理 Access を複数 RPC にまたがって
 保持しない。
+
+複合transferの一時Accessは、参加するTX/RXの設定の待ちの短い方を外側予算とし、
+同じ時計からTX、続いてRXへ残りだけを渡す。片方向ならその方向の設定だけを使う。

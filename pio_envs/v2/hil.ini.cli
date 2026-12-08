@@ -201,3 +201,30 @@ build_flags = -DMASTER_PIN_SDA=2 -DMASTER_PIN_SCL=1
 [env:v2_hil_spi_slave_echo_esp32s3]
 extends = common_esp32s3dev_espidf5, common_espidf
 build_src_filter = +<*> +<../test/v2/hil/spi_slave/device/spi_echo.cpp>
+
+; --- I2C NACK -> STOP observation (M5Stack Core BASIC, SDA=G21 / SCL=G22) ---
+; Addresses an absent target so the address byte is NACKed, then prints the
+; result and the SDA / SCL levels sampled right after the call returns. A
+; logic analyzer on G21 / G22 shows whether each backend emitted a STOP.
+; Source: test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp
+[env:v2_hil_i2c_nack_stop_arduino_esp32]
+extends = common_esp32dev, common_arduino
+build_src_filter = +<*> +<../test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp>
+build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="arduino"'
+
+[env:v2_hil_i2c_nack_stop_software_esp32]
+extends = common_esp32dev, common_arduino
+build_src_filter = +<*> +<../test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp>
+build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="software"'
+    -DM5HAL_CONFIG_VARIANT_I2C=M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE
+
+[env:v2_hil_i2c_nack_stop_gen5_esp32]
+extends = common_esp32dev_espidf5, common_espidf
+build_src_filter = +<*> +<../test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp>
+build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="gen5"'
+
+[env:v2_hil_i2c_nack_stop_gen4_esp32]
+extends = common_esp32dev_espidf5, common_espidf
+build_src_filter = +<*> +<../test/v2/hil/i2c_nack_stop/device/i2c_nack_stop.cpp>
+build_flags = ${common_esp32.build_flags} '-DM5HAL_HIL_NACK_STOP_LABEL="gen4"'
+    -DM5HAL_CONFIG_ESPIDF_I2C_MASTER_LEGACY_DRIVER=1

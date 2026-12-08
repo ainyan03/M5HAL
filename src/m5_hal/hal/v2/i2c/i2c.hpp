@@ -2,6 +2,7 @@
 #ifndef M5_HAL_I2C_I2C_HPP_
 #define M5_HAL_I2C_I2C_HPP_
 
+#include "../bus/wire_codec.hpp"
 #include "../assert.hpp"
 #include "../bus/bus.hpp"
 #include "../bus/bus_view.hpp"
@@ -17,9 +18,28 @@
 #include "./master_clock_limit.hpp"
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <type_traits>
+#include <utility>
+
+// A shared SCL stall default keeps a stuck device from consuming the entire
+// hardware range, which can also inflate the SDK's per-transfer watchdog.
+// 35 ms is the upper end of the SMBus clock-low timeout.
+#if defined(M5HAL_CONFIG_I2C_SOFTWARE_STALL_LIMIT_DEFAULT_US)
+#error "Use M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US instead of M5HAL_CONFIG_I2C_SOFTWARE_STALL_LIMIT_DEFAULT_US"
+#endif
+#ifndef M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US
+#define M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US 35000u
+#endif
+static_assert(std::is_integral_v<std::decay_t<decltype(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US)>> &&
+                  !std::is_same_v<std::decay_t<decltype(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US)>, bool> &&
+                  (M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US) > 0,
+              "M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US must be a positive integer in microseconds");
+static_assert(static_cast<unsigned long long>(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US) <= 0xFFFFFFFFull,
+              "M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US must fit in uint32_t");
 
 /*!
   @namespace m5::hal::v2::i2c
@@ -33,47 +53,23 @@
   `Hal::connect(endpoint)`; see m5_hal.hpp.
 
   @code
-  m5hal::i2c::BusConfig cfg{m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}};
+  m5hal::i2c::BusConfig cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
   auto bus = m5hal::M5_Hal.I2C.acquire(cfg);  // result_t<shared_ptr<IBus>>
-  if (!bus) {
+  if (!bus.has_value()) {
       // handle bus.error()
   }
   @endcode
 
-  Note: `i2c::BusConfig` is an alias supplied by the active build variant —
-  this abstract header defines only the `IBusConfig` base and the pin tags.
-  Include the v2 entry header (`<M5HAL_v2.hpp>`) and the alias resolves
-  to the variant's concrete config type.
-
   Acquiring the same wiring twice returns the same instance (identity
   acquire; see spec/design/bus_accessor.md). The concrete backend is
-  selected by the build variant through the config type. Direct
+  selected by the build variant for portable acquisition. Direct
   construction (`i2c::Bus bus; bus.init(cfg);`) remains the advanced path.
  */
 namespace m5::hal::v2::i2c {
 
-/*!
-  @brief Strong-typed SCL pin for one-line bus-config construction.
-
-  Wraps a global `gpio_number_t` so the constructor argument carries
-  its role in the type. The constructor is `explicit` on purpose: a
-  plain integer never converts into a tag, so an untagged positional
-  call like `BusConfig{22, 21}` stays a compile error.
- */
-struct Scl {
-    constexpr explicit Scl(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
-
-/*! @brief Strong-typed SDA pin. See @ref Scl. */
-struct Sda {
-    constexpr explicit Sda(types::gpio_number_t pin) : value{pin}
-    {
-    }
-    types::gpio_number_t value;
-};
+namespace detail {
+struct TransferOutcomeObserver;
+}
 
 /*!
   @brief Bus-level configuration for I2C.
@@ -93,21 +89,15 @@ struct Sda {
   @code
   constexpr m5::hal::v2::types::gpio_slot_t EXPANDER_SLOT = 1;
   m5::hal::v2::M5_Hal.Gpio.addGPIO(&expander, EXPANDER_SLOT);
-  i2c::BusConfig bus_cfg;
-  bus_cfg.pin_scl = m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 0);
-  bus_cfg.pin_sda = m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 1);
+  auto bus_cfg = i2c::BusConfig{}
+      .setPinScl(m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 0))
+      .setPinSda(m5::hal::v2::types::makeGpioNumber(EXPANDER_SLOT, 1));
   @endcode
 
-  One-line construction passes the strong-typed pin tags — either order
-  lands on the right field:
+  Set the pin roles by name:
   @code
-  i2c::BusConfig cfg{i2c::Scl{22}, i2c::Sda{21}};
+  i2c::BusConfig cfg = i2c::BusConfig{}.setPinScl(22).setPinSda(21);
   @endcode
-  Programmatic setup assigns the fields (`bus_cfg.pin_scl = SCL;`).
-  There is deliberately no positional (untagged) pin constructor: SCL
-  and SDA share one integer type, so a swapped argument order would
-  compile and fail only on the wire — the tags carry the role in the
-  type instead.
  */
 struct IBusConfig : public bus::IBusConfig {
     types::gpio_number_t pin_scl = -1;  ///< Global GPIO number for SCL.
@@ -117,15 +107,74 @@ struct IBusConfig : public bus::IBusConfig {
     {
     }
 
-    /*! @brief One-line pin construction (tag order is free). */
-    constexpr IBusConfig(Scl scl, Sda sda)
-        : bus::IBusConfig{types::bus_kind_t::I2C}, pin_scl{scl.value}, pin_sda{sda.value}
+    /*! @brief Set the SCL pin. */
+    constexpr IBusConfig& setPinScl(types::gpio_number_t value) &
     {
+        pin_scl = value;
+        return *this;
     }
-    constexpr IBusConfig(Sda sda, Scl scl) : IBusConfig{scl, sda}
+
+    /*! @overload */
+    constexpr IBusConfig setPinScl(types::gpio_number_t value) &&
     {
+        return std::move(setPinScl(value));
+    }
+
+    /*! @brief Set the SDA pin. */
+    constexpr IBusConfig& setPinSda(types::gpio_number_t value) &
+    {
+        pin_sda = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr IBusConfig setPinSda(types::gpio_number_t value) &&
+    {
+        return std::move(setPinSda(value));
     }
 };
+
+}  // namespace m5::hal::v2::i2c
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<i2c::IBusConfig> {
+    using Config                  = i2c::IBusConfig;
+    static constexpr size_t kSize = 4;
+
+    static result_t<size_t> encode(data::DataSpan dst, const Config& cfg)
+    {
+        if (dst.data == nullptr || dst.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+        }
+        wire::putI16(dst.data, cfg.pin_scl);
+        wire::putI16(dst.data + 2, cfg.pin_sda);
+        return kSize;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        cfg.pin_scl = wire::getI16(src.data);
+        cfg.pin_sda = wire::getI16(src.data + 2);
+        return {};
+    }
+
+private:
+    // This tracks both wire fields and fields intentionally kept local.
+    struct ConfigLayout : IBusConfig {
+        decltype(Config::pin_scl) pin_scl;
+        decltype(Config::pin_sda) pin_sda;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::i2c {
 
 /*! @brief Variant-independent portable I2C bus configuration. */
 using BusConfig = IBusConfig;
@@ -133,8 +182,8 @@ using BusConfig = IBusConfig;
 /*!
   @brief Pin + intent acquire request for the logical acquire path.
 
-  `acquire<CfgT>(cfg)` pins a specific backend by config TYPE -- the
-  explicit route. The logical acquire states the WIRING plus an
+  Portable acquire uses the build-selected provider. Logical acquire
+  gives the wiring and an
   `AllocationIntent` (built through the kind helpers below, e.g.
   `i2c::requireHardware()`) and lets the factory pick hardware vs software at
   commit time. Identity is still the pins alone; the intent's `max_freq` hint
@@ -146,14 +195,47 @@ struct LogicalBusConfig {
     types::gpio_number_t pin_sda = -1;
     types::AllocationIntent intent{};  ///< Capability-based allocation request (HW/SW tier + controller).
 
-    constexpr LogicalBusConfig(void) = default;
-    constexpr LogicalBusConfig(Scl scl, Sda sda, types::AllocationIntent in = {})
-        : pin_scl{scl.value}, pin_sda{sda.value}, intent{in}
+    constexpr LogicalBusConfig()
     {
     }
-    constexpr LogicalBusConfig(Sda sda, Scl scl, types::AllocationIntent in = {})
-        : pin_scl{scl.value}, pin_sda{sda.value}, intent{in}
+
+    /*! @brief Set the SCL pin. */
+    constexpr LogicalBusConfig& setPinScl(types::gpio_number_t value) &
     {
+        pin_scl = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinScl(types::gpio_number_t value) &&
+    {
+        return std::move(setPinScl(value));
+    }
+
+    /*! @brief Set the SDA pin. */
+    constexpr LogicalBusConfig& setPinSda(types::gpio_number_t value) &
+    {
+        pin_sda = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setPinSda(types::gpio_number_t value) &&
+    {
+        return std::move(setPinSda(value));
+    }
+
+    /*! @brief Set the bus allocation intent. */
+    constexpr LogicalBusConfig& setIntent(types::AllocationIntent value) &
+    {
+        intent = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr LogicalBusConfig setIntent(types::AllocationIntent value) &&
+    {
+        return std::move(setIntent(value));
     }
 };
 
@@ -183,7 +265,7 @@ using bus::software;
 /*!
   @brief Accessor-level configuration for an I2C master target.
  */
-struct MasterAccessConfig : public bus::IAccessConfig {
+struct MasterAccessConfig : public bus::IWaitAccessConfig {
     /*!
       @brief Bus clock frequency in Hz.
       @note On ESP targets the value is clamped to a fail-safe ceiling
@@ -192,36 +274,23 @@ struct MasterAccessConfig : public bus::IAccessConfig {
       operation; the closest achievable clock is used instead of failing.
      */
     uint32_t freq = 100000;
-    /*!
-      @brief On-wire I2C timeout in milliseconds.
-
-      Bounds how long the backend tolerates a stalled wire (the software
-      backend alone applies it to the whole transfer, see below):
-      arduino forwards it to `Wire.setTimeOut`; espidf uses it as the
-      peripheral's SCL-stretch timeout (clamped to the peripheral's
-      representable ceiling) and as the stall allowance inside the
-      transaction budget handed to the vendor driver (the budget itself
-      additionally covers the expected wire time of the transfer, so a
-      healthy transfer longer than this value is not cut short); software
-      uses it as the whole-transfer deadline of the bit-bang engine,
-      measured on a shared 64-bit microsecond clock (no platform-dependent
-      ceiling; the check is amortized over polls, so the timeout fires
-      with a small poll-stride slack). The software backend's PER-STRETCH
-      timeout derived from this value still lives in fast ticks and clamps
-      to the representable ceiling (native microsecond ticks: about 35
-      minutes; ESP @ 240 MHz cycle ticks: about 9 seconds). Bus-lock
-      acquisition is NOT a config concern — it is a per-call argument of
-      `beginAccess` / `ScopedAccess` (default: wait forever).
-     */
-    uint32_t wire_timeout_ms = 1000;
+    /*! @brief Minimum tolerated duration of one continuous SCL stop.
+        This applies to each stretch and is independent of bus acquisition.
+        Omission uses @c M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US up to the
+        effective ceiling. Fixed timers and unknown borrowed settings keep
+        their vendor defaults.
+        Values beyond maxStallLimit(), unknown fixed limits, and zero on hardware
+        unable to stop immediately are rejected before wire. Fixed limits above
+        a requested value contribute to timeoutDegradations(). */
+    std::optional<bus::WaitFor> stall_limit;
     /*!
       @brief I2C slave address (target).
 
       The default `0` is also the memory-zero initial value. Most callers
-      should assign this field before issuing a transfer; a deliberate
+      should call `setAddress` before issuing a transfer; a deliberate
       general-call transfer may intentionally keep it at `0`.
      */
-    uint16_t i2c_addr     = 0;
+    uint16_t address      = 0;
     bool address_is_10bit = false;
     /*!
       @brief Register-address width -- the single source of truth for
@@ -235,7 +304,7 @@ struct MasterAccessConfig : public bus::IAccessConfig {
       The C++ type of the register argument (a literal, a `uint8_t` or
       `uint16_t` constant) does NOT affect the wire width -- width comes
       from this field alone. So a 2-byte-address device must set this to
-      `2`; the register value is range-checked against the width.
+      `2`; the register address is range-checked against the width.
      */
     uint8_t register_address_bytes = 0;
     /*!
@@ -247,28 +316,184 @@ struct MasterAccessConfig : public bus::IAccessConfig {
      */
     bool use_restart = true;
 
-    constexpr MasterAccessConfig(void) : bus::IAccessConfig{types::bus_kind_t::I2C}
+    constexpr MasterAccessConfig() : bus::IWaitAccessConfig{types::bus_kind_t::I2C}
     {
     }
+
+    /*! @brief Set the bus or channel acquisition wait. */
+    constexpr MasterAccessConfig& setLockWait(bus::Wait value) &
+    {
+        lock_wait = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setLockWait(bus::Wait value) &&
+    {
+        return std::move(setLockWait(value));
+    }
+
+    /*! @brief Set the bus clock frequency in Hz. */
+    constexpr MasterAccessConfig& setFreq(uint32_t value) &
+    {
+        freq = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setFreq(uint32_t value) &&
+    {
+        return std::move(setFreq(value));
+    }
+
+    /*! @brief Set the tolerated duration of one continuous SCL stop.
+        @note Runtime only because older C++17 libraries lack constexpr optional assignment. */
+    MasterAccessConfig& setStallLimit(std::optional<bus::WaitFor> value) &
+    {
+        stall_limit = value;
+        return *this;
+    }
+
+    /*! @overload */
+    MasterAccessConfig setStallLimit(std::optional<bus::WaitFor> value) &&
+    {
+        return std::move(setStallLimit(value));
+    }
+
+    /*! @brief Set the I2C address. */
+    constexpr MasterAccessConfig& setAddress(uint16_t value) &
+    {
+        address = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setAddress(uint16_t value) &&
+    {
+        return std::move(setAddress(value));
+    }
+
+    /*! @brief Select 10-bit I2C addressing. */
+    constexpr MasterAccessConfig& setAddressIs10Bit(bool value) &
+    {
+        address_is_10bit = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setAddressIs10Bit(bool value) &&
+    {
+        return std::move(setAddressIs10Bit(value));
+    }
+
+    /*! @brief Set the register address width in bytes. */
+    constexpr MasterAccessConfig& setRegisterAddressBytes(uint8_t value) &
+    {
+        register_address_bytes = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setRegisterAddressBytes(uint8_t value) &&
+    {
+        return std::move(setRegisterAddressBytes(value));
+    }
+
+    /*! @brief Select whether to issue a repeated start. */
+    constexpr MasterAccessConfig& setUseRestart(bool value) &
+    {
+        use_restart = value;
+        return *this;
+    }
+
+    /*! @overload */
+    constexpr MasterAccessConfig setUseRestart(bool value) &&
+    {
+        return std::move(setUseRestart(value));
+    }
 };
+
+}  // namespace m5::hal::v2::i2c
+
+namespace m5::hal::v2::bus {
+
+template <>
+struct WireCodec<i2c::MasterAccessConfig> {
+    using Config                         = i2c::MasterAccessConfig;
+    static constexpr size_t kSize        = 16;
+    static constexpr size_t kStallOffset = 4;
+    static_assert(kStallOffset + 8 <= kSize, "i2c field must fit the config payload");
+
+    // The destination must have room for kSize bytes.
+    static void encode(uint8_t* dst, const Config& cfg)
+    {
+        wire::putU32(dst + 0, cfg.freq);
+        wire::putU64(dst + kStallOffset, cfg.stall_limit ? cfg.stall_limit->microseconds() : 0);
+        wire::putU16(dst + 12, cfg.address);
+        dst[14] = static_cast<uint8_t>((cfg.address_is_10bit ? 0x01 : 0x00) | (cfg.use_restart ? 0x02 : 0x00) |
+                                       (cfg.stall_limit ? 0x04 : 0x00));
+        dst[15] = cfg.register_address_bytes;
+    }
+
+    static result_t<void> decode(data::ConstDataSpan src, Config& cfg)
+    {
+        if (src.data == nullptr || src.size < kSize) {
+            return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        }
+        wire::FieldReader r{src};
+        uint32_t freq     = 0;
+        uint64_t stall_us = 0;
+        uint16_t address  = 0;
+        uint8_t flags = 0, width = 0;
+        if (!r.u32(freq) || !r.u64(stall_us) || !r.u16(address) || !r.u8(flags) || !r.u8(width) ||
+            (flags & ~0x07u) != 0) {
+            return m5::stl::make_unexpected(error::error_t::PROTOCOL_ERROR);
+        }
+        // Preserve the registered acquisition wait. Wire fields are restored
+        // below; avoid copying an empty optional's inactive storage through a
+        // temporary config (GCC can diagnose that copy as maybe-uninitialized).
+        cfg.bus_kind = types::bus_kind_t::I2C;
+        cfg.stall_limit.reset();
+        if ((flags & 0x04u) != 0) {
+            cfg.stall_limit = bus::WaitFor::us(stall_us);
+        }
+        cfg.freq                   = freq;
+        cfg.address                = address;
+        cfg.address_is_10bit       = (flags & 0x01) != 0;
+        cfg.use_restart            = (flags & 0x02) != 0;
+        cfg.register_address_bytes = width;
+        return {};
+    }
+
+private:
+    // Revisit this codec if the config grows. This mirrors the current ABI
+    // with the target's member types and alignment, including local base state.
+    struct ConfigLayout : IWaitAccessConfig {
+        decltype(Config::freq) freq;
+        decltype(Config::stall_limit) stall_limit;
+        decltype(Config::address) address;
+        decltype(Config::address_is_10bit) address_is_10bit;
+        decltype(Config::register_address_bytes) register_address_bytes;
+        decltype(Config::use_restart) use_restart;
+    };
+    static_assert(sizeof(Config) == sizeof(ConfigLayout), "Review the wire codec after changing the config");
+};
+
+}  // namespace m5::hal::v2::bus
+
+namespace m5::hal::v2::i2c {
 
 /*!
   @brief Primary short name for the master access config.
 
-  Master is the overwhelmingly common role, so it owns the short name;
-  spell out `MasterAccessConfig` only where the contrast with a slave
-  configuration matters. `AccessConfig` and `MasterAccessConfig` name the
-  exact same type — the README uses the short name, the headers/samples
-  the long one; they are interchangeable.
+  `AccessConfig` is an alias for `MasterAccessConfig`. Both name the
+  same type.
 
-  Unlike `BusConfig` (which has tag-typed ctors, `BusConfig{Scl{22},
-  Sda{21}}`), the access config is configured by **field assignment or
-  aggregate initialization** — there is no positional/tag ctor. Set the
-  fields you need after default construction:
+  Specify the device address and bus frequency with setters.
   @code
-  m5hal::i2c::AccessConfig dev_cfg;
-  dev_cfg.i2c_addr = 0x76;
-  dev_cfg.freq     = 400000;
+  auto dev_cfg = m5hal::i2c::AccessConfig{}
+      .setAddress(0x76)
+      .setFreq(400000);
   @endcode
  */
 using AccessConfig = MasterAccessConfig;
@@ -289,6 +514,12 @@ struct TransferDesc : public bus::ITransferDesc {
 
     /*! @brief No-prefix descriptor for `probe` and the `write` / `read` sugars. */
     constexpr TransferDesc() = default;
+
+    /*! @brief Internal independent-probe marker; ordinary empty transfers are data operations. */
+    constexpr bool isIndependentProbe() const
+    {
+        return _independent_probe;
+    }
 
     /*!
       @brief Build a prefix from an unsigned integral register address.
@@ -333,6 +564,10 @@ struct TransferDesc : public bus::ITransferDesc {
     constexpr TransferDesc(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) : prefix{b0, b1, b2, b3}, prefix_len{4}
     {
     }
+
+private:
+    friend struct MasterAccessor;
+    bool _independent_probe = false;
 };
 
 // Forward declaration — MasterAccessor takes IBus& in its ctor;
@@ -348,6 +583,7 @@ struct IBus;
   helpers, `probe`) all wrap a single `transfer` call.
  */
 struct MasterAccessor : public bus::IAccessor {
+    friend struct detail::TransferOutcomeObserver;
     /*!
       @brief Construct an accessor bound to an I2C bus.
 
@@ -378,15 +614,16 @@ struct MasterAccessor : public bus::IAccessor {
 
       NOTE: the config ctor **copies the config by value here and then
       freezes it**. Passing a config and mutating the original variable
-      afterwards (e.g. filling `i2c_addr` in `setup()` after a global
+      afterwards (e.g. filling `address` in `setup()` after a global
       `MasterAccessor dev{cfg};` at file scope) does NOT reach the
       accessor — it keeps the values captured at construction (default
-      `i2c_addr == 0`), which compiles cleanly but talks to the wrong
+      `address == 0`), which compiles cleanly but talks to the wrong
       address at runtime. For deferred configuration, default-construct
       and call `setConfig()` once the values are ready.
       @{
      */
-    MasterAccessor(void) : _context{makeOperationContext(MasterAccessConfig{})}
+    MasterAccessor(void)
+        : _context{makeOperationContext(bus::detail::AccessConfigFactory::unconfigured<MasterAccessConfig>())}
     {
     }
     explicit MasterAccessor(const MasterAccessConfig& access_config) : _context{makeOperationContext(access_config)}
@@ -443,11 +680,13 @@ struct MasterAccessor : public bus::IAccessor {
       `desc.prefix`.
 
       `beginAccess()` must already be active. The call waits for this individual
-      transfer and returns its TX/RX totals. Public sugar opens a temporary
+      transfer and returns its TX/RX totals. Termination failures are retained
+      for endAccess(); they do not discard successfully exchanged data.
+      Public sugar opens a temporary
       Access when inactive and borrows an already-active Access without nesting.
      */
-    m5::hal::v2::result_t<bus::TransferTotals> transfer(const TransferDesc& desc, data::ConstDataSpan src_bytes,
-                                                        data::DataSpan dst_bytes);
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(const TransferDesc& desc, data::ConstDataSpan src_bytes,
+                                                         data::DataSpan dst_bytes);
 
     /*!
       @brief Source/Sink overload for streaming callers.
@@ -456,8 +695,8 @@ struct MasterAccessor : public bus::IAccessor {
       `src` / `dst` are nullable; descriptor prefix bytes are metadata and
       are not counted into either length.
      */
-    m5::hal::v2::result_t<bus::TransferTotals> transfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
-                                                        data::Sink* dst, size_t rx_len);
+    [[nodiscard]] result_t<bus::TransferTotals> transfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                         data::Sink* dst, size_t rx_len);
 
     /*!
       @brief Open a bus-ownership Access.
@@ -465,8 +704,15 @@ struct MasterAccessor : public bus::IAccessor {
       For I2C this represents a bus ownership/configuration window. Wire-level
       START / STOP remain owned by each `transfer` call.
      */
-    [[nodiscard]] m5::hal::v2::result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    [[nodiscard]] m5::hal::v2::result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    [[nodiscard]] m5::hal::v2::result_t<void> beginAccess();
+    [[nodiscard]] result_t<void> beginAccess(bus::Wait wait);
+    [[nodiscard]] result_t<void> endAccess();
+
+private:
+    friend struct bus::detail::AccessEnd;
+    bus::EndResult endAccessInternal();
+
+public:
     bool transferBusy(void);
     m5::hal::v2::result_t<bus::TransferStatus> getLastTransferStatus(void) const;
 
@@ -481,8 +727,8 @@ struct MasterAccessor : public bus::IAccessor {
       len)` carry the same shape here as on `spi` / `uart`.
       @{
      */
-    m5::hal::v2::result_t<size_t> write(data::Source& src, size_t len);
-    m5::hal::v2::result_t<size_t> read(data::Sink& dst, size_t len);
+    result_t<size_t> write(data::Source& src, size_t len);
+    [[nodiscard]] result_t<size_t> read(data::Sink& dst, size_t len);
     /*! @} */
 
     /*!
@@ -492,8 +738,8 @@ struct MasterAccessor : public bus::IAccessor {
       empty `TransferDesc`, then close that Access and use the per-I/O totals.
       @{
      */
-    m5::hal::v2::result_t<size_t> write(data::ConstDataSpan src_bytes);
-    m5::hal::v2::result_t<size_t> read(data::DataSpan dst_bytes);
+    result_t<size_t> write(data::ConstDataSpan src_bytes);
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst_bytes);
     /*! @} */
 
     /*!
@@ -505,15 +751,15 @@ struct MasterAccessor : public bus::IAccessor {
       `data::ConstDataSpan` value types are distinct.
       @{
      */
-    m5::hal::v2::result_t<size_t> write(const uint8_t* src, size_t len);
-    m5::hal::v2::result_t<size_t> read(uint8_t* dst, size_t len);
+    result_t<size_t> write(const uint8_t* src, size_t len);
+    [[nodiscard]] result_t<size_t> read(uint8_t* dst, size_t len);
     /*! @} */
 
     /*!
       @name Register read / write sugars.
 
       Read or write N bytes anchored at a register address. The register
-      number is just a value -- `readRegister(0x00)` and a
+      number is just a value -- `readRegister8(0x00)` and a
       `static constexpr uint8_t REG = 0xD0;` both work, and the C++ TYPE
       of the argument does NOT affect the wire width.
 
@@ -522,7 +768,7 @@ struct MasterAccessor : public bus::IAccessor {
       `2` = 2 bytes), set once when the device is configured -- it is a
       fixed property of the device's register map. A 2-byte width is
       transmitted MSB first (big-endian), per the I2C convention. The
-      register value is range-checked against the width (a register
+      register address is range-checked against the width (a register
       `> 0xFF` on a 1-byte device returns `INVALID_ARGUMENT`); an
       unsupported width asserts in debug and returns `INVALID_ARGUMENT`
       in release.
@@ -532,56 +778,44 @@ struct MasterAccessor : public bus::IAccessor {
       There is no type-driven or per-call width, so width can never be
       silently wrong or inconsistent between call styles.
 
-      Value-side size and byte order are the caller's responsibility
-      (compose N bytes with `data::ConstDataSpan` / `data::DataSpan`, or
-      stream via `data::Source` / `data::Sink`). Big- / little-endian
-      value helpers belong in M5UU's `M5UnitComponent` layer, not in HAL.
+      Unsuffixed overloads transfer byte sequences. The named value helpers
+      select the exact data width and byte order independently of the
+      register address. Writes return the number of data bytes accepted. A
+      negative or out-of-range value returns `INVALID_ARGUMENT` before
+      any transfer. The value type of a named write must be deduced.
+      Reads return the decoded value, or `IO_ERROR` for a short read.
       @{
      */
-    m5::hal::v2::result_t<size_t> writeRegister(int reg, data::ConstDataSpan value)
+    result_t<size_t> writeRegister(int reg, data::ConstDataSpan value)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
             return m5::stl::make_unexpected(desc.error());
         }
         auto r = transferSync(desc.value(), value, data::DataSpan{});
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        return r->tx;
+        if (r.has_value()) return r->tx;
+        return m5::stl::make_unexpected(r.error());
     }
-    m5::hal::v2::result_t<size_t> writeRegister(int reg, uint8_t value)
-    {
-        return writeRegister(reg, data::ConstDataSpan{&value, 1});
-    }
-    m5::hal::v2::result_t<size_t> writeRegister(int reg, const uint8_t* src, size_t len)
+    // Keep an empty brace argument from silently becoming an empty span.
+    result_t<size_t> writeRegister(int reg, uint8_t value) = delete;
+
+    result_t<size_t> writeRegister(int reg, const uint8_t* src, size_t len)
     {
         return writeRegister(reg, data::ConstDataSpan{src, len});
     }
-    m5::hal::v2::result_t<size_t> readRegister(int reg, data::DataSpan dst)
+    [[nodiscard]] result_t<size_t> readRegister(int reg, data::DataSpan dst)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
             return m5::stl::make_unexpected(desc.error());
         }
         auto totals = transferSync(desc.value(), data::ConstDataSpan{}, dst);
-        if (!totals.has_value()) {
-            return m5::stl::make_unexpected(totals.error());
-        }
-        return totals->rx;
+        if (totals.has_value()) return totals->rx;
+        return m5::stl::make_unexpected(totals.error());
     }
-    m5::hal::v2::result_t<size_t> readRegister(int reg, uint8_t* dst, size_t len)
+    [[nodiscard]] result_t<size_t> readRegister(int reg, uint8_t* dst, size_t len)
     {
         return readRegister(reg, data::DataSpan{dst, len});
-    }
-    m5::hal::v2::result_t<uint8_t> readRegister(int reg)
-    {
-        uint8_t v;
-        auto r = readRegister(reg, data::DataSpan{&v, 1});
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        return v;
     }
     /*!
       @brief Source/Sink register overloads (streaming address).
@@ -590,29 +824,87 @@ struct MasterAccessor : public bus::IAccessor {
       comes from `register_address_bytes`, as with the other register
       overloads.
      */
-    m5::hal::v2::result_t<size_t> writeRegister(int reg, data::Source& src, size_t len)
+    result_t<size_t> writeRegister(int reg, data::Source& src, size_t len)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
             return m5::stl::make_unexpected(desc.error());
         }
         auto r = transferSync(desc.value(), &src, len, nullptr, 0);
-        if (!r.has_value()) {
-            return m5::stl::make_unexpected(r.error());
-        }
-        return r->tx;
+        if (r.has_value()) return r->tx;
+        return m5::stl::make_unexpected(r.error());
     }
-    m5::hal::v2::result_t<size_t> readRegister(int reg, data::Sink& dst, size_t len)
+    [[nodiscard]] result_t<size_t> readRegister(int reg, data::Sink& dst, size_t len)
     {
         auto desc = makeLiteralRegisterDesc(reg);
         if (!desc.has_value()) {
             return m5::stl::make_unexpected(desc.error());
         }
         auto totals = transferSync(desc.value(), nullptr, 0, &dst, len);
-        if (!totals.has_value()) {
-            return m5::stl::make_unexpected(totals.error());
-        }
-        return totals->rx;
+        if (totals.has_value()) return totals->rx;
+        return m5::stl::make_unexpected(totals.error());
+    }
+
+    // The leading pack rejects explicit template arguments. An explicit value
+    // type would allow narrowing before the helper can check the value.
+    /*! @brief Write a register value as one byte. */
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister8(int reg, Value value)
+    {
+        return writeRegisterValue<uint8_t, false>(reg, value);
+    }
+    /*! @brief Read a register value as one byte. */
+    [[nodiscard]] result_t<uint8_t> readRegister8(int reg)
+    {
+        return readRegisterValue<uint8_t, false>(reg);
+    }
+
+    /*! @brief Write a register value as two bytes, most significant byte first. */
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister16BE(int reg, Value value)
+    {
+        return writeRegisterValue<uint16_t, true>(reg, value);
+    }
+    /*! @brief Read a register value as two bytes, most significant byte first. */
+    [[nodiscard]] result_t<uint16_t> readRegister16BE(int reg)
+    {
+        return readRegisterValue<uint16_t, true>(reg);
+    }
+
+    /*! @brief Write a register value as two bytes, least significant byte first. */
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister16LE(int reg, Value value)
+    {
+        return writeRegisterValue<uint16_t, false>(reg, value);
+    }
+    /*! @brief Read a register value as two bytes, least significant byte first. */
+    [[nodiscard]] result_t<uint16_t> readRegister16LE(int reg)
+    {
+        return readRegisterValue<uint16_t, false>(reg);
+    }
+
+    /*! @brief Write a register value as four bytes, most significant byte first. */
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister32BE(int reg, Value value)
+    {
+        return writeRegisterValue<uint32_t, true>(reg, value);
+    }
+    /*! @brief Read a register value as four bytes, most significant byte first. */
+    [[nodiscard]] result_t<uint32_t> readRegister32BE(int reg)
+    {
+        return readRegisterValue<uint32_t, true>(reg);
+    }
+
+    /*! @brief Write a register value as four bytes, least significant byte first. */
+    template <typename... Explicit, typename Value, std::enable_if_t<sizeof...(Explicit) == 0, int> = 0>
+    result_t<size_t> writeRegister32LE(int reg, Value value)
+    {
+        return writeRegisterValue<uint32_t, false>(reg, value);
+    }
+    /*! @brief Read a register value as four bytes, least significant byte first. */
+    [[nodiscard]] result_t<uint32_t> readRegister32LE(int reg)
+    {
+        return readRegisterValue<uint32_t, false>(reg);
     }
     /*! @} */
 
@@ -621,17 +913,69 @@ struct MasterAccessor : public bus::IAccessor {
 
       Sends a zero-byte write: `OK` if the target ACKs, `I2C_NO_ACK`
       (or another bus error) otherwise. Promotes the legacy
-      "empty-write" idiom to a named API.
+      "empty-write" idiom to a named API. The independent probe uses the
+      configured frequency and acquisition wait. `stall_limit` applies to
+      ordinary transfers, including zero-length transfers.
      */
-    m5::hal::v2::result_t<void> probe(void);
+    result_t<void> probe(void);
+
+private:
+    template <typename Word, bool BigEndian, typename Value>
+    result_t<size_t> writeRegisterValue(int reg, Value value)
+    {
+        static_assert(std::is_integral_v<Value> && !std::is_same_v<Value, bool>,
+                      "Register values must have a non-bool integer type");
+        // C++17 cannot distinguish integer literals or promoted expressions
+        // from variables of the same type.
+        constexpr bool expression_type =
+            std::is_same_v<Value, int> || std::is_same_v<Value, unsigned int> ||
+            (sizeof(long) == sizeof(uint32_t) && (std::is_same_v<Value, long> || std::is_same_v<Value, unsigned long>));
+        static_assert(expression_type || sizeof(Value) <= sizeof(Word),
+                      "Register value type is too wide. Match the device register width and use the corresponding "
+                      "integer type if the value fits. For wider device registers, use writeRegister16BE/16LE "
+                      "or writeRegister32BE/32LE.");
+        if constexpr (std::is_signed_v<Value>) {
+            if (value < 0) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            }
+        }
+        const auto bits = static_cast<uint64_t>(value);
+        if (bits > std::numeric_limits<Word>::max()) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
+        uint8_t bytes[sizeof(Word)];
+        for (size_t index = 0; index < sizeof(Word); ++index) {
+            const size_t position = BigEndian ? sizeof(Word) - 1 - index : index;
+            bytes[position]       = static_cast<uint8_t>(bits >> (8 * index));
+        }
+        return writeRegister(reg, data::ConstDataSpan{bytes, sizeof(bytes)});
+    }
+
+    template <typename Word, bool BigEndian>
+    result_t<Word> readRegisterValue(int reg)
+    {
+        uint8_t bytes[sizeof(Word)]{};
+        const auto read = readRegister(reg, data::DataSpan{bytes, sizeof(bytes)});
+        if (!read.has_value()) return m5::stl::make_unexpected(read.error());
+        if (*read != sizeof(bytes)) return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+
+        uint32_t bits = 0;
+        for (size_t index = 0; index < sizeof(Word); ++index) {
+            const size_t position = BigEndian ? sizeof(Word) - 1 - index : index;
+            bits |= static_cast<uint32_t>(bytes[position]) << (8 * index);
+        }
+        return static_cast<Word>(bits);
+    }
 
 protected:
-    m5::hal::v2::result_t<bus::TransferTotals> transferSync(const TransferDesc& desc, data::ConstDataSpan src_bytes,
-                                                            data::DataSpan dst_bytes);
-    m5::hal::v2::result_t<bus::TransferTotals> transferSync(const TransferDesc& desc, data::Source* src, size_t tx_len,
-                                                            data::Sink* dst, size_t rx_len);
-    m5::hal::v2::result_t<bus::TransferTotals> startTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
-                                                             data::Sink* dst, size_t rx_len);
+    void rememberTransferEnding();
+    bus::EndResult _access_ending = bus::EndResult::notRun();
+    result_t<bus::TransferTotals> transferSync(const TransferDesc& desc, data::ConstDataSpan src_bytes,
+                                               data::DataSpan dst_bytes);
+    result_t<bus::TransferTotals> transferSync(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                               data::Sink* dst, size_t rx_len);
+    result_t<bus::TransferTotals> startTransfer(const TransferDesc& desc, data::Source* src, size_t tx_len,
+                                                data::Sink* dst, size_t rx_len);
 
     m5::hal::v2::result_t<TransferDesc> makeLiteralRegisterDesc(int reg) const
     {
@@ -662,6 +1006,18 @@ protected:
     uint32_t _next_transfer_id = 0;
 };
 
+namespace detail {
+// The wire protocol carries termination separately from the public data result,
+// including when bytecode borrows an Access it must leave open.
+struct TransferOutcomeObserver {
+    static bus::EndResult ending(const MasterAccessor& accessor)
+    {
+        return bus::detail::observedEnd(error::error_t::OK, accessor._context.runtime.ending,
+                                        accessor._context.runtime.ending_error);
+    }
+};
+}  // namespace detail
+
 //-------------------------------------------------------------------------
 
 /*!
@@ -684,23 +1040,33 @@ struct IBus : public bus::IBus {
     }
 
     /*!
-      @brief Probe a single device without building an accessor.
-
-      Internally constructs a stack-allocated `MasterAccessor` as a
-      sentinel and uses it as the lock owner, so the probe contends for
-      the bus through `IBus::acquireAccessLock` like any other accessor (waits up to
-      `timeout_ms`, fails with `TIMEOUT_ERROR`). One probe includes
-      (sentinel ctor + `beginAccess` + transfer probe path +
-      `endAccess` + sentinel dtor); the ctor is inline and trivially
-      cheap.
-
-      Callers that want to customize `freq` / `timeout_ms` should
-      build an `MasterAccessor` and use `setConfig` instead. The
-      default `timeout_ms = 50` targets I2C scan loops (waiting one
-      second per NACK is impractical) and is intentionally smaller
-      than `MasterAccessConfig`'s default of 1000 ms.
+      @brief Probe one address at the default frequency with an unbounded acquisition wait.
+      @param address Target address.
+      @return Address ACK success, or the operation error.
      */
-    m5::hal::v2::result_t<void> probe(uint16_t i2c_addr, uint32_t freq = 100000, uint32_t timeout_ms = 50);
+    m5::hal::v2::result_t<void> probe(uint16_t address);
+    /*!
+      @brief Probe one address using the supplied acquisition wait.
+      @param address Target address.
+      @param wait Bus acquisition wait.
+      @param freq SCL frequency in Hz. Defaults to 100 kHz.
+     */
+    m5::hal::v2::result_t<void> probe(uint16_t address, bus::Wait wait, uint32_t freq = 100000);
+
+    /*! @brief Largest selectable SCL stall allowance, or a known fixed timer.
+        UNSUPPORTED means the effective timer cannot be determined. The
+        software provider's limit depends on its current fast-clock frequency. */
+    virtual result_t<bus::WaitFor> maxStallLimit() const
+    {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+
+    /*! @brief Physical transactions with limited vendor completion or SCL-stall enforcement.
+        Both kinds share this counter; one transaction is counted at most once. */
+    uint32_t timeoutDegradations() const
+    {
+        return _timeout_diagnostics->count.load(std::memory_order_relaxed);
+    }
 
     m5::hal::v2::result_t<void> beginOperation(bus::OperationContext<MasterAccessConfig>& context);
     m5::hal::v2::result_t<void> endOperation(bus::OperationContext<MasterAccessConfig>& context);
@@ -721,7 +1087,8 @@ struct IBus : public bus::IBus {
       this issues a single address+W on the wire and inspects the ACK
       bit. ACK -> `OK`; NACK -> `I2C_NO_ACK`. Every variant
       implementation MUST honor this path because `Accessor::probe`
-      depends on it.
+      depends on it. An ordinary zero-length data transfer still honors
+      stall_limit. The independent probe operation does not accept that setting.
 
       `context` is the active accessor-owned capability. The non-virtual entry
       validates its bus, owner, address, and generation before dispatching to
@@ -736,10 +1103,21 @@ struct IBus : public bus::IBus {
      */
     m5::hal::v2::result_t<void> transfer(bus::OperationContext<MasterAccessConfig>& context, const TransferDesc& desc,
                                          data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len);
-    m5::hal::v2::result_t<bus::TransferTotals> waitTransfer(bus::OperationContext<MasterAccessConfig>& context);
+    [[nodiscard]] m5::hal::v2::result_t<bus::TransferTotals> waitTransfer(
+        bus::OperationContext<MasterAccessConfig>& context);
     bool transferBusy(bus::OperationContext<MasterAccessConfig>& context);
 
 protected:
+    void recordTimeoutDegradation(bool completion_degraded, bool stall_degraded);
+
+    // A provider with a clock-dependent limit may supply a static callback.
+    // It must not reference the provider object: facades retain it across swaps.
+    using StallLimitQuery = result_t<bus::WaitFor> (*)();
+    virtual StallLimitQuery dynamicStallLimitQuery() const
+    {
+        return nullptr;
+    }
+
     virtual m5::hal::v2::result_t<void> beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     virtual m5::hal::v2::result_t<void> endOperationBackend(bus::OperationContext<MasterAccessConfig>& context);
     /*!
@@ -842,6 +1220,7 @@ protected:
         return backend.transferBusyBackend(context);
     }
 
+    void rememberTermination(const bus::OperationRuntime& runtime);
     IBusConfig _config;
     bus::OperationSlot _operation_slot;
 
@@ -862,6 +1241,8 @@ private:
         size_t rx_total          = 0;
         bool merge_prefix        = false;
         bool executed            = false;
+        bool base_staging        = false;
+        bool base_chunk          = false;
         bool final_chunk_stable  = false;
         size_t write_chunks      = 0;
         size_t staged_len        = 0;
@@ -876,6 +1257,8 @@ private:
             rx_total           = 0;
             merge_prefix       = false;
             executed           = false;
+            base_staging       = false;
+            base_chunk         = false;
             final_chunk_stable = false;
             write_chunks       = 0;
             staged_len         = 0;
@@ -888,6 +1271,28 @@ private:
     m5::hal::v2::result_t<void> seamExecute(bus::OperationContext<MasterAccessConfig>& context, data::DataSpan rx);
 
     TransferSeamState _seam;
+
+private:
+    friend struct Bus;
+    struct TimeoutDiagnostics {
+        std::atomic<uint32_t> count{0};
+        std::atomic<uint32_t> warnings{0};
+        std::atomic<uint32_t> reporting{0};
+    };
+    TimeoutDiagnostics _owned_timeout_diagnostics;
+    TimeoutDiagnostics* _timeout_diagnostics = &_owned_timeout_diagnostics;
+
+    void shareTimeoutDiagnostics(IBus& facade)
+    {
+        if (_timeout_diagnostics == facade._timeout_diagnostics) {
+            return;
+        }
+        facade._timeout_diagnostics->count.fetch_add(_timeout_diagnostics->count.load(std::memory_order_relaxed),
+                                                     std::memory_order_relaxed);
+        facade._timeout_diagnostics->warnings.fetch_or(_timeout_diagnostics->warnings.load(std::memory_order_relaxed),
+                                                       std::memory_order_relaxed);
+        _timeout_diagnostics = facade._timeout_diagnostics;
+    }
 };
 
 template <class Policy>
@@ -963,7 +1368,53 @@ struct BusTraits {
 struct Bus : public bus::ManagedBusFacade<BusTraits> {
     [[nodiscard]] result_t<void> init(const IBusConfig& config);
 
+    result_t<bus::WaitFor> maxStallLimit() const override
+    {
+        for (;;) {
+            const auto before = _stall_sequence.load(std::memory_order_acquire);
+            if ((before & 1u) != 0) {
+                continue;
+            }
+            const auto query  = _stall_query.load(std::memory_order_relaxed);
+            const auto known  = _stall_known.load(std::memory_order_relaxed);
+            const uint64_t us = static_cast<uint64_t>(_stall_high.load(std::memory_order_relaxed)) << 32 |
+                                _stall_low.load(std::memory_order_relaxed);
+            if (before != _stall_sequence.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (query != nullptr) {
+                return query();
+            }
+            if (!known) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            return bus::WaitFor::us(us);
+        }
+    }
+
 protected:
+    void cacheKindBackendMetadata(IBus* backend) override
+    {
+        _stall_sequence.fetch_add(1, std::memory_order_acq_rel);
+        uint64_t us           = 0;
+        bool known            = false;
+        StallLimitQuery query = nullptr;
+        if (backend != nullptr) {
+            backend->shareTimeoutDiagnostics(*this);
+            query        = backend->dynamicStallLimitQuery();
+            auto maximum = backend->maxStallLimit();
+            if (maximum.has_value()) {
+                us    = maximum->microseconds();
+                known = true;
+            }
+        }
+        _stall_query.store(query, std::memory_order_relaxed);
+        _stall_known.store(known, std::memory_order_relaxed);
+        _stall_low.store(static_cast<uint32_t>(us), std::memory_order_relaxed);
+        _stall_high.store(static_cast<uint32_t>(us >> 32), std::memory_order_relaxed);
+        _stall_sequence.fetch_add(1, std::memory_order_release);
+    }
+
     result_t<void> beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context) override
     {
         return this->forwardBackend([&](IBus& backend) { return beginOperationOn(backend, context); });
@@ -991,6 +1442,13 @@ protected:
         auto* backend = this->backend();
         return backend != nullptr && transferBusyOn(*backend, context);
     }
+
+private:
+    std::atomic<uint32_t> _stall_sequence{0};
+    std::atomic<uint32_t> _stall_low{0};
+    std::atomic<uint32_t> _stall_high{0};
+    std::atomic<bool> _stall_known{false};
+    std::atomic<StallLimitQuery> _stall_query{nullptr};
 };
 
 //-------------------------------------------------------------------------
@@ -1011,8 +1469,7 @@ inline m5::hal::v2::result_t<void> MasterAccessor::bind(IBus& bus)
 
   Shares the acquire / logical-acquire / commit / close spine with every
   other kind through `bus::BusViewCore<BusTraits>` (see bus/bus_view.hpp);
-  this derived type adds only the I2C-specific `createBusConfig()` pin
-  overloads. Portable and logical acquire plus commit delegate through
+  portable and logical acquire plus commit delegate through
   `bus::IHalBackend`,
   allowing the same BusView surface to point at local or future remote
   backends.
@@ -1020,15 +1477,6 @@ inline m5::hal::v2::result_t<void> MasterAccessor::bind(IBus& bus)
 class BusView : public bus::BusViewCore<BusTraits> {
 public:
     using bus::BusViewCore<BusTraits>::BusViewCore;
-
-    LogicalBusConfig createBusConfig(Scl scl, Sda sda, types::AllocationIntent intent = {}) const
-    {
-        return {scl, sda, intent};
-    }
-    LogicalBusConfig createBusConfig(Sda sda, Scl scl, types::AllocationIntent intent = {}) const
-    {
-        return {scl, sda, intent};
-    }
 };
 
 }  // namespace m5::hal::v2::i2c

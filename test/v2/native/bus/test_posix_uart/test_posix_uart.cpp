@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 //
 // Host POSIX UART variant round-trip test. Uses a pseudo-terminal (pty) as a
 // loopback "serial cable": the test owns the master end, the M5HAL posix UART
-// Bus is initialized with a borrowed slave descriptor, and bytes are exchanged
-// both ways.
+// Bus opens the managed slave path, and bytes are exchanged both ways.
+// Borrowed-descriptor tests configure the descriptor before acquisition.
 //
 // A pty (not socketpair) is required because the variant configures the line
 // via termios (tcsetattr), which only succeeds on a tty. We open the pty with
@@ -90,6 +91,18 @@ struct PtyPair {
         return slave >= 0;
     }
 
+    bool prepareBorrowed() const
+    {
+        struct termios settings {};
+        if (::tcgetattr(slave, &settings) != 0) return false;
+        ::cfmakeraw(&settings);
+        settings.c_cc[VMIN]  = 0;
+        settings.c_cc[VTIME] = 0;
+        const int flags      = ::fcntl(slave, F_GETFL);
+        return flags >= 0 && ::tcsetattr(slave, TCSANOW, &settings) == 0 &&
+               ::fcntl(slave, F_SETFL, flags | O_NONBLOCK) == 0;
+    }
+
     ~PtyPair()
     {
         if (slave >= 0) {
@@ -126,17 +139,17 @@ protected:
 
 uart::AccessConfig makeConfig()
 {
-    uart::AccessConfig cfg;
+    uart::AccessConfig cfg{};
     cfg.baud_rate = 115200;
     // Short timeouts: a pty delivers in microseconds, and StreamSource's
     // peek blocks up to first_byte/inter_byte when a request cannot be
     // fully satisfied - long values only slow the suite down.
-    cfg.first_byte_timeout_ms = 200;
-    cfg.inter_byte_timeout_ms = 20;
-    cfg.write_timeout_ms      = 1000;
-    cfg.data_bits             = 8;
-    cfg.stop_bits             = 1;
-    cfg.parity                = uart::parity_t::None;
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(200);
+    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(20);
+    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(1000);
+    cfg.data_bits          = 8;
+    cfg.stop_bits          = 1;
+    cfg.parity             = uart::parity_t::None;
     return cfg;
 }
 
@@ -155,13 +168,13 @@ bool sameTermios(const struct termios& lhs, const struct termios& rhs)
            ::cfgetospeed(&lhs) == ::cfgetospeed(&rhs);
 }
 
-TEST(PosixUART, BorrowedInitDuplicatesAndConfigures)
+TEST(PosixUART, ManagedInitOpensIndependentDescriptor)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open()) << "failed to open pty pair";
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     EXPECT_NE(bus.nativeHandle(), pty.slave);
     EXPECT_GE(bus.nativeHandle(), 0);
 
@@ -178,7 +191,7 @@ TEST(PosixUARTClose, RestoresTermiosAndAllowsDirectAttachReuse)
     ASSERT_EQ(::tcgetattr(pty.slave, &original), 0);
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto closed = bus.close();
     ASSERT_TRUE(closed.has_value()) << "err=" << error::toString(closed.error());
 
@@ -186,13 +199,13 @@ TEST(PosixUARTClose, RestoresTermiosAndAllowsDirectAttachReuse)
     ASSERT_EQ(::tcgetattr(pty.slave, &restored), 0);
     EXPECT_TRUE(sameTermios(original, restored));
 
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     uart::AccessConfig cfg = makeConfig();
     uart::TxAccessor tx{bus, cfg};
-    auto begun = tx.beginAccess(0);
+    auto begun = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
-    auto ended = tx.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(ended.error());
+    auto ended = tx.endAccess();
+    ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
     auto reclosed = bus.close();
     ASSERT_TRUE(reclosed.has_value()) << "err=" << error::toString(reclosed.error());
 }
@@ -202,7 +215,7 @@ TEST(PosixUARTClose, TermiosRestoreFailureIsNoMutationAndRetries)
     PtyPair pty;
     ASSERT_TRUE(pty.open()) << "failed to open pty pair";
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
 
     ASSERT_EQ(::close(bus.nativeHandle()), 0);
     auto first = bus.close();
@@ -237,7 +250,7 @@ TEST(PosixUARTClose, AmbiguousOwnedFdCloseQuarantinesAndRetainsTokenForRetry)
     EXPECT_EQ(first.error(), error::error_t::IO_ERROR);
     uart::AccessConfig access_cfg = makeConfig();
     uart::TxAccessor tx{bus, access_cfg};
-    auto rejected = tx.beginAccess(0);
+    auto rejected = tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), error::error_t::CLOSED);
 
@@ -265,6 +278,7 @@ TEST(PosixUARTClose, ManagedAndBorrowedInitCanReopenAClosedDirectBus)
     auto managed_closed = bus.close();
     ASSERT_TRUE(managed_closed.has_value()) << "err=" << error::toString(managed_closed.error());
 
+    ASSERT_TRUE(pty.prepareBorrowed());
     ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
     auto borrowed_closed = bus.close();
     ASSERT_TRUE(borrowed_closed.has_value()) << "err=" << error::toString(borrowed_closed.error());
@@ -279,7 +293,7 @@ TEST(PosixUART, WriteReachesMaster)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -302,7 +316,7 @@ TEST(PosixUART, ReadReceivesFromMaster)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -325,7 +339,7 @@ TEST(PosixUART, ReadableBytesReportsPending)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -345,9 +359,9 @@ TEST(PosixUART, ReadTimesOutWhenIdle)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
-    auto cfg                  = makeConfig();
-    cfg.first_byte_timeout_ms = 50;  // keep the test quick
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
+    auto cfg               = makeConfig();
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(50);  // keep the test quick
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
@@ -401,10 +415,55 @@ TEST(PosixUARTNativeAcquire, ManagedPathReusesThePhysicalDevice)
     EXPECT_EQ(first.value().get(), second.value().get());
 }
 
+TEST(PosixUARTNativeAcquire, BorrowedFdValidatesWithoutChangingFlagsOrLineSettings)
+{
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+    v2::Hal hal;
+    auto initialized = hal.init();
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    uart::NativeFd resource{pty.slave};
+    auto refused = hal.UART.acquire(uart::BusConfig{}, native::borrowed(resource));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), error::error_t::INVALID_STATE);
+
+    ASSERT_TRUE(pty.prepareBorrowed());
+    struct termios before {};
+    ASSERT_EQ(::tcgetattr(pty.slave, &before), 0);
+    ASSERT_EQ(::cfsetispeed(&before, B19200), 0);
+    ASSERT_EQ(::cfsetospeed(&before, B19200), 0);
+    ASSERT_EQ(::tcsetattr(pty.slave, TCSANOW, &before), 0);
+    ASSERT_EQ(::tcgetattr(pty.slave, &before), 0);
+    const int flags = ::fcntl(pty.slave, F_GETFL);
+    ASSERT_GE(flags, 0);
+    auto acquired = hal.UART.acquire(uart::BusConfig{}, native::borrowed(resource));
+    ASSERT_TRUE(acquired.has_value()) << error::toString(acquired.error());
+    {
+        uart::TxAccessor tx{*acquired, makeConfig().setBaudRate(9600).setDataBits(7)};
+        auto begun = tx.beginAccess(v2::bus::WaitFor::ms(0));
+        ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+        auto ended = tx.endAccess();
+        ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+    }
+    auto closed = hal.UART.close(*acquired);
+    ASSERT_TRUE(closed.has_value()) << error::toString(closed.error());
+
+    struct termios after {};
+    ASSERT_EQ(::tcgetattr(pty.slave, &after), 0);
+    EXPECT_EQ(::fcntl(pty.slave, F_GETFL), flags);
+    EXPECT_EQ(after.c_iflag, before.c_iflag);
+    EXPECT_EQ(after.c_oflag, before.c_oflag);
+    EXPECT_EQ(after.c_cflag, before.c_cflag);
+    EXPECT_EQ(after.c_lflag, before.c_lflag);
+    EXPECT_EQ(::cfgetispeed(&after), ::cfgetispeed(&before));
+    EXPECT_EQ(::cfgetospeed(&after), ::cfgetospeed(&before));
+}
+
 TEST(PosixUARTNativeAcquire, BorrowedFdIsDuplicatedAndSurvivesCallerClose)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open());
+    ASSERT_TRUE(pty.prepareBorrowed());
 
     v2::Hal hal;
     ASSERT_TRUE(hal.init().has_value());
@@ -431,6 +490,7 @@ TEST(PosixUARTNativeAcquire, BorrowedFdReusesThePhysicalDevice)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open());
+    ASSERT_TRUE(pty.prepareBorrowed());
 
     v2::Hal hal;
     ASSERT_TRUE(hal.init().has_value());
@@ -447,6 +507,7 @@ TEST(PosixUARTNativeAcquire, BusKeepsNativeInternerAliveAfterHalAndDomainDestruc
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open());
+    ASSERT_TRUE(pty.prepareBorrowed());
     std::shared_ptr<uart::IBus> acquired;
     {
         v2::ResourceDomain domain;
@@ -482,6 +543,8 @@ TEST(PosixUARTNativeAcquire, ReusedDescriptorNumberDoesNotAliasTheOldDevice)
     PtyPair second_pty;
     ASSERT_TRUE(first_pty.open());
     ASSERT_TRUE(second_pty.open());
+    ASSERT_TRUE(first_pty.prepareBorrowed());
+    ASSERT_TRUE(second_pty.prepareBorrowed());
 
     v2::Hal hal;
     ASSERT_TRUE(hal.init().has_value());
@@ -504,6 +567,7 @@ TEST(PosixUARTNativeAcquire, OwnershipAndOptionsAreExactBindingInputs)
 {
     PtyPair pty;
     ASSERT_TRUE(pty.open());
+    ASSERT_TRUE(pty.prepareBorrowed());
     const char* slave_name = ::ptsname(pty.master);
     ASSERT_NE(slave_name, nullptr);
 
@@ -567,7 +631,7 @@ TEST(PosixUART, StreamSourcePullsFromRxAccessor)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -599,9 +663,9 @@ TEST(PosixUART, StreamSourceReturnsEmptyWhenIdle)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
-    auto cfg                  = makeConfig();
-    cfg.first_byte_timeout_ms = 50;  // keep the test quick
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
+    auto cfg               = makeConfig();
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(50);  // keep the test quick
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
 
@@ -621,7 +685,7 @@ TEST(PosixUART, StreamSinkPushesToTxAccessor)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -656,7 +720,7 @@ TEST(PosixUART, FrameReaderExtractsFramesFromUART)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -696,7 +760,7 @@ TEST(PosixUART, FrameWriterTransmitsFramesOverUART)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -737,7 +801,7 @@ TEST(PosixUART, BytecodeRoundtripOverFramedUART)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     ASSERT_TRUE(dev.setConfig(cfg).has_value());
@@ -855,13 +919,13 @@ TEST(PosixUART, OpenMissingDeviceReportsIoError)
     EXPECT_EQ(initManaged(bus, "/dev/m5hal-this-device-should-not-exist"), error::error_t::IO_ERROR);
 }
 
-TEST(PosixUART, AttachNonTtyReportsIoError)
+TEST(PosixUART, AttachNonTtyReportsInvalidState)
 {
     int fds[2] = {-1, -1};
     ASSERT_EQ(::pipe(fds), 0);
 
     uart::Bus_posix bus;
-    EXPECT_EQ(initBorrowed(bus, fds[0]), error::error_t::IO_ERROR);
+    EXPECT_EQ(initBorrowed(bus, fds[0]), error::error_t::INVALID_STATE);
 
     ::close(fds[0]);
     ::close(fds[1]);
@@ -894,7 +958,7 @@ TEST(PosixUART, AcceptsHighBaudRates)
         PtyPair pty;
         ASSERT_TRUE(pty.open());
         uart::Bus_posix bus;
-        ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+        ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
         auto cfg      = makeConfig();
         cfg.baud_rate = b;
         uart::Accessor dev{bus, cfg};
@@ -956,7 +1020,7 @@ TEST(PosixUART, ReconfigureAppliesWhenChannelsAreQuiescent)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
 
     auto cfg_a = makeConfig();
     uart::TxAccessor tx{bus, cfg_a};
@@ -988,7 +1052,7 @@ TEST(PosixUART, ReconfigureSkipsWhenOppositeChannelBusy)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
 
     auto cfg_a = makeConfig();
     uart::RxAccessor rx{bus, cfg_a};
@@ -1031,7 +1095,7 @@ TEST(PosixUART, ReconfigureViaCombinedAccessorApplies)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
 
     auto cfg_a = makeConfig();
     uart::Accessor dev{bus, cfg_a};
@@ -1065,14 +1129,14 @@ TEST(PosixUART, CombinedAccessorRejectsDivergentChildLineConfigs)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
     auto cfg = makeConfig();
     uart::Accessor dev{bus, cfg};
     auto rx_cfg      = cfg;
     rx_cfg.baud_rate = 9600;
     ASSERT_TRUE(dev.rx().setConfig(rx_cfg).has_value());
 
-    auto begun = dev.beginAccess(0);
+    auto begun = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), error::error_t::BUSY);
     EXPECT_FALSE(dev.inAccess());
@@ -1094,7 +1158,7 @@ TEST(PosixUART, ReconfigureSkipsWhenOppositeHeldByAnotherThread)
     ASSERT_TRUE(pty.open());
 
     uart::Bus_posix bus;
-    ASSERT_EQ(initBorrowed(bus, pty.slave), error::error_t::OK);
+    ASSERT_EQ(initManaged(bus, ::ptsname(pty.master)), error::error_t::OK);
 
     auto cfg_a = makeConfig();
     uart::RxAccessor rx{bus, cfg_a};
@@ -1199,10 +1263,7 @@ TEST(PosixUART, CoalescedShortFlushRetainsSuffixAcrossRxAndReconfigure)
     ASSERT_TRUE(reserved.has_value());
     ::memcpy(reserved->data, payload, sizeof(payload));
     auto committed = sink.commit(sizeof(payload));
-    ASSERT_FALSE(committed.has_value());
-    EXPECT_EQ(committed.error(), error::error_t::IO_ERROR);
-    EXPECT_EQ(tx.partialWriteAccepted(), sizeof(payload));
-    EXPECT_EQ(sink.partialCommitAccepted(), sizeof(payload));
+    ASSERT_TRUE(committed.has_value()) << error::toString(committed.error());
     auto status = tx.getLastTransferStatus();
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->totals.tx, sizeof(payload));
@@ -1212,9 +1273,9 @@ TEST(PosixUART, CoalescedShortFlushRetainsSuffixAcrossRxAndReconfigure)
     EXPECT_EQ(bus.attempts[0], (std::vector<uint8_t>{0x30, 0x31, 0x32, 0x33, 0x34, 0x35}));
     EXPECT_EQ(bus.accepted, (std::vector<uint8_t>{0x30, 0x31}));
 
+    uart::RxAccessor rx{bus, cfg};
     // RX-side queries are also flush points. A second short flush consumes one
     // more byte and retains the remaining suffix.
-    uart::RxAccessor rx{bus, cfg};
     auto readable = rx.readableBytes();
     ASSERT_FALSE(readable.has_value());
     EXPECT_EQ(readable.error(), error::error_t::IO_ERROR);
@@ -1272,10 +1333,8 @@ protected:
     }
 };
 
-// The shared-deadline policy (spec/design/uart.md §POSIX row) is observable at
-// the kernel-write seam: every flush carries the caller's remaining budget,
-// never a fresh window. Zero and FOREVER budgets short-circuit the clock
-// arithmetic, so their propagated values are exact and deterministic.
+// Cleanup of accepted bytes uses the write policy independently of the Access
+// admission wait, including when the wait has already reached zero.
 TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
 {
     PtyPair pty;
@@ -1286,19 +1345,19 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     ASSERT_NE(path, nullptr);
     ASSERT_EQ(initManaged(bus, path, uart::NativeOptions{64}), error::error_t::OK);
 
-    auto cfg = makeConfig();
+    auto cfg      = makeConfig();
+    cfg.lock_wait = m5::hal::v2::bus::WaitFor::ms(0);
     uart::TxAccessor tx{bus, cfg};
 
-    // A zero endAccess budget still performs exactly one flush attempt, and
-    // the kernel write sees the zero budget (one non-blocking try).
-    const uint8_t pat[] = {0x51, 0x52, 0x53};
-    ASSERT_TRUE(tx.beginAccess().has_value());
+    const auto write_timeout = m5::hal::v2::bus::detail::waitMilliseconds(cfg.write_timeout);
+    const uint8_t pat[]      = {0x51, 0x52, 0x53};
+    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto written = tx.write(data::ConstDataSpan{pat, sizeof(pat)});
     ASSERT_TRUE(written.has_value());
     EXPECT_TRUE(bus.budgets.empty());  // still coalesced, nothing kernel-facing yet
-    ASSERT_TRUE(tx.endAccess(0).has_value());
+    ASSERT_TRUE(tx.endAccess().has_value());
     ASSERT_EQ(bus.budgets.size(), 1u);
-    EXPECT_EQ(bus.budgets[0], 0u);
+    EXPECT_EQ(bus.budgets[0], write_timeout);
     ASSERT_TRUE(waitReadable(pty.master, 1000));
     uint8_t got[8] = {};
     ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(pat)));
@@ -1308,43 +1367,133 @@ TEST(PosixUART, FlushBudgetsPropagateToKernelWrites)
     // is rejected by the kernel seam.
     bus.reject_next      = true;
     const uint8_t tail[] = {0x54, 0x55};
-    auto rejected        = tx.write(data::ConstDataSpan{tail, sizeof(tail)});
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), error::error_t::IO_ERROR);
-    EXPECT_EQ(tx.partialWriteAccepted(), sizeof(tail));
-    ASSERT_EQ(bus.budgets.size(), 2u);  // clock-relative value; not pinned here
+    auto accepted        = tx.write(data::ConstDataSpan{tail, sizeof(tail)});
+    ASSERT_TRUE(accepted.has_value()) << error::toString(accepted.error());
+    EXPECT_EQ(*accepted, sizeof(tail));
+    auto reopened = tx.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
+    ASSERT_TRUE(reopened.has_value()) << error::toString(reopened.error());
+    ASSERT_EQ(bus.budgets.size(), 2u);
+    EXPECT_EQ(bus.budgets[1], write_timeout);
+
+    bus.reject_next   = true;
+    auto close_failed = tx.endAccess();
+    ASSERT_FALSE(close_failed.has_value());
+    EXPECT_EQ(close_failed.error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(bus.budgets.back(), write_timeout);
 
     // Reconfigure under a FOREVER operation: the quiescence-gated flush of the
     // retained suffix is clamped to the applied write timeout, exactly.
     auto cfg_b      = cfg;
     cfg_b.baud_rate = 9600;
+    cfg_b.lock_wait = m5::hal::v2::bus::WaitForever{};
     ASSERT_TRUE(tx.setConfig(cfg_b).has_value());
     ASSERT_TRUE(tx.beginAccess().has_value());
-    ASSERT_EQ(bus.budgets.size(), 3u);
-    EXPECT_EQ(bus.budgets[2], cfg.write_timeout_ms);
-    ASSERT_TRUE(tx.endAccess(0).has_value());
-    ASSERT_EQ(bus.budgets.size(), 3u);  // nothing pending: no extra kernel write
+    ASSERT_EQ(bus.budgets.size(), 4u);
+    EXPECT_EQ(bus.budgets[3], m5::hal::v2::bus::detail::waitMilliseconds(cfg.write_timeout));
+    ASSERT_TRUE(tx.endAccess().has_value());
+    ASSERT_EQ(bus.budgets.size(), 4u);  // nothing pending: no extra kernel write
     ASSERT_TRUE(waitReadable(pty.master, 1000));
     ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(tail)));
     EXPECT_EQ(::memcmp(got, tail, sizeof(tail)), 0);
 
-    // Reconfigure under a zero operation budget: the drained budget wins the
-    // clamp against the write timeout, and the flush still runs once.
+    // Reconfiguring with a zero start wait still flushes the previous data
+    // using its write timeout and old line settings.
     bus.reject_next       = true;
     const uint8_t tail2[] = {0x56};
-    auto rejected2        = tx.write(data::ConstDataSpan{tail2, sizeof(tail2)});
-    ASSERT_FALSE(rejected2.has_value());
-    ASSERT_EQ(bus.budgets.size(), 4u);
+    auto accepted2        = tx.write(data::ConstDataSpan{tail2, sizeof(tail2)});
+    ASSERT_TRUE(accepted2.has_value()) << error::toString(accepted2.error());
+    EXPECT_EQ(*accepted2, sizeof(tail2));
+    ASSERT_EQ(bus.budgets.size(), 5u);
     auto cfg_c      = cfg_b;
     cfg_c.baud_rate = 19200;
+    cfg_c.lock_wait = m5::hal::v2::bus::WaitFor::ms(0);
     ASSERT_TRUE(tx.setConfig(cfg_c).has_value());
-    ASSERT_TRUE(tx.beginAccess(0).has_value());
-    ASSERT_EQ(bus.budgets.size(), 5u);
-    EXPECT_EQ(bus.budgets[4], 0u);
-    ASSERT_TRUE(tx.endAccess(0).has_value());
+    ASSERT_TRUE(tx.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_EQ(bus.budgets.size(), 6u);
+    EXPECT_EQ(bus.budgets[5], write_timeout);
+    ASSERT_TRUE(tx.endAccess().has_value());
     ASSERT_TRUE(waitReadable(pty.master, 1000));
     ASSERT_EQ(::read(pty.master, got, sizeof(got)), static_cast<ssize_t>(sizeof(tail2)));
     EXPECT_EQ(::memcmp(got, tail2, sizeof(tail2)), 0);
+}
+
+// Hold the real state mutex at its kernel-write seam while TX closes.
+class BlockingFlushPosixBus : public uart::Bus_posix {
+public:
+    std::promise<void> entered;
+    std::shared_future<void> release;
+    bool timeout_data           = false;
+    error::error_t tx_end_error = error::error_t::OK;
+
+protected:
+    result_t<void> endOperationBackend(v2::bus::OperationContext<uart::AccessConfig>& context) override
+    {
+        auto result = uart::Bus_posix::endOperationBackend(context);
+        if (context.runtime.mode == v2::bus::OperationMode::Tx) {
+            tx_end_error = result.has_value() ? error::error_t::OK : result.error();
+        }
+        return result;
+    }
+    result_t<size_t> rawWrite(const uint8_t*, size_t len, uint32_t) override
+    {
+        if (timeout_data) {
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
+        entered.set_value();
+        if (release.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+        }
+        return len;
+    }
+};
+
+TEST(PosixUART, EndSeparatesInternalStateLockTimeoutFromDataTimeout)
+{
+    namespace bus = v2::bus;
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+    BlockingFlushPosixBus backend;
+    ASSERT_EQ(initManaged(backend, ::ptsname(pty.master), uart::NativeOptions{64}), error::error_t::OK);
+    auto cfg = makeConfig();
+    uart::TxAccessor tx{backend, cfg};
+    ASSERT_TRUE(tx.beginAccess(bus::WaitFor::ms(0)).has_value());
+    const uint8_t byte[] = {0x42};
+    auto written         = tx.write(data::ConstDataSpan{byte, sizeof(byte)});
+    ASSERT_TRUE(written.has_value()) << error::toString(written.error());
+
+    std::promise<void> release;
+    backend.release    = release.get_future().share();
+    auto entered       = backend.entered.get_future();
+    auto receiver      = std::async(std::launch::async, [&] {
+        uart::RxAccessor rx{backend, cfg};
+        auto begun = rx.beginAccess(bus::WaitFor::ms(500));
+        if (!begun.has_value()) {
+            return false;
+        }
+        auto readable = rx.readableBytes();
+        auto ended    = rx.endAccess();
+        return readable.has_value() && ended.has_value();
+    });
+    const auto holding = entered.wait_for(std::chrono::seconds(1));
+    auto ended         = tx.endAccess();
+    release.set_value();
+    const bool receiver_ok = receiver.get();
+    ASSERT_EQ(holding, std::future_status::ready);
+    EXPECT_TRUE(receiver_ok);
+    EXPECT_EQ(backend.tx_end_error, error::error_t::TIMEOUT_ERROR);
+    EXPECT_FALSE(ended.has_value());
+    EXPECT_EQ(m5hal_test_support::resultError(ended), error::error_t::TIMEOUT_ERROR);
+
+    // Recovery retries the retained suffix once the state mutex is free.
+    auto recovered = tx.beginAccess(bus::WaitFor::ms(100));
+    ASSERT_TRUE(recovered.has_value()) << error::toString(recovered.error());
+    // The same error from an actual data flush still belongs to the caller's I/O.
+    auto queued = tx.write(data::ConstDataSpan{byte, sizeof(byte)});
+    ASSERT_TRUE(queued.has_value()) << error::toString(queued.error());
+    backend.timeout_data = true;
+    auto data_timeout    = tx.endAccess();
+    EXPECT_EQ(backend.tx_end_error, error::error_t::TIMEOUT_ERROR);
+    EXPECT_EQ(m5hal_test_support::resultOperation(data_timeout), error::error_t::TIMEOUT_ERROR);
 }
 
 TEST(PosixUART, WriteDrainSharesOneDeadlineAcrossRepeatedWouldBlock)
@@ -1476,4 +1625,16 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
+}
+
+TEST(PosixUART, RxOnlyEndOwnsNoTermination)
+{
+    PtyPair pty;
+    ASSERT_TRUE(pty.open());
+    uart::Bus_posix backend;
+    ASSERT_EQ(initManaged(backend, ::ptsname(pty.master)), error::error_t::OK);
+    uart::RxAccessor rx{backend, makeConfig()};
+    ASSERT_TRUE(rx.beginAccess().has_value());
+    auto ended = rx.endAccess();
+    EXPECT_TRUE(ended.has_value());
 }

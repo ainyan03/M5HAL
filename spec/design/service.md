@@ -73,9 +73,10 @@ public:
   呼び出しを跨ぐ比較・`elapsed` との混用は禁止。呼び出し内で実カウンタと比較して待つ service
   (software SPI のエッジ刻み) へは、明示 ctx 駆動でも**実 `fastTick()` 由来の値**を渡すこと
   (純仮想値は挙動未定義)。スピンを持たない service (software I2C 等) は純仮想値でよい。
-- **転送全体デッドライン** — 仮想時計は gap-drop で実時間より遅れるため、wire timeout には
-  使わない。コア間共有の単調クロック `sharedNowUs()` (ESP32 = `esp_timer_get_time`) で
-  差分比較し、読みコスト (~100+ cycles) はポール回数で償却する (詳細は [i2c.md](i2c.md))。
+- **経過時間の計測** — バス確保・転送開始の待ちなどは単調クロック `sharedNowUs()` の差分で計測する。
+  ESP32 はコア間で同じ時計を使う。非 ESP Arduino は 32-bit の `micros()` を延長するため、約71分以内に
+  一度はサンプリングする。非 ESP Arduino のマルチコア利用は未検証。
+  software I2C の転送中の SCL 停止は service の仮想時計で個別に計測する ([i2c.md](i2c.md))。
 
 `ServiceContext` を集成体にしないのは移行安全のため: 旧契約の `ServiceContext{絶対tick}` が
 新レイアウトの `elapsed` として無警告に解釈される事故を、1 引数の positional 初期化を

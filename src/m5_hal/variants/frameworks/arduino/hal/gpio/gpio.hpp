@@ -20,6 +20,7 @@
 
 #if defined(ESP_PLATFORM) && __has_include(<driver/gpio.h>)
 #include <driver/gpio.h>
+#include "../../../espidf/detail/gpio_mode.hpp"
 #define M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_GPIO_HAS_ESPIDF_PULL_ 1
 #else
 #define M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_GPIO_HAS_ESPIDF_PULL_ 0
@@ -39,6 +40,26 @@ public:
 protected:
     void _writePinEncoded(uint32_t encoded_num, bool v) override
     {
+        if constexpr (kHasEmulatedOpenDrain) {
+            if (encoded_num >= kWidth) return;
+            if (_emulated_open_drain[encoded_num]) {
+                const auto pin = static_cast<uint8_t>(encoded_num);
+                if (v) {
+                    pinMode(pin, INPUT);  // Release to the external pull-up.
+                } else {
+#if defined(ARDUINO_ARCH_SPRESENSE)
+                    // The core disables the output in pinMode(), then drives
+                    // the requested level on the next digitalWrite().
+                    pinMode(pin, OUTPUT);
+                    digitalWrite(pin, LOW);
+#else
+                    digitalWrite(pin, LOW);  // Set the latch before enabling output.
+                    pinMode(pin, OUTPUT);
+#endif
+                }
+                return;
+            }
+        }
         // HIGH/LOW retain ArduinoCore-API's PinStatus type on strict cores
         // (ArduinoCore-renesas) while remaining integer macros elsewhere.
         digitalWrite(static_cast<uint8_t>(encoded_num), v ? HIGH : LOW);
@@ -47,44 +68,55 @@ protected:
     {
         return digitalRead(static_cast<uint8_t>(encoded_num));
     }
-    void _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
+    result_t<void> _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
     {
-        // Bitfield mode -> Arduino pinMode argument. There is no
-        // dedicated `OUTPUT + pull` value, so it falls back to plain
-        // `OUTPUT` (the lowlevel POD path can configure pulls
-        // independently when needed).
+        if constexpr (kHasEmulatedOpenDrain) {
+            if (encoded_num >= kWidth) return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        }
         namespace bits      = types::gpio_mode_bits;
         const uint8_t value = static_cast<uint8_t>(mode);
+#if M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_GPIO_HAS_ESPIDF_PULL_
+        auto valid = ::m5::variants::frameworks::espidf::detail::validateGpioMode(static_cast<int>(encoded_num), value);
+        if (!valid.has_value()) {
+            return valid;
+        }
+#else
+        constexpr auto pulls = bits::pull_up | bits::pull_down;
+        if ((value & pulls) == pulls || ((value & bits::output) != 0 && (value & pulls) != 0)) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+#endif
 
         // Preserve the core's mode type. ArduinoCore-renesas uses the strict
         // PinMode enum; older cores expose integer macros.
         auto arduino_mode = INPUT;
         if (value & bits::output) {
-            // Open-drain output constant name/availability varies by core:
-            // arduino-esp32 spells it OUTPUT_OPEN_DRAIN, arduino-pico
-            // OUTPUT_OPENDRAIN (no underscore); cores with neither have no
-            // dedicated open-drain output mode and fall back to plain
-            // OUTPUT (push-pull), same degradation as the missing
-            // OUTPUT+pull combination noted above.
-#if defined(ARDUINO_ARCH_RENESAS_UNO)
-            // ArduinoCore-renesas declares OUTPUT_OPENDRAIN as a PinMode
-            // enumerator, so preprocessor existence checks cannot see it.
-            arduino_mode = (value & bits::open_drain) ? OUTPUT_OPENDRAIN : OUTPUT;
-#elif defined(OUTPUT_OPEN_DRAIN)
-            arduino_mode = (value & bits::open_drain) ? OUTPUT_OPEN_DRAIN : OUTPUT;
+            if ((value & bits::open_drain) != 0 && emulatesOpenDrain(encoded_num)) {
+                arduino_mode = INPUT;
+            } else {
+#if defined(OUTPUT_OPEN_DRAIN)
+                arduino_mode = (value & bits::open_drain) ? OUTPUT_OPEN_DRAIN : OUTPUT;
 #elif defined(OUTPUT_OPENDRAIN)
-            arduino_mode = (value & bits::open_drain) ? OUTPUT_OPENDRAIN : OUTPUT;
+                arduino_mode = (value & bits::open_drain) ? OUTPUT_OPENDRAIN : OUTPUT;
 #else
-            arduino_mode = OUTPUT;
+                arduino_mode = OUTPUT;
 #endif
+            }
         } else if (value & bits::pull_up) {
+#if defined(ARDUINO_ARCH_ESP8266)
+            if (encoded_num == 16) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+#endif
             arduino_mode = INPUT_PULLUP;
         } else if (value & bits::pull_down) {
 #if defined(ARDUINO_ARCH_ESP8266)
-            // ESP8266 has no generic pulldown; only GPIO16 has one, with its
-            // own mode constant. Other pins fall back to plain INPUT, the
-            // same degradation policy as the missing modes above.
-            arduino_mode = (encoded_num == 16) ? INPUT_PULLDOWN_16 : INPUT;
+            if (encoded_num != 16) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            arduino_mode = INPUT_PULLDOWN_16;
+#elif defined(ARDUINO_ARCH_RENESAS_UNO)
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
 #else
             arduino_mode = INPUT_PULLDOWN;
 #endif
@@ -92,6 +124,9 @@ protected:
             arduino_mode = INPUT;
         }
         pinMode(static_cast<uint8_t>(encoded_num), arduino_mode);
+        if constexpr (kHasEmulatedOpenDrain) {
+            _emulated_open_drain[encoded_num] = (value & bits::open_drain) != 0 && emulatesOpenDrain(encoded_num);
+        }
 
 #if M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_GPIO_HAS_ESPIDF_PULL_
         const auto gpio_num = static_cast<gpio_num_t>(encoded_num);
@@ -101,12 +136,19 @@ protected:
         // variant.  Apply this after pinMode(), which otherwise overwrites the
         // direction selected here.
         if (value & bits::output) {
-            gpio_set_direction(gpio_num,
-                               (value & bits::open_drain) ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT);
+            const auto direction = (value & bits::open_drain) ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT;
+            if (::gpio_set_direction(gpio_num, direction) != ESP_OK) {
+                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            }
         }
-        (value & bits::pull_up) ? gpio_pullup_en(gpio_num) : gpio_pullup_dis(gpio_num);
-        (value & bits::pull_down) ? gpio_pulldown_en(gpio_num) : gpio_pulldown_dis(gpio_num);
+        const auto up   = (value & bits::pull_up) ? ::gpio_pullup_en(gpio_num) : ::gpio_pullup_dis(gpio_num);
+        const auto down = (value & bits::pull_down) ? ::gpio_pulldown_en(gpio_num) : ::gpio_pulldown_dis(gpio_num);
+        // On pins without internal pulls, disabling a missing pull is harmless.
+        if ((up != ESP_OK && (value & bits::pull_up) != 0) || (down != ESP_OK && (value & bits::pull_down) != 0)) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
 #endif
+        return {};
     }
     types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -117,6 +159,35 @@ protected:
         M5HAL_ASSERT(pin_index < static_cast<types::gpio_local_pin_t>(kWidth), "pin_index out of range");
         return static_cast<uint32_t>(pin_index);
     }
+
+private:
+#if !defined(ARDUINO_ARCH_ESP8266) && !defined(ARDUINO_ARCH_RENESAS_UNO) && \
+    (defined(OUTPUT_OPEN_DRAIN) || defined(OUTPUT_OPENDRAIN) ||             \
+     M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_GPIO_HAS_ESPIDF_PULL_)
+    static constexpr bool kHasEmulatedOpenDrain = false;
+#else
+    static constexpr bool kHasEmulatedOpenDrain = true;
+#endif
+
+    static constexpr bool emulatesOpenDrain(uint32_t pin)
+    {
+#if defined(ARDUINO_ARCH_ESP8266)
+        // The core's OUTPUT_OPEN_DRAIN applies only to GPIO 0–15.
+        return pin == 16;
+#elif defined(ARDUINO_ARCH_RENESAS_UNO)
+        // This core's OUTPUT_OPENDRAIN selects the PMOS high-side driver.
+        // Emulate the low-side driver and high-impedance release instead.
+        (void)pin;
+        return true;
+#else
+        (void)pin;
+        return kHasEmulatedOpenDrain;
+#endif
+    }
+
+    // Callers serialize mode changes and I/O on the same physical pin.
+    // The constexpr GPIO singleton itself remains stateless.
+    inline static bool _emulated_open_drain[kWidth]{};
 };
 
 // Minimal GPIO_arduino with one stateless Port_arduino shared by all

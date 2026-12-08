@@ -31,28 +31,17 @@
  */
 namespace m5::hal::v2::remote {
 
-constexpr uint8_t kProtocolVersion = 1;  ///< Hello/HelloResp proto_ver.
+constexpr uint8_t kProtocolVersion = 2;  ///< Hello/HelloResp proto_ver.
 
 constexpr size_t kMaxScriptSize = frame::kMaxPayload;  ///< 252. Max bytecode payload per frame.
-/*! @brief Guaranteed per-transfer receive-data limit (response script overhead subtracted).
- *
- *  Derivation (checked by the static_assert below):
- *    A response script carrying one StoreData + ReportComplete + terminator uses:
- *      StoreData      = LenVar(1+1+N) + opcode(1) + store_id(1) + data(N)
- *                     = 1 + 2 + N      (LenVar is 1 byte when 2+N <= 0xFC, i.e. N <= 250)
- *      ReportComplete = LenVar(2) + opcode(1) + status(1) = 3
- *      terminator     = 1
- *    Total overhead   = 3 + 3 + 1 = 7  (8 with the 1-byte safety margin chosen here)
- *    => kMaxTransferRx = kMaxScriptSize - 8 = 252 - 8 = 244
- */
-constexpr size_t kMaxTransferRx = 244;
-static_assert(kMaxTransferRx + 8 <= kMaxScriptSize,
-              "kMaxTransferRx leaves insufficient room for response script overhead "
-              "(StoreData header + ReportComplete + terminator = 7 bytes; 8 chosen for margin)");
-/*! @brief Maximum inline TX bytes in one atomic I2C transfer before its prefix is subtracted. */
-constexpr size_t kMaxAtomicI2CTxBase = 243;
-/*! @brief Maximum inline TX bytes in one atomic SPI transfer. */
-constexpr size_t kMaxAtomicSPITx = 229;
+// Response: StoreData header (3), worst ReportError (4), ReportOutcome
+// (6), terminator (1). A complete maximum record fits without splitting.
+constexpr size_t kMaxTransferRx = kMaxScriptSize - (3 + 4 + 6 + 1);
+static_assert(kMaxTransferRx == 238, "Update the response overhead derivation with the protocol");
+// BusWait adds 13 bytes before the atomic transfer. Configuration is a
+// separate RPC and therefore consumes none of the atomic payload capacity.
+constexpr size_t kMaxAtomicI2CTxBase = kMaxScriptSize - (9 + 13);
+constexpr size_t kMaxAtomicSPITx     = kMaxScriptSize - (23 + 13);
 /*!
   @brief Default store slot for response data.
 
@@ -65,6 +54,8 @@ constexpr size_t kMaxAtomicSPITx = 229;
 constexpr uint8_t kDefaultStoreId = 0;
 /*! @brief Round-trip margin added on top of every derived remote response timeout (spec §UART proxy). */
 constexpr uint32_t kRemoteTimeoutMarginMs = 250;
+// Internal cleanup grace, separate from caller data intervals.
+constexpr uint32_t kRemoteCleanupTimeoutMs = 1000;
 
 namespace detail {
 
@@ -95,7 +86,8 @@ constexpr uint32_t clampBelowForever(uint32_t v)
 
 constexpr uint32_t remoteUartWriteResponseTimeoutMs(uint32_t write_timeout_ms, size_t tx_len)
 {
-    const uint32_t nominal = saturatingMulU32(static_cast<uint32_t>(tx_len), write_timeout_ms);
+    const auto bytes       = static_cast<uint32_t>(tx_len > UINT32_MAX ? UINT32_MAX : tx_len);
+    const uint32_t nominal = saturatingMulU32(bytes, write_timeout_ms);
     return clampBelowForever(saturatingAddU32(nominal, kRemoteTimeoutMarginMs));
 }
 
@@ -143,15 +135,17 @@ constexpr uint32_t remoteWireDurationMs(size_t bytes, uint32_t bits_per_byte, ui
     return remoteWireBitDurationMs(bits, clock_hz);
 }
 
-/*!
-  @brief I2C proxy response timeout: expected wire time (9 bits/byte: 8 data
-  + ACK) plus the stall allowance the server folds into its transaction
-  budget (`wire_timeout_ms`), plus the round-trip margin.
- */
-constexpr uint32_t remoteI2cResponseTimeoutMs(uint32_t freq, uint32_t wire_timeout_ms, size_t total_bytes)
+// The response horizon follows the interval that the server may consume,
+// plus round-trip margin. SCL stall tolerance never enters this calculation.
+inline result_t<uint32_t> remoteIntervalResponseTimeoutMs(bus::Wait remaining, uint32_t server_max_ms)
 {
-    const uint32_t wire = remoteWireDurationMs(total_bytes, 9, freq);
-    return clampBelowForever(saturatingAddU32(saturatingAddU32(wire, wire_timeout_ms), kRemoteTimeoutMarginMs));
+    auto bounded      = bus::detail::shorterWait(remaining, bus::Wait{bus::WaitFor::ms(server_max_ms)});
+    auto milliseconds = bus::detail::checkedWaitMilliseconds(bounded);
+    if (!milliseconds.has_value()) return m5::stl::make_unexpected(milliseconds.error());
+    if (*milliseconds > types::TIMEOUT_FOREVER - 1 - kRemoteTimeoutMarginMs) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    return *milliseconds + kRemoteTimeoutMarginMs;
 }
 
 /*!
@@ -179,8 +173,9 @@ constexpr uint32_t remotePcmDurationMs(uint32_t sample_rate_hz, uint32_t bits_pe
     if (frame_bytes == 0) {
         frame_bytes = 1;
     }
-    const uint64_t frames = (static_cast<uint64_t>(bytes) + frame_bytes - 1) / frame_bytes;
-    const uint64_t ms     = (frames * 1000u + sample_rate_hz - 1) / sample_rate_hz;
+    const uint64_t frames = bytes / frame_bytes + (bytes % frame_bytes != 0);
+    const uint64_t us     = saturatingMulU64(frames, 1000u);
+    const uint64_t ms     = us / sample_rate_hz + (us % sample_rate_hz != 0);
     return ms > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ms);
 }
 
@@ -226,6 +221,8 @@ constexpr uint8_t kHelloFlagGpio                 = 0x01u;
 constexpr uint8_t kHelloFlagBusCreate            = 0x02u;
 constexpr uint8_t kHelloFlagBusCapabilities      = 0x04u;
 constexpr uint8_t kHelloExtensionBusCapabilities = 0x01u;
+constexpr uint8_t kHelloFlagWaitAndOutcome       = 0x08u;
+constexpr uint8_t kHelloExtensionWaitAndOutcome  = 0x02u;
 
 /*! @brief Capability summary carried by `HelloResp`. */
 struct Capabilities {
@@ -233,14 +230,17 @@ struct Capabilities {
         types::bus_kind_t kind = types::bus_kind_t::Unknown;
         uint8_t bus_id         = 0;
         bus::BusCapabilities capabilities{};
+        std::optional<bus::WaitFor> i2c_stall_limit;
     };
     static constexpr size_t kMaxEntries = 4 * bytecode::kMaxBusBindings;
 
-    uint8_t proto_ver         = 0;
-    bool has_gpio             = false;
-    bool supports_bus_create  = false;
-    bool has_bus_capabilities = false;
-    size_t bus_count          = 0;
+    uint8_t proto_ver               = 0;
+    bool has_gpio                   = false;
+    bool supports_bus_create        = false;
+    bool has_bus_capabilities       = false;
+    bool supports_wait_outcome      = false;
+    uint32_t server_max_interval_ms = 0;
+    size_t bus_count                = 0;
     BusEntry buses[kMaxEntries];
     uint8_t gpio_port_count = 0;
     uint16_t gpio_pin_count = 0;

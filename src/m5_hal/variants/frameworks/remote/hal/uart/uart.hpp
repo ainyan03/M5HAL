@@ -46,6 +46,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
 
 public:
@@ -89,7 +90,8 @@ private:
     remote::RemoteConfigCache _config_cache;
     runtime::Mutex _state_mutex;
     bool _configured = false;
-    uart::AccessConfig _applied_cfg;
+    uart::AccessConfig _applied_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
     bus::BusCapabilities _capabilities;
 };
 

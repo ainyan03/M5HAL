@@ -32,8 +32,12 @@ void AllocationCore::retagIntent(IManagedBus& bus, const types::AllocationIntent
     bus.retagIntent(intent);
 }
 
-result_t<void> AllocationCore::commitBuses(uint32_t timeout_ms)
+result_t<void> AllocationCore::commitBuses(bus::Wait wait)
 {
+    auto converted = detail::checkedWaitMilliseconds(wait);
+    if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
+    const auto timeout_ms = *converted;  // Internal allocation-provider boundary, in milliseconds.
+
     // Excludes claimController/releaseClaimedController for the whole pass:
     // the plan below and the pool rebuild (_syncPoolFromLive) both assume
     // nobody else touches the pool mid-commit (see SerialGuard).

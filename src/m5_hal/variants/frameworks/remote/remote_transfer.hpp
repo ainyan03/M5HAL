@@ -15,11 +15,15 @@
 
 namespace m5::hal::v2::remote {
 
-constexpr size_t kMaxRemoteConfigCacheSize = bytecode::kUARTConfigSize;
-static_assert(bytecode::kI2CConfigSize <= kMaxRemoteConfigCacheSize, "remote config cache must fit i2c config");
-static_assert(bytecode::kSPIConfigSize <= kMaxRemoteConfigCacheSize, "remote config cache must fit spi config");
-static_assert(bytecode::kI2SConfigSize <= kMaxRemoteConfigCacheSize, "remote config cache must fit i2s config");
-static_assert(bytecode::kPDMConfigSize <= kMaxRemoteConfigCacheSize, "remote config cache must fit pdm config");
+constexpr size_t kMaxRemoteConfigCacheSize = bus::WireCodec<uart::AccessConfig>::kSize;
+static_assert(bus::WireCodec<i2c::MasterAccessConfig>::kSize <= kMaxRemoteConfigCacheSize,
+              "remote config cache must fit i2c config");
+static_assert(bus::WireCodec<spi::MasterAccessConfig>::kSize <= kMaxRemoteConfigCacheSize,
+              "remote config cache must fit spi config");
+static_assert(bus::WireCodec<i2s::AccessConfig>::kSize <= kMaxRemoteConfigCacheSize,
+              "remote config cache must fit i2s config");
+static_assert(bus::WireCodec<pdm::AccessConfig>::kSize <= kMaxRemoteConfigCacheSize,
+              "remote config cache must fit pdm config");
 
 class RemoteConfigCache {
 public:
@@ -70,7 +74,8 @@ result_t<bus::TransferTotals> remoteTransferWire(const std::shared_ptr<RemoteSes
                                                  types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan cfg_bytes,
                                                  data::ConstDataSpan meta, data::Source* src, size_t tx_len,
                                                  data::Sink* dst, size_t rx_len, uint32_t timeout_ms,
-                                                 RemoteConfigCache* config_cache = nullptr);
+                                                 RemoteConfigCache* config_cache = nullptr,
+                                                 bus::OperationRuntime* interval = nullptr);
 
 // Transactional buses use the inline BusTransfer opcode so one public
 // transfer maps to exactly one backend/wire transaction. The bounded TX/RX
@@ -80,53 +85,30 @@ result_t<bus::TransferTotals> remoteAtomicTransferWire(const std::shared_ptr<Rem
                                                        uint8_t bus_id, data::ConstDataSpan cfg_bytes,
                                                        const i2c::TransferDesc& desc, data::Source* src, size_t tx_len,
                                                        data::Sink* dst, size_t rx_len, uint32_t timeout_ms,
-                                                       RemoteConfigCache* config_cache = nullptr);
+                                                       RemoteConfigCache* config_cache = nullptr,
+                                                       bus::OperationRuntime* interval = nullptr);
 result_t<bus::TransferTotals> remoteAtomicTransferWire(const std::shared_ptr<RemoteSessionHandle>& handle,
                                                        uint8_t bus_id, data::ConstDataSpan cfg_bytes,
                                                        const spi::TransferDesc& desc, data::Source* src, size_t tx_len,
                                                        data::Sink* dst, size_t rx_len, uint32_t timeout_ms,
-                                                       RemoteConfigCache* config_cache = nullptr);
+                                                       RemoteConfigCache* config_cache = nullptr,
+                                                       bus::OperationRuntime* interval = nullptr);
 
 // Compatibility seam for direct session tests and low-level callers. Proxy
 // buses retain one shared handle and use the overload above.
 result_t<bus::TransferTotals> remoteTransferWire(RemoteSession* session, types::bus_kind_t kind, uint8_t bus_id,
                                                  data::ConstDataSpan cfg_bytes, data::ConstDataSpan meta,
                                                  data::Source* src, size_t tx_len, data::Sink* dst, size_t rx_len,
-                                                 uint32_t timeout_ms, RemoteConfigCache* config_cache = nullptr);
+                                                 uint32_t timeout_ms, RemoteConfigCache* config_cache = nullptr,
+                                                 bus::OperationRuntime* interval = nullptr);
 
 namespace detail {
 
-// One serializer per kind lives in bytecode (encodeConfig, next to its
-// decode counterpart); these wrappers only add the span-with-size shape
-// the shims want.
-inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const i2c::MasterAccessConfig& cfg)
+template <class Config>
+inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const Config& cfg)
 {
-    bytecode::detail::encodeConfig(dst, cfg);
-    return {dst, bytecode::kI2CConfigSize};
-}
-
-inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const spi::MasterAccessConfig& cfg)
-{
-    bytecode::detail::encodeConfig(dst, cfg);
-    return {dst, bytecode::kSPIConfigSize};
-}
-
-inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const uart::AccessConfig& cfg)
-{
-    bytecode::detail::encodeConfig(dst, cfg);
-    return {dst, bytecode::kUARTConfigSize};
-}
-
-inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const i2s::AccessConfig& cfg)
-{
-    bytecode::detail::encodeConfig(dst, cfg);
-    return {dst, bytecode::kI2SConfigSize};
-}
-
-inline data::ConstDataSpan encodeRemoteConfig(uint8_t* dst, const pdm::AccessConfig& cfg)
-{
-    bytecode::detail::encodeConfig(dst, cfg);
-    return {dst, bytecode::kPDMConfigSize};
+    bus::WireCodec<Config>::encode(dst, cfg);
+    return {dst, bus::WireCodec<Config>::kSize};
 }
 
 }  // namespace detail

@@ -96,6 +96,9 @@ public:
 - **`closed()`**: **生産側が閉じたか**の問い合わせ。 true = いま peek できるバイトが最終で、 以後追加されることはない (TCP half-close の意味論 — 読み残しは残り得る)。 `eof()` = `closed()` かつ飲み干した、 の関係。 default 実装は `eof()` を返す (stream 系は接続中 false で安全側)。 有限派生は override する — `MemorySource` は内容が構築時確定なので常に true。 consumer はこれで「再試行で進み得る短読み」 と 「永遠に進まない短読み」 を弁別する (`FrameReader` の端数末尾 livelock 対策)
 - **`peek(0)` は契約違反**: 0 byte 要求と no-progress の空 Span を区別しにくくするため、 `max_len` は 1 以上であること。 違反時の挙動は派生実装定義 (size 検証は不要、 debug assert 任意 — Sink の契約違反と同じ扱い)。 `Sink::reserve(0)` も同様
 
+remote SPI TX の宣言長付き Source はサーバ内部で使う。対応 backend が空の貸出から再開し、
+`advance` するのは DMA に取り込んだ貸出分。ローカル SPI の空の Source は従来どおり [SPI の契約](spi.md) に従う。
+
 ## Sink の契約
 
 ```cpp
@@ -205,8 +208,8 @@ transport 側は以下の最小能力だけを実装する:
 
 ```cpp
 struct StreamReader {   // pull 側
-    result_t<size_t> read(DataSpan dst);   // 実装側の timeout 規約でブロック。 0 = 期限内に未着
-    result_t<size_t> readableBytes();      // ブロックせず読める byte 数
+    [[nodiscard]] result_t<size_t> read(DataSpan dst);   // 実装側の timeout 規約でブロック。 0 = 期限内に未着
+    [[nodiscard]] result_t<size_t> readableBytes();      // ブロックせず読める byte 数
 };
 struct StreamWriter {   // push 側
     result_t<size_t> write(ConstDataSpan src);  // 受理 byte 数を返す (timeout で短い write があり得る)

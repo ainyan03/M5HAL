@@ -8,7 +8,7 @@
 
 #include "../i2s/chunk_policy.hpp"
 #include "../i2s/controller_lease.hpp"
-#include "../../../freertos/hal/runtime/time.hpp"
+#include "../i2s/sdk_io.hpp"
 
 #include "../../detail/esp_err_map.hpp"
 #include "../../../../../hal/v2/bus/transfer_drain.hpp"
@@ -26,11 +26,6 @@ error::error_t mapEspErr(esp_err_t err)
         return error::error_t::OUT_OF_RESOURCE;
     }
     return ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(err, error::error_t::IO_ERROR);
-}
-
-TickType_t ticks(uint32_t timeout_ms)
-{
-    return detail::timeoutMsToTicks(timeout_ms);
 }
 }  // namespace
 
@@ -91,8 +86,16 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<AccessCon
 
 result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<AccessConfig>& context)
 {
-    (void)context;
-    return {};
+    auto result = [&]() -> result_t<void> {
+        (void)context;
+        return {};
+    }();
+    if (result.has_value()) {
+        context.runtime.ending = bus::EndState::NotRun;
+    } else {
+        context.runtime.ending = bus::EndState::Unknown;
+    }
+    return result;
 }
 
 bus::CloseOutcome Bus_espidf::teardownBackend(void)
@@ -223,8 +226,12 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<AccessConfig>& co
             if (request == 0) {
                 return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
             }
-            size_t captured = 0;
-            esp_err_t err   = i2s_channel_read(_rx_handle, span.data, request, &captured, ticks(cfg.read_timeout_ms));
+            size_t captured        = 0;
+            const auto sdk_timeout = policy::sdkIoTimeoutMs(cfg.read_timeout);
+            if (!sdk_timeout.has_value()) {
+                return m5::stl::make_unexpected(sdk_timeout.error());
+            }
+            esp_err_t err = i2s_channel_read(_rx_handle, span.data, request, &captured, *sdk_timeout);
             if (policy::pcm16CaptureViolatesRequest(request, captured)) {
                 return m5::stl::make_unexpected(error::error_t::IO_ERROR);
             }

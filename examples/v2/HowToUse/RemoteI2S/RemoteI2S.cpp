@@ -28,9 +28,9 @@
 // This example is POSIX-only (macOS / Linux). It is not an Arduino sketch.
 // =============================================================================
 
-#if !defined(ARDUINO)
-
 #include <M5HAL_v2.hpp>
+
+#if M5HAL_FRAMEWORK_HAS_POSIX
 
 #include <errno.h>
 #include <math.h>
@@ -131,7 +131,7 @@ void warnResult(const char* label, m5hal::error::error_t err)
 
 void initCore2V11Amplifier(m5hal::Hal& hal)
 {
-    auto cfg = hal.I2C.createBusConfig(m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21});
+    auto cfg = m5hal::i2c::LogicalBusConfig{}.setPinScl(22).setPinSda(21);
     auto bus = hal.I2C.acquire(cfg);
     if (!bus.has_value()) {
         warnResult("I2C acquire for amplifier init", bus.error());
@@ -141,24 +141,22 @@ void initCore2V11Amplifier(m5hal::Hal& hal)
     bool ok   = true;
     uint8_t v = 0;
     {
-        m5hal::i2c::MasterAccessConfig acc_cfg;
-        acc_cfg.i2c_addr = AXP2101_ADDR;
-        acc_cfg.freq     = 400000;
+        auto acc_cfg = m5hal::i2c::MasterAccessConfig{}.setAddress(AXP2101_ADDR).setFreq(400000);
         m5hal::i2c::MasterAccessor axp{bus.value(), acc_cfg};
 
-        auto w94 = axp.writeRegister(0x94, 0x1C);
+        auto w94 = axp.writeRegister8(0x94, 0x1C);
         if (!w94.has_value()) {
-            warnResult("AXP2101 reg 0x94 write", w94.error());
+            ::fprintf(stderr, "warning: AXP2101 reg 0x94 write failed: %s\n", m5hal::error::toString(w94.error()));
             ok = false;
         }
         auto r90 = axp.readRegister(0x90, &v, 1);
         if (!r90.has_value()) {
-            warnResult("AXP2101 reg 0x90 read", r90.error());
+            ::fprintf(stderr, "warning: AXP2101 reg 0x90 read failed: %s\n", m5hal::error::toString(r90.error()));
             ok = false;
         }
-        auto w90 = axp.writeRegister(0x90, static_cast<uint8_t>(v | 0x04));
+        auto w90 = axp.writeRegister8(0x90, static_cast<uint8_t>(v | 0x04));
         if (!w90.has_value()) {
-            warnResult("AXP2101 reg 0x90 write", w90.error());
+            ::fprintf(stderr, "warning: AXP2101 reg 0x90 write failed: %s\n", m5hal::error::toString(w90.error()));
             ok = false;
         }
     }
@@ -175,10 +173,8 @@ void initCore2V11Amplifier(m5hal::Hal& hal)
 int streamTone(const std::shared_ptr<m5hal::i2s::IBus>& bus, uint32_t seconds, uint32_t tone_hz, uint32_t rate,
                uint32_t channels, size_t chunk_bytes)
 {
-    m5hal::i2s::AccessConfig acc_cfg;
-    acc_cfg.sample_rate_hz  = rate;
-    acc_cfg.bits_per_sample = 16;
-    acc_cfg.channels        = static_cast<uint8_t>(channels);
+    auto acc_cfg = m5hal::i2s::AccessConfig{}.setSampleRateHz(rate).setBitsPerSample(16).setChannels(
+        static_cast<uint8_t>(channels));
     m5hal::i2s::TxAccessor tx{bus, acc_cfg};
 
     const size_t frame_bytes = static_cast<size_t>(channels) * sizeof(int16_t);
@@ -352,12 +348,12 @@ int main(int argc, char** argv)
 
     initCore2V11Amplifier(remote);
 
-    m5hal::i2s::BusConfig i2s_cfg;
-    i2s_cfg.pin_bclk       = static_cast<m5hal::types::gpio_number_t>(bclk);
-    i2s_cfg.pin_ws         = static_cast<m5hal::types::gpio_number_t>(ws);
-    i2s_cfg.pin_dout       = static_cast<m5hal::types::gpio_number_t>(dout);
-    i2s_cfg.tx_buffer_size = TX_DMA_BYTES;
-    auto i2s_bus           = remote.I2S.acquire(i2s_cfg);
+    auto i2s_cfg = m5hal::i2s::BusConfig{}
+                       .setPinBclk(static_cast<m5hal::types::gpio_number_t>(bclk))
+                       .setPinWs(static_cast<m5hal::types::gpio_number_t>(ws))
+                       .setPinDout(static_cast<m5hal::types::gpio_number_t>(dout))
+                       .setTxBufferSize(TX_DMA_BYTES);
+    auto i2s_bus = remote.I2S.acquire(i2s_cfg);
     if (!i2s_bus.has_value()) {
         ::fprintf(stderr, "I2S acquire failed: %s (%d)\n", m5hal::error::toString(i2s_bus.error()),
                   static_cast<int>(i2s_bus.error()));
@@ -375,4 +371,4 @@ int main(int argc, char** argv)
     return rc;
 }
 
-#endif  // !ARDUINO
+#endif  // M5HAL_FRAMEWORK_HAS_POSIX

@@ -4,6 +4,7 @@
 
 #include "../data/mux.hpp"
 #include "./remote.hpp"
+#include "./stream_receive_source.hpp"
 
 namespace m5::hal::v2::remote {
 
@@ -21,20 +22,23 @@ namespace m5::hal::v2::remote {
 
   Execution policy (spec §server execution model): scripts are executed
   only from complete, CHECK8-verified frames; before running, the script
-  is scanned once and rejected with `ReportError(INVALID_ARGUMENT)` when
-  its total `DelayMs` exceeds `Config::max_delay_ms` or a
-  `BusConfigure` carries a timeout above `Config::max_bus_timeout_ms` —
-  the worst-case blocking time of one `service()` call stays bounded by
-  those two knobs.
+  is scanned once. The server rejects excess DelayMs and explicit stream
+  I/O waits with ReportError. BusWait is capped at the server's interval
+  limit when executed. Once a transfer starts, its backend controls the
+  time spent on I/O completion and stall detection.
 
   `response_scratch` (>= kMaxScriptSize) is caller-provided and holds
   one outgoing response script.
+  Accessors registered with the Server and the decoder for a pending stream
+  must outlive it. Destroy the Server on its service task so it can finish
+  a pending Access before releasing that stream's source.
  */
 class Server {
 public:
     struct Config {
-        uint32_t max_delay_ms       = 100;   ///< Total DelayMs budget per script.
-        uint32_t max_bus_timeout_ms = 1000;  ///< Upper bound for timeouts carried by BusConfigure.
+        uint32_t max_delay_ms = 100;  ///< Total DelayMs budget per script.
+        uint32_t max_bus_timeout_ms =
+            1000;  ///< Server interval cap and maximum configured I/O window, in milliseconds.
         /*!
           @brief Upper bound for a single `BusTransfer`'s wire-requested rx_len.
 
@@ -58,8 +62,16 @@ public:
         initRunnerHooks();
         checkScratch();
     }
+    ~Server();
+
+    /*! @brief Return the server operator's maximum interval applied to BusWait metadata. */
+    bus::WaitFor accessWaitLimit() const
+    {
+        return bus::WaitFor::ms(_config.max_bus_timeout_ms);
+    }
 
     m5::hal::v2::result_t<void> registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc);
+    /// Register a connection-local SPI accessor. Connections may share its bus.
     m5::hal::v2::result_t<void> registerSPI(uint8_t bus_id, spi::MasterAccessor& acc);
     m5::hal::v2::result_t<void> registerUART(uint8_t bus_id, uart::Accessor& acc);
     m5::hal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::Accessor& acc);
@@ -92,6 +104,11 @@ public:
         auto current = _runner.busCapabilities(entry.kind, entry.bus_id);
         if (current.has_value()) {
             entry.capabilities = current.value();
+        }
+        if (entry.kind == types::bus_kind_t::I2C) {
+            auto maximum = _runner.i2cMaxStallLimit(entry.bus_id);
+            entry.i2c_stall_limit.reset();
+            if (maximum.has_value()) entry.i2c_stall_limit = *maximum;
         }
         return entry;
     }
@@ -129,21 +146,29 @@ public:
     m5::hal::v2::result_t<void> poll(data::MuxFrameEncoder& enc, uint32_t now_ms);
 
 private:
+    friend struct RemoteServerHandler;
+
     struct PendingStreamTransfer {
-        bool active                        = false;
-        uint8_t seq                        = 0;
-        types::bus_kind_t kind             = types::bus_kind_t::Unknown;
-        uint8_t bus_id                     = 0;
-        uint8_t stream_id                  = 0;
-        uint32_t tx_len                    = 0;
-        uint32_t rx_len                    = 0;
-        uint8_t meta[255]                  = {};
-        size_t meta_size                   = 0;
-        data::Source* rx_src               = nullptr;
-        data::MuxFrameDecoder* dec         = nullptr;
+        bool active                = false;
+        uint8_t seq                = 0;
+        types::bus_kind_t kind     = types::bus_kind_t::Unknown;
+        uint8_t bus_id             = 0;
+        uint8_t stream_id          = 0;
+        uint32_t tx_len            = 0;
+        uint32_t rx_len            = 0;
+        uint8_t meta[255]          = {};
+        size_t meta_size           = 0;
+        data::Source* rx_src       = nullptr;
+        data::MuxFrameDecoder* dec = nullptr;
+        std::optional<detail::StreamReceiveSource> spi_source;
+        spi::MasterAccessor* spi_accessor  = nullptr;
+        bool owns_spi_access               = false;
         size_t tx_consumed                 = 0;
         size_t rx_produced                 = 0;
         uint32_t last_progress_ms          = 0;
+        bool response_pending              = false;
+        bool spi_draining                  = false;
+        bus::TransferResult<void> outcome  = bus::TransferResult<void>::success(bus::EndState::NotRun);
         bool has_progress_time             = false;
         m5::hal::v2::error::error_t status = m5::hal::v2::error::error_t::OK;
     };
@@ -165,10 +190,12 @@ private:
     static m5::hal::v2::result_t<void> streamTransferThunk(void* ctx,
                                                            const bytecode::BytecodeRunner::StreamTransferDesc& desc);
     m5::hal::v2::result_t<void> handleStreamTransfer(const bytecode::BytecodeRunner::StreamTransferDesc& desc);
-    m5::hal::v2::result_t<void> completePendingStream(data::MuxFrameEncoder& enc, m5::hal::v2::error::error_t status);
-    m5::hal::v2::result_t<void> writeDeferredResponse(data::MuxFrameEncoder& enc, uint8_t seq,
-                                                      m5::hal::v2::error::error_t status, size_t actual_tx,
-                                                      size_t actual_rx);
+    void cancelPendingSpiInput();
+    void finishPendingSpi(error::error_t status, error::error_t drain_error = error::error_t::OK);
+    result_t<void> completePendingStream(data::MuxFrameEncoder& enc, error::error_t status,
+                                         error::error_t drain_error = error::error_t::OK);
+    m5::hal::v2::result_t<void> flushPendingStreamResponse(data::MuxFrameEncoder& enc);
+    m5::hal::v2::result_t<void> writeDeferredResponse(data::MuxFrameEncoder& enc, const PendingStreamTransfer& stream);
     data::ConstDataSpan pendingMeta() const
     {
         return data::ConstDataSpan{_pending_stream.meta, _pending_stream.meta_size};

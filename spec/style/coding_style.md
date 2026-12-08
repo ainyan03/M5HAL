@@ -46,17 +46,27 @@ using namespace ::m5::hal::v2;  // resolve unqualified types::/bus:: refs
 | クラス・構造体 | UpperCamelCase | `BusConfig`, `MasterAccessor` |
 | public 関数・メソッド | lowerCamelCase | `beginAccess`, `getBusKind` |
 | **private / protected メンバ関数** | **先頭アンダースコア + lowerCamelCase** | `_writePinEncoded`, `_fromLocalPin` |
-| public メンバ変数 | lowerCamelCase または snake_case (既存コードに揃える) | `freq`, `i2c_addr` |
+| public メンバ変数 | lowerCamelCase または snake_case (既存コードに揃える) | `freq`, `address` |
 | **private / protected メンバ変数** | **先頭アンダースコア + lower_snake_case** | `_bus`, `_access_config` |
 | ローカル変数・引数 | lower_snake_case | `delay_cycle`, `cb_obj` |
-| 定数 (constexpr) | 用途に応じる (`kCamelCase` または `UPPER_SNAKE_CASE`) | `kDefaultTimeoutMs` |
+| 定数 (constexpr) | 用途に応じる (`kCamelCase` または `UPPER_SNAKE_CASE`) | `kDefaultLockWait` |
 | enum class 値 | **基本** UpperCamelCase。 **例外として** エラーコード等 C 互換 / POSIX 慣習を意識する定数群は UPPER_SNAKE_CASE 許容 | `BusKind::I2C`, `GpioMode::Output` / 許容例: `error_t::OK`, `error_t::I2C_NO_ACK` |
 | 機能・設定マクロ | `M5HAL_` プレフィックス (アンダースコアなし) + UPPER_SNAKE_CASE。 世代間で値が異なり得るものは `M5HAL_V2_` で世代分離 | `M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID`, `M5HAL_ASSERT` |
 | ヘッダガード | `M5_HAL_<PATH>_HPP` (`M5_HAL_` = アンダースコアあり、 パスベース) | `M5_HAL_TYPES_HPP`, `M5_HAL_GPIO_GROUP_HPP_` |
 
-> **enum 値の補足 (acronym の扱い)**: UpperCamelCase 化では一般的な略語は **語として扱う** (`Gpio` / `Io` / `Dc` / `Tx` / `Rx` → 例 `SpiDataMode::DualIo`, `Channel::Tx`, `SpiDataMode::HalfDuplexWithDcPin`)。 一方、 確立したプロトコル名 / 業界表記は **大文字を保つ** (`BusKind::I2C` / `SPI` / `I2S` / `UART`)。
+> **enum 値の補足 (acronym の扱い)**: UpperCamelCase 化では一般的な略語は **語として扱う** (`Gpio` / `Io` / `Dc` / `Tx` / `Rx` → 例 `SpiDataMode::DualIo`, `Channel::Tx`, `SpiDataMode::HalfDuplexWithPinDc`)。 一方、 確立したプロトコル名 / 業界表記は **大文字を保つ** (`BusKind::I2C` / `SPI` / `I2S` / `UART` / `PDM`)。
 >
 > **UPPER_SNAKE を enum 値の基本にしない理由**: `INPUT` / `OUTPUT` / `HIGH` / `LOW` 等は Arduino がマクロ定義しており、 enum 値名に使うとプリプロセッサ衝突でビルドが壊れる (これが `GpioMode` を `Input` / `Output` にしている理由)。 全 enum を安全に統一できるのは UpperCamelCase だけ。 error code 群のみ errno / ESP_ERR 慣習で UPPER_SNAKE を例外許容する (`error_t`)。
+
+### 設定メソッドの命名
+
+設定欄を一つ更新するメソッドは `set` + UpperCamelCase とする。ピンは役割の前に `Pin` を置く。
+略語は一語として扱い、`setPinScl`、`setPinMosi`、`setPinDc`、`setPinTx` のように書く。
+
+複数欄を一度に設定するプリセットは `setup` で始める。例えば `setupWithPinDc` は D/C ピンと
+データモード、command 幅を設定する。更新は呼び出し順に適用される。プリセットを先に適用し、
+個別に変えたい欄のセッターを後に呼ぶ。左辺値への呼び出しはその設定への参照を返し、
+右辺値への呼び出しは更新後の設定を値で返す。
 
 ### 先頭アンダースコア方式の制約
 
@@ -83,8 +93,8 @@ private / protected メンバ (**変数・関数の両方**) は先頭アンダ�
 | `acquire` / `close` | registry管理Busの取得 / consuming final close | `Hal.I2C.acquire(cfg)`, `Hal.I2C.close(handle)` |
 | `native::borrowed` / `native::managed` | native resourceの非所有 / 所有方針 | `Hal.I2C.acquire(cfg, native::borrowed(wire))` |
 | `acquireAccessLock` / `releaseAccessLock` | Busのprotected内部排他seam | `IBus::acquireAccessLock(IAccessor&, timeout)` |
-| `beginAccess` / `endAccess` | Accessorのnon-nestable lifecycle | `MasterAccessor::beginAccess(timeout)`, `MasterAccessor::endAccess(timeout)` |
-| `beginOperation` / `endOperation` | 最外Accessに対応するBusのnon-virtual checked入口 | `IBus::beginOperation(context)` |
+| `beginAccess` / `endAccess` | Accessorのnon-nestable lifecycle | `MasterAccessor::beginAccess()`, `MasterAccessor::endAccess()` |
+| `beginOperation` / `endOperation` | Accessに対応するBusのnon-virtual checked入口 | `IBus::beginOperation(context)` |
 | `beginOperationBackend` / `endOperationBackend` | checked入口から呼ばれるprotected provider hook | `IBus::beginOperationBackend(context)` |
 | `transfer` | atomic な I/O 動作 | `IBus::transfer(...)`, `MasterAccessor::transfer(...)` |
 | `read` / `write` | Accessor の利用者 sugar | `MasterAccessor::write(tx)` |
@@ -133,6 +143,7 @@ RAII 型:
 | 真偽値 | `bool` |
 
 `int` のような実装依存サイズの型は避ける。
+文書とコメントの例では、`result_t` の成否を `has_value()` で確認する。
 
 ## ファイル構成
 
@@ -217,8 +228,8 @@ variant 機構の実装に関する規則。 全体像は [../design/variants.md
 ## アサーション・ロギング
 
 - **contract 違反**は `M5HAL_ASSERT(cond, fmt, ...)` で検出する (`hal/v2/assert.hpp`)。 fmt は printf 形式。 debug (NDEBUG 未定義) は診断出力 + abort、 release (NDEBUG) は cond を評価せず no-op (= UB 流儀、 [../design/gpio.md](../design/gpio.md) §契約ベース)。 recoverable なエラーは `expected` で返し、 assert と使い分ける
-- assert の出力は **log level 非依存** (黙って死なせない)。 format は M5Utility の M5_LIB_LOG を踏襲 (`[A][file:line] func(): msg`、 native の gtest death test は stderr にマッチ)。 `M5_LIB_LOGE` 自体は log level None (デフォルト) で silent のため assert には使わない
-- contract 違反以外のロギングは M5Utility の `M5_LIB_LOGE / W / I / D / V` を使う
+- assert の出力は **log level 非依存** (黙って死なせない)。 format は M5Utility の M5_LIB_LOG を踏襲 (`[A][file:line] func(): msg`、 native の gtest death test は stderr にマッチ)。
+- v2 の運用ログには `M5HAL_LOGE` / `M5HAL_LOGW` / `M5HAL_LOGI` / `M5HAL_LOGD` / `M5HAL_LOGV` を使う。タグには機能名を付ける。利用者向けの表示とログの契約は [console と log](../design/console_log.md) を参照。
 
 ## コメント
 
@@ -234,6 +245,10 @@ variant 機構の実装に関する規則。 全体像は [../design/variants.md
 - **公開 API ドキュメント (Doxygen) は英語で書く** — Doxygen 生成物がエンドユーザー向けリファレンスになるため
 - **設計意図 / why コメントは英語で書く**。変更対象外の既存日本語コメントは、その変更だけを目的に書き換える必要はない
 - **訳語のブレを防ぐため [glossary.md](glossary.md) を併読** すること。 主要概念 (bus / accessor / access window / contract violation 等) の英訳は固定済
+
+### 通信の戻り値
+
+読み出し・転送・観測値を返す通信 API には `[[nodiscard]]` を付ける。書き込みと `probe` には付けず、準備 API は既存の扱いを維持する。
 
 ### Doxygen の最低限ライン
 
@@ -262,8 +277,8 @@ variant 機構の実装に関する規則。 全体像は [../design/variants.md
 /*!
   @brief Master-side accessor for an I2C bus.
 
-  Owns the per-target configuration (slave address, frequency, timeout) and
-  serializes transfers against the underlying bus via lock/unlock.
+  Holds the target address, frequency, and acquisition wait.
+  An access window serializes transfers on the bus.
  */
 struct MasterAccessor : public bus::IAccessor {
     /*!

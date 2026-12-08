@@ -65,7 +65,7 @@ bool runI2c(m5hal::Hal& remote)
     uint8_t previous   = 0;
 
     for (size_t cycle = 0; cycle < kValues.size(); ++cycle) {
-        auto cfg = remote.I2C.createBusConfig(m5hal::i2c::Scl{kI2cScl}, m5hal::i2c::Sda{kI2cSda});
+        auto cfg = m5hal::i2c::LogicalBusConfig{}.setPinScl(kI2cScl).setPinSda(kI2cSda);
         auto bus = remote.I2C.acquire(cfg);
         if (!bus.has_value()) {
             ::fprintf(stderr, "FAIL mode=i2c cycle=%zu step=acquire error=%d\n", cycle + 1,
@@ -75,18 +75,18 @@ bool runI2c(m5hal::Hal& remote)
 
         bool transfer_ok = true;
         {
-            m5hal::i2c::MasterAccessConfig access_cfg;
-            access_cfg.i2c_addr = kAddress;
-            access_cfg.freq     = 100000;
+            m5hal::i2c::MasterAccessConfig access_cfg{};
+            access_cfg.address = kAddress;
+            access_cfg.freq    = 100000;
             m5hal::i2c::MasterAccessor target{bus.value(), access_cfg};
 
             if (have_previous) {
-                auto before = target.readRegister(kReg);
+                auto before = target.readRegister8(kReg);
                 transfer_ok = before.has_value() && before.value() == previous;
             }
             if (transfer_ok) {
-                auto written = target.writeRegister(kReg, kValues[cycle]);
-                auto after   = target.readRegister(kReg);
+                auto written = target.writeRegister8(kReg, kValues[cycle]);
+                auto after   = target.readRegister8(kReg);
                 transfer_ok =
                     written.has_value() && written.value() == 1 && after.has_value() && after.value() == kValues[cycle];
             }
@@ -116,8 +116,7 @@ bool runSpi(m5hal::Hal& remote)
     constexpr size_t kCycles = 3;
 
     for (size_t cycle = 0; cycle < kCycles; ++cycle) {
-        auto cfg = remote.SPI.createBusConfig(m5hal::spi::Clk{kSpiClk}, m5hal::spi::Mosi{kSpiMosi},
-                                              m5hal::spi::Miso{kSpiMiso});
+        auto cfg = m5hal::spi::LogicalBusConfig{}.setPinClk(kSpiClk).setPinMosi(kSpiMosi).setPinMiso(kSpiMiso);
         auto bus = remote.SPI.acquire(cfg);
         if (!bus.has_value()) {
             ::fprintf(stderr, "FAIL mode=spi cycle=%zu step=acquire error=%d\n", cycle + 1,
@@ -128,10 +127,10 @@ bool runSpi(m5hal::Hal& remote)
         bool transfer_ok   = false;
         int transfer_error = 0;
         {
-            m5hal::spi::MasterAccessConfig access_cfg;
+            m5hal::spi::MasterAccessConfig access_cfg{};
             access_cfg.pin_cs        = kSpiCs;
             access_cfg.freq          = 1000000;
-            access_cfg.spi_mode      = 1;
+            access_cfg.spi_mode      = m5hal::spi::Mode::Mode1;
             access_cfg.spi_data_mode = m5hal::spi::spi_data_mode_t::FullDuplex;
             m5hal::spi::MasterAccessor target{bus.value(), access_cfg};
 
@@ -148,11 +147,12 @@ bool runSpi(m5hal::Hal& remote)
                 auto transferred = target.transfer(desc, m5hal::data::ConstDataSpan{tx.data(), tx.size()},
                                                    m5hal::data::DataSpan{rx.data(), rx.size()});
                 auto ended       = target.endAccess();
-                transfer_ok      = transferred.has_value() && ended.has_value() && transferred->tx == kLength &&
-                              transferred->rx == kLength;
+                transfer_ok      = transferred.has_value() && ended.has_value() && transferred.value().tx == kLength &&
+                              transferred.value().rx == kLength;
                 if (!transferred.has_value()) {
                     transfer_error = static_cast<int>(transferred.error());
                 } else if (!ended.has_value()) {
+                    ::fprintf(stderr, "cleanup failure: %s\n", m5hal::error::toString(ended.error()));
                     transfer_error = static_cast<int>(ended.error());
                 }
             }
@@ -202,7 +202,13 @@ bool runGpio(m5hal::Hal& remote)
         return false;
     }
 
-    pin.setMode(m5hal::types::gpio_mode_t::Output);
+    auto mode = pin.setMode(m5hal::types::gpio_mode_t::Output);
+    if (!mode.has_value()) {
+        (void)remote.Gpio.unwatch(pin_number);
+        (void)remote.Gpio.setWatchSink(nullptr, nullptr);
+        ::fprintf(stderr, "FAIL mode=gpio step=set_mode error=%d\n", static_cast<int>(mode.error()));
+        return false;
+    }
     pin.write(false);
     const bool low1 = pumpFor(remote, 50) && !pin.read();
     pin.write(true);

@@ -9,6 +9,20 @@
 
 namespace m5::hal::v2::remote {
 
+result_t<void> RemoteBackend::ensureNegotiated()
+{
+    if (_caps.proto_ver == kProtocolVersion && _caps.supports_wait_outcome) return {};
+    if (!_session) return m5::stl::make_unexpected(error::error_t::CLOSED);
+    RemoteSessionHandle::Lease lease{*_session};
+    if (!lease) return m5::stl::make_unexpected(lease.error());
+    auto hello = lease.session().hello();
+    if (!hello.has_value()) return hello;
+    auto decoded = detail::decodeHelloCaps(lease.session().lastResponse());
+    if (!decoded.has_value()) return m5::stl::make_unexpected(decoded.error());
+    _caps = *decoded;
+    return {};
+}
+
 result_t<bus::ResourceKey> RemoteBackend::sessionResourceKey(types::bus_kind_t kind,
                                                              const bus::ResourceKey& target) const
 {
@@ -27,14 +41,16 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusPortable(types::bu
     if (!id.isValid() || id.kind != kind || cfg.getBusKind() != kind) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    auto session_key = sessionResourceKey(kind, id);
-    if (!session_key.has_value()) {
-        return m5::stl::make_unexpected(session_key.error());
-    }
     uint8_t pin_buf[16];
     auto pin_r = extractPinConfig(kind, cfg, pin_buf, sizeof(pin_buf));
     if (!pin_r.has_value()) {
         return m5::stl::make_unexpected(pin_r.error());
+    }
+    auto negotiated = ensureNegotiated();
+    if (!negotiated.has_value()) return m5::stl::make_unexpected(negotiated.error());
+    auto session_key = sessionResourceKey(kind, id);
+    if (!session_key.has_value()) {
+        return m5::stl::make_unexpected(session_key.error());
     }
     data::ConstDataSpan pin_config{pin_buf, pin_r.value()};
     return busRegistry().acquireOrFind(
@@ -56,20 +72,27 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusLogical(types::bus
         !req.intent.valid()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    if (kind == types::bus_kind_t::I2C) {
+        i2c::IBusConfig cfg;
+        i2c::BusTraits::applyAdopt(cfg, *static_cast<const i2c::LogicalBusConfig*>(req.config));
+        return acquireBusPortable(kind, id, cfg);
+    }
     // AllocationIntent is local resolver metadata and is not carried by the
     // BusCreate wire format. Do not silently drop an SPI protocol guarantee:
     // remote feature negotiation must be added before a peer can promise it.
     if (kind == types::bus_kind_t::SPI && (req.intent.require & spi::caps::MOSI_SHARED_RX) != 0) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    auto session_key = sessionResourceKey(kind, id);
-    if (!session_key.has_value()) {
-        return m5::stl::make_unexpected(session_key.error());
-    }
     uint8_t pin_buf[16];
     auto pin_r = extractPinConfigFromLogical(kind, req.config, pin_buf, sizeof(pin_buf));
     if (!pin_r.has_value()) {
         return m5::stl::make_unexpected(pin_r.error());
+    }
+    auto negotiated = ensureNegotiated();
+    if (!negotiated.has_value()) return m5::stl::make_unexpected(negotiated.error());
+    auto session_key = sessionResourceKey(kind, id);
+    if (!session_key.has_value()) {
+        return m5::stl::make_unexpected(session_key.error());
     }
     data::ConstDataSpan pin_config{pin_buf, pin_r.value()};
     return busRegistry().acquireOrFind(session_key.value(), [&]() -> result_t<std::shared_ptr<bus::IBus>> {
@@ -77,10 +100,11 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::acquireBusLogical(types::bus
     });
 }
 
-result_t<void> RemoteBackend::commitBuses(types::bus_kind_t kind, uint32_t timeout_ms)
+result_t<void> RemoteBackend::commitBuses(types::bus_kind_t kind, bus::Wait wait)
 {
     (void)kind;
-    (void)timeout_ms;
+    auto converted = bus::detail::checkedWaitMilliseconds(wait);
+    if (!converted.has_value()) return m5::stl::make_unexpected(converted.error());
     return {};
 }
 
@@ -90,6 +114,8 @@ result_t<void> RemoteBackend::closeBus(types::bus_kind_t kind, const bus::Resour
     if (!id.isValid() || id.kind != kind || !expected || expected->getBusKind() != kind) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    auto negotiated = ensureNegotiated();
+    if (!negotiated.has_value()) return m5::stl::make_unexpected(negotiated.error());
     auto session_key = sessionResourceKey(kind, id);
     if (!session_key.has_value()) {
         return m5::stl::make_unexpected(session_key.error());
@@ -186,7 +212,7 @@ bool RemoteBackend::sameBaseConfig(types::bus_kind_t kind, const bus::IBusConfig
         case types::bus_kind_t::I2C: {
             const auto& a = static_cast<const i2c::IBusConfig&>(current);
             const auto& b = static_cast<const i2c::IBusConfig&>(requested);
-            return a.pin_scl == b.pin_scl && a.pin_sda == b.pin_sda;
+            return i2c::BusTraits::configCompatible(a, b);
         }
         case types::bus_kind_t::SPI: {
             const auto& a = static_cast<const spi::IBusConfig&>(current);
@@ -194,25 +220,33 @@ bool RemoteBackend::sameBaseConfig(types::bus_kind_t kind, const bus::IBusConfig
             return a.pin_clk == b.pin_clk && a.pin_mosi == b.pin_mosi && a.pin_miso == b.pin_miso;
         }
         case types::bus_kind_t::UART: {
-            const auto& a = static_cast<const uart::IBusConfig&>(current);
-            const auto& b = static_cast<const uart::IBusConfig&>(requested);
+            const auto& a              = static_cast<const uart::IBusConfig&>(current);
+            const auto& b              = static_cast<const uart::IBusConfig&>(requested);
+            constexpr auto kBufferUnit = bus::WireCodec<uart::IBusConfig>::kBufferUnit;
             return a.pin_tx == b.pin_tx && a.pin_rx == b.pin_rx &&
-                   detail::sizeToUnit(a.rx_buffer_size, 256) == detail::sizeToUnit(b.rx_buffer_size, 256) &&
-                   detail::sizeToUnit(a.tx_buffer_size, 256) == detail::sizeToUnit(b.tx_buffer_size, 256);
+                   bus::wire::bufferUnits<kBufferUnit>(a.rx_buffer_size) ==
+                       bus::wire::bufferUnits<kBufferUnit>(b.rx_buffer_size) &&
+                   bus::wire::bufferUnits<kBufferUnit>(a.tx_buffer_size) ==
+                       bus::wire::bufferUnits<kBufferUnit>(b.tx_buffer_size);
         }
         case types::bus_kind_t::I2S: {
-            const auto& a = static_cast<const i2s::IBusConfig&>(current);
-            const auto& b = static_cast<const i2s::IBusConfig&>(requested);
+            const auto& a              = static_cast<const i2s::IBusConfig&>(current);
+            const auto& b              = static_cast<const i2s::IBusConfig&>(requested);
+            constexpr auto kBufferUnit = bus::WireCodec<i2s::IBusConfig>::kBufferUnit;
             return a.pin_bclk == b.pin_bclk && a.pin_ws == b.pin_ws && a.pin_dout == b.pin_dout &&
                    a.pin_din == b.pin_din && a.role == b.role &&
-                   detail::sizeToUnit(a.tx_buffer_size, 1024) == detail::sizeToUnit(b.tx_buffer_size, 1024) &&
-                   detail::sizeToUnit(a.rx_buffer_size, 1024) == detail::sizeToUnit(b.rx_buffer_size, 1024);
+                   bus::wire::bufferUnits<kBufferUnit>(a.tx_buffer_size) ==
+                       bus::wire::bufferUnits<kBufferUnit>(b.tx_buffer_size) &&
+                   bus::wire::bufferUnits<kBufferUnit>(a.rx_buffer_size) ==
+                       bus::wire::bufferUnits<kBufferUnit>(b.rx_buffer_size);
         }
         case types::bus_kind_t::PDM: {
-            const auto& a = static_cast<const pdm::IBusConfig&>(current);
-            const auto& b = static_cast<const pdm::IBusConfig&>(requested);
+            const auto& a              = static_cast<const pdm::IBusConfig&>(current);
+            const auto& b              = static_cast<const pdm::IBusConfig&>(requested);
+            constexpr auto kBufferUnit = bus::WireCodec<pdm::IBusConfig>::kBufferUnit;
             return a.pin_clk == b.pin_clk && a.pin_din == b.pin_din &&
-                   detail::sizeToUnit(a.rx_buffer_size, 1024) == detail::sizeToUnit(b.rx_buffer_size, 1024);
+                   bus::wire::bufferUnits<kBufferUnit>(a.rx_buffer_size) ==
+                       bus::wire::bufferUnits<kBufferUnit>(b.rx_buffer_size);
         }
         default:
             return false;
@@ -298,8 +332,8 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::createRemoteBusFromLogical(t
     return proxy;
 }
 
-result_t<bus::BusCapabilities> RemoteBackend::sendCreateBus(types::bus_kind_t kind, uint8_t bus_id,
-                                                            data::ConstDataSpan pin_config)
+result_t<Capabilities::BusEntry> RemoteBackend::sendCreateBus(types::bus_kind_t kind, uint8_t bus_id,
+                                                              data::ConstDataSpan pin_config)
 {
     uint8_t script_buf[kMaxScriptSize];
     data::MemorySink script{script_buf, sizeof(script_buf)};
@@ -330,9 +364,10 @@ result_t<bus::BusCapabilities> RemoteBackend::sendCreateBus(types::bus_kind_t ki
     }
 
     bus::BusCapabilities capabilities;
+    std::optional<bus::WaitFor> stall;
     const auto stored = response_runner.storedData(kDefaultStoreId);
     if (stored.size != 0) {
-        auto wire = detail::decodeBusCapabilitiesWire(stored);
+        auto wire = detail::decodeBusCapabilitiesWire(stored, &stall);
         if (wire.has_value()) {
             capabilities = wire.value();
         } else if (wire.error() != error::error_t::UNSUPPORTED) {
@@ -368,15 +403,21 @@ result_t<bus::BusCapabilities> RemoteBackend::sendCreateBus(types::bus_kind_t ki
         limitMin(bus::BusLimit::MaxAtomicTxBytes, static_cast<uint32_t>(kMaxAtomicSPITx));
         reportedLimitMin(bus::BusLimit::MaxAtomicRxBytes, static_cast<uint32_t>(kMaxTransferRx));
     }
-    return builder.build();
+    Capabilities::BusEntry entry;
+    entry.kind            = kind;
+    entry.bus_id          = bus_id;
+    entry.capabilities    = builder.build();
+    entry.i2c_stall_limit = stall;
+    return entry;
 }
 
 void RemoteBackend::setProxyCapabilities(types::bus_kind_t kind, const std::shared_ptr<bus::IBus>& proxy,
-                                         const bus::BusCapabilities& capabilities) const
+                                         const Capabilities::BusEntry& metadata) const
 {
+    const auto& capabilities = metadata.capabilities;
     switch (kind) {
         case types::bus_kind_t::I2C:
-            static_cast<i2c::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
+            static_cast<i2c::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities, metadata.i2c_stall_limit);
             break;
         case types::bus_kind_t::SPI:
             static_cast<spi::Bus_remote*>(proxy.get())->setRemoteCapabilities(capabilities);
@@ -451,88 +492,48 @@ result_t<std::shared_ptr<bus::IBus>> RemoteBackend::makeProxyBusFromPinConfig(
 {
     switch (kind) {
         case types::bus_kind_t::I2C: {
-            if (pin_config.size < 4) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
             i2c::IBusConfig cfg;
-            cfg.pin_scl = readI16LE(pin_config.data);
-            cfg.pin_sda = readI16LE(pin_config.data + 2);
-            auto p      = std::make_shared<i2c::Bus_remote>(_session, bus_id, cfg, bus_lease);
-            if (!p) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+            auto decoded = bus::WireCodec<i2c::IBusConfig>::decode(pin_config, cfg);
+            if (!decoded.has_value()) {
+                return m5::stl::make_unexpected(decoded.error());
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return makeProxyBus(kind, bus_id, cfg, bus_lease);
         }
         case types::bus_kind_t::SPI: {
-            if (pin_config.size < 6) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
             spi::IBusConfig cfg;
-            cfg.pin_clk  = readI16LE(pin_config.data);
-            cfg.pin_mosi = readI16LE(pin_config.data + 2);
-            cfg.pin_miso = readI16LE(pin_config.data + 4);
-            auto p       = std::make_shared<spi::Bus_remote>(_session, bus_id, cfg, bus_lease);
-            if (!p) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+            auto decoded = bus::WireCodec<spi::IBusConfig>::decode(pin_config, cfg);
+            if (!decoded.has_value()) {
+                return m5::stl::make_unexpected(decoded.error());
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return makeProxyBus(kind, bus_id, cfg, bus_lease);
         }
         case types::bus_kind_t::UART: {
-            if (pin_config.size < 7) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
             uart::IBusConfig cfg;
-            cfg.pin_tx         = readI16LE(pin_config.data);
-            cfg.pin_rx         = readI16LE(pin_config.data + 2);
-            cfg.rx_buffer_size = static_cast<size_t>(pin_config.data[5]) * 256;
-            cfg.tx_buffer_size = static_cast<size_t>(pin_config.data[6]) * 256;
-            auto p             = std::make_shared<uart::Bus_remote>(_session, bus_id, cfg, bus_lease);
-            if (!p) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+            auto decoded = bus::WireCodec<uart::IBusConfig>::decode(pin_config, cfg);
+            if (!decoded.has_value()) {
+                return m5::stl::make_unexpected(decoded.error());
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return makeProxyBus(kind, bus_id, cfg, bus_lease);
         }
         case types::bus_kind_t::I2S: {
-            if (pin_config.size < 11) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
             i2s::IBusConfig cfg;
-            cfg.pin_bclk       = readI16LE(pin_config.data);
-            cfg.pin_ws         = readI16LE(pin_config.data + 2);
-            cfg.pin_dout       = readI16LE(pin_config.data + 4);
-            cfg.pin_din        = readI16LE(pin_config.data + 6);
-            cfg.role           = pin_config.data[8] != 0 ? i2s::IBusConfig::Role::Slave : i2s::IBusConfig::Role::Master;
-            cfg.tx_buffer_size = static_cast<size_t>(pin_config.data[9]) * 1024;
-            cfg.rx_buffer_size = static_cast<size_t>(pin_config.data[10]) * 1024;
-            auto p             = std::make_shared<i2s::Bus_remote>(_session, bus_id, cfg, bus_lease);
-            if (!p) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+            auto decoded = bus::WireCodec<i2s::IBusConfig>::decode(pin_config, cfg);
+            if (!decoded.has_value()) {
+                return m5::stl::make_unexpected(decoded.error());
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return makeProxyBus(kind, bus_id, cfg, bus_lease);
         }
         case types::bus_kind_t::PDM: {
-            if (pin_config.size < 5) {
-                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-            }
             pdm::IBusConfig cfg;
-            cfg.pin_clk        = readI16LE(pin_config.data);
-            cfg.pin_din        = readI16LE(pin_config.data + 2);
-            cfg.rx_buffer_size = static_cast<size_t>(pin_config.data[4]) * 1024;
-            auto p             = std::make_shared<pdm::Bus_remote>(_session, bus_id, cfg, bus_lease);
-            if (!p) {
-                return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+            auto decoded = bus::WireCodec<pdm::IBusConfig>::decode(pin_config, cfg);
+            if (!decoded.has_value()) {
+                return m5::stl::make_unexpected(decoded.error());
             }
-            return std::shared_ptr<bus::IBus>{p};
+            return makeProxyBus(kind, bus_id, cfg, bus_lease);
         }
         default:
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-}
-
-types::gpio_number_t RemoteBackend::readI16LE(const uint8_t* p)
-{
-    return static_cast<types::gpio_number_t>(
-        static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8)));
 }
 
 result_t<size_t> RemoteBackend::extractPinConfig(types::bus_kind_t kind, const bus::IBusConfig& cfg, uint8_t* out,
@@ -540,65 +541,55 @@ result_t<size_t> RemoteBackend::extractPinConfig(types::bus_kind_t kind, const b
 {
     switch (kind) {
         case types::bus_kind_t::I2C: {
-            if (out_size < 4) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+            const auto& typed = static_cast<const i2c::IBusConfig&>(cfg);
+            if (typed.pin_scl < 0 || typed.pin_sda < 0) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
-            const auto& c = static_cast<const i2c::IBusConfig&>(cfg);
-            detail::putI16LE(out, c.pin_scl);
-            detail::putI16LE(out + 2, c.pin_sda);
-            return size_t{4};
+            return bus::WireCodec<i2c::IBusConfig>::encode({out, out_size}, typed);
         }
         case types::bus_kind_t::SPI: {
-            if (out_size < 6) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+            const auto& typed = static_cast<const spi::IBusConfig&>(cfg);
+            if (typed.pin_clk < 0) {
+                return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
-            const auto& c = static_cast<const spi::IBusConfig&>(cfg);
-            detail::putI16LE(out, c.pin_clk);
-            detail::putI16LE(out + 2, c.pin_mosi);
-            detail::putI16LE(out + 4, c.pin_miso);
-            return size_t{6};
+            // BusCreate carries only CLK, MOSI and MISO.
+            if (typed.pin_dc != -1 || typed.pin_d2 != -1 || typed.pin_d3 != -1 || typed.pin_d4 != -1 ||
+                typed.pin_d5 != -1 || typed.pin_d6 != -1 || typed.pin_d7 != -1) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            return bus::WireCodec<spi::IBusConfig>::encode({out, out_size}, typed);
         }
         case types::bus_kind_t::UART: {
-            if (out_size < 7) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
+            const auto& typed = static_cast<const uart::IBusConfig&>(cfg);
+            if (typed.pin_rts != -1 || typed.pin_cts != -1) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
             }
-            const auto& c = static_cast<const uart::IBusConfig&>(cfg);
-            detail::putI16LE(out, c.pin_tx);
-            detail::putI16LE(out + 2, c.pin_rx);
-            out[4] = 0;
-            out[5] = detail::sizeToUnit(c.rx_buffer_size, 256);
-            out[6] = detail::sizeToUnit(c.tx_buffer_size, 256);
-            return size_t{7};
+            return bus::WireCodec<uart::IBusConfig>::encode({out, out_size}, typed);
         }
         case types::bus_kind_t::I2S: {
-            if (out_size < 11) {
+            using Codec = bus::WireCodec<i2s::IBusConfig>;
+            if (out_size < Codec::kSize) {
                 return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
             }
-            const auto& c = static_cast<const i2s::IBusConfig&>(cfg);
-            if (c.pin_bclk < 0 || c.pin_ws < 0 || (c.pin_dout < 0 && c.pin_din < 0)) {
+            const auto& typed = static_cast<const i2s::IBusConfig&>(cfg);
+            if (typed.pin_bclk < 0 || typed.pin_ws < 0 || (typed.pin_dout < 0 && typed.pin_din < 0)) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
-            detail::putI16LE(out, c.pin_bclk);
-            detail::putI16LE(out + 2, c.pin_ws);
-            detail::putI16LE(out + 4, c.pin_dout);
-            detail::putI16LE(out + 6, c.pin_din);
-            out[8]  = c.role == i2s::IBusConfig::Role::Slave ? 1 : 0;
-            out[9]  = detail::sizeToUnit(c.tx_buffer_size, 1024);
-            out[10] = detail::sizeToUnit(c.rx_buffer_size, 1024);
-            return size_t{11};
+            if (typed.pin_mclk != -1) {
+                return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+            }
+            return Codec::encode({out, out_size}, typed);
         }
         case types::bus_kind_t::PDM: {
-            if (out_size < 5) {
+            using Codec = bus::WireCodec<pdm::IBusConfig>;
+            if (out_size < Codec::kSize) {
                 return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
             }
-            const auto& c = static_cast<const pdm::IBusConfig&>(cfg);
-            if (c.pin_clk < 0 || c.pin_din < 0 || c.rx_buffer_size == 0) {
+            const auto& typed = static_cast<const pdm::IBusConfig&>(cfg);
+            if (typed.pin_clk < 0 || typed.pin_din < 0 || typed.rx_buffer_size == 0) {
                 return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
             }
-            detail::putI16LE(out, c.pin_clk);
-            detail::putI16LE(out + 2, c.pin_din);
-            out[4] = detail::sizeToUnit(c.rx_buffer_size, 1024);
-            return size_t{5};
+            return Codec::encode({out, out_size}, typed);
         }
         default:
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -610,59 +601,42 @@ result_t<size_t> RemoteBackend::extractPinConfigFromLogical(types::bus_kind_t ki
 {
     switch (kind) {
         case types::bus_kind_t::I2C: {
-            if (out_size < 4) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            const auto& c = *static_cast<const i2c::LogicalBusConfig*>(config);
-            detail::putI16LE(out, c.pin_scl);
-            detail::putI16LE(out + 2, c.pin_sda);
-            return size_t{4};
+            const auto& logical = *static_cast<const i2c::LogicalBusConfig*>(config);
+            i2c::IBusConfig cfg;
+            cfg.pin_scl = logical.pin_scl;
+            cfg.pin_sda = logical.pin_sda;
+            return extractPinConfig(kind, cfg, out, out_size);
         }
         case types::bus_kind_t::SPI: {
-            if (out_size < 6) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            const auto& c = *static_cast<const spi::LogicalBusConfig*>(config);
-            detail::putI16LE(out, c.pin_clk);
-            detail::putI16LE(out + 2, c.pin_mosi);
-            detail::putI16LE(out + 4, c.pin_miso);
-            return size_t{6};
+            const auto& logical = *static_cast<const spi::LogicalBusConfig*>(config);
+            spi::IBusConfig cfg;
+            cfg.pin_clk  = logical.pin_clk;
+            cfg.pin_mosi = logical.pin_mosi;
+            cfg.pin_miso = logical.pin_miso;
+            return extractPinConfig(kind, cfg, out, out_size);
         }
         case types::bus_kind_t::UART: {
-            if (out_size < 7) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            const auto& c = *static_cast<const uart::LogicalBusConfig*>(config);
-            detail::putI16LE(out, c.pin_tx);
-            detail::putI16LE(out + 2, c.pin_rx);
-            out[4] = 0;
-            out[5] = 1;
-            out[6] = 0;
-            return size_t{7};
+            const auto& logical = *static_cast<const uart::LogicalBusConfig*>(config);
+            uart::IBusConfig cfg;
+            cfg.pin_tx = logical.pin_tx;
+            cfg.pin_rx = logical.pin_rx;
+            return extractPinConfig(kind, cfg, out, out_size);
         }
         case types::bus_kind_t::I2S: {
-            if (out_size < 11) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            const auto& c = *static_cast<const i2s::LogicalBusConfig*>(config);
-            detail::putI16LE(out, c.pin_bclk);
-            detail::putI16LE(out + 2, c.pin_ws);
-            detail::putI16LE(out + 4, c.pin_dout);
-            detail::putI16LE(out + 6, c.pin_din);
-            out[8]  = 0;
-            out[9]  = detail::sizeToUnit(8192, 1024);
-            out[10] = detail::sizeToUnit(8192, 1024);
-            return size_t{11};
+            const auto& logical = *static_cast<const i2s::LogicalBusConfig*>(config);
+            i2s::IBusConfig cfg;
+            cfg.pin_bclk = logical.pin_bclk;
+            cfg.pin_ws   = logical.pin_ws;
+            cfg.pin_dout = logical.pin_dout;
+            cfg.pin_din  = logical.pin_din;
+            return extractPinConfig(kind, cfg, out, out_size);
         }
         case types::bus_kind_t::PDM: {
-            if (out_size < 5) {
-                return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
-            }
-            const auto& c = *static_cast<const pdm::LogicalBusConfig*>(config);
-            detail::putI16LE(out, c.pin_clk);
-            detail::putI16LE(out + 2, c.pin_din);
-            out[4] = detail::sizeToUnit(8192, 1024);
-            return size_t{5};
+            const auto& logical = *static_cast<const pdm::LogicalBusConfig*>(config);
+            pdm::IBusConfig cfg;
+            cfg.pin_clk = logical.pin_clk;
+            cfg.pin_din = logical.pin_din;
+            return extractPinConfig(kind, cfg, out, out_size);
         }
         default:
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);

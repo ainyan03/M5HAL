@@ -124,11 +124,10 @@ struct IManagedBus {
     virtual void retagIntent(const types::AllocationIntent& intent) = 0;
 
     /*! @brief Hot-swap to a real (non-null) backend under the bus lock. */
-    virtual result_t<void> swapBackend(std::unique_ptr<IBus> new_backend,
-                                       uint32_t timeout_ms = types::TIMEOUT_FOREVER) = 0;
+    virtual result_t<void> swapBackend(std::unique_ptr<IBus> new_backend, Wait wait) = 0;
 
     /*! @brief Detach to a null (pending) backend under the bus lock (software-less kinds). */
-    virtual result_t<void> swapPending(uint32_t timeout_ms = types::TIMEOUT_FOREVER) = 0;
+    virtual result_t<void> swapPending(Wait wait) = 0;
 };
 
 /*!

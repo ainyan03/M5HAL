@@ -50,6 +50,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<i2s::AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context) override;
 
 public:
@@ -95,7 +96,8 @@ private:
     runtime::Mutex _operation_mutex;
     std::atomic<bus::IAccessor*> _active_tx_owner{nullptr};
     std::atomic<bus::IAccessor*> _active_rx_owner{nullptr};
-    i2s::AccessConfig _active_operation_cfg;
+    i2s::AccessConfig _active_operation_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
     bool _operation_configured = false;
     bus::BusCapabilities _capabilities;
 };

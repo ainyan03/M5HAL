@@ -10,7 +10,7 @@
 
 #include <esp_err.h>
 #include <esp_heap_caps.h>
-#include <esp_log.h>
+#include "../../../../../hal/v2/log.hpp"
 #include <esp_private/spi_slave_internal.h>
 #include <driver/gpio.h>
 #include <new>
@@ -51,12 +51,18 @@ size_t copySpan(uint8_t* destination, size_t capacity, data::ConstDataSpan first
 }  // namespace impl_espidf_slave
 }  // namespace
 
+void SpiSlaveBus_espidf::BounceDeleter::operator()(uint8_t* storage) const
+{
+    ::heap_caps_free(storage);
+}
+
 result_t<void> SpiSlaveBus_espidf::init(const spi::SlaveBusConfig& cfg)
 {
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    if (cfg.pin_clk < 0 || cfg.pin_mosi < 0 || cfg.pin_miso < 0 || cfg.pin_cs < 0 || cfg.spi_mode > 3) {
+    if (cfg.pin_clk < 0 || cfg.pin_mosi < 0 || cfg.pin_miso < 0 || cfg.pin_cs < 0 ||
+        !detail::validModeAndBitOrder(cfg.spi_mode, cfg.bit_order)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
 
@@ -81,12 +87,17 @@ result_t<void> SpiSlaveBus_espidf::init(const spi::SlaveBusConfig& cfg)
     // Classic ESP32 DMA may overwrite the final word for a non-word-sized
     // receive. Keep the public wire bound at 32767 while reserving its padded
     // storage extent so that documented driver behavior stays in-bounds.
-    _tx_bounce = static_cast<uint8_t*>(::heap_caps_malloc(kBounceStorageCapacity, MALLOC_CAP_DMA));
-    _rx_bounce = static_cast<uint8_t*>(::heap_caps_malloc(kBounceStorageCapacity, MALLOC_CAP_DMA));
-    if (_tx_bounce == nullptr || _rx_bounce == nullptr) {
-        freeBounceBuffers();
+    // Bus-lifetime storage must leave the pool available to shorter allocations.
+    decltype(_tx_bounce) tx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(kBounceStorageCapacity))};
+    if (!tx) {
         return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
     }
+    decltype(_rx_bounce) rx{static_cast<uint8_t*>(memory::detail::allocateEspidfTemp(kBounceStorageCapacity))};
+    if (!rx) {
+        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+    }
+    _tx_bounce = std::move(tx);
+    _rx_bounce = std::move(rx);
 
     _config          = cfg;
     _host            = host;
@@ -113,7 +124,8 @@ bus::CloseOutcome SpiSlaveBus_espidf::teardownBackend(void)
         return bus::CloseOutcome::partialOrUnknown(driver_error);
     }
     deleteStoppedWorker();
-    freeBounceBuffers();
+    _tx_bounce.reset();
+    _rx_bounce.reset();
     _configured = false;
     _broken     = false;
     return bus::CloseOutcome::success();
@@ -164,15 +176,15 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     ::spi_slave_interface_config_t slvcfg = {};
     slvcfg.spics_io_num                   = _config.pin_cs;
     slvcfg.queue_size                     = 1;
-    slvcfg.mode                           = _config.spi_mode;
-    slvcfg.flags                          = _config.spi_order ? SPI_SLAVE_BIT_LSBFIRST : 0;
+    slvcfg.mode                           = static_cast<uint8_t>(_config.spi_mode);
+    slvcfg.flags                          = _config.bit_order == BitOrder::LsbFirst ? SPI_SLAVE_BIT_LSBFIRST : 0;
     slvcfg.post_trans_cb                  = &SpiSlaveBus_espidf::postTransaction;
 
     const esp_err_t initialize_error = ::spi_slave_initialize(_host, &buscfg, &slvcfg, SPI_DMA_CH_AUTO);
     auto mapped                      = impl_espidf_slave::mapEspErr(initialize_error);
     if (error::isError(mapped)) {
-        ESP_LOGE("m5hal_spi_slave", "spi_slave_initialize host=%d failed: %s (0x%x)", static_cast<int>(_host),
-                 ::esp_err_to_name(initialize_error), static_cast<unsigned>(initialize_error));
+        M5HAL_LOGE("spi", "spi_slave_initialize host=%d failed: %s (0x%x)", static_cast<int>(_host),
+                   ::esp_err_to_name(initialize_error), static_cast<unsigned>(initialize_error));
         closeCallbackGate();
         closeAccessorGate();
         detachAccessorAfterWorkerStopped();
@@ -219,7 +231,7 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
             }
             return m5::stl::make_unexpected(worker_error);
         }
-        if (bus::remainingTimeout(context.runtime, runtime::millis()) == 0) {
+        if (bus::remainingTimeout(context.runtime, service::sharedNowUs()) == 0) {
             mapped = abortOperation();
             if (error::isError(mapped)) {
                 _broken = true;
@@ -231,7 +243,8 @@ result_t<void> SpiSlaveBus_espidf::beginOperationBackend(bus::OperationContext<s
     }
 }
 
-result_t<void> SpiSlaveBus_espidf::endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context)
+result_t<void> SpiSlaveBus_espidf::endOperationBackend(bus::OperationContext<spi::SlaveAccessConfig>& context,
+                                                       const bus::OperationRuntime& close_budget)
 {
     auto& accessor = static_cast<SpiSlaveAccessor&>(operationOwner(context));
     if (&accessor != _accessor.load(std::memory_order_acquire) || context.runtime.generation != _generation ||
@@ -240,7 +253,7 @@ result_t<void> SpiSlaveBus_espidf::endOperationBackend(bus::OperationContext<spi
     }
 
     _accepting.store(false, std::memory_order_release);
-    const uint32_t remaining = bus::remainingTimeout(context.runtime, runtime::millis());
+    const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
     bool stopped             = false;
     if (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_cs)) == 0) {
         // A low CS denotes the natural SPI frame in progress. Leave the worker
@@ -353,8 +366,10 @@ void SpiSlaveBus_espidf::workerLoop()
 error::error_t SpiSlaveBus_espidf::prepareAndQueue()
 {
     const size_t capacity = _access_config.transaction_bytes;
-    ::memset(_tx_bounce, _config.tx_fill_byte, capacity);
-    ::memset(_rx_bounce, 0, capacity);
+    auto* tx_bounce       = _tx_bounce.get();
+    auto* rx_bounce       = _rx_bounce.get();
+    ::memset(tx_bounce, _config.tx_fill_byte, capacity);
+    ::memset(rx_bounce, 0, capacity);
     _tx_payload_bytes = 0;
     _tx_frame_queued  = false;
     _tx_frame_bytes   = 0;
@@ -367,7 +382,7 @@ error::error_t SpiSlaveBus_espidf::prepareAndQueue()
     if (_access_config.tx_mode == slave::QueueMode::Byte) {
         auto view = tx.peekBytes(capacity);
         if (view.has_value()) {
-            _tx_payload_bytes = impl_espidf_slave::copySpan(_tx_bounce, capacity, view->first, view->second);
+            _tx_payload_bytes = impl_espidf_slave::copySpan(tx_bounce, capacity, view->first, view->second);
         } else if (view.error() != error::error_t::WOULD_BLOCK) {
             const auto outcome = view.error();
             returnAccessor();
@@ -377,7 +392,7 @@ error::error_t SpiSlaveBus_espidf::prepareAndQueue()
         auto frame = tx.peekFrame();
         if (frame.has_value()) {
             _tx_frame_bytes   = frame->first.size + frame->second.size;
-            _tx_payload_bytes = impl_espidf_slave::copySpan(_tx_bounce, capacity, frame->first, frame->second);
+            _tx_payload_bytes = impl_espidf_slave::copySpan(tx_bounce, capacity, frame->first, frame->second);
             _tx_frame_queued  = true;
         } else if (frame.error() != error::error_t::WOULD_BLOCK) {
             const auto outcome = frame.error();
@@ -388,15 +403,15 @@ error::error_t SpiSlaveBus_espidf::prepareAndQueue()
     auto& transaction     = _callback_state->transaction;
     transaction           = {};
     transaction.length    = capacity * 8;
-    transaction.tx_buffer = _tx_bounce;
-    transaction.rx_buffer = _rx_bounce;
+    transaction.tx_buffer = tx_bounce;
+    transaction.rx_buffer = rx_bounce;
     transaction.user      = _callback_state;
     _callback_state->transaction_completed.store(false, std::memory_order_release);
     const esp_err_t queue_error = ::spi_slave_queue_trans(_host, &transaction, 0);
     const error::error_t queued = impl_espidf_slave::mapEspErr(queue_error);
     if (error::isError(queued)) {
-        ESP_LOGE("m5hal_spi_slave", "spi_slave_queue_trans host=%d failed: %s (0x%x)", static_cast<int>(_host),
-                 ::esp_err_to_name(queue_error), static_cast<unsigned>(queue_error));
+        M5HAL_LOGE("spi", "spi_slave_queue_trans host=%d failed: %s (0x%x)", static_cast<int>(_host),
+                   ::esp_err_to_name(queue_error), static_cast<unsigned>(queue_error));
     }
     returnAccessor();
     return queued;
@@ -455,6 +470,7 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
         events |= slave::SlaveEvent::Overflow;
     }
 
+    const auto* rx_bounce = _rx_bounce.get();
     if (_access_config.rx_mode == slave::QueueMode::Frame) {
         slave::FrameMetadata metadata;
         metadata.frame_id = ++_frame_id;
@@ -465,7 +481,7 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
         if (tx_truncated) {
             metadata.flags |= slave::FrameFlags::Overflow | slave::FrameFlags::Truncated;
         }
-        auto written = rx.writeObservedFrame({_rx_bounce, wire_bytes}, metadata);
+        auto written = rx.writeObservedFrame({rx_bounce, wire_bytes}, metadata);
         if (!written.has_value() && written.error() != error::error_t::WOULD_BLOCK) {
             const auto outcome = written.error();
             returnAccessor();
@@ -476,7 +492,7 @@ error::error_t SpiSlaveBus_espidf::completeTransaction()
         }
         events |= slave::SlaveEvent::FrameCompleted;
     } else if (wire_bytes != 0) {
-        auto written = rx.write({_rx_bounce, wire_bytes});
+        auto written = rx.write({rx_bounce, wire_bytes});
         if (!written.has_value()) {
             if (written.error() != error::error_t::WOULD_BLOCK) {
                 const auto outcome = written.error();
@@ -677,23 +693,11 @@ void SpiSlaveBus_espidf::abandonDriverOwnedStorage()
         _callback_state->worker.store(nullptr, std::memory_order_release);
     }
     _callback_state = nullptr;
-    _tx_bounce      = nullptr;
-    _rx_bounce      = nullptr;
+    (void)_tx_bounce.release();
+    (void)_rx_bounce.release();
     _driver_active  = false;
     _driver_enabled = false;
     _configured     = false;
-}
-
-void SpiSlaveBus_espidf::freeBounceBuffers()
-{
-    if (_tx_bounce != nullptr) {
-        ::heap_caps_free(_tx_bounce);
-        _tx_bounce = nullptr;
-    }
-    if (_rx_bounce != nullptr) {
-        ::heap_caps_free(_rx_bounce);
-        _rx_bounce = nullptr;
-    }
 }
 
 }  // namespace m5::hal::v2::spi

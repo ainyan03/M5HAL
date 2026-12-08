@@ -61,7 +61,7 @@ TEST(M5HalDiag, SetSinkReceivesFileLineFuncAndFormattedArgs)
     EXPECT_EQ(captured.func, "SomeFunc");
     EXPECT_EQ(captured.message, "value=42 name=abc");
 
-    // nullptr restores the default (stderr) sink; subsequent calls must
+    // nullptr restores the console sink; subsequent calls must
     // not reach the now-dangling test sink.
     m5::hal::v2::diag::setSink(nullptr);
     g_captured = nullptr;

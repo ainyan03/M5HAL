@@ -2,6 +2,11 @@
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
+#include <m5_hal_config.hpp>
+#define ESP_PLATFORM 1
+#include "m5_hal/hal/v2/memory/allocator.hpp"
+#undef ESP_PLATFORM
+
 #include <M5HAL_v2.hpp>
 
 #include "m5_hal/hal/v2/bus/bus.inl"
@@ -63,12 +68,49 @@ struct Harness {
 
 void expectBegin(Harness& harness, uint32_t timeout_ms = 1000)
 {
-    auto begun = harness.accessor.beginAccess(timeout_ms);
+    auto begun = harness.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(timeout_ms));
     ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
     ASSERT_TRUE(m5hal_hostharness::waitForQueuedTransaction());
 }
 
 }  // namespace
+
+TEST(EspidfSpiSlaveLifecycle, InitRejectsInvalidModeAndBitOrder)
+{
+    m5hal_hostharness::resetSpiSlave();
+    spi::SpiSlaveBus_espidf bus;
+    for (const auto& invalid :
+         {busConfig().setSpiMode(static_cast<spi::Mode>(4)), busConfig().setBitOrder(static_cast<spi::BitOrder>(2))}) {
+        auto initialized = bus.init(invalid);
+        ASSERT_FALSE(initialized.has_value());
+        EXPECT_EQ(initialized.error(), error::error_t::INVALID_ARGUMENT);
+    }
+    auto initialized = bus.init(busConfig());
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+}
+
+TEST(EspidfSpiSlaveLifecycle, OmittedWaitAllowsDelayedWorkerStart)
+{
+    Harness harness;
+    // The first queue submission can only start after begin yields to the worker.
+    m5hal_hostharness::deferNextCreatedTaskUntilYield();
+    auto begun = harness.accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+    EXPECT_TRUE(m5hal_hostharness::waitForQueuedTransaction());
+
+    auto ended = harness.accessor.endAccess(bus::WaitFor::ms(1000));
+    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+}
+
+TEST(EspidfSpiSlaveLifecycle, ExplicitZeroStillExpiresWhenWorkerHasNotRun)
+{
+    Harness harness;
+    m5hal_hostharness::deferNextCreatedTaskUntilYield();
+    auto begun = harness.accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_FALSE(begun.has_value());
+    EXPECT_EQ(begun.error(), error::error_t::TIMEOUT_ERROR);
+    EXPECT_FALSE(harness.accessor.inAccess());
+}
 
 TEST(EspidfSpiSlaveLifecycle, ByteTransferCompletesAndGracefulEndRegresses)
 {
@@ -88,7 +130,7 @@ TEST(EspidfSpiSlaveLifecycle, ByteTransferCompletesAndGracefulEndRegresses)
     ASSERT_TRUE(read.has_value());
     EXPECT_EQ(*read, rx.size());
     EXPECT_EQ(observed, rx);
-    EXPECT_TRUE(harness.accessor.endAccess(1000).has_value());
+    EXPECT_TRUE(harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
     EXPECT_FALSE(harness.accessor.inAccess());
 }
 
@@ -114,7 +156,7 @@ TEST(EspidfSpiSlaveLifecycle, FrameTransferPreservesFrameBoundaryAndReportsTrunc
     ASSERT_TRUE(frame.has_value());
     EXPECT_EQ(frame->first.size + frame->second.size, rx.size());
     EXPECT_TRUE(harness.accessor.rxFrames().popFrame().has_value());
-    EXPECT_TRUE(harness.accessor.endAccess(1000).has_value());
+    EXPECT_TRUE(harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
 }
 
 TEST(EspidfSpiSlaveLifecycle, InFlightTimeoutDefersDriverCleanupUntilCsIsIdle)
@@ -123,14 +165,14 @@ TEST(EspidfSpiSlaveLifecycle, InFlightTimeoutDefersDriverCleanupUntilCsIsIdle)
     expectBegin(harness);
     m5hal_hostharness::spiCsLevel = 0;
 
-    auto ended = harness.accessor.endAccess(0);
+    auto ended = harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::UNSUPPORTED);
     EXPECT_FALSE(harness.accessor.inAccess());
     EXPECT_EQ(m5hal_hostharness::fakeSpiSlave().disable_count, 1u);
     EXPECT_EQ(m5hal_hostharness::fakeSpiSlave().reset_count, 0u);
     EXPECT_EQ(m5hal_hostharness::fakeSpiSlave().free_count, 0u);
-    auto blocked = harness.accessor.beginAccess(0);
+    auto blocked = harness.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(blocked.has_value());
     EXPECT_EQ(blocked.error(), error::error_t::IO_ERROR);
 
@@ -140,9 +182,9 @@ TEST(EspidfSpiSlaveLifecycle, InFlightTimeoutDefersDriverCleanupUntilCsIsIdle)
     m5hal_hostharness::spiCsLevel = 1;
     ASSERT_TRUE(harness.bus.close().has_value());
     ASSERT_TRUE(harness.bus.init(busConfig()).has_value());
-    ASSERT_TRUE(harness.accessor.beginAccess(1000).has_value());
+    ASSERT_TRUE(harness.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
     ASSERT_TRUE(m5hal_hostharness::waitForQueuedTransaction());
-    ASSERT_TRUE(harness.accessor.endAccess(1000).has_value());
+    ASSERT_TRUE(harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
 }
 
 TEST(EspidfSpiSlaveLifecycle, LateCallbackAfterAccessorDestructionDoesNotTouchCallerStorage)
@@ -154,9 +196,9 @@ TEST(EspidfSpiSlaveLifecycle, LateCallbackAfterAccessorDestructionDoesNotTouchCa
     {
         slave::StaticSlaveQueueStorage<64, 64, 4, 4> storage;
         auto accessor = std::make_unique<spi::SpiSlaveAccessor>(bus, storage.tx(), storage.rx(), byteConfig());
-        ASSERT_TRUE(accessor->beginAccess(1000).has_value());
+        ASSERT_TRUE(accessor->beginAccess(m5::hal::v2::bus::WaitFor::ms(1000)).has_value());
         ASSERT_TRUE(m5hal_hostharness::waitForQueuedTransaction());
-        auto ended = accessor->endAccess(0);
+        auto ended = accessor->endAccess(m5::hal::v2::bus::WaitFor::ms(0));
         ASSERT_FALSE(ended.has_value());
         EXPECT_EQ(ended.error(), error::error_t::UNSUPPORTED);
     }
@@ -167,11 +209,13 @@ TEST(EspidfSpiSlaveLifecycle, LateCallbackAfterAccessorDestructionDoesNotTouchCa
     EXPECT_TRUE(bus.close().has_value());
 }
 
-TEST(EspidfSpiSlaveLifecycle, BeginTimeoutUsesAbortCleanupAndDetachesCaller)
+TEST(EspidfSpiSlaveLifecycle, BeginQueueTimeoutUsesAbortCleanupAndDetachesCaller)
 {
     Harness harness;
-    m5hal_hostharness::holdNextCreatedTask();
-    auto begun = harness.accessor.beginAccess(0);
+    // The public wait only controls acquisition. Time out the worker's first
+    // queue operation to exercise startup abort without inventing an interval.
+    m5hal_hostharness::fakeSpiSlave().timeout_queue = true;
+    auto begun                                      = harness.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(begun.has_value());
     EXPECT_EQ(begun.error(), error::error_t::TIMEOUT_ERROR);
     EXPECT_FALSE(harness.accessor.inAccess());
@@ -187,7 +231,7 @@ TEST(EspidfSpiSlaveLifecycle, CallbackRacingDeadlineLeavesNoLiveCallerPath)
     m5hal_hostharness::spiCsLevel = 0;
     const std::array<uint8_t, 4> rx{1, 2, 3, 4};
     std::thread completion([&] { (void)m5hal_hostharness::completeSpiTransaction(rx.data(), rx.size()); });
-    auto ended = harness.accessor.endAccess(0);
+    auto ended = harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     completion.join();
     EXPECT_FALSE(harness.accessor.inAccess());
     if (!ended.has_value()) {
@@ -205,7 +249,7 @@ TEST(EspidfSpiSlaveLifecycle, DriverFreeFailureStillDetachesAndCloseRetryRecover
     m5hal_hostharness::spiCsLevel               = 1;
     m5hal_hostharness::fakeSpiSlave().fail_free = true;
 
-    auto ended = harness.accessor.endAccess(0);
+    auto ended = harness.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
     EXPECT_FALSE(harness.accessor.inAccess());

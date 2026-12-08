@@ -18,13 +18,6 @@ namespace m5::hal::v2::remote {
 
 using error_t = error::error_t;
 
-namespace detail {
-
-inline int16_t readI16LE(const uint8_t* p);
-inline void writeI16LE(uint8_t* p, int16_t value);
-
-}  // namespace detail
-
 static constexpr size_t kServerBusPoolSlots = bytecode::kMaxBusBindings;
 static constexpr size_t kServerPinConfigMax = 16;
 
@@ -107,7 +100,8 @@ struct I2CSlot {
     bool used      = false;
     uint8_t bus_id = 0;
     int8_t phys    = -1;
-    i2c::MasterAccessConfig acc_cfg;
+    i2c::MasterAccessConfig acc_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2c::MasterAccessConfig>();
     alignas(i2c::MasterAccessor) uint8_t acc_buf[sizeof(i2c::MasterAccessor)];
     i2c::MasterAccessor* acc = nullptr;
 };
@@ -124,7 +118,8 @@ struct SPISlot {
     bool used      = false;
     uint8_t bus_id = 0;
     int8_t phys    = -1;
-    spi::MasterAccessConfig acc_cfg;
+    spi::MasterAccessConfig acc_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<spi::MasterAccessConfig>();
     alignas(spi::MasterAccessor) uint8_t acc_buf[sizeof(spi::MasterAccessor)];
     spi::MasterAccessor* acc = nullptr;
 };
@@ -138,10 +133,10 @@ result_t<void> releaseSPI(SPISlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 // ---- UART pool --------------------------------------------------------------
 
 struct UARTSlot {
-    bool used      = false;
-    uint8_t bus_id = 0;
-    int8_t phys    = -1;
-    uart::AccessConfig acc_cfg;
+    bool used                  = false;
+    uint8_t bus_id             = 0;
+    int8_t phys                = -1;
+    uart::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
     alignas(uart::Accessor) uint8_t acc_buf[sizeof(uart::Accessor)];
     uart::Accessor* acc = nullptr;
 };
@@ -155,10 +150,10 @@ result_t<void> releaseUART(UARTSlot* slots, ServerPhysicalBusPool& phys, uint8_t
 // ---- I2S pool ---------------------------------------------------------------
 
 struct I2SSlot {
-    bool used      = false;
-    uint8_t bus_id = 0;
-    int8_t phys    = -1;
-    i2s::AccessConfig acc_cfg;
+    bool used                 = false;
+    uint8_t bus_id            = 0;
+    int8_t phys               = -1;
+    i2s::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<i2s::AccessConfig>();
     alignas(i2s::Accessor) uint8_t acc_buf[sizeof(i2s::Accessor)];
     alignas(i2s::TxAccessor) uint8_t tx_buf[sizeof(i2s::TxAccessor)];
     alignas(i2s::RxAccessor) uint8_t rx_buf[sizeof(i2s::RxAccessor)];
@@ -176,10 +171,10 @@ result_t<void> releaseI2S(I2SSlot* slots, ServerPhysicalBusPool& phys, uint8_t b
 // ---- PDM pool ---------------------------------------------------------------
 
 struct PDMSlot {
-    bool used      = false;
-    uint8_t bus_id = 0;
-    int8_t phys    = -1;
-    pdm::AccessConfig acc_cfg;
+    bool used                 = false;
+    uint8_t bus_id            = 0;
+    int8_t phys               = -1;
+    pdm::AccessConfig acc_cfg = ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<pdm::AccessConfig>();
     alignas(pdm::RxAccessor) uint8_t rx_buf[sizeof(pdm::RxAccessor)];
     pdm::RxAccessor* rx = nullptr;
 };

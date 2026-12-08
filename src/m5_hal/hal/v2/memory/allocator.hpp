@@ -68,6 +68,7 @@ M5HAL_INLINE_V2 namespace v2
         /// Temporary allocations use the internal fixed-block pool first and
         /// fall back to the configured fallback allocator when the pool cannot
         /// satisfy the request.
+        /// On ESP-IDF, Temp returns 64-byte-aligned, DMA-capable internal RAM.
         void* allocate(size_t size, usage_t usage = usage_t::Temp);
 
         /// Reallocates a buffer while preserving existing data.
@@ -91,6 +92,10 @@ M5HAL_INLINE_V2 namespace v2
         void deallocate(void* ptr);
 
         size_t usedBlocks() const;
+        /// Free pool blocks that can each be allocated as an independent buffer.
+        size_t freeTempBlocks() const;
+        /// True if this allocator has backing storage for its temp pool.
+        bool hasTempPool() const;
         size_t largestFreeRun() const;
         size_t tempReleaseCount() const;
 

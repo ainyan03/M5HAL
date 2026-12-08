@@ -18,6 +18,7 @@
 #if defined(ESP_PLATFORM)
 
 #include "driver/gpio.h"
+#include "../../detail/gpio_mode.hpp"
 #include "soc/soc_caps.h"
 
 namespace m5::hal::v2::gpio {
@@ -39,28 +40,10 @@ protected:
     {
         return gpio_get_level(static_cast<gpio_num_t>(encoded_num)) != 0;
     }
-    void _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
+    result_t<void> _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
     {
-        // Bitfield mode -> `gpio_config_t`. Output values pick
-        // `INPUT_OUTPUT[_OD]` so that input read stays implicitly
-        // enabled — protocols like I2C cannot work without reading
-        // the actual line state while driving the bus.
-        namespace bits      = types::gpio_mode_bits;
-        const uint8_t value = static_cast<uint8_t>(mode);
-
-        gpio_config_t cfg = {};
-        cfg.pin_bit_mask  = (1ULL << encoded_num);
-        cfg.intr_type     = GPIO_INTR_DISABLE;
-
-        cfg.mode = GPIO_MODE_INPUT;
-        if (value & bits::output) {
-            cfg.mode = (value & bits::open_drain) ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT;
-        }
-
-        cfg.pull_up_en   = (value & bits::pull_up) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-        cfg.pull_down_en = (value & bits::pull_down) ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
-
-        gpio_config(&cfg);
+        // The SDK mode retains input sensing while the pad drives the bus.
+        return ::m5::variants::frameworks::espidf::detail::setGpioMode(static_cast<int>(encoded_num), mode);
     }
     types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {

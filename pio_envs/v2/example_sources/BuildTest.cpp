@@ -1,2 +1,2 @@
-// PlatformIO build wrapper — the real source lives in examples/.
-#include "../../../examples/v2/BuildTest/BuildTest.cpp"
+// PlatformIO build wrapper — the real source lives in test/v2/build_check/.
+#include "../../../test/v2/build_check/BuildTest.cpp"

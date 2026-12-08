@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <m5_hal/hal/v2/slave/queue.hpp>
 #include <m5_hal/hal/v2/slave/event.hpp>
@@ -57,12 +58,12 @@ using data::DataSpan;
 using error::error_t;
 using namespace slave;
 
-#define ASSERT_OK(expression)                                \
-    do {                                                     \
-        auto queue_result = (expression);                    \
-        if (!queue_result.has_value()) {                     \
-            FAIL() << error::toString(queue_result.error()); \
-        }                                                    \
+#define ASSERT_OK(expression)                                                         \
+    do {                                                                              \
+        auto queue_result = (expression);                                             \
+        if (!m5hal_test_support::resultCompleted(queue_result)) {                     \
+            FAIL() << error::toString(m5hal_test_support::resultError(queue_result)); \
+        }                                                                             \
     } while (false)
 
 template <size_t Bytes, size_t Descriptors>

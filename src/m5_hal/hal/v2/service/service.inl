@@ -141,7 +141,14 @@ uint64_t sharedNowUs()
     // Wrap-safe as long as this is called at least once per ~71-minute
     // micros() period; noInterrupts() guards the CURRENT core only, so RP2
     // multicore use remains outside the verified surface.
-    noInterrupts();
+#if defined(ARDUINO_ARCH_ESP8266)
+    const uint32_t previous_interrupts = xt_rsil(15);
+#elif defined(__arm__) || defined(__thumb__)
+    uint32_t previous_interrupts;
+    __asm__ __volatile__("mrs %0, primask\n\tcpsid i" : "=r"(previous_interrupts)::"memory");
+#else
+#error "M5HAL: Arduino shared clock needs an interrupt-state save/restore implementation"
+#endif
     static uint32_t s_last_us  = 0;
     static uint64_t s_epoch_us = 0;
     const uint32_t now         = static_cast<uint32_t>(::micros());
@@ -150,7 +157,11 @@ uint64_t sharedNowUs()
     }
     s_last_us             = now;
     const uint64_t result = s_epoch_us + now;
-    interrupts();
+#if defined(ARDUINO_ARCH_ESP8266)
+    xt_wsr_ps(previous_interrupts);
+#else
+    __asm__ __volatile__("msr primask, %0" ::"r"(previous_interrupts) : "memory");
+#endif
     return result;
 #else
     return static_cast<uint64_t>(
@@ -777,8 +788,9 @@ void ServiceRunner::autoRunEntry(void* arg)
 
 bool ServiceRunner::isCurrentWriter() const
 {
-    void* w = _writer_id.load(std::memory_order_acquire);
-    return w != nullptr && w == runtime::currentTaskId();
+    const auto current = runtime::currentTaskId();
+    void* w            = _writer_id.load(std::memory_order_acquire);
+    return current != nullptr && w == current;
 }
 
 void ServiceRunner::cancelPendingAdd(IService* service)

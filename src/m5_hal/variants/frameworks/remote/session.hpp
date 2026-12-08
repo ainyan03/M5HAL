@@ -5,6 +5,7 @@
 
 #include "../../../hal/v2/bytecode/bytecode.hpp"
 #include "../../../hal/v2/data.hpp"
+#include "../../../hal/v2/data/limited.hpp"
 #include "../../../hal/v2/data/mux.hpp"
 #include "../../../hal/v2/frame/frame.hpp"
 #include "../../../hal/v2/remote/credit_notifier.hpp"
@@ -97,8 +98,18 @@ public:
     // (a shared session can interleave other request()/requestNoResponse()
     // calls between enqueue and failure — see quarantineStream() below).
     result_t<void> request(data::ConstDataSpan script, uint8_t* out_seq);
+    // Rebase the response timeout on this request's outbound stream progress.
+    result_t<void> request(data::ConstDataSpan script, uint8_t* out_seq, const data::LimitedSource* activity);
     result_t<void> requestNoResponse(data::ConstDataSpan script);
     result_t<void> hello();
+    uint32_t peerIntervalLimitMs() const
+    {
+        return _peer_interval_limit_ms;
+    }
+    bool peerWaitOutcome() const
+    {
+        return _peer_wait_outcome;
+    }
     result_t<void> ping();
     result_t<void> reset();
     result_t<size_t> poll(size_t max_msgs = 8);
@@ -201,7 +212,7 @@ private:
     result_t<void> flushTx();
     result_t<remote::detail::DrainProgress> drainTx();
     void sendCreditIfChanged();
-    result_t<void> awaitResponse(uint8_t seq, frame::Kind want_kind);
+    result_t<void> awaitResponse(uint8_t seq, frame::Kind want_kind, const data::LimitedSource* activity = nullptr);
     static void frameHandlerThunk(void* ctx, const frame::View& view);
     void onFrame(const frame::View& view);
     static void staleDataThunk(void* ctx, uint8_t stream_id);
@@ -219,13 +230,15 @@ private:
     data::Sink* _wire_tx;
     std::shared_ptr<RemoteSessionHandle> _session_handle;
     Config _config;
-    event_handler_t _event_fn   = nullptr;
-    void* _event_ctx            = nullptr;
-    peer_poll_fn_t _peer_poll   = nullptr;
-    void* _peer_ctx             = nullptr;
-    uint8_t _seq                = 0;
-    uint16_t _stream_used       = 0;
-    bool _last_request_enqueued = false;
+    event_handler_t _event_fn        = nullptr;
+    void* _event_ctx                 = nullptr;
+    uint32_t _peer_interval_limit_ms = 1000;
+    bool _peer_wait_outcome          = false;
+    peer_poll_fn_t _peer_poll        = nullptr;
+    void* _peer_ctx                  = nullptr;
+    uint8_t _seq                     = 0;
+    uint16_t _stream_used            = 0;
+    bool _last_request_enqueued      = false;
     // Bit i set = stream i is timed-out-but-not-yet-released (see
     // quarantineStream()). _stream_used stays set for these too, so a
     // quarantined id is unavailable to allocateStreamId() until the matching

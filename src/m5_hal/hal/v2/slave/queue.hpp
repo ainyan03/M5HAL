@@ -142,9 +142,9 @@ public:
     ByteQueueView() = default;
 
     result_t<size_t> write(data::ConstDataSpan src);
-    result_t<size_t> read(data::DataSpan dst);
-    size_t readable() const;
-    size_t writable() const;
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
+    [[nodiscard]] size_t readable() const;
+    [[nodiscard]] size_t writable() const;
 
 private:
     friend class SlaveQueue;
@@ -159,7 +159,7 @@ class FrameSourceView {
 public:
     FrameSourceView() = default;
 
-    result_t<FrameView> peekFrame() const;
+    [[nodiscard]] result_t<FrameView> peekFrame() const;
     result_t<void> popFrame();
     size_t readableFrames() const;
 
@@ -180,7 +180,7 @@ public:
     result_t<void> commitFrame(FrameReservation& reservation, const FrameMetadata& metadata);
     result_t<void> cancelFrame(FrameReservation& reservation);
     result_t<void> writeFrame(data::ConstDataSpan payload, const FrameMetadata& metadata);
-    size_t writableBytes() const;
+    [[nodiscard]] size_t writableBytes() const;
     size_t writableFrames() const;
 
 private:
@@ -220,11 +220,11 @@ public:
     FrameSinkView frameSink();
 
     result_t<size_t> write(data::ConstDataSpan src);
-    result_t<size_t> read(data::DataSpan dst);
-    result_t<ByteView> peekBytes(size_t maximum) const;
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
+    [[nodiscard]] result_t<ByteView> peekBytes(size_t maximum) const;
     result_t<void> popBytes(size_t count);
-    size_t readable() const;
-    size_t writable() const;
+    [[nodiscard]] size_t readable() const;
+    [[nodiscard]] size_t writable() const;
 
     result_t<FrameReservation> reserveFrame(size_t payload_size);
     // Backend producer seam for a wire frame whose final size is unknown until
@@ -236,7 +236,7 @@ public:
     result_t<void> cancelFrame(FrameReservation& reservation);
     result_t<void> writeFrame(data::ConstDataSpan payload, const FrameMetadata& metadata);
     result_t<void> writeObservedFrame(data::ConstDataSpan payload, FrameMetadata metadata);
-    result_t<FrameView> peekFrame() const;
+    [[nodiscard]] result_t<FrameView> peekFrame() const;
     result_t<void> popFrame();
     size_t readableFrames() const;
     size_t writableFrames() const;

@@ -15,7 +15,7 @@ constexpr uint32_t poolLowMask(size_t bits)
 template <size_t BlockSize, size_t BlockCount>
 void* FixedBlockPool<BlockSize, BlockCount>::allocate(size_t size)
 {
-    if (size == 0 || size > kPoolSize) {
+    if (!hasStorage() || size == 0 || size > kPoolSize) {
         return nullptr;
     }
     const size_t needed = (size + BlockSize - 1) / BlockSize;
@@ -117,8 +117,9 @@ size_t FixedBlockPool<BlockSize, BlockCount>::allocationSize(const void* ptr) co
 template <size_t BlockSize, size_t BlockCount>
 bool FixedBlockPool<BlockSize, BlockCount>::containsPointer(const void* ptr) const
 {
-    const auto* p = static_cast<const uint8_t*>(ptr);
-    return p >= storage_ && p < storage_ + kPoolSize;
+    const auto base = reinterpret_cast<uintptr_t>(storage_);
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    return base != 0 && addr >= base && addr - base < kPoolSize;
 }
 
 template <size_t BlockSize, size_t BlockCount>
@@ -141,13 +142,32 @@ size_t FixedBlockPool<BlockSize, BlockCount>::usedBlocks() const
 }
 
 template <size_t BlockSize, size_t BlockCount>
+size_t FixedBlockPool<BlockSize, BlockCount>::freeSingleBlocks() const
+{
+    if (!hasStorage()) return 0;
+    if constexpr (BlockSize % kTempAlignment == 0) {
+        return BlockCount - usedBlocks();
+    }
+    lockPool();
+    size_t free = 0;
+    for (size_t i = 0; i < BlockCount; ++i) {
+        if (isAlignedStart(i) && (bitmap_ & (uint32_t{1} << i)) == 0) {
+            ++free;
+        }
+    }
+    unlockPool();
+    return free;
+}
+
+template <size_t BlockSize, size_t BlockCount>
 size_t FixedBlockPool<BlockSize, BlockCount>::largestFreeRun() const
 {
+    if (!hasStorage()) return 0;
     lockPool();
     size_t best = 0;
     size_t run  = 0;
     for (size_t i = 0; i < BlockCount; ++i) {
-        if ((bitmap_ & (uint32_t{1} << i)) == 0) {
+        if ((bitmap_ & (uint32_t{1} << i)) == 0 && (run != 0 || isAlignedStart(i))) {
             ++run;
             if (run > best) {
                 best = run;
@@ -227,11 +247,11 @@ bool FixedBlockPool<BlockSize, BlockCount>::findFreeRunInBitmap(uint32_t bitmap,
     uint32_t back_mask      = front_mask << last_start;
     size_t offset           = 0;
     do {
-        if ((bitmap & front_mask) == 0) {
+        if ((bitmap & front_mask) == 0 && isAlignedStart(offset)) {
             found = offset;
             return true;
         }
-        if ((bitmap & back_mask) == 0) {
+        if ((bitmap & back_mask) == 0 && isAlignedStart(last_start - offset)) {
             found = last_start - offset;
             return true;
         }

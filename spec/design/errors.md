@@ -2,7 +2,7 @@
 
 > **読者**: 利用者向け。
 
-v2 HAL の**失敗し得るoperation**は `result_t<T>`
+v2 HAL の**失敗し得る設定・取得operation**は `result_t<T>`
 (`m5::stl::expected<T, error::error_t>` のpure alias、
 [../style/coding_style.md](../style/coding_style.md) §型選択) で値かエラーコードを返す。
 状態queryは`bool`または値型、契約上失敗しないcommandは`void`を使う。例えば
@@ -10,15 +10,33 @@ v2 HAL の**失敗し得るoperation**は `result_t<T>`
 `void`、`joinable()`は`bool`である。
 コードの定義は `hal/v2/error.hpp` の`m5::hal::v2::error::error_t`。
 
+各バスの転送・sugarも `result_t<T>` でデータ授受の成否を返す。
+`has_value()` で成功を確認し、`value()` で値を読む。取得後にSTOPだけが失敗しても値は使える。
+全kindの終了も `result_t<void>` を返し、`has_value()` / `error()` で確認する。
+終了の操作エラー、後始末エラーの順に優先し、コードのないStuckはUNKNOWN_ERROR、コードのないUnknownは成功とする。
+失敗時のerrorは必ず負であり、正の未完了状態はUNKNOWN_ERRORへ正規化する。
+明示のAccessでは終了結果で後始末の失敗を返す。一時Accessの後始末の失敗は報告しない。
+Busが使用不能なら次の入口で回復または状態確認を試み、回復できない場合はその回のエラーを返す。
+詳細は[bus_accessor.md](bus_accessor.md) §通信結果とAccessの終了結果。
+
 - **負値 = 失敗**、`OK` (0) と `ASYNC_RUNNING` (1) は非失敗
 
-## loud break 原則 (契約違反を黙って縮退させない)
+## 縮退と loud break の原則
 
-契約違反・未対応経路・実行できなかった要求は、黙って縮退させず (silent break) 明示的な
-エラーで返す (loud break)。「segment が抜けたのに全体は成功」「未対応の設定値を近似して続行」の
-ような無言の縮退は呼び出し元の検知手段を奪うため、既定で採らない。例外として silent 縮退を
-許すのは、**診断可能 (カウンタ等で観測できる) かつ当該 design 文書に明記されている**場合のみ
-(例: [uart.md](uart.md) §state mutex の reconfigure skip = `reconfigSkips()`)。
+要求を厳密に実現できない環境でも、データの意味を保てる場合は縮退して通信する。
+縮退を認める条件は、(1) `capabilities()` で事前に照会できる、(2) カウンタで観測できる、
+(3) 当該kindのdesign文書に挙動が書かれている、の3点。成功値には印を付けず、busごと・縮退の種類ごとに初回1回だけ警告する。
+戻らない可能性のある呼出しでは、入る前にカウンタを増やす。
+
+次は `UNSUPPORTED` で断る。
+
+- ワイヤ上の意味を変える代用 (10bitアドレスの切り詰め、probeの代用、暗黙の分割)。
+- 明示したSCL停止許容より早く切る近似、または実効値Hが不明なのに明示保証を引き受けること。
+- 即時に打ち切れない環境での `stall_limit == 0`。
+- 値を下げる等、全環境共通の書き方で直せる要求 (表現上限を超える明示値等)。
+
+借用したnative資源は別実装へ自動交換しない。厳密な機能が必要なら取得時のrequire capabilityで指定する。
+具体的なArduino I2Cの上限とカウンタは [i2c.md](i2c.md) を参照。
 
 ## エラー対処 hint 表
 
@@ -27,21 +45,21 @@ error.hpp の doc コメントが正本で、ここは現場の確認手順を�
 
 | コード | まず疑うこと |
 |---|---|
-| `TIMEOUT_ERROR` | **lock 競合**: 他タスク/別 accessor がバスを保持したまま (有限 timeout を渡した場合のみ — 既定は無限待ち)。**ワイヤ側**: I2C のクロックストレッチが `wire_timeout_ms` を超過、リモートの応答遅延 |
-| `INVALID_ARGUMENT` | API 契約違反: unbound accessor の使用 (release ビルド)、範囲外の引数 (`register_address_bytes` 等)、owner 不一致の `unlock`。BusView の明示closeではnull、foreign bus、または同一identityの別実体 |
-| `INVALID_STATE` | 操作自体は有効だが現在のオブジェクト状態が許可しない: アクセスウィンドウが開いたままの `setConfig`/`bind`、対応する `begin` のない `endAccess`、Remote/Bytecode の登録可能 bus slot / GPIOGroup が未登録 |
+| `TIMEOUT_ERROR` | **確保・準備の期限**: 他タスクがバスを保持したまま有限の確保待ちが満了したか、slave の内部準備が期限に達した。**ワイヤ側**: I2C のクロックストレッチが SCL 停止許容を超過、リモートの応答遅延 |
+| `INVALID_ARGUMENT` | API 契約違反: unbound accessor の使用 (release ビルド)、必須ピンの未指定、範囲外の引数 (I2C の番地幅・負数や幅に収まらないレジスタ値、SPI の列挙子の範囲外など)。BusView の明示closeではnull、foreign bus、または同一identityの別実体 |
+| `INVALID_STATE` | 操作自体は有効だが現在のオブジェクト状態が許可しない: 同じタスクからのバスの再取得、アクセスウィンドウが開いたままの `setConfig`/`bind`、対応する `begin` のない `endAccess`、借用 native resource が未開始または取得条件外、Remote/Bytecode の登録可能 bus slot / GPIOGroup が未登録 |
 | `NOT_CONNECTED` | `Hal` が未束ね、未束ねBusViewでacquire / commit / closeした、または remote 専用操作に remote connection が無い。`connect()` / `init()` 後に再試行する |
 | `NOT_IMPLEMENTED` | 選択した build / variant に、その API を実行する実装経路自体が存在しない。選択 variant の確認は `M5HAL_V2_SELECTED_VARIANT_<KIND>` ([variants.md](variants.md) §診断) |
 | `UNSUPPORTED` | API と要求は有効だが、現在の instance / config / peer がその操作・mode・capability・limit を提供しない。`capabilities()` と構成を確認する |
-| `I2C_NO_ACK` | アドレス違い (7bit 表記か確認)・プルアップ欠落・配線・デバイス未給電。`bus.probe(addr)` でのスキャンが切り分けの最短 |
+| `I2C_NO_ACK` | アドレス違い (7bit 表記か確認)・プルアップ欠落・配線・デバイス未給電。`bus.probe(addr, bus::WaitFor::ms(50))` でのスキャンが切り分けの最短 |
 | `I2C_BUS_ERROR` | アービトレーション喪失 (マルチマスタ)・SDA/SCL の張り付き (デバイスのリセットで解消することがある)・ノイズ |
-| `BUSY` | (現行 v2 の lock 競合は `TIMEOUT_ERROR`。`BUSY` はそれ以外の「使用中」資源)。BusView の明示closeではAccessor/aliasがco-own中、同一identityがclose中、または自然終了を確認できずtombstone隔離中 |
-| `IO_ERROR` | OS/ドライバ層の失敗: デバイスパス・権限 (posix)、ドライバの未初期化、USB シリアルの切断 |
-| `CLOSED` | ストリーム/接続の終端。リモートバスでは transport 切断 (peer hang-up 含む) に加え、reconnect/local 復帰で旧 session handle が失効した proxy 操作、close成功後にweakから復活した旧proxy操作を表す。新しい`Hal` bindingからacquireし直す (`bsd_tcp.hpp:54`参照。UART transportでは抜線は`IO_ERROR`・無応答は`TIMEOUT_ERROR`として現れる) |
+| `BUSY` | slave の引数なし `beginAccess()` では、他のタスクが確保しているロックを即時に取得できなかった。BusView の明示closeではAccessor/aliasがco-own中、同一identityがclose中、または自然終了を確認できずtombstone隔離中 |
+| `IO_ERROR` | OS/ドライバ層の失敗: デバイスパス・権限 (posix)、ドライバの未初期化、USB シリアルの切断。I2C の固定幅レジスタ読み出しで値のバイト数が不足した場合も該当 |
+| `CLOSED` | ストリーム/接続の終端。リモートバスでは transport 切断 (peer hang-up 含む) に加え、reconnect/local 復帰で旧 session handle が失効した proxy 操作、close成功後にweakから復活した旧proxy操作を表す。新しい`Hal` bindingからacquireし直す (UART transportでは抜線は`IO_ERROR`・無応答は`TIMEOUT_ERROR`として現れる) |
 | `DISCONNECTED` | **将来予約** — 現状は `CLOSED` が transport 切断の役割を担う。`DISCONNECTED` は peer が明示的に切断を通知する高水準プロトコル層向けに確保 |
-| `END_OF_STREAM` | ストリームの clean な終端。再データは来ない (`frame.inl:177` 等が実際に返す。ringbuffer Sink 等が返す EOF 表現) |
+| `END_OF_STREAM` | ストリームの clean な終端。再データは来ない (フレームデコーダが基底ストリームの EOF を報告する場合など) |
 | `UNKNOWN_ERROR` | last-resort fallback。`data_io.md` の「可能な限り `UNKNOWN_ERROR` へ潰さず recoverable error の意味を保つ」指針の通り、原因が特定できない場合にのみ使う |
-| `OUT_OF_RESOURCE` | 固定スロット (BusRunner の登録枠等)・ハンドル・メモリプールの枯渇 |
+| `OUT_OF_RESOURCE` | 固定スロット (バスレジストリの登録枠など)・ハンドル・メモリプールの枯渇 |
 | `BUFFER_OVERFLOW` / `BUFFER_UNDERFLOW` | 供給と消費のサイズ不一致。フレーム長とバッファ長の突き合わせ |
 | `CHECKSUM_ERROR` / `PROTOCOL_ERROR` | ワイヤ品質 (baud を下げて切り分け)・世代不一致の peer (フレームは正しいが意味が違う) |
 | `REMOTE_FAULT` | リモート側が内部失敗を報告した。peer のログを確認する ([remote.md](remote.md)) |
@@ -55,9 +73,11 @@ constexpr 関数。未知の値 (新しい世代の peer からワイヤ越し�
 散文ではない — 説明は本ページの hint 表が担う。
 
 ```cpp
-if (auto r = dev.readRegister(REG_ID); !r.has_value()) {
-    Serial.printf("read failed: %s\n", m5::hal::v2::error::toString(r.error()));
+auto r = dev.readRegister8(REG_ID);
+if (!r.has_value()) {
+    M5HAL_LOGE("app", "read operation: %s", m5::hal::v2::error::toString(r.error()));
 }
+if (r.has_value()) { /* consume r.value() */ }
 ```
 
 文字列テーブルが惜しいビルドは `-DM5HAL_CONFIG_ERROR_STRINGS=0` で
@@ -66,58 +86,20 @@ if (auto r = dev.readRegister(REG_ID); !r.has_value()) {
 
 ## エラー伝播 cookbook
 
-`result_t<T>` は `m5::stl::expected` の pure alias なので、その monadic
-API (`and_then` / `or_else` / `map` 等) がそのまま使える。場面別の正解形:
-
-**1. 素の早期 return** — 分岐ごとに別の対処をする場面の基本形:
+設定・取得・通信の`result_t<T>`は`m5::stl::expected`のpure aliasなので、`has_value()` / `error()` /
+`value()`とmonadic APIが使える。Accessの終了にも同じ確かめ方を使う。
 
 ```cpp
-auto r = dev.readRegister(REG_STATUS);
-if (!r.has_value()) {
-    Serial.printf("status read failed: %s\n", m5hal::error::toString(r.error()));
-    return;
-}
-uint8_t status = r.value();
+auto begun = dev.beginAccess();
+if (!begun.has_value()) { return; }
+auto transferred = dev.readRegister8(REG_STATUS);
+auto ended = dev.endAccess();
+if (!transferred.has_value() || !ended.has_value()) { /* inspect transfer and end errors */ }
 ```
 
-**2. `and_then` 連鎖** — 「前段が成功したら次へ、失敗したらそのまま伝播」を
-連ねる場面。init シーケンスのような直列ステップが 1 式になる:
-
-```cpp
-m5hal::result_t<void> initSensor(m5hal::i2c::MasterAccessor& dev)
-{
-    return dev.writeRegister(REG_RESET, uint8_t{0x01})
-        .and_then([&](size_t) { return dev.writeRegister(REG_MODE, uint8_t{0x03}); })
-        .and_then([&](size_t) -> m5hal::result_t<void> { return {}; });
-}
-```
-
-**3. `result_t<size_t>` → `result_t<void>` 変換** — 「バイト数はもう用済み、
-成否だけ上に返す」場面。連鎖の最後に空 lambda を 1 つ足す (上の例の最終段)。
-単独なら:
-
-```cpp
-m5hal::result_t<void> writeAll(m5hal::uart::TxAccessor& tx, m5hal::data::ConstDataSpan span)
-{
-    auto r = tx.write(span);
-    if (!r.has_value()) {
-        return m5::stl::make_unexpected(r.error());
-    }
-    return {};
-}
-```
-
-**4. `or_else` でのフォールバック** — 失敗時に代替経路を試す場面:
-
-```cpp
-auto id = dev.readRegister(REG_ID_PRIMARY)
-              .or_else([&](m5hal::error::error_t) { return dev.readRegister(REG_ID_ALT); });
-```
-
-TRY 風の伝播マクロは提供しない (式の中に return を隠すコストが、現状の
-利用規模では節約を上回る — 実害が顕在化したら再訪)。begin/end の対で
-囲む処理は [bus_accessor.md](bus_accessor.md) §guarded が cookbook の
-続きにあたる。
+複数の手順の開始・終了は[bus_accessor.md](bus_accessor.md) §終了結果の確認を参照。
+内部のremote / bytecode境界では操作のエラーコードと終端情報を別に保持する。
+公開の通信結果はデータ授受に対応する。
 
 ## ABI 契約 — i8 範囲と値の変更不可
 

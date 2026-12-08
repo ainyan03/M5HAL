@@ -364,7 +364,8 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context) override;
-    result_t<void> endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context) override;
+    result_t<void> endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+                                       const bus::OperationRuntime& close_budget) override;
     bus::CloseOutcome closeBackend(void) override
     {
         return teardownBackend();
@@ -477,7 +478,8 @@ private:
     // address comparator with the same fence idioms as the byte-queue
     // lifecycle. `_regmap_active` is the end-side dispatch key.
     result_t<void> beginRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context);
-    result_t<void> endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context);
+    result_t<void> endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+                                             const bus::OperationRuntime& close_budget);
     bool _regmap_active = false;
 
     // Shared end-path quiesce protocol (all four end paths: LL/BE x
@@ -485,7 +487,7 @@ private:
     // 10-bit fence, wait the in-flight wire transaction out within the
     // operation budget. Returns true when the wire never went idle -- the
     // caller escalates to the hard stop. Runs OUTSIDE the mux (it sleeps).
-    bool waitBusIdleWithinBudget(const bus::OperationContext<i2c::SlaveAccessConfig>& context);
+    bool waitBusIdleWithinBudget(const bus::OperationRuntime& close_budget);
     // Hard-stop escalation, mux held: kill the controller clock so the ISR is
     // provably dead and fence the backend broken until close()/re-init (the
     // persistent-broken contract shared by every lifecycle).

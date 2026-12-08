@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -26,7 +27,7 @@ class StubIBus : public spi::IBus {
 public:
     struct Call {
         const bus::IAccessor* owner = nullptr;
-        spi::MasterAccessConfig cfg;
+        spi::MasterAccessConfig cfg{};
         spi::TransferDesc desc;
         std::vector<uint8_t> tx;
         size_t rx_len = 0;
@@ -65,15 +66,20 @@ protected:
 
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
     {
-        auto* owner     = &bus::OperationSlot::contextOwner(context);
-        const auto& cfg = context.config;
-        transaction_owners.push_back(owner);
-        transaction_cfgs.push_back(cfg);
-        ++end_transaction_count;
-        if (fail_end_operation) {
-            return m5::stl::make_unexpected(error::error_t::IO_ERROR);
-        }
-        return {};
+        auto result = [&]() -> result_t<void> {
+            auto* owner     = &bus::OperationSlot::contextOwner(context);
+            const auto& cfg = context.config;
+            transaction_owners.push_back(owner);
+            transaction_cfgs.push_back(cfg);
+            ++end_transaction_count;
+            if (fail_end_operation) {
+                return m5::stl::make_unexpected(error::error_t::IO_ERROR);
+            }
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 
     result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
@@ -204,18 +210,18 @@ TEST(SPICheckedFacade, RejectsInactiveEndedWrongBusAndWrongAccessorContexts)
     ASSERT_FALSE(inactive.has_value());
     EXPECT_EQ(inactive.error(), error::error_t::INVALID_STATE);
 
-    first.context().runtime.begin(0, 0, bus::OperationMode::TxRx);
+    first.context().runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), bus::OperationMode::TxRx);
     ASSERT_TRUE(first_bus.lockFor(second).has_value());
     auto wrong_accessor = first_bus.beginOperation(first.context());
     ASSERT_FALSE(wrong_accessor.has_value());
     EXPECT_EQ(wrong_accessor.error(), error::error_t::INVALID_STATE);
     ASSERT_TRUE(first_bus.unlockFor(second).has_value());
 
-    ASSERT_TRUE(first.beginAccess(0).has_value());
+    ASSERT_TRUE(first.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto wrong_bus = second_bus.transfer(first.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(wrong_bus.has_value());
     EXPECT_EQ(wrong_bus.error(), error::error_t::INVALID_STATE);
-    ASSERT_TRUE(first.endAccess(0).has_value());
+    ASSERT_TRUE(first.endAccess().has_value());
 
     auto ended = first_bus.transfer(first.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(ended.has_value());
@@ -227,20 +233,21 @@ TEST(SPICheckedFacade, RejectsOldGenerationAndStillRecoversTheSlotAndLock)
     StubIBus bus;
     InspectableSpiAccessor accessor{bus, spi::MasterAccessConfig{}};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     const auto registered_generation = accessor.context().runtime.generation;
     ++accessor.context().runtime.generation;
     auto stale = bus.transfer(accessor.context(), spi::TransferDesc{}, nullptr, 0, nullptr, 0);
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), error::error_t::INVALID_STATE);
-    auto ended = accessor.endAccess(0);
+    auto ended = accessor.endAccess();
     ASSERT_FALSE(ended.has_value());
-    EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::INVALID_STATE);
+
     EXPECT_FALSE(accessor.inAccess());
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     EXPECT_GT(accessor.context().runtime.generation, registered_generation);
-    EXPECT_TRUE(accessor.endAccess(0).has_value());
+    EXPECT_TRUE(accessor.endAccess().has_value());
 }
 
 TEST(SPICheckedFacade, BeginAndEndFailuresDoNotLeaveReusableFalseAuthority)
@@ -249,22 +256,44 @@ TEST(SPICheckedFacade, BeginAndEndFailuresDoNotLeaveReusableFalseAuthority)
     InspectableSpiAccessor accessor{bus, spi::MasterAccessConfig{}};
 
     bus.fail_begin_transaction = true;
-    auto failed_begin          = accessor.beginAccess(0);
+    auto failed_begin          = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(failed_begin.has_value());
     EXPECT_EQ(failed_begin.error(), error::error_t::NOT_IMPLEMENTED);
     EXPECT_FALSE(accessor.inAccess());
 
     bus.fail_begin_transaction = false;
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     bus.fail_end_operation = true;
-    auto failed_end        = accessor.endAccess(0);
+    auto failed_end        = accessor.endAccess();
     ASSERT_FALSE(failed_end.has_value());
-    EXPECT_EQ(failed_end.error(), error::error_t::IO_ERROR);
+    EXPECT_FALSE(failed_end.has_value());
+    EXPECT_EQ(m5hal_test_support::resultError(failed_end), error::error_t::IO_ERROR);
     EXPECT_FALSE(accessor.inAccess());
 
     bus.fail_end_operation = false;
-    EXPECT_TRUE(accessor.beginAccess(0).has_value());
-    EXPECT_TRUE(accessor.endAccess(0).has_value());
+    EXPECT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    EXPECT_TRUE(accessor.endAccess().has_value());
+}
+
+TEST(SPICheckedFacade, OneShotDoesNotReportCleanupError)
+{
+    StubIBus backend;
+    spi::MasterAccessConfig cfg{};
+    cfg.lock_wait = bus::WaitFor::ms(0);
+    spi::MasterAccessor first{backend, cfg}, next{backend, cfg};
+    const uint8_t payload[] = {0x42};
+
+    backend.fail_end_operation = true;
+    auto written = first.write(data::ConstDataSpan{payload, sizeof(payload)});
+    ASSERT_TRUE(written.has_value()) << error::toString(written.error());
+    EXPECT_EQ(*written, sizeof(payload));
+    EXPECT_EQ(backend.begin_transaction_count, 1u);
+
+    backend.fail_end_operation = false;
+    auto retried = next.write(data::ConstDataSpan{payload, sizeof(payload)});
+    ASSERT_TRUE(retried.has_value()) << error::toString(retried.error());
+    EXPECT_EQ(*retried, sizeof(payload));
+    EXPECT_EQ(backend.begin_transaction_count, 2u);
 }
 
 class RecordingPort : public gpio::IPort {
@@ -300,9 +329,10 @@ protected:
             {static_cast<types::gpio_number_t>(encoded_num), Kind::Read, read_value, types::gpio_mode_t::Input});
         return read_value;
     }
-    void _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
+    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
     {
         events.push_back({static_cast<types::gpio_number_t>(encoded_num), Kind::SetMode, false, mode});
+        return {};
     }
     types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -425,28 +455,46 @@ size_t firstWriteIndex(const std::vector<RecordingPort::Event>& events, types::g
     return static_cast<size_t>(std::distance(events.begin(), it));
 }
 
+TEST(SPIAccessor, ConfigureBeforeBindInitializesIdlePinWhenBound)
+{
+    auto& gpio = softwareSpiGPIO();
+    gpio._port.clear();
+    spi::MasterAccessor accessor;
+    spi::MasterAccessConfig cfg{};
+    cfg.pin_cs      = softPin(4);
+    auto configured = accessor.setConfig(cfg);
+    ASSERT_TRUE(configured.has_value()) << error::toString(configured.error());
+    EXPECT_TRUE(gpio._port.events.empty());
+    StubIBus backend;
+    auto bound = accessor.bind(backend);
+    ASSERT_TRUE(bound.has_value()) << error::toString(bound.error());
+    EXPECT_EQ(countWrites(gpio._port.events, cfg.pin_cs, true), 1u);
+    EXPECT_TRUE(accessor.getConfig().configured());
+    EXPECT_TRUE(accessor.getConfig().lock_wait.forever());
+}
+
 }  // namespace
 
 TEST(MasterAccessConfig, SetupWithDCPinSelectsPinModeAndCommandLength)
 {
-    spi::AccessConfig cfg;
-    cfg.setupWithDCPin(27).pin_cs = 5;
+    spi::AccessConfig cfg{};
+    cfg.setupWithPinDc(27).pin_cs = 5;
 
     EXPECT_EQ(cfg.pin_dc, 27);
-    EXPECT_EQ(cfg.spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithDcPin);
-    EXPECT_EQ(cfg.spi_command_length, 8);
+    EXPECT_EQ(cfg.spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithPinDc);
+    EXPECT_EQ(cfg.command_bits, 8);
     EXPECT_EQ(cfg.pin_cs, 5);  // the preset chains into further assignments
 }
 
 TEST(MasterAccessConfig, SetupWithDCBitSelectsBitModeAndClearsPin)
 {
-    spi::AccessConfig cfg;
+    spi::AccessConfig cfg{};
     cfg.pin_dc = 27;  // a previously set pin must be cleared by the bit preset
-    cfg.setupWithDCBit();
+    cfg.setupWithDcBit();
 
     EXPECT_EQ(cfg.pin_dc, -1);
     EXPECT_EQ(cfg.spi_data_mode, spi::spi_data_mode_t::HalfDuplexWithDcBit);
-    EXPECT_EQ(cfg.spi_command_length, 8);
+    EXPECT_EQ(cfg.command_bits, 8);
 }
 
 TEST(MasterAccessor, WriteWrapsTransferAndCopiesTx)
@@ -457,7 +505,7 @@ TEST(MasterAccessor, WriteWrapsTransferAndCopiesTx)
     bus_cfg.pin_mosi = 23;
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs = 5;
     cfg.freq   = 40000000;
     spi::MasterAccessor accessor{bus, cfg};
@@ -537,7 +585,7 @@ TEST(MasterAccessor, SetConfigRejectsWhileAccessIsHeld)
     spi::MasterAccessor accessor{bus, spi::MasterAccessConfig{}};
     ASSERT_TRUE(accessor.beginAccess().has_value());
 
-    spi::MasterAccessConfig next;
+    spi::MasterAccessConfig next{};
     next.freq   = 2000000;
     auto result = accessor.setConfig(next);
 
@@ -548,12 +596,46 @@ TEST(MasterAccessor, SetConfigRejectsWhileAccessIsHeld)
     EXPECT_EQ(accessor.getConfig().freq, 2000000u);
 }
 
+TEST(MasterAccessor, InvalidModeAndOrderAreRejectedBeforeStartingBusOperation)
+{
+    StubIBus bus;
+    auto initialized = bus.init(spi::IBusConfig{});
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+
+    const spi::MasterAccessConfig valid{};
+    const auto bad_mode = spi::MasterAccessConfig{}.setSpiMode(static_cast<spi::Mode>(4));
+    auto bad_order      = valid;
+    bad_order.bit_order = static_cast<spi::BitOrder>(2);
+
+    for (const auto& invalid : {bad_mode, bad_order}) {
+        spi::MasterAccessor accessor{bus, valid};
+        auto set = accessor.setConfig(invalid);
+        ASSERT_FALSE(set.has_value());
+        EXPECT_EQ(set.error(), error::error_t::INVALID_ARGUMENT);
+        EXPECT_EQ(accessor.getConfig().spi_mode, valid.spi_mode);
+        EXPECT_EQ(accessor.getConfig().bit_order, valid.bit_order);
+
+        spi::MasterAccessor constructed{bus, invalid};
+        const auto begun = constructed.beginAccess(bus::WaitFor::ms(0));
+        ASSERT_FALSE(begun.has_value());
+        EXPECT_EQ(begun.error(), error::error_t::INVALID_ARGUMENT);
+        EXPECT_FALSE(constructed.inAccess());
+        EXPECT_EQ(bus.begin_transaction_count, 0u);
+    }
+
+    spi::MasterAccessor accessor{bus, valid};
+    auto begun = accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+}
+
 TEST(MasterAccessor, TransferWrapsTransaction)
 {
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs = 5;
     spi::MasterAccessor accessor{bus, cfg};
 
@@ -590,7 +672,7 @@ TEST(MasterAccessor, ExplicitAccessSpansBorrowedTransfers)
 
     spi::MasterAccessor accessor{bus, spi::MasterAccessConfig{}};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     const uint8_t first[]  = {0x12};
     const uint8_t second[] = {0x34};
     auto first_result      = accessor.write(data::ConstDataSpan{first, sizeof(first)});
@@ -611,8 +693,8 @@ TEST(MasterAccessor, NestedAccessIsRejectedWithoutChangingPhysicalScope)
     StubIBus bus;
     spi::MasterAccessor accessor{bus, spi::MasterAccessConfig{}};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
-    auto nested = accessor.beginAccess(0);
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    auto nested = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(nested.has_value());
     EXPECT_EQ(nested.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.begin_transaction_count, 1u);
@@ -630,7 +712,7 @@ TEST(MasterAccessor, WaitFailureIsPerIoAndLaterTransferCanContinue)
     const uint8_t byte[] = {0x12};
     const data::ConstDataSpan tx{byte, sizeof(byte)};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     bus.fail_wait = true;
     auto failed   = accessor.transfer(spi::TransferDesc{}, tx, data::DataSpan{});
     ASSERT_FALSE(failed.has_value());
@@ -663,7 +745,7 @@ TEST(MasterAccessor, PreflightRejectionIsPerIoAndLaterTransferCanContinue)
     const uint8_t byte[] = {0x12};
     const data::ConstDataSpan tx{byte, sizeof(byte)};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     bus.fail_transfer = true;
     auto first        = accessor.transfer(spi::TransferDesc{}, tx, data::DataSpan{});
     ASSERT_FALSE(first.has_value());
@@ -683,8 +765,8 @@ TEST(MasterAccessor, WriteCommandDataSplitsDcLevel)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length = 8;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits = 8;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x2A, 0x00, 0xEF};
@@ -706,8 +788,8 @@ TEST(MasterAccessor, WriteCommandDataCanTakeSeparateCommand)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length = 8;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits = 8;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x11, 0x22};
@@ -725,8 +807,8 @@ TEST(MasterAccessor, WriteCommandDataSourceLimitsTransferLength)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length = 8;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits = 8;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t bytes[] = {0xA0, 0xA1, 0xA2, 0xA3};
@@ -745,10 +827,10 @@ TEST(MasterAccessor, WriteCommandDataUsesWriteDummyCycle)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length    = 8;
-    cfg.spi_read_dummy_cycle  = 9;
-    cfg.spi_write_dummy_cycle = 4;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits       = 8;
+    cfg.read_dummy_cycles  = 9;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x01};
@@ -764,10 +846,10 @@ TEST(MasterAccessor, ReadCommandDataUsesReadDummyCycle)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length    = 8;
-    cfg.spi_read_dummy_cycle  = 8;
-    cfg.spi_write_dummy_cycle = 4;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits       = 8;
+    cfg.read_dummy_cycles  = 8;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
 
     uint8_t rx[1] = {};
@@ -783,11 +865,11 @@ TEST(MasterAccessor, WriteCommandAddressDataBuildsSingleTransfer)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length    = 8;
-    cfg.spi_address_length    = 24;
-    cfg.spi_read_dummy_cycle  = 9;
-    cfg.spi_write_dummy_cycle = 4;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits       = 8;
+    cfg.address_bits       = 24;
+    cfg.read_dummy_cycles  = 9;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0xDE, 0xAD};
@@ -811,11 +893,11 @@ TEST(MasterAccessor, WriteCommandAddressDataSourceLimitsTransferLength)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length    = 8;
-    cfg.spi_address_length    = 24;
-    cfg.spi_read_dummy_cycle  = 9;
-    cfg.spi_write_dummy_cycle = 4;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits       = 8;
+    cfg.address_bits       = 24;
+    cfg.read_dummy_cycles  = 9;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0xA0, 0xA1, 0xA2};
@@ -838,11 +920,11 @@ TEST(MasterAccessor, ReadCommandAddressDataBuildsSingleTransfer)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    cfg.spi_command_length    = 8;
-    cfg.spi_address_length    = 16;
-    cfg.spi_read_dummy_cycle  = 8;
-    cfg.spi_write_dummy_cycle = 4;
+    spi::MasterAccessConfig cfg{};
+    cfg.command_bits       = 8;
+    cfg.address_bits       = 16;
+    cfg.read_dummy_cycles  = 8;
+    cfg.write_dummy_cycles = 4;
     spi::MasterAccessor accessor{bus, cfg};
 
     uint8_t rx[3] = {};
@@ -875,7 +957,7 @@ TEST(MasterAccessor, SendDummyClockUsesTransferDesc)
     EXPECT_EQ(bus.calls[0].rx_len, 0u);
 }
 
-// Regression: writeCommandData(span) must reject spi_command_length == 0
+// Regression: writeCommandData(span) must reject command_bits == 0
 // rather than silently degrading to write(). Setting a command length is
 // mandatory for the command-sugar family; callers that want a plain write
 // must call write() directly.
@@ -884,8 +966,8 @@ TEST(MasterAccessor, WriteCommandDataSpanRejectsZeroCommandLength)
     StubIBus bus;
     ASSERT_TRUE(bus.init(spi::IBusConfig{}).has_value());
 
-    spi::MasterAccessConfig cfg;
-    // spi_command_length defaults to 0 — no command configured.
+    spi::MasterAccessConfig cfg{};
+    // command_bits defaults to 0 — no command configured.
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0xDE, 0xAD};
@@ -900,17 +982,17 @@ TEST(MasterAccessor, WriteCommandDataSpanRejectsZeroCommandLength)
 TEST(IBus, DefaultTransferReturnsUnsupported)
 {
     spi::IBus bus;
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     spi::MasterAccessor accessor{bus, cfg};
     spi::TransferDesc desc;
-    auto begun = accessor.beginAccess(0);
+    auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << error::toString(begun.error());
     auto result = accessor.transfer(desc, data::ConstDataSpan{}, data::DataSpan{});
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), error::error_t::UNSUPPORTED);
-    auto ended = accessor.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << error::toString(ended.error());
+    auto ended = accessor.endAccess();
+    ASSERT_EQ(m5hal_test_support::resultOperation(ended), error::error_t::OK) << "err=" << error::toString(m5hal_test_support::resultOperation(ended));
 }
 
 // ---- ScopedAccess (operation + CS scope RAII) ---------------------------
@@ -918,13 +1000,12 @@ TEST(IBus, DefaultTransferReturnsUnsupported)
 TEST(ScopedAccess, ClosesTheOperationOnScopeExit)
 {
     StubIBus bus;
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     spi::MasterAccessor dev{bus, cfg};
 
     {
         bus::ScopedAccess scope{dev};
-        ASSERT_FALSE(scope.has_error());
-        EXPECT_TRUE(scope.ok());  // positive view == !has_error()
+        ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
         EXPECT_EQ(scope.error(), m5::hal::v2::error::error_t::OK);
         EXPECT_EQ(bus.begin_transaction_count, 1u);
         EXPECT_EQ(bus.end_transaction_count, 0u);
@@ -936,13 +1017,12 @@ TEST(ScopedAccess, SurfacesABeginFailureWithoutClosing)
 {
     StubIBus bus;
     bus.fail_begin_transaction = true;
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     spi::MasterAccessor dev{bus, cfg};
 
     {
         bus::ScopedAccess scope{dev};
-        EXPECT_TRUE(scope.has_error());
-        EXPECT_FALSE(scope.ok());  // positive view == !has_error()
+        EXPECT_FALSE(scope.has_value());
         EXPECT_EQ(scope.error(), m5::hal::v2::error::error_t::NOT_IMPLEMENTED);
     }
     EXPECT_EQ(bus.end_transaction_count, 0u);  // nothing to close
@@ -952,14 +1032,15 @@ TEST(ScopedAccess, FinishReportsPhysicalEndFailureAndClosesAccess)
 {
     StubIBus bus;
     spi::MasterAccessor dev{bus, spi::MasterAccessConfig{}};
-    bus::ScopedAccess scope{dev, 0};
-    ASSERT_TRUE(scope.ok());
+    bus::ScopedAccess scope{dev, ::m5::hal::v2::bus::WaitFor::ms(0)};
+    ASSERT_TRUE(scope.has_value()) << m5::hal::v2::error::toString(scope.error());
     bus.fail_end_operation = true;
 
-    auto finished = scope.finish(10);
+    auto finished = scope.finish();
     ASSERT_FALSE(finished.has_value());
-    EXPECT_EQ(finished.error(), error::error_t::IO_ERROR);
-    EXPECT_TRUE(scope.has_error());
+    EXPECT_EQ(m5hal_test_support::resultError(finished), error::error_t::IO_ERROR);
+    EXPECT_FALSE(scope.has_value());
+    EXPECT_EQ(scope.error(), error::error_t::OK);
     EXPECT_FALSE(dev.inAccess());
     EXPECT_EQ(bus.end_transaction_count, 1u);
 }
@@ -976,10 +1057,10 @@ TEST(SoftwareIBus, WriteDrivesCsDcClockAndMosi)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs             = softPin(3);
     cfg.freq               = 20000000;
-    cfg.spi_command_length = 8;
+    cfg.command_bits       = 8;
     spi::MasterAccessor accessor{bus, cfg};
     port.clear();
 
@@ -1054,11 +1135,11 @@ TEST(SoftwareIBus, AccessorPinDcOverridesBusPinDc)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     port.clear();
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs             = softPin(3);
     cfg.pin_dc             = softPin(4);  // device-level override
     cfg.freq               = 20000000;
-    cfg.spi_command_length = 8;
+    cfg.command_bits       = 8;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0xA5, 0x5A};
@@ -1091,7 +1172,7 @@ TEST(SoftwareIBus, UnimplementedDataModesAreRejected)
 
     // Multi-lane: rejected even for a one-directional write.
     {
-        spi::MasterAccessConfig cfg;
+        spi::MasterAccessConfig cfg{};
         cfg.freq          = 20000000;
         cfg.spi_data_mode = spi::spi_data_mode_t::QuadOutput;
         spi::MasterAccessor accessor{bus, cfg};
@@ -1103,24 +1184,24 @@ TEST(SoftwareIBus, UnimplementedDataModesAreRejected)
     // Half-duplex carrying both tx and rx data: TX then RX.
     {
         gpio._port.setReadValue(true);
-        spi::MasterAccessConfig cfg;
+        spi::MasterAccessConfig cfg{};
         cfg.freq          = 20000000;
         cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplex;
         spi::MasterAccessor accessor{bus, cfg};
-        ASSERT_TRUE(accessor.beginAccess(0).has_value());
+        ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
         auto result =
             accessor.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{rx, sizeof(rx)});
         auto end = accessor.endAccess();
         ASSERT_TRUE(result.has_value()) << "err=" << error::toString(result.error());
-        ASSERT_TRUE(end.has_value()) << "err=" << error::toString(end.error());
+        ASSERT_TRUE(end.has_value()) << "err=" << error::toString(m5hal_test_support::resultOperation(end));
         EXPECT_EQ(rx[0], 0xFF);
     }
 
     // Half-duplex one-directional write: still works.
     {
-        spi::MasterAccessConfig cfg;
+        spi::MasterAccessConfig cfg{};
         cfg.freq          = 20000000;
-        cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplexWithDcPin;
+        cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplexWithPinDc;
         spi::MasterAccessor accessor{bus, cfg};
         auto result = accessor.write(data::ConstDataSpan{tx, sizeof(tx)});
         EXPECT_TRUE(result.has_value());
@@ -1140,24 +1221,24 @@ TEST(SoftwareIBus, MisoLessReadRequiresAndUsesHalfDuplexMosi)
     uint8_t rx[1]      = {};
     const uint8_t tx[] = {0xA5};
 
-    spi::MasterAccessConfig full_cfg;
+    spi::MasterAccessConfig full_cfg{};
     full_cfg.freq = 20000000;
     spi::MasterAccessor full{bus, full_cfg};
-    ASSERT_TRUE(full.beginAccess(0).has_value());
+    ASSERT_TRUE(full.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     port.clear();
     auto rejected =
         full.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{rx, sizeof(rx)});
     EXPECT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(rejected.error(), error::error_t::UNSUPPORTED);
     EXPECT_EQ(countWrites(port.events, softPin(0), true), 0u);
     EXPECT_TRUE(full.endAccess().has_value());
 
-    spi::MasterAccessConfig half_cfg;
+    spi::MasterAccessConfig half_cfg{};
     half_cfg.freq          = 20000000;
     half_cfg.spi_data_mode = spi::spi_data_mode_t::HalfDuplex;
     spi::MasterAccessor half{bus, half_cfg};
     port.setReadValue(true);
-    ASSERT_TRUE(half.beginAccess(0).has_value());
+    ASSERT_TRUE(half.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     port.clear();
     auto transferred =
         half.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{rx, sizeof(rx)});
@@ -1196,7 +1277,7 @@ TEST(SoftwareIBus, ReadSamplesMiso)
     port.clear();
     port.setReadValue(true);
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 20000000;
     spi::MasterAccessor accessor{bus, cfg};
 
@@ -1210,6 +1291,43 @@ TEST(SoftwareIBus, ReadSamplesMiso)
     EXPECT_GE(countWrites(port.events, softPin(0), false), 8u);
 }
 
+TEST(SpiConfig, TemporaryPresetAndSetterChainCanBindToConstReference)
+{
+    const auto& cfg = spi::MasterAccessConfig{}.setupWithPinDc(5).setPinCs(12).setCommandBits(16);
+    EXPECT_EQ(cfg.pin_dc, 5);
+    EXPECT_EQ(cfg.pin_cs, 12);
+    EXPECT_EQ(cfg.command_bits, 16u);
+
+    spi::MasterAccessConfig stored;
+    EXPECT_EQ(&stored.setupWithDcBit().setFreq(20000000), &stored);
+    EXPECT_EQ(stored.freq, 20000000u);
+}
+
+TEST(SoftwareIBus, ClockOnlyRejectsDataCommandAndAddressBeforeClocking)
+{
+    auto& gpio = softwareSpiGPIO();
+    auto& port = gpio._port;
+    spi::Bus_software bus;
+    ASSERT_TRUE(bus.init(spi::BusConfig{}.setPinClk(softPin(0))).has_value());
+
+    spi::MasterAccessor accessor{bus, spi::MasterAccessConfig{}.setFreq(20000000)};
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    port.clear();
+
+    const uint8_t tx[] = {0xA5};
+    spi::TransferDesc command{};
+    command.command_bytes = 1;
+    spi::TransferDesc address{};
+    address.address_bytes = 1;
+    for (const auto& result : {accessor.transfer({}, {tx, sizeof(tx)}, {}), accessor.transfer(command, {}, {}),
+                               accessor.transfer(address, {}, {})}) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), error::error_t::UNSUPPORTED);
+    }
+    EXPECT_EQ(countWrites(port.events, softPin(0), true), 0u);
+    EXPECT_TRUE(accessor.endAccess().has_value());
+}
+
 TEST(SoftwareIBus, DummyClockCountIsCycleCount)
 {
     auto& gpio = softwareSpiGPIO();
@@ -1221,7 +1339,7 @@ TEST(SoftwareIBus, DummyClockCountIsCycleCount)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     port.clear();
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 20000000;
     spi::MasterAccessor accessor{bus, cfg};
 
@@ -1244,12 +1362,12 @@ TEST(SoftwareIBus, CommandAddressDataClockCountMatchesWireContract)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs                = softPin(3);
     cfg.freq                  = 20000000;
-    cfg.spi_command_length    = 8;
-    cfg.spi_address_length    = 24;
-    cfg.spi_write_dummy_cycle = 4;
+    cfg.command_bits          = 8;
+    cfg.address_bits          = 24;
+    cfg.write_dummy_cycles    = 4;
     spi::MasterAccessor accessor{bus, cfg};
     port.clear();
 
@@ -1275,12 +1393,12 @@ TEST(SoftwareIBus, LowLevelTransferHonorsCommandAddressDummyPhases)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs = softPin(3);
     cfg.freq   = 20000000;
 
     spi::MasterAccessor accessor{bus, cfg};
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     port.clear();
 
     spi::TransferDesc desc;
@@ -1316,10 +1434,10 @@ TEST(SoftwareIBus, CpolHighIsAppliedBeforeCsAssert)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     port.clear();
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs   = softPin(3);
     cfg.freq     = 20000000;
-    cfg.spi_mode = 2;  // CPOL=1, CPHA=0
+    cfg.spi_mode = spi::Mode::Mode2;  // CPOL=1, CPHA=0
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x00};
@@ -1342,7 +1460,7 @@ TEST(SoftwareIBus, ExplicitAccessKeepsCsAssertedAcrossTransfers)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.pin_cs = softPin(3);
     cfg.freq   = 20000000;
     spi::MasterAccessor accessor{bus, cfg};
@@ -1351,7 +1469,7 @@ TEST(SoftwareIBus, ExplicitAccessKeepsCsAssertedAcrossTransfers)
     const uint8_t first[]  = {0x12};
     const uint8_t second[] = {0x34};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     EXPECT_TRUE(accessor.write(data::ConstDataSpan{first, sizeof(first)}).has_value());
     EXPECT_TRUE(accessor.write(data::ConstDataSpan{second, sizeof(second)}).has_value());
     ASSERT_TRUE(accessor.endAccess().has_value());
@@ -1373,12 +1491,12 @@ TEST(SoftwareIBus, CoreTransferWaitsForItsOwnServiceCompletion)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     port.clear();
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 1000000;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x12, 0x34};
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto started = accessor.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{});
     ASSERT_TRUE(started.has_value());
     EXPECT_FALSE(accessor.transferBusy());
@@ -1400,12 +1518,12 @@ TEST(SoftwareIBus, CoreTransferErrorPublishesOnceAndUnregistersService)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 1000000;
     spi::MasterAccessor accessor{bus, cfg};
     FailingAdvanceSource source;
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto transferred = accessor.transfer(spi::TransferDesc{}, &source, 1, nullptr, 0);
     ASSERT_FALSE(transferred.has_value());
     EXPECT_EQ(transferred.error(), error::error_t::IO_ERROR);
@@ -1425,12 +1543,12 @@ TEST(SoftwareIBus, CoreTransferFailsWhenServiceRunnerIsFull)
     bus_cfg.pin_mosi = softPin(2);
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 1000000;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t tx[] = {0x12, 0x34};
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto started = accessor.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx, sizeof(tx)}, data::DataSpan{});
     ASSERT_FALSE(started.has_value());
     EXPECT_EQ(started.error(), error::error_t::OUT_OF_RESOURCE);
@@ -1455,14 +1573,14 @@ TEST(SoftwareIBus, ConsecutiveCoreTransfersReturnIndividualTotals)
     ASSERT_TRUE(bus.init(bus_cfg).has_value());
     port.clear();
 
-    spi::MasterAccessConfig cfg;
+    spi::MasterAccessConfig cfg{};
     cfg.freq = 1000000;
     spi::MasterAccessor accessor{bus, cfg};
 
     const uint8_t first[]  = {0x12, 0x34};
     const uint8_t second[] = {0x56};
 
-    ASSERT_TRUE(accessor.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto first_totals =
         accessor.transfer(spi::TransferDesc{}, data::ConstDataSpan{first, sizeof(first)}, data::DataSpan{});
     auto second_totals =
@@ -1494,7 +1612,7 @@ TEST(SoftwareIBus, MultipleBusesCompleteIndependently)
     ASSERT_TRUE(bus_b.init(cfg_b).has_value());
     port.clear();
 
-    spi::MasterAccessConfig access_cfg;
+    spi::MasterAccessConfig access_cfg{};
     access_cfg.freq = 1000000;
     spi::MasterAccessor accessor_a{bus_a, access_cfg};
     spi::MasterAccessor accessor_b{bus_b, access_cfg};
@@ -1502,8 +1620,8 @@ TEST(SoftwareIBus, MultipleBusesCompleteIndependently)
     const uint8_t tx_a[] = {0x12, 0x34};
     const uint8_t tx_b[] = {0x56, 0x78, 0x9a};
 
-    ASSERT_TRUE(accessor_a.beginAccess(0).has_value());
-    ASSERT_TRUE(accessor_b.beginAccess(0).has_value());
+    ASSERT_TRUE(accessor_a.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    ASSERT_TRUE(accessor_b.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value());
     auto totals_a = accessor_a.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx_a, sizeof(tx_a)}, data::DataSpan{});
     auto totals_b = accessor_b.transfer(spi::TransferDesc{}, data::ConstDataSpan{tx_b, sizeof(tx_b)}, data::DataSpan{});
     EXPECT_TRUE(accessor_a.endAccess().has_value());

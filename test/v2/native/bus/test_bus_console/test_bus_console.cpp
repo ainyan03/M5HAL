@@ -84,9 +84,9 @@ TEST(BusConsolePosix, InjectedPipeSupportsReadableBytesAndAccessorReads)
 
     uart::Bus_console bus;
     ASSERT_TRUE(bus.init(files.input, files.output).has_value());
-    uart::AccessConfig config;
-    config.first_byte_timeout_ms = 10;
-    config.inter_byte_timeout_ms = 0;
+    uart::AccessConfig config{};
+    config.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(10);
+    config.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(0);
     uart::RxAccessor rx{bus, config};
 
     constexpr std::array<uint8_t, 4> payload = {0x10, 0x20, 0x30, 0x40};

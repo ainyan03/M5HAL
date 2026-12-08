@@ -113,12 +113,11 @@ struct TransferDesc : public bus::ITransferDesc {
 
 公開 I2C API に型駆動の register sugar (`readRegister<TReg>` 等) は存在しない。 register
 address の幅は `MasterAccessConfig::register_address_bytes` (`0`/`1` = 1 byte、 `2` = 2 byte)
-が唯一の決定源で、 呼び出し引数の C++ 型は幅に影響しない (`i2c.hpp:510-538` の doc comment
-を参照)。
+が唯一の決定源で、 呼び出し引数の C++ 型は幅に影響しない ([i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) の `makeLiteralRegisterDesc` を参照)。
 
 | API | 制約 | 用途 |
 |---|---|---|
-| sugar `writeRegister(int)` / `readRegister(int)` | `register_address_bytes` が `0` / `1` / `2` | 典型ケース。 `makeLiteralRegisterDesc` が幅チェック済み `TransferDesc` を組み立てる |
+| sugar `writeRegister(reg, …)` / `readRegister(reg, …)` と固定幅の値ヘルパー | `register_address_bytes` が `0` / `1` / `2` | 典型ケース。 `makeLiteralRegisterDesc` が幅チェック済み `TransferDesc` を組み立てる |
 | `TransferDesc` 1-引数 ctor | `sizeof(T) ≤ 4` | 低レイヤ利用者向け自由度。 4-byte register address (極めて稀) は caller が `TransferDesc{uint32_t{...}}` で対応 |
 
 「典型ケースは `int reg` sugar、 高度ケースは TransferDesc 直接組み立て」 の棲み分け。
@@ -127,13 +126,13 @@ address の幅は `MasterAccessConfig::register_address_bytes` (`0`/`1` = 1 byte
 transfer する。
 
 sugar 仕様は [i2c.md](i2c.md) §register sugar、 公開シグネチャは
-`i2c.hpp:539-615` を参照。
+[i2c.hpp](../../src/m5_hal/hal/v2/i2c/i2c.hpp) の `MasterAccessor` を参照。
 
 ## byte order の規約
 
 - **register address は wire 上で big-endian (MSB first)** 固定 (I2C 業界標準)
 - caller は host endian の `uint16_t` 等を渡す → library が big-endian で送る
-- value 側のサイズと byte order は **caller 責任** (M5UU `M5UnitComponent` が `writeRegister16BE` 等の name embedding 方式で提供する想定、 M5HAL HAL 層は持たない)
+- 値の幅とバイト順は `writeRegister16BE` などの固定幅 API の名前で選ぶ。バイト列を渡す `writeRegister` では、呼び出し側がデータの並びを決める。
 
 little-endian register address が必要なケースは想定外 (実用上ほぼ存在しない)。 もし必要なら caller が `TransferDesc{lo, hi}` のように 2 引数 ctor で個別 byte 指定する。
 

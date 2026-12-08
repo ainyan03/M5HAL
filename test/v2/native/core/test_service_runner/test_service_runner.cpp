@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 // Native gtest for service::ServiceRunner (hal/v2/service/service.hpp).
 //
@@ -33,30 +34,33 @@ using service::ServicePoll;
 using service::ServiceResult;
 using service::ServiceRunner;
 
-#define ASSERT_RESULT_OK(expression)                                                    \
-    do {                                                                                \
-        const auto result_ = (expression);                                              \
-        ASSERT_TRUE(result_.has_value()) << "err=" << error::toString(result_.error()); \
+#define ASSERT_RESULT_OK(expression)                                                \
+    do {                                                                            \
+        const auto result_ = (expression);                                          \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_RESULT_OK(expression)                                                    \
-    do {                                                                                \
-        const auto result_ = (expression);                                              \
-        EXPECT_TRUE(result_.has_value()) << "err=" << error::toString(result_.error()); \
+#define EXPECT_RESULT_OK(expression)                                                \
+    do {                                                                            \
+        const auto result_ = (expression);                                          \
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
-#define EXPECT_RESULT_ERROR(expression, expected_error) \
-    do {                                                \
-        const auto result_ = (expression);              \
-        ASSERT_FALSE(result_.has_value());              \
-        EXPECT_EQ(result_.error(), (expected_error));   \
+#define EXPECT_RESULT_ERROR(expression, expected_error)                        \
+    do {                                                                       \
+        const auto result_ = (expression);                                     \
+        ASSERT_FALSE(m5hal_test_support::resultCompleted(result_));            \
+        EXPECT_EQ(m5hal_test_support::resultError(result_), (expected_error)); \
     } while (false)
 
-#define ASSERT_RUN_RESULT(expression, expected_progress)                                \
-    do {                                                                                \
-        const auto result_ = (expression);                                              \
-        ASSERT_TRUE(result_.has_value()) << "err=" << error::toString(result_.error()); \
-        EXPECT_EQ(result_.value(), (expected_progress));                                \
+#define ASSERT_RUN_RESULT(expression, expected_progress)                            \
+    do {                                                                            \
+        const auto result_ = (expression);                                          \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(result_))                   \
+            << "err=" << error::toString(m5hal_test_support::resultError(result_)); \
+        EXPECT_EQ(m5hal_test_support::resultValue(result_), (expected_progress));   \
     } while (false)
 
 // Appends its id to a shared log on every call and returns a scripted

@@ -2,6 +2,7 @@
 #ifndef M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_HAL_I2C_I2C_INL
 #define M5_HAL_VARIANTS_FRAMEWORKS_ARDUINO_HAL_I2C_I2C_INL
 
+#include "../../../../../hal/v2/log.hpp"
 #include "i2c.hpp"
 #include "begin_result.hpp"
 #include "../../../../../hal/v2/bus/bus.hpp"
@@ -11,6 +12,37 @@
 #include <algorithm>
 #include <cstdint>
 #include <new>
+#include "../../../espidf/hal/i2c/master_stall_limit.hpp"
+#if defined(ESP_PLATFORM)
+#include <esp_idf_version.h>
+// Arduino-ESP32 selects the command-link driver below ESP-IDF 5.4.
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 4, 0)
+#define M5HAL_ARDUINO_I2C_LEGACY_DRIVER
+#endif
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<soc/i2c_reg.h>)
+#include <soc/i2c_reg.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<soc/i2c_caps.h>)
+#include <soc/i2c_caps.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<soc/soc_caps.h>)
+#include <soc/soc_caps.h>
+#endif
+// Older LL headers contain C-only inline bodies. Only new cores need their
+// clock-source enum; register masks suffice for the legacy timer range.
+#if defined(ESP_PLATFORM) && !defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && __has_include(<hal/i2c_ll.h>)
+#include <hal/i2c_ll.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<soc/soc.h>)
+#include <soc/soc.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<esp_clk_tree.h>)
+#include <esp_clk_tree.h>
+#endif
+#if defined(ESP_PLATFORM) && __has_include(<esp_private/esp_clk.h>)
+#include <esp_private/esp_clk.h>
+#endif
 
 #if __has_include(<Arduino.h>)
 #include <Arduino.h>
@@ -19,10 +51,98 @@
 
 #if defined(ARDUINO)
 
+#if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && !defined(I2C_TIME_OUT_REG_V) && !defined(I2C_TIME_OUT_VALUE_V)
+#error "Legacy I2C timeout register metadata is unavailable."
+#endif
+#if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && __has_include(<driver/i2c.h>)
+#include <driver/i2c.h>
+#include "../../../espidf/detail/esp_err_map.hpp"
+#endif
+#if defined(ARDUINO_ARCH_ESP8266)
+#include <PolledTimeout.h>
+#endif
+
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+#include <esp32-hal-i2c.h>
+#endif
+
 namespace m5::hal::v2::i2c {
 
 namespace {
 namespace impl_arduino {
+
+using arduino_i2c_capability_detail::HasTimeout;
+template <class Wire>
+void applyTimeout(Wire& wire, uint32_t milliseconds)
+{
+    if constexpr (HasTimeout<Wire>::value) {
+        wire.setTimeOut(static_cast<uint16_t>(milliseconds));
+    }
+}
+
+template <class Wire>
+class RestoreBorrowedTimeout {
+public:
+    RestoreBorrowedTimeout(Wire& wire, bool borrowed) : _wire{wire}, _restore{borrowed}
+    {
+        if constexpr (HasTimeout<Wire>::value && arduino_i2c_capability_detail::HasGetTimeout<Wire>::value) {
+            if (_restore) _saved = wire.getTimeOut();
+        }
+    }
+    ~RestoreBorrowedTimeout()
+    {
+        if constexpr (HasTimeout<Wire>::value && arduino_i2c_capability_detail::HasGetTimeout<Wire>::value) {
+            if (_restore) _wire.setTimeOut(_saved);
+        }
+    }
+
+private:
+    Wire& _wire;
+    bool _restore;
+    uint16_t _saved = 0;
+};
+
+uint32_t ownedSourceClockHz()
+{
+#if defined(ESP_PLATFORM) && !defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && \
+    __has_include(<esp_clk_tree.h>) && __has_include(<hal/i2c_ll.h>)
+    uint32_t hz = 0;
+    if (::esp_clk_tree_src_get_freq_hz(static_cast<soc_module_clk_t>(I2C_CLK_SRC_DEFAULT),
+                                       ESP_CLK_TREE_SRC_FREQ_PRECISION_APPROX, &hz) == ESP_OK)
+        return hz;
+#elif defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER)
+#if __has_include(<esp_private/esp_clk.h>) && SOC_I2C_SUPPORT_APB
+    return static_cast<uint32_t>(::esp_clk_apb_freq());
+#elif __has_include(<esp_private/esp_clk.h>) && SOC_I2C_SUPPORT_XTAL
+    return static_cast<uint32_t>(::esp_clk_xtal_freq());
+#elif SOC_I2C_SUPPORT_APB && defined(ARDUINO_ARCH_ESP32)
+    return ::getApbFrequency();
+#elif SOC_I2C_SUPPORT_XTAL && defined(XTAL_CLK_FREQ)
+    return XTAL_CLK_FREQ;
+#endif
+#endif
+    return 0;
+}
+
+#if defined(ESP_PLATFORM) && \
+    (defined(I2C_TIME_OUT_REG_V) || defined(I2C_TIME_OUT_VALUE_V) || defined(I2C_LL_MAX_TIMEOUT))
+stall_detail::HardwareLimits ownedStallLimits(uint32_t source_hz)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2)
+    constexpr bool exponent = false;
+#else
+    constexpr bool exponent = true;
+#endif
+#if defined(I2C_TIME_OUT_REG_V)
+    constexpr uint32_t maximum = I2C_TIME_OUT_REG_V;
+#elif defined(I2C_TIME_OUT_VALUE_V)
+    constexpr uint32_t maximum = I2C_TIME_OUT_VALUE_V;
+#else
+    constexpr uint32_t maximum = I2C_LL_MAX_TIMEOUT;
+#endif
+    return {source_hz, maximum, exponent};
+}
+#endif
 
 // Map TwoWire::endTransmission() return code to M5HAL error_t.
 // 0 = success, 1 = data too long, 2 = NACK on address, 3 = NACK on data,
@@ -86,6 +206,34 @@ void wireEnd(::TwoWire& wire)
 #endif
 }
 
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+// Arduino-ESP32 2.x/3.x expose the buffer members to derived classes.
+// A pointer to a base member can read the original object without a downcast.
+struct WireState : ::TwoWire {
+    static size_t capacity(const ::TwoWire& wire)
+    {
+        return wire.*(&WireState::rxBuffer) && wire.*(&WireState::txBuffer) ? wire.*(&WireState::bufferSize) : 0;
+    }
+
+    static bool controllerStarted(const ::TwoWire& wire)
+    {
+        return ::i2cIsInit(wire.*(&WireState::num));
+    }
+};
+#endif
+
+bool borrowedWireReady(const ::TwoWire& wire)
+{
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+    // Another object on the same controller can make i2cIsInit() true.
+    // A master begin also has to allocate this particular object's buffers.
+    return WireState::capacity(wire) != 0 && WireState::controllerStarted(wire);
+#else
+    (void)wire;
+    return true;
+#endif
+}
+
 bool ensureWireBufferCapacity(::TwoWire& wire)
 {
 #if defined(WIRE_HAS_BUFFER_SIZE)
@@ -101,6 +249,28 @@ bool ensureWireBufferCapacity(::TwoWire& wire)
 }  // namespace impl_arduino
 }  // namespace
 
+size_t Bus_arduino::txBufferCapacity() const
+{
+    if (!_owns_wire) {
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+        return _borrowed_capacity.load();
+#elif defined(WIRE_HAS_BUFFER_SIZE)
+        return 32u;
+#endif
+    }
+    return arduino_i2c_capability_detail::wireTxBufferLength();
+}
+
+size_t Bus_arduino::rxBufferCapacity() const
+{
+#if (defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)) || defined(WIRE_HAS_BUFFER_SIZE)
+    if (!_owns_wire) {
+        return txBufferCapacity();
+    }
+#endif
+    return arduino_i2c_capability_detail::wireRxBufferLength();
+}
+
 result_t<void> Bus_arduino::adoptBorrowedNative(
     ::TwoWire& wire, const IBusConfig& config,
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>& interner, bus::NativeToken token)
@@ -111,16 +281,20 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    if (!impl_arduino::borrowedWireReady(wire)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
     }
-    if (!impl_arduino::ensureWireBufferCapacity(wire)) {
-        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-    }
-    _config          = config;
-    _wire            = &wire;
+    _config = config;
+    _wire   = &wire;
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+    _borrowed_capacity = impl_arduino::WireState::capacity(wire);
+#endif
     _owns_wire       = false;
+    _stall_source_hz = 0;
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         _wire = nullptr;
@@ -133,6 +307,17 @@ result_t<void> Bus_arduino::adoptBorrowedNative(
 
 result_t<void> Bus_arduino::init(const IBusConfig& config)
 {
+#if ((defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266)) && defined(NO_GLOBAL_INSTANCES)) || \
+    (defined(ESP_PLATFORM) && defined(NO_GLOBAL_WIRE)) ||                                         \
+    (defined(ARDUINO_ARCH_ESP8266) && defined(NO_GLOBAL_TWOWIRE))
+    // The application can still pass its own native object to the explicit overload.
+    (void)config;
+    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+#else
+    if ((config.pin_scl < 0) != (config.pin_sda < 0)) {
+        // Either use the board defaults or specify both pins of the pair.
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     auto* wire = &Wire;
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
@@ -169,17 +354,23 @@ result_t<void> Bus_arduino::init(const IBusConfig& config)
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
 
-    _config          = config;
-    _wire            = wire;
-    _owns_wire       = true;
-    _last_freq       = 0;
-    _last_timeout_ms = 0xFFFFFFFFu;
-    auto initialized = markInitializationSucceeded(false);
+    _config    = config;
+    _wire      = wire;
+    _owns_wire = true;
+#if !defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER)
+    _stall_source_hz = impl_arduino::ownedSourceClockHz();
+#endif
+    _last_freq             = 0;
+    _last_timeout_ms       = 0;
+    _timeout_applied       = false;
+    _last_stretch_limit_us = 0;
+    auto initialized       = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         (void)teardown();
         return initialized;
     }
     return {};
+#endif
 }
 
 result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::TwoWire> policy)
@@ -187,19 +378,26 @@ result_t<void> Bus_arduino::init(const IBusConfig& config, native::Borrowed<::Tw
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    if (!impl_arduino::borrowedWireReady(policy.resource())) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     auto reset = teardown();
     if (!reset.has_value()) {
         return reset;
     }
-    if (!impl_arduino::ensureWireBufferCapacity(policy.resource())) {
-        return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
-    }
-    _config          = config;
-    _wire            = &policy.resource();
-    _owns_wire       = false;
-    _last_freq       = 0;
-    _last_timeout_ms = 0xFFFFFFFFu;
-    return markInitializationSucceeded(false);
+    _config = config;
+    _wire   = &policy.resource();
+#if defined(ARDUINO_ARCH_ESP32) && __has_include(<esp32-hal-i2c.h>)
+    _borrowed_capacity = impl_arduino::WireState::capacity(policy.resource());
+#endif
+    _owns_wire             = false;
+    _stall_source_hz       = 0;
+    _last_freq             = 0;
+    _last_timeout_ms       = 0;
+    _timeout_applied       = false;
+    _last_stretch_limit_us = 0;
+    auto initialized       = markInitializationSucceeded(false);
+    return initialized;
 }
 
 result_t<void> Bus_arduino::teardown(void)
@@ -215,10 +413,14 @@ result_t<void> Bus_arduino::teardown(void)
     if (_wire && _owns_wire) {
         impl_arduino::wireEnd(*_wire);
     }
-    _wire            = nullptr;
-    _owns_wire       = false;
-    _last_freq       = 0;
-    _last_timeout_ms = 0xFFFFFFFFu;
+    _wire                  = nullptr;
+    _borrowed_capacity     = 0;
+    _owns_wire             = false;
+    _stall_source_hz       = 0;
+    _last_freq             = 0;
+    _last_timeout_ms       = 0;
+    _timeout_applied       = false;
+    _last_stretch_limit_us = 0;
     return {};
 }
 
@@ -241,6 +443,9 @@ result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::TwoWir
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 
+    if (!impl_arduino::borrowedWireReady(policy.resource())) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
     const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&policy.resource()));
     auto identity          = bus::NativeIdentity::make(bus::NativeIdentityKind::ObjectAddress, {address});
     if (!identity.has_value()) {
@@ -296,47 +501,52 @@ result_t<std::shared_ptr<IBus>> NativeProvider_arduino<native::Borrowed<::TwoWir
     return std::static_pointer_cast<IBus>(acquired.value());
 }
 
+result_t<bus::WaitFor> Bus_arduino::maxStallLimit() const
+{
+    return fixedStallLimit(false);
+}
+
+result_t<bus::WaitFor> Bus_arduino::fixedStallLimit(bool empty_transfer) const
+{
+    if (!_owns_wire) {
+        // A borrowed Wire may have been configured outside this facade. Its
+        // clock and hardware timer cannot be inferred from setTimeOut().
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+#if defined(ESP_PLATFORM) && \
+    (defined(I2C_TIME_OUT_REG_V) || defined(I2C_TIME_OUT_VALUE_V) || defined(I2C_LL_MAX_TIMEOUT))
+#if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER)
+    (void)empty_transfer;
+    return stall_detail::maximumWait(impl_arduino::ownedStallLimits(impl_arduino::ownedSourceClockHz()));
+#else
+    // esp32-hal-i2c-ng.c creates devices with scl_wait_us=0
+    // (IDF's nominal 2000 us default), while zero-length writes use IDF probe's
+    // fixed 20000 us. Apply the actual SoC register quantization/truncation.
+    return stall_detail::fixedVendorWait(impl_arduino::ownedStallLimits(_stall_source_hz),
+                                         empty_transfer ? 20000u : 2000u);
+#endif
+#endif
+    (void)empty_transfer;
+    return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+}
+
 result_t<void> Bus_arduino::beginTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                                  const i2c::TransferDesc& desc, size_t tx_total, size_t rx_total)
 {
-    const auto& cfg = context.config;
+    context.runtime.ending = bus::EndState::NotRun;
+    const auto& cfg        = context.config;
     if (_wire == nullptr) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     // `Wire` drives 7-bit addressing only: reject a 10-bit request
     // instead of silently truncating the address (which would address
     // the wrong device). Same degradation as the espidf gen4 backend.
-    if (cfg.address_is_10bit || cfg.i2c_addr > 0x007Fu) {
+    if (cfg.freq == 0 || cfg.address > (cfg.address_is_10bit ? 0x03ffu : 0x007fu)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-
-    // Apply per-accessor parameters lazily: only call setClock / setTimeOut
-    // when the requested value differs from what was last issued. This mirrors
-    // the _last_freq pattern to avoid redundant Wire API calls.
-    //
-    // clampMasterClockHz() caps the clock to the I2C master peripheral's valid
-    // ceiling on ESP targets (the ceiling is 0 = disabled on non-ESP cores, so
-    // ports to other Arduino platforms are passed through untouched).
-    bool clamped        = false;
-    const uint32_t freq = clampMasterClockHz(cfg.freq, &clamped);
-    if (freq != _last_freq) {
-        if (clamped) {
-            M5_LIB_LOGW("I2C master clock %u Hz exceeds the peripheral ceiling; clamped to %u Hz",
-                        static_cast<unsigned>(cfg.freq), static_cast<unsigned>(freq));
-        }
-        _wire->setClock(freq);
-        _last_freq = freq;
+    if (cfg.address_is_10bit) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-#if defined(ESP_PLATFORM)
-    // arduino-esp32 TwoWire::setTimeOut() takes milliseconds, same unit as
-    // cfg.wire_timeout_ms. Not part of the portable Arduino Wire API — no
-    // other supported core (see _checker.hpp) has an equivalent, so
-    // wire_timeout_ms is a no-op there.
-    if (cfg.wire_timeout_ms != _last_timeout_ms) {
-        _wire->setTimeOut(static_cast<uint32_t>(cfg.wire_timeout_ms));
-        _last_timeout_ms = cfg.wire_timeout_ms;
-    }
-#endif
 
     // Preserve the tier-B default's staging state. No TwoWire transaction is
     // opened here: Source stall and Sink reserve failures must abort without
@@ -349,69 +559,128 @@ bool Bus_arduino::splitPrefixSupportedBackend(void) const
     return true;
 }
 
+result_t<void> Bus_arduino::prepareWire(const i2c::MasterAccessConfig& cfg, uint32_t stall_register)
+{
+    constexpr bool can_set     = impl_arduino::HasTimeout<::TwoWire>::value;
+    constexpr bool can_restore = arduino_i2c_capability_detail::HasGetTimeout<::TwoWire>::value;
+    const bool change_timeout  = can_set && (_owns_wire || can_restore);
+    bool clamped               = false;
+    const uint32_t freq        = clampMasterClockHz(cfg.freq, &clamped);
+    if (!_owns_wire || freq != _last_freq) {
+        if (clamped) {
+            M5HAL_LOGW("i2c", "I2C master clock %u Hz exceeds the peripheral ceiling; clamped to %u Hz",
+                       static_cast<unsigned>(cfg.freq), static_cast<unsigned>(freq));
+        }
+        _wire->setClock(freq);
+        _last_freq             = freq;
+        _last_stretch_limit_us = 0;
+    }
+#if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && __has_include(<driver/i2c.h>)
+    // The core can reset the timer in setClock(), and other Bus instances
+    // can change it on the same global Wire. Program it before each transfer.
+    if (stall_register != 0) {
+        const auto status = ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(
+            ::i2c_set_timeout(I2C_NUM_0, static_cast<int>(stall_register)), error::error_t::I2C_BUS_ERROR);
+        if (error::isError(status)) return m5::stl::make_unexpected(status);
+    }
+#elif defined(ARDUINO_ARCH_ESP8266)
+    (void)stall_register;
+    if (_owns_wire) {
+        // The ESP8266 Wire core implements stretching with a polled timer.
+        const uint32_t setting = std::min<uint32_t>(M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US,
+                                                    esp8266::polledTimeout::oneShotFastUs::timeMax());
+        if (_last_stretch_limit_us != setting) {
+            _wire->setClockStretchLimit(setting);
+            _last_stretch_limit_us = setting;
+        }
+    }
+#else
+    (void)stall_register;
+#endif
+    // Wire imposes a 16-bit completion deadline on started I/O. Use the
+    // largest supported window and report that backend limitation.
+    constexpr uint32_t timeout_ms = UINT16_MAX;
+    if (change_timeout && (!_owns_wire || !_timeout_applied || timeout_ms != _last_timeout_ms)) {
+        impl_arduino::applyTimeout(*_wire, timeout_ms);
+        _last_timeout_ms = timeout_ms;
+        _timeout_applied = _owns_wire;
+    }
+    return {};
+}
+
 result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                                       const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
                                                       data::ConstDataSpan tx, data::DataSpan rx)
 {
-    const auto& cfg = context.config;
-    (void)desc;
-
-    const size_t tx_capacity = arduino_i2c_capability_detail::wireTxBufferLength();
+    context.runtime.ending   = bus::EndState::NotRun;
+    const auto& cfg          = context.config;
+    const size_t tx_capacity = txBufferCapacity();
     if (prefix.size > tx_capacity || tx.size > tx_capacity - prefix.size) {
         return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
     }
-    // Reject before any write phase too: an oversized combined write/read
-    // must not send the register prefix and then fail locally.
-    if (rx.size > arduino_i2c_capability_detail::wireRxBufferLength()) {
+    if (rx.size > rxBufferCapacity()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-
-    const bool has_write = prefix.size > 0 || tx.size > 0;
-    if (has_write) {
-        _wire->beginTransmission(static_cast<uint8_t>(cfg.i2c_addr));
-
-        // beginTransmission only resets/fills the core-local TX buffer. If a
-        // supposedly in-range write is unexpectedly short, do NOT call
-        // endTransmission: that would turn local overflow into a partial
-        // device-visible write. The next beginTransmission resets the stale
-        // local buffer before reuse.
+    const bool has_write      = prefix.size > 0 || tx.size > 0;
+    const bool empty_transfer = !has_write && rx.size == 0;
+    auto requested            = desc.isIndependentProbe() ? std::nullopt : cfg.stall_limit;
+    uint32_t stall_register   = 0;
+    bool stall_degraded       = false;
+#if defined(M5HAL_ARDUINO_I2C_LEGACY_DRIVER) && __has_include(<driver/i2c.h>)
+    const auto source_hz = _owns_wire ? impl_arduino::ownedSourceClockHz() : 0;
+    if (source_hz != 0) {
+        const auto limits = impl_arduino::ownedStallLimits(source_hz);
+        if (!requested) requested = stall_detail::defaultRequest(limits);
+        auto setting = stall_detail::directSetting(limits, requested);
+        if (!setting.has_value()) return m5::stl::make_unexpected(setting.error());
+        stall_register = setting->register_value;
+    } else
+#endif
+    {
+        auto stall = stall_detail::fixedSetting(requested, fixedStallLimit(empty_transfer));
+        if (!stall.has_value()) return m5::stl::make_unexpected(stall.error());
+        stall_degraded = *stall;
+    }
+    const auto admission = bus::remainingWait(context.runtime, service::sharedNowUs());
+    if (!admission.forever() && admission.microseconds() == 0) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
+    impl_arduino::RestoreBorrowedTimeout<::TwoWire> restore{*_wire, !_owns_wire};
+    auto prepared = prepareWire(cfg, stall_register);
+    if (!prepared.has_value()) return prepared;
+    if (has_write || empty_transfer) {
+        _wire->beginTransmission(static_cast<uint8_t>(cfg.address));
+        // A short local write must not be flushed as a partial transaction.
         if ((prefix.size > 0 && _wire->write(prefix.data, prefix.size) != prefix.size) ||
             (tx.size > 0 && _wire->write(tx.data, tx.size) != tx.size)) {
             return m5::stl::make_unexpected(error::error_t::BUFFER_OVERFLOW);
         }
-
-        auto err = impl_arduino::mapWireEndTransmission(_wire->endTransmission(rx.size == 0 || !cfg.use_restart));
-        if (error::isError(err)) {
-            return m5::stl::make_unexpected(err);
-        }
-    } else if (rx.size == 0) {
-        // All-empty is the explicit probe shape.
-        _wire->beginTransmission(static_cast<uint8_t>(cfg.i2c_addr));
-        auto err = impl_arduino::mapWireEndTransmission(_wire->endTransmission(true));
-        if (error::isError(err)) {
-            return m5::stl::make_unexpected(err);
-        }
-        return {};
+        recordTimeoutDegradation(true, stall_degraded);
+        context.runtime.ending = bus::EndState::Unknown;
+        const bool stop        = rx.size == 0 || !cfg.use_restart;
+        const auto mapped      = impl_arduino::mapWireEndTransmission(_wire->endTransmission(stop));
+        if (error::isError(mapped)) return m5::stl::make_unexpected(mapped);
+        if (stop) context.runtime.ending = bus::EndState::Released;
+        if (rx.size == 0) return {};
     }
-
-    if (rx.size == 0) {
-        return {};
+    // A successful non-STOP write owns an unfinished transaction (and on
+    // ESP32 a core-internal lock). Admission is checked only before its begin;
+    // even if the interval expires now, requestFrom must finish read + STOP.
+    if (!has_write || !cfg.use_restart) {
+        recordTimeoutDegradation(true, stall_degraded);
     }
-
-    size_t got =
-        _wire->requestFrom(static_cast<uint8_t>(cfg.i2c_addr), static_cast<size_t>(rx.size), static_cast<size_t>(true));
+    context.runtime.ending = bus::EndState::Unknown;
+    // Some Wire cores offer both uint8_t and int overloads. An integer STOP
+    // argument avoids a bool-to-int promotion making that overload set ambiguous.
+    const size_t got = _wire->requestFrom(static_cast<uint8_t>(cfg.address), rx.size, static_cast<size_t>(true));
     if (got != rx.size) {
-        // Zero bytes back means the address byte was NACKed (no
-        // device answered); a partial count is a transfer that broke
-        // mid-read. Wire exposes no finer diagnostics than this.
         return m5::stl::make_unexpected(got == 0 ? error::error_t::I2C_NO_ACK : error::error_t::I2C_BUS_ERROR);
     }
+    context.runtime.ending = bus::EndState::Released;
     for (size_t i = 0; i < rx.size; ++i) {
-        int b = _wire->read();
-        if (b < 0) {
-            return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
-        }
-        rx.data[i] = static_cast<uint8_t>(b);
+        const int byte = _wire->read();
+        if (byte < 0) return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
+        rx.data[i] = static_cast<uint8_t>(byte);
     }
     return {};
 }
@@ -419,5 +688,7 @@ result_t<void> Bus_arduino::transferContiguousBackend(bus::OperationContext<i2c:
 }  // namespace m5::hal::v2::i2c
 
 #endif
+
+#undef M5HAL_ARDUINO_I2C_LEGACY_DRIVER
 
 #endif

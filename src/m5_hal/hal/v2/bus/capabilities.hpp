@@ -45,9 +45,11 @@ enum class BusFeature : uint8_t {
     // controllers that cannot issue a zero-length write (DesignWare-style
     // peripherals); their probe() returns UNSUPPORTED instead of silently
     // substituting a dummy transfer (see spec/design/i2c.md §probe path).
-    MasterProbe = 16,
+    MasterProbe                  = 16,
+    RetiredMasterWireTimeout     = 17,  // Reserved: old complete-transfer timeout meaning.
+    MasterStallLimitConfigurable = 18,  // Can configure one continuous I2C SCL stop.
     // Non-capability sentinel used to keep exhaustive wire tables in sync.
-    Count = 17,
+    Count = 19,
 };
 
 /*!
@@ -62,6 +64,8 @@ enum class BusLimit : uint8_t {
     MaxAtomicTxBytes         = 1,
     MaxAtomicRxBytes         = 2,
     MaxSlaveTransactionBytes = 3,
+    RetiredMaxWireTimeoutMs  = 4,  // Reserved; use I2C maxStallLimit() for the effective stall ceiling.
+    Count                    = 5,
 };
 
 namespace detail {
@@ -101,7 +105,7 @@ public:
     }
 
 private:
-    static constexpr uint8_t LIMIT_COUNT = 4;
+    static constexpr uint8_t LIMIT_COUNT = static_cast<uint8_t>(BusLimit::Count);
 
     uint32_t _features       = 0;
     uint32_t _present_limits = 0;
@@ -199,8 +203,7 @@ private:
 
 }  // namespace detail
 
-static_assert(sizeof(BusCapabilities) == 28, "BusCapabilities wire-independent value layout changed");
-static_assert(sizeof(BusCapabilities) <= 32, "BusCapabilities must remain a small bounded value");
+static_assert(sizeof(BusCapabilities) == 32, "BusCapabilities wire-independent value layout changed");
 static_assert(std::is_trivially_copyable<BusCapabilities>::value,
               "BusCapabilities must remain an allocation-free value snapshot");
 

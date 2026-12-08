@@ -196,8 +196,9 @@ protected:
     {
         return (_line == Line::SCL) ? _bus.masterReadScl() : _bus.masterReadSda();
     }
-    void _setPinModeEncoded(uint32_t, types::gpio_mode_t) override
+    result_t<void> _setPinModeEncoded(uint32_t, types::gpio_mode_t) override
     {
+        return {};
     }
     types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -301,7 +302,7 @@ public:
     ~SlaveEndpoint()
     {
         if (_accessor.inAccess()) {
-            (void)_accessor.endAccess(0);
+            (void)_accessor.endAccess(bus::WaitFor::ms(0));
         }
     }
 
@@ -326,15 +327,13 @@ public:
 private:
     void initBus(SlaveLineDriver& lines, uint8_t address, TxUnderrun tx_underrun = TxUnderrun::Fill)
     {
-        SlaveBusConfig cfg;
-        cfg.address     = address;
-        cfg.tx_underrun = tx_underrun;
-        auto r          = _bus.init(lines, cfg);
+        auto cfg = SlaveBusConfig{}.setAddress(address).setTxUnderrun(tx_underrun);
+        auto r   = _bus.init(lines, cfg);
         assert(r.has_value() && "SlaveEndpoint: init failed");
         (void)r;
         // Wire acceptance is scoped to the Access; open it for the endpoint's
         // lifetime so the address responds like a resident device.
-        auto begun = _accessor.beginAccess();
+        auto begun = _accessor.beginAccess(bus::WaitForever{});
         assert(begun.has_value() && "SlaveEndpoint: beginAccess failed");
         (void)begun;
     }

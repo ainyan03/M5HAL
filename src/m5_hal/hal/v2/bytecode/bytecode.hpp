@@ -8,6 +8,7 @@
 #include "../i2c/i2c.hpp"
 #include "../i2s/i2s.hpp"
 #include "../memory/allocator.hpp"
+#include "../pdm/pdm.hpp"
 #include "../spi/spi.hpp"
 #include "../types.hpp"
 #include "../uart/uart.hpp"
@@ -16,6 +17,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+namespace m5::hal::v2::remote {
+class Server;
+}
 
 // =============================================================================
 // Bytecode: a compact, self-describing instruction stream that drives the
@@ -70,6 +75,8 @@ enum class OpCode : uint8_t {
     BusCreate           = 0x92,  ///< [kind:1][bus_id:1][store_id:1][pin_config...] (critical) dynamic bus creation
     BusRelease          = 0x93,  ///< [kind:1][bus_id:1]                           (critical) dynamic bus teardown
     BusBeginTransaction = 0xB4,  ///< [kind:1][bus_id:1]                       (critical) CS assert
+    BusWait             = 0xB6,  ///< [kind:1][bus_id:1][forever:1][remaining_us:u64 LE] (critical)
+    ReportOutcome       = 0xC3,  ///< [operation:i8][ending:u8][ending_error:i8][stage:u8] (critical response)
     BusEndTransaction   = 0xB5,  ///< [kind:1][bus_id:1]                       (critical) CS deassert
 };
 
@@ -82,36 +89,20 @@ constexpr uint8_t kDiscardStoreId = 0xFF;
 constexpr size_t kMaxStoreSlots  = 8;  ///< Labeled response slots per runner.
 constexpr size_t kMaxBusBindings = 4;  ///< Registered accessors per bus kind.
 
-// ---- BusConfigure config payload layout (wire format) ---------------------
-//
-// Per-kind config blob sizes (the encoder's; decode is tolerant) and
-// the byte offsets of the u32-LE timeout fields inside each blob. The
-// offsets are the single source shared by `encodeConfig` (bytecode.inl)
-// and the server's prescan policy checks (`Server::prescan`,
-// remote.inl) — both reference these names, never raw numbers.
-// Lock-acquisition timeouts are NOT part of the wire format: they are a
-// call-context property of the host-side API, and the device
-// serves one session at a time, so its local bus locks are uncontended.
-// The timeouts that remain on the wire all bound real wire/driver time.
-constexpr size_t kI2CConfigSize  = 12;
-constexpr size_t kSPIConfigSize  = 14;
-constexpr size_t kUARTConfigSize = 20;
-constexpr size_t kI2SConfigSize  = 14;
-constexpr size_t kPDMConfigSize  = 10;
+// Public BusConfigure layout constants retain their existing names.
+constexpr size_t kI2CConfigSize  = bus::WireCodec<i2c::MasterAccessConfig>::kSize;
+constexpr size_t kSPIConfigSize  = bus::WireCodec<spi::MasterAccessConfig>::kSize;
+constexpr size_t kUARTConfigSize = bus::WireCodec<uart::AccessConfig>::kSize;
+constexpr size_t kI2SConfigSize  = bus::WireCodec<i2s::AccessConfig>::kSize;
+constexpr size_t kPDMConfigSize  = bus::WireCodec<pdm::AccessConfig>::kSize;
 
-constexpr size_t kI2CConfigWireTimeoutOffset       = 4;   ///< wire_timeout_ms
-constexpr size_t kUARTConfigFirstByteTimeoutOffset = 4;   ///< first_byte_timeout_ms
-constexpr size_t kUARTConfigInterByteTimeoutOffset = 8;   ///< inter_byte_timeout_ms
-constexpr size_t kUARTConfigWriteTimeoutOffset     = 12;  ///< write_timeout_ms
-constexpr size_t kI2SConfigWriteTimeoutOffset      = 4;   ///< write_timeout_ms
-constexpr size_t kI2SConfigReadTimeoutOffset       = 10;  ///< read_timeout_ms
-constexpr size_t kPDMConfigReadTimeoutOffset       = 4;   ///< read_timeout_ms
-
-static_assert(kI2CConfigWireTimeoutOffset + 4 <= kI2CConfigSize, "i2c timeout field must fit the config blob");
-static_assert(kUARTConfigWriteTimeoutOffset + 4 <= kUARTConfigSize, "uart timeout fields must fit the config blob");
-static_assert(kI2SConfigWriteTimeoutOffset + 4 <= kI2SConfigSize, "i2s timeout fields must fit the config blob");
-static_assert(kI2SConfigReadTimeoutOffset + 4 <= kI2SConfigSize, "i2s timeout fields must fit the config blob");
-static_assert(kPDMConfigReadTimeoutOffset + 4 <= kPDMConfigSize, "pdm timeout field must fit the config blob");
+constexpr size_t kI2CConfigStallOffset             = bus::WireCodec<i2c::MasterAccessConfig>::kStallOffset;
+constexpr size_t kUARTConfigFirstByteTimeoutOffset = bus::WireCodec<uart::AccessConfig>::kFirstByteTimeoutOffset;
+constexpr size_t kUARTConfigInterByteTimeoutOffset = bus::WireCodec<uart::AccessConfig>::kInterByteTimeoutOffset;
+constexpr size_t kUARTConfigWriteTimeoutOffset     = bus::WireCodec<uart::AccessConfig>::kWriteTimeoutOffset;
+constexpr size_t kI2SConfigWriteTimeoutOffset      = bus::WireCodec<i2s::AccessConfig>::kWriteTimeoutOffset;
+constexpr size_t kI2SConfigReadTimeoutOffset       = bus::WireCodec<i2s::AccessConfig>::kReadTimeoutOffset;
+constexpr size_t kPDMConfigReadTimeoutOffset       = bus::WireCodec<pdm::AccessConfig>::kReadTimeoutOffset;
 
 namespace detail {
 
@@ -135,6 +126,12 @@ struct RunnerBusBinding {
     bus::IBus* bus                      = nullptr;
     const RunnerBusOps* ops             = nullptr;
     uint32_t protocol_transaction_depth = 0;
+    bool spi_recovery_pending           = false;
+    bus::OperationRuntime pending_interval;
+    bool has_pending_interval         = false;
+    bool require_pending_interval     = false;
+    bool has_outcome                  = false;
+    bus::TransferResult<void> outcome = bus::TransferResult<void>::success(bus::EndState::NotRun);
 
     bool registered() const
     {
@@ -154,18 +151,13 @@ struct RunnerBusBinding {
         bus                        = nullptr;
         ops                        = nullptr;
         protocol_transaction_depth = 0;
+        spi_recovery_pending       = false;
+        has_pending_interval       = false;
+        require_pending_interval   = false;
+        has_outcome                = false;
+        outcome                    = bus::TransferResult<void>::success(bus::EndState::NotRun);
     }
 };
-
-// Canonical per-kind config-blob serializers (wire format). The packing
-// itself lives in bytecode.inl next to each decode counterpart; these
-// entry points exist so the remote host proxy reuses that single
-// definition instead of re-implementing the bit layout.
-void encodeConfig(uint8_t* dst, const i2c::MasterAccessConfig& cfg);
-void encodeConfig(uint8_t* dst, const spi::MasterAccessConfig& cfg);
-void encodeConfig(uint8_t* dst, const uart::AccessConfig& cfg);
-void encodeConfig(uint8_t* dst, const i2s::AccessConfig& cfg);
-void encodeConfig(uint8_t* dst, const pdm::AccessConfig& cfg);
 
 }  // namespace detail
 
@@ -255,6 +247,8 @@ public:
     m5::hal::v2::result_t<void> storeData(uint8_t store_id, data::ConstDataSpan bytes);
     m5::hal::v2::result_t<void> reportError(m5::hal::v2::error::error_t err, size_t offset);
     m5::hal::v2::result_t<void> reportComplete(m5::hal::v2::error::error_t status);
+    result_t<void> reportOutcome(const bus::TransferResult<void>& outcome);
+    result_t<void> busWait(types::bus_kind_t kind, uint8_t bus_id, bus::Wait remaining);
 
     /*! @brief Write the explicit script terminator (LenVar 0). */
     m5::hal::v2::result_t<void> end(void);
@@ -312,6 +306,7 @@ public:
     }
 
     m5::hal::v2::result_t<void> registerI2C(uint8_t bus_id, i2c::MasterAccessor& acc);
+    /// Each connection needs its own SPI accessor, even for a shared bus.
     m5::hal::v2::result_t<void> registerSPI(uint8_t bus_id, spi::MasterAccessor& acc);
     m5::hal::v2::result_t<void> registerUART(uint8_t bus_id, uart::Accessor& acc);
     m5::hal::v2::result_t<void> registerI2S(uint8_t bus_id, i2s::Accessor& acc);
@@ -471,6 +466,20 @@ public:
     void clearStored(void);
 
     /*! @brief True when the script carried a `ReportError` / `ReportComplete`. */
+    bool outcomeReported() const
+    {
+        return _outcome_reported;
+    }
+    const bus::TransferResult<void>& reportedOutcome() const
+    {
+        return _reported_outcome;
+    }
+    void setIntervalCap(bus::WaitFor cap)
+    {
+        _interval_cap = cap;
+        for (auto& binding : _bindings)
+            if (binding.registered()) binding.require_pending_interval = true;
+    }
     bool statusReported(void) const
     {
         return _status_reported;
@@ -504,15 +513,26 @@ public:
     bool hasBinding(types::bus_kind_t kind, uint8_t bus_id) const;
     /*! @brief Allocation-free capability snapshot of one registered Bus. */
     m5::hal::v2::result_t<bus::BusCapabilities> busCapabilities(types::bus_kind_t kind, uint8_t bus_id) const;
+    result_t<bus::WaitFor> i2cMaxStallLimit(uint8_t bus_id) const;
+    result_t<bus::Wait> pendingInterval(types::bus_kind_t kind, uint8_t bus_id) const;
+    bus::TransferResult<void> executionOutcome(error::error_t status) const;
     m5::hal::v2::result_t<void> streamTransferChunk(types::bus_kind_t kind, uint8_t bus_id, data::ConstDataSpan meta,
                                                     data::ConstDataSpan src, data::DataSpan dst, size_t& actual_tx_len,
-                                                    size_t& actual_rx_len);
+                                                    size_t& actual_rx_len,
+                                                    const bus::Wait* continuation_wait = nullptr);
     /*! @brief Read a later UART stream chunk using inter-byte timeout as its initial wait. */
-    m5::hal::v2::result_t<void> uartReadContinuationChunk(uint8_t bus_id, data::DataSpan dst, size_t& actual_rx_len);
+    m5::hal::v2::result_t<void> uartReadContinuationChunk(uint8_t bus_id, data::DataSpan dst, size_t& actual_rx_len,
+                                                          const bus::Wait* continuation_wait = nullptr);
 
     static constexpr size_t kMaxBindingSlots = 8;
 
 private:
+    friend class remote::Server;
+    spi::MasterAccessor* spiStreamAccessor(uint8_t bus_id) const;
+    result_t<spi::MasterAccessor*> startSpiStream(uint8_t bus_id, data::ConstDataSpan meta, data::Source& source,
+                                                  size_t tx_len, bool& owned_access);
+    bus::EndResult finishSpiStream(uint8_t bus_id, spi::MasterAccessor& accessor, error::error_t drain_error);
+
     struct Slot {
         uint8_t id = kDiscardStoreId;
         size_t len = 0;
@@ -524,6 +544,8 @@ private:
     m5::hal::v2::result_t<void> dispatch(uint8_t opcode, data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opDelay(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusConfigure(data::ConstDataSpan payload);
+    result_t<void> opBusWait(data::ConstDataSpan payload);
+    result_t<void> opReportOutcome(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusTransfer(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opBusStreamTransfer(data::ConstDataSpan payload);
     m5::hal::v2::result_t<void> opGpio(uint8_t opcode, data::ConstDataSpan payload);
@@ -569,6 +591,11 @@ private:
     void* _gpio_allowlist_ctx                = nullptr;
 
     Slot _slots[kMaxStoreSlots];
+    std::optional<bus::WaitFor> _interval_cap;
+    bool _outcome_reported                       = false;
+    bool _has_execution_outcome                  = false;
+    bus::TransferResult<void> _reported_outcome  = bus::TransferResult<void>::success(bus::EndState::NotRun);
+    bus::TransferResult<void> _execution_outcome = bus::TransferResult<void>::success(bus::EndState::NotRun);
     bool _status_reported                        = false;
     m5::hal::v2::error::error_t _reported_status = m5::hal::v2::error::error_t::OK;
     size_t _reported_offset                      = 0;

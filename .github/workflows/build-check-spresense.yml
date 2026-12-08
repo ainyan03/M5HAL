@@ -1,7 +1,7 @@
 # Sony SPRESENSE canonical Arduino build fence.
 #
 # SPRESENSE has no maintained official PlatformIO platform. Use Sony's pinned
-# board-manager package and compile the canonical examples/v2/BuildTest fixture.
+# board-manager package and compile the canonical test/v2/build_check fixture.
 name: build-check-spresense
 
 permissions:

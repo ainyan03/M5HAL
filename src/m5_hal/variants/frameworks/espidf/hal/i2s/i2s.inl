@@ -13,7 +13,7 @@
 #include <esp_err.h>
 #include <freertos/FreeRTOS.h>
 
-#include "../../../freertos/hal/runtime/time.hpp"
+#include "sdk_io.hpp"
 
 #include <cstdlib>
 
@@ -21,6 +21,8 @@ namespace m5::hal::v2::i2s {
 
 namespace {
 namespace impl_espidf {
+// Independent finite bound for internal termination bookkeeping.
+constexpr uint32_t kCleanupLockTimeoutMs = 1000;
 
 error::error_t mapEspErr(::esp_err_t err)
 {
@@ -42,11 +44,6 @@ detail_espidf_i2s::ChunkIoStatus classifyEspErr(::esp_err_t err)
 bool sameAccessConfig(const i2s::AccessConfig& a, const i2s::AccessConfig& b)
 {
     return a.sample_rate_hz == b.sample_rate_hz && a.bits_per_sample == b.bits_per_sample && a.channels == b.channels;
-}
-
-::TickType_t toTicks(uint32_t timeout_ms)
-{
-    return ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
 }
 
 // Clamped subtraction on an atomic byte counter (never underflows even if
@@ -271,7 +268,7 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<i2s::Acce
     if ((!tx && !rx) || (tx && _config.pin_dout < 0) || (rx && _config.pin_din < 0)) {
         return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    auto locked = _operation_mutex.lock(bus::remainingTimeout(context.runtime, runtime::millis()));
+    auto locked = _operation_mutex.lock(bus::remainingTimeout(context.runtime, service::sharedNowUs()));
     if (!locked.has_value()) {
         return m5::stl::make_unexpected(locked.error());
     }
@@ -300,27 +297,50 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<i2s::Acce
     return {};
 }
 
-result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context)
+result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime& runtime)
 {
-    auto* accessor = operationOwner(context);
-    auto& active   = context.runtime.mode == bus::OperationMode::Tx ? _active_tx_owner : _active_rx_owner;
-    auto locked    = _operation_mutex.lock(bus::remainingTimeout(context.runtime, runtime::millis()));
-    if (!locked.has_value()) {
-        bus::IAccessor* expected = accessor;
-        (void)active.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-        return m5::stl::make_unexpected(locked.error());
-    }
+    auto locked = _operation_mutex.lock(bus::remainingTimeout(runtime, service::sharedNowUs()));
+    if (!locked.has_value()) return locked;
     runtime::ScopedUnlock unlocker{_operation_mutex};
-
-    if (active.load(std::memory_order_acquire) != accessor) {
-        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
-    }
-    active.store(nullptr, std::memory_order_release);
     if (_active_tx_owner.load(std::memory_order_acquire) == nullptr &&
         _active_rx_owner.load(std::memory_order_acquire) == nullptr) {
         _operation_configured = false;
     }
     return {};
+}
+
+result_t<void> Bus_espidf::endOperationBackend(bus::OperationContext<i2s::AccessConfig>& context)
+{
+    auto result = [&]() -> result_t<void> {
+        auto* accessor = operationOwner(context);
+        auto& active   = context.runtime.mode == bus::OperationMode::Tx ? _active_tx_owner : _active_rx_owner;
+        auto locked    = _operation_mutex.lock(impl_espidf::kCleanupLockTimeoutMs);
+        if (!locked.has_value()) {
+            bus::IAccessor* expected = accessor;
+            (void)active.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            // The cleanup mutex is backend housekeeping, not caller I/O.
+            if (locked.error() == error::error_t::TIMEOUT_ERROR) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = locked.error();
+            }
+            return m5::stl::make_unexpected(locked.error());
+        }
+        runtime::ScopedUnlock unlocker{_operation_mutex};
+
+        if (active.load(std::memory_order_acquire) != accessor) {
+            return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+        }
+        active.store(nullptr, std::memory_order_release);
+        if (_active_tx_owner.load(std::memory_order_acquire) == nullptr &&
+            _active_rx_owner.load(std::memory_order_acquire) == nullptr) {
+            _operation_configured = false;
+        }
+        return {};
+    }();
+    if (context.runtime.ending != bus::EndState::Stuck) {
+        context.runtime.ending = result.has_value() ? bus::EndState::Released : bus::EndState::Unknown;
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +770,10 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
 
-    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.write_timeout_ms);
+    const auto sdk_timeout = detail_espidf_i2s::sdkIoTimeoutMs(cfg.write_timeout);
+    if (!sdk_timeout.has_value()) {
+        return m5::stl::make_unexpected(sdk_timeout.error());
+    }
 
     // Never leave the DMA on a partial frame: a frame-straddling resume would
     // desync the mono duplication / L/R swap pairing, and even on the plain
@@ -800,6 +823,9 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
         if (verdict.incomplete_frame && verdict.logical_accepted == 0) {
             return m5::stl::make_unexpected(error::error_t::IO_ERROR);
         }
+        if (err == ESP_ERR_TIMEOUT && verdict.logical_accepted == 0) {
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        }
         return bus::StreamChunkOutcome{verdict.logical_accepted, verdict.stop};
     };
 
@@ -807,7 +833,7 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
     // peek/advance ordering and the progress-vs-error policy; each chunk
     // callable reports the LOGICAL source bytes the DMA consumed. A
     // chunk-level timeout stops the drain: looping again would wait another
-    // full timeout window per chunk, exceeding the write_timeout_ms contract.
+    // full timeout window per chunk, exceeding the write_timeout contract.
     auto drained =
         bus::drainSourceStreaming(src, len, [&](data::ConstDataSpan span, size_t) -> result_t<bus::StreamChunkOutcome> {
             if (_expand_mono) {
@@ -822,8 +848,7 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
                 const size_t physical_request =
                     detail_espidf_i2s::duplicateMono16ToStereoPairs(bounce, span.data, samples);
                 size_t written_phys = 0;
-                esp_err_t mret =
-                    ::i2s_channel_write(_tx_handle, bounce, physical_request, &written_phys, timeout_ticks);
+                esp_err_t mret = ::i2s_channel_write(_tx_handle, bounce, physical_request, &written_phys, *sdk_timeout);
                 if (!complete_tx_frames(bounce, written_phys, physical_request, 4)) {
                     _tx_stream_broken.store(true, std::memory_order_relaxed);
                     return m5::stl::make_unexpected(error::error_t::IO_ERROR);
@@ -847,7 +872,7 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
                 // untouched).
                 detail_espidf_i2s::swapHalfwords(bounce, span.data, avail);
                 size_t written = 0;
-                esp_err_t sret = ::i2s_channel_write(_tx_handle, bounce, avail, &written, timeout_ticks);
+                esp_err_t sret = ::i2s_channel_write(_tx_handle, bounce, avail, &written, *sdk_timeout);
                 if (!complete_tx_frames(bounce, written, avail, 4)) {
                     _tx_stream_broken.store(true, std::memory_order_relaxed);
                     return m5::stl::make_unexpected(error::error_t::IO_ERROR);
@@ -860,7 +885,7 @@ result_t<size_t> Bus_espidf::writeBackend(bus::OperationContext<i2s::AccessConfi
                 return bus::StreamChunkOutcome{0, true};
             }
             size_t written = 0;
-            esp_err_t ret  = ::i2s_channel_write(_tx_handle, span.data, want, &written, timeout_ticks);
+            esp_err_t ret  = ::i2s_channel_write(_tx_handle, span.data, want, &written, *sdk_timeout);
             if (!complete_tx_frames(span.data, written, want, 2)) {
                 _tx_stream_broken.store(true, std::memory_order_relaxed);
                 return m5::stl::make_unexpected(error::error_t::IO_ERROR);
@@ -934,7 +959,10 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
         return drained.publicResult();
     }
 
-    const ::TickType_t timeout_ticks = impl_espidf::toTicks(cfg.read_timeout_ms);
+    const auto sdk_timeout = detail_espidf_i2s::sdkIoTimeoutMs(cfg.read_timeout);
+    if (!sdk_timeout.has_value()) {
+        return m5::stl::make_unexpected(sdk_timeout.error());
+    }
 
     // Never leave the stream on a partial physical frame: a phase shift would
     // swap the L/R slots (conversion paths) or turn every later sample into
@@ -997,7 +1025,7 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
     // reserve/commit ordering; each chunk callable reports the LOGICAL bytes
     // it filled into the lent span. A chunk-level timeout stops the drain:
     // looping again would wait another full timeout window per chunk,
-    // exceeding the read_timeout_ms contract.
+    // exceeding the read_timeout contract.
     auto drained = bus::drainSinkStreaming(
         _rx_drain_state, *localResources().memory, dst, len,
         [&](data::DataSpan span, size_t done) -> result_t<bus::StreamChunkOutcome> {
@@ -1013,7 +1041,7 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
                     return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
                 }
                 size_t read_phys = 0;
-                esp_err_t rret   = ::i2s_channel_read(_rx_handle, bounce, samples * 4, &read_phys, timeout_ticks);
+                esp_err_t rret   = ::i2s_channel_read(_rx_handle, bounce, samples * 4, &read_phys, *sdk_timeout);
                 if (!complete_rx_frames(bounce, read_phys, samples * 4, 4)) {
                     return reject_rx_integrity(done);
                 }
@@ -1047,7 +1075,7 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
                     return bus::StreamChunkOutcome{0, true};  // less than one whole frame of room
                 }
                 size_t read_bytes = 0;
-                esp_err_t sret    = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, timeout_ticks);
+                esp_err_t sret    = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, *sdk_timeout);
                 if (!complete_rx_frames(span.data, read_bytes, want, 4)) {
                     return reject_rx_integrity(done);
                 }
@@ -1068,7 +1096,7 @@ result_t<size_t> Bus_espidf::readBackend(bus::OperationContext<i2s::AccessConfig
                 return bus::StreamChunkOutcome{0, true};  // less than one whole sample of room
             }
             size_t read_bytes = 0;
-            esp_err_t ret     = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, timeout_ticks);
+            esp_err_t ret     = ::i2s_channel_read(_rx_handle, span.data, want, &read_bytes, *sdk_timeout);
             if (!complete_rx_frames(span.data, read_bytes, want, 2)) {
                 return reject_rx_integrity(done);
             }

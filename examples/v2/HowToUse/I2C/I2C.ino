@@ -4,35 +4,36 @@
 //
 // Minimal I2C Bus / Accessor sketch. It does not assume a specific sensor:
 // the sketch scans the bus, uses the first responding device, then demonstrates
-// probe, readRegister, burst read, and ScopedAccess.
+// probe, readRegister8, burst read, ScopedAccess, and write-wait-read.
 //
 // Pin defaults match M5Stack Core (Basic / Gray / Fire) style wiring:
 //   SDA=21, SCL=22
 //
-// i2c::BusConfig is portable: it describes wiring and bus semantics, not a
-// provider-specific handle. The build's selected I2C provider implements it.
-// To select the software (bit-bang) provider explicitly, build with
-// -DM5HAL_CONFIG_VARIANT_I2C=M5HAL_V2_VARIANT_ID_FRAMEWORK_SOFTWARE.
+// The portable BusConfig uses the build's selected I2C provider.
+// The default POSIX configuration has no physical local I2C adapter.
 //
-// Shared-owner model: acquire() interns the wiring and returns an owning
-// shared_ptr. The registry retains only a weak reference. Two acquires of the
-// same pins return the SAME instance (one
-// physical bus, one lock), so a board-support layer and user code cooperate
-// instead of fighting over the wire. The handle is always
-// shared_ptr<i2c::IBus>. (You can still own a bus yourself with
-// `i2c::Bus bus; bus.init(cfg)` and pass it by reference — see README.)
+// acquire() returns a shared owner of the M5HAL bus. Keep it alive while
+// using the bus.
 // =============================================================================
 
-#include <Arduino.h>
+#if !defined(ARDUINO) && defined(ESP_PLATFORM)
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
 #include <M5HAL_v2.hpp>
-#include <Wire.h>
 
 #include <memory>
 
 namespace m5hal = m5::hal::v2;
 
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+constexpr int PIN_SDA = 8;
+constexpr int PIN_SCL = 9;
+#else
 constexpr int PIN_SDA = 21;
 constexpr int PIN_SCL = 22;
+#endif
 
 // Register constants keep the intended register-address width visible.
 static constexpr uint8_t REG_PROBE_R  = 0x00;
@@ -49,18 +50,16 @@ std::shared_ptr<m5hal::i2c::IBus> i2c_bus;
 
 static void printError(const char* label, m5hal::error::error_t error)
 {
-    Serial.printf("%s failed: %s (%d)\n", label, m5hal::error::toString(error), static_cast<int>(error));
+    M5HAL_LOGE("app", "%s failed: %s (%d)", label, m5hal::error::toString(error), static_cast<int>(error));
 }
-
-// -------------------------------------------------------------------------
 
 static uint16_t scanFirst(m5hal::i2c::IBus& bus)
 {
-    Serial.println("I2C scan:");
+    m5hal::console::print("I2C scan:\n");
     uint16_t found = 0xFFFF;
     for (uint16_t addr = 0x08; addr < 0x78; ++addr) {
         if (bus.probe(addr).has_value()) {
-            Serial.printf("  found device at 0x%02X\n", addr);
+            m5hal::console::printf("  found device at 0x%02X\n", addr);
             if (found == 0xFFFF) {
                 found = addr;
             }
@@ -73,12 +72,12 @@ static uint16_t scanFirst(m5hal::i2c::IBus& bus)
 
 static void demoReadRegister(m5hal::i2c::MasterAccessor& dev)
 {
-    auto v = dev.readRegister(REG_PROBE_R);  // 1-byte register-address default
+    auto v = dev.readRegister8(REG_PROBE_R);  // 1-byte register-address default
     if (!v.has_value()) {
-        printError("readRegister(REG_PROBE_R)", v.error());
+        printError("readRegister8(REG_PROBE_R)", v.error());
         return;
     }
-    Serial.printf("register 0x00 = 0x%02X\n", v.value());
+    m5hal::console::printf("register 0x00 = 0x%02X\n", v.value());
 }
 
 // -------------------------------------------------------------------------
@@ -91,46 +90,70 @@ static void demoBurstRead(m5hal::i2c::MasterAccessor& dev)
         printError("burst read", r.error());
         return;
     }
-    Serial.printf("registers 0x00..0x03 = %02X %02X %02X %02X\n", buf[0], buf[1], buf[2], buf[3]);
+    m5hal::console::printf("registers 0x00..0x03 = %02X %02X %02X %02X\n", buf[0], buf[1], buf[2], buf[3]);
 }
 
 // -------------------------------------------------------------------------
 
 static void demoScopedAccess(m5hal::i2c::MasterAccessor& dev)
 {
-    // Pass an explicit lock budget when you can handle the timeout;
-    // omitting it means "wait forever" (handy, but be deliberate).
-    m5hal::bus::ScopedAccess scope{dev, 100};
-    if (scope.has_error()) {
+    // The device configuration supplies the wait for acquiring the bus.
+    m5hal::bus::ScopedAccess scope{dev};
+    if (!scope.has_value()) {
         printError("ScopedAccess", scope.error());
         return;
     }
     // These two transfers run while the bus lock is held.
-    auto a = dev.readRegister(REG_PROBE_R);
-    auto b = dev.readRegister(REG_PROBE_R2);
+    auto a = dev.readRegister8(REG_PROBE_R);
+    auto b = dev.readRegister8(REG_PROBE_R2);
     if (a.has_value() && b.has_value()) {
-        Serial.printf("atomic read: 0x%02X 0x%02X\n", a.value(), b.value());
+        m5hal::console::printf("atomic read: 0x%02X 0x%02X\n", a.value(), b.value());
+    }
+    auto ended = scope.finish();
+    if (!ended.has_value()) {
+        printError("ScopedAccess finish", ended.error());
     }
 }  // scope destructor unlocks the bus
 
 // -------------------------------------------------------------------------
 
+// Some devices need time between selecting a register (or sending a command)
+// and reading the result, e.g. a measurement that takes a few milliseconds.
+// readRegister() cannot wait in between, so write, wait, and read as three
+// calls. The STOP after write lets other tasks use the bus while we wait.
+static void demoWriteWaitRead(m5hal::i2c::MasterAccessor& dev)
+{
+    const uint8_t reg = REG_PROBE_R;
+    auto w            = dev.write(&reg, 1);  // ends with STOP
+    if (!w.has_value()) {
+        printError("write", w.error());
+        return;
+    }
+    m5hal::runtime::delayMs(10);  // the device's conversion / preparation time
+    uint8_t buf[2] = {};
+    auto r         = dev.read(buf, sizeof(buf));
+    if (!r.has_value()) {
+        printError("read", r.error());
+        return;
+    }
+    m5hal::console::printf("write-wait-read: %02X %02X\n", buf[0], buf[1]);
+}
+
+// -------------------------------------------------------------------------
+
 void setup()
 {
-    Serial.begin(115200);
-    delay(500);
+    (void)m5hal::console::begin();
+    m5hal::runtime::delayMs(500);
 
-    Serial.println("M5HAL HowToUseI2C");
-    Serial.printf("pins: SDA=%d SCL=%d freq=%u\n", PIN_SDA, PIN_SCL,
-                  static_cast<unsigned>(M5HAL_EXAMPLE_I2C_FREQUENCY_HZ));
+    m5hal::console::print("M5HAL HowToUseI2C\n");
+    m5hal::console::printf("pins: SDA=%d SCL=%d freq=%u\n", PIN_SDA, PIN_SCL,
+                           static_cast<unsigned>(M5HAL_EXAMPLE_I2C_FREQUENCY_HZ));
 
-    // Tag-typed pins: either order is correct (no swapped-pin accidents).
-    // The portable BusConfig uses the provider selected by this build.
-    m5hal::i2c::BusConfig bus_cfg{m5hal::i2c::Scl{PIN_SCL}, m5hal::i2c::Sda{PIN_SDA}};
-
-    // Acquire the interned bus. This shared handle owns its lifetime.
+    auto bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(PIN_SCL).setPinSda(PIN_SDA);
+    // To share Wire with another library, call Wire.begin() before acquire(bus_cfg, m5hal::native::borrowed(Wire)).
     auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
-    if (!acquired) {
+    if (!acquired.has_value()) {
         printError("Bus acquire", acquired.error());
         return;
     }
@@ -138,25 +161,59 @@ void setup()
 
     auto addr = scanFirst(*i2c_bus);
     if (addr == 0xFFFF) {
-        Serial.println("No I2C device found, abort.");
+        m5hal::console::print("No I2C device found, abort.\n");
         return;
     }
-    Serial.printf("Using device at 0x%02X for demo.\n", addr);
+    m5hal::console::printf("Using device at 0x%02X for demo.\n", addr);
 
-    m5hal::i2c::MasterAccessConfig acc_cfg;
-    acc_cfg.i2c_addr        = addr;
-    acc_cfg.freq            = M5HAL_EXAMPLE_I2C_FREQUENCY_HZ;
-    acc_cfg.wire_timeout_ms = 100;
+    // Give up if another task keeps the shared bus for more than 1 ms.
+    auto acc_cfg = m5hal::i2c::MasterAccessConfig{}
+                       .setLockWait(m5hal::bus::WaitFor::ms(1))
+                       .setAddress(addr)
+                       .setFreq(M5HAL_EXAMPLE_I2C_FREQUENCY_HZ);
+    // readRegister() joins the register write and the read with a repeated
+    // START by default. For a device that needs STOP + START between them,
+    // call acc_cfg.setUseRestart(false).
     m5hal::i2c::MasterAccessor dev{i2c_bus, acc_cfg};  // co-owns the acquired bus
 
     demoReadRegister(dev);
     demoBurstRead(dev);
     demoScopedAccess(dev);
+    demoWriteWaitRead(dev);
 
-    Serial.println("HowToUseI2C done.");
+    m5hal::console::print("HowToUseI2C done.\n");
 }
 
 void loop()
 {
-    delay(1000);
+    m5hal::runtime::delayMs(1000);
 }
+
+#if !defined(ARDUINO) && defined(ESP_PLATFORM)
+extern "C" {
+void loopTask(void*)
+{
+    setup();
+    for (;;) {
+        loop();
+    }
+}
+
+void app_main()
+{
+    constexpr auto loop_core = portNUM_PROCESSORS > 1 ? 1 : 0;
+    if (xTaskCreatePinnedToCore(loopTask, "loopTask", 8192, nullptr, 1, nullptr, loop_core) != pdPASS) {
+        (void)m5hal::console::begin();
+        printError("xTaskCreatePinnedToCore", m5hal::error::error_t::OUT_OF_RESOURCE);
+    }
+}
+}
+#elif M5HAL_FRAMEWORK_HAS_POSIX
+int main()
+{
+    setup();
+    for (;;) {
+        loop();
+    }
+}
+#endif

@@ -121,7 +121,7 @@ result_t<void> SlaveBus_espidf::init(const i2c::SlaveBusConfig& cfg)
 bus::CloseOutcome SlaveBus_espidf::teardownBackend(void)
 {
     if (_queued_active && _queued_accessor != nullptr && _queued_context != nullptr) {
-        (void)endOperationBackend(*_queued_context);
+        (void)endOperationBackend(*_queued_context, _queued_context->runtime);
     }
     if (_intr != nullptr) {
         if (_hw != nullptr) {
@@ -314,7 +314,8 @@ result_t<void> SlaveBus_espidf::beginRegMapOperationBackend(bus::OperationContex
     return {};
 }
 
-result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context)
+result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+                                                          const bus::OperationRuntime& close_budget)
 {
     bool hard_stopped = false;
     portENTER_CRITICAL_SAFE(&_mux);
@@ -329,7 +330,7 @@ result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<
     ::i2c_ll_update(_hw);
     portEXIT_CRITICAL_SAFE(&_mux);
 
-    hard_stopped = waitBusIdleWithinBudget(context);
+    hard_stopped = waitBusIdleWithinBudget(close_budget);
 
     portENTER_CRITICAL_SAFE(&_mux);
     ::i2c_ll_disable_intr_mask(_hw, I2C_LL_INTR_MASK);
@@ -350,14 +351,15 @@ result_t<void> SlaveBus_espidf::endRegMapOperationBackend(bus::OperationContext<
     return {};
 }
 
-result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context)
+result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+                                                    const bus::OperationRuntime& close_budget)
 {
     auto& accessor = operationOwner(context);
     if (_regmap_active) {
         if (_isr_binding_owner != &accessor) {
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
-        return endRegMapOperationBackend(context);
+        return endRegMapOperationBackend(context, close_budget);
     }
     const uint32_t generation = context.runtime.generation;
     uint32_t dropped_rx       = 0;
@@ -375,7 +377,7 @@ result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::S
     ::i2c_ll_update(_hw);
     portEXIT_CRITICAL_SAFE(&_mux);
 
-    hard_stopped = waitBusIdleWithinBudget(context);
+    hard_stopped = waitBusIdleWithinBudget(close_budget);
 
     portENTER_CRITICAL_SAFE(&_mux);
     ::i2c_ll_disable_intr_mask(_hw, I2C_LL_INTR_MASK);
@@ -459,7 +461,7 @@ result_t<void> SlaveBus_espidf::endOperationBackend(bus::OperationContext<i2c::S
     bool abort_error = false;
     for (;;) {
         if (_queued_bridge.workerTryQuiesce(generation)) break;
-        const uint32_t remaining = bus::remainingTimeout(context.runtime, runtime::millis());
+        const uint32_t remaining = bus::remainingTimeout(close_budget, service::sharedNowUs());
         if (remaining == 0) {
             forced      = true;
             abort_error = !stopQueuedProducerAndQuiesce(generation).has_value();

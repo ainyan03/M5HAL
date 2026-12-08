@@ -74,7 +74,9 @@ private:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override;
+    result_t<void> endRemoteTransaction(bus::OperationRuntime& runtime, bool recovering = false);
     result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
                                    const spi::TransferDesc& desc, data::Source* src, size_t tx_len, data::Sink* dst,
                                    size_t rx_len) override;

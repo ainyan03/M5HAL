@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <m5_hal/hal/v2/i2c/slave_frame.hpp>
 
@@ -15,10 +16,11 @@ using namespace m5::hal::v2;
 using namespace m5::hal::v2::i2c;
 using error::error_t;
 
-#define ASSERT_OK(expression)                                                               \
-    do {                                                                                    \
-        auto segment_result = (expression);                                                 \
-        ASSERT_TRUE(segment_result.has_value()) << error::toString(segment_result.error()); \
+#define ASSERT_OK(expression)                                                    \
+    do {                                                                         \
+        auto segment_result = (expression);                                      \
+        ASSERT_TRUE(m5hal_test_support::resultCompleted(segment_result))         \
+            << error::toString(m5hal_test_support::resultError(segment_result)); \
     } while (false)
 
 TEST(I2cSlaveFrame, ExactSegmentTypeAndFlagsRemainPlain)

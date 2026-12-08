@@ -28,14 +28,18 @@ public:
     result_t<void> setConfig(const SlaveAccessConfig& config);
     ISlaveBus& getBus() const;
 
-    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    /*! @brief Start reception with one lock attempt. A contended lock returns BUSY. */
+    result_t<void> beginAccess();
+    /*! @brief Start reception with a shared budget for the lock and backend preparation. */
+    result_t<void> beginAccess(bus::Wait wait);
+    result_t<void> endAccess();
+    result_t<void> endAccess(bus::Wait wait);
     bool inAccess() const;
 
     result_t<size_t> write(data::ConstDataSpan src);
-    result_t<size_t> read(data::DataSpan dst);
-    size_t readable() const;
-    size_t writable() const;
+    [[nodiscard]] result_t<size_t> read(data::DataSpan dst);
+    [[nodiscard]] size_t readable() const;
+    [[nodiscard]] size_t writable() const;
 
     slave::FrameSinkView txFrames();
     I2cFrameSourceView rxFrames();
@@ -62,6 +66,7 @@ public:
     slave::SlaveEventEndpoint& backendEvents();
 
 private:
+    result_t<void> _beginAccess(std::optional<bus::Wait> wait);
     static slave::SlaveEventInfo probeEventLevel(void* user, uint32_t generation);
 
     bus::OperationContext<SlaveAccessConfig> context_;

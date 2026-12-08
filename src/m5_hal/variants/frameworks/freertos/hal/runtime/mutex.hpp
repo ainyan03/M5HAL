@@ -40,7 +40,12 @@ public:
         if (_handle == nullptr) {
             return ::m5::stl::make_unexpected(::m5::hal::v2::error::error_t::INVALID_STATE);
         }
-        if (xSemaphoreTake(_handle, ::m5::hal::v2::detail::timeoutMsToTicksRoundUp(timeout_ms)) != pdTRUE) {
+        const auto ticks = ::m5::hal::v2::detail::delayMsToTicksAtLeast(timeout_ms);
+        // A finite request must not become the semaphore's infinite sentinel.
+        if (timeout_ms != ::m5::hal::v2::detail::kTimeoutForeverU32 && ticks == portMAX_DELAY) {
+            return ::m5::stl::make_unexpected(::m5::hal::v2::error::error_t::UNSUPPORTED);
+        }
+        if (xSemaphoreTake(_handle, ticks) != pdTRUE) {
             return ::m5::stl::make_unexpected(::m5::hal::v2::error::error_t::TIMEOUT_ERROR);
         }
         return {};

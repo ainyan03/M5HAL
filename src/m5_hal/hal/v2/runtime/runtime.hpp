@@ -30,6 +30,7 @@ M5HAL_INLINE_V2 namespace v2
       uint32_t micros(void);        // wall-clock µs since start, wraps
       void     delayMs(uint32_t);   // at least ms; yields the task
       void     delayUs(uint32_t);   // busy-wait precision, short delays
+      // Internal OS boundary retains integer milliseconds.
       class    Mutex;               // result_t<void> lock(uint32_t timeout_ms);
                                     // result_t<void> unlock();
       class    Task;                // result_t<void> start(entry_fn_t, void*, ...);
@@ -52,8 +53,11 @@ M5HAL_INLINE_V2 namespace v2
   notify can occur. Full contract: spec/design/runtime.md.
 
   Mutex semantics: `lock` waits up to timeout_ms and returns success
-  when acquired or TIMEOUT_ERROR when the budget expires; 0 = immediate try-lock,
-  `types::TIMEOUT_FOREVER` = block until acquired (the stub fake is
+  when acquired or TIMEOUT_ERROR when the budget expires. FreeRTOS returns
+  UNSUPPORTED when a finite wait reaches the tick sentinel and INVALID_STATE
+  when the mutex has no handle. A POSIX lock failure can return IO_ERROR.
+  Zero is an immediate try-lock. `types::TIMEOUT_FOREVER` blocks until
+  acquired (the stub fake is
   the documented exception: with no second task to release the lock
   it returns TIMEOUT_ERROR immediately instead of hanging). Non-recursive:
   re-lock by the owning task is a contract violation. `unlock` must be
@@ -76,7 +80,8 @@ M5HAL_INLINE_V2 namespace v2
   currentTaskId semantics: returns an opaque `void*` identifying the
   calling task/thread. The only defined operation is same-value
   comparison (never dereference it); it never returns null in a running
-  task context. It follows the RUNTIME_TASK winner so the id matches the
+  task context. A null value outside a running task is unknown, not an
+  identity: ownership comparisons must skip it. It follows the RUNTIME_TASK winner so the id matches the
   task runtime::Task creates (FreeRTOS handle / posix thread_local
   address). The stub returns a single fixed id, consistent with its
   single-task fake — code that needs to distinguish tasks (e.g. the

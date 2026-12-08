@@ -6,8 +6,9 @@
 ## 概要
 
 M5HAL は M5 製品向けの HAL (ハードウェア抽象化レイヤ) です。安定した
-**v0 API** は既存 ESP32 コード向けの既定動作を維持します。**v2 API** は
-開発中の新設計 API であり、`<M5HAL_v2.hpp>` による明示的な opt-in で利用します。
+**v0 API** は既存 ESP32 コード向けの既定動作を維持します。新しいコードでは
+`<M5HAL_v2.hpp>` を使って **v2 API** を明示的に選択してください。v2 は開発中で、
+互換性が変わることがあります。[安定性方針](spec/stability.md)を参照してください。
 
 <!-- pair: requirements -->
 ## 動作要件
@@ -72,20 +73,19 @@ std::shared_ptr<m5hal::i2c::IBus> i2c_bus;
 
 void setup()
 {
-    m5hal::i2c::BusConfig bus_cfg{
-        m5hal::i2c::Scl{22}, m5hal::i2c::Sda{21}};
+    m5hal::i2c::BusConfig bus_cfg = m5hal::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
 
     auto acquired = m5hal::M5_Hal.I2C.acquire(bus_cfg);
-    if (!acquired) return;
+    if (!acquired.has_value()) return;
     i2c_bus = acquired.value();
 
-    m5hal::i2c::MasterAccessConfig dev_cfg;
-    dev_cfg.i2c_addr = 0x76;
-    dev_cfg.freq = 100000;
+    auto dev_cfg = m5hal::i2c::MasterAccessConfig{}
+        .setAddress(0x76)
+        .setFreq(100000);
 
     m5hal::i2c::MasterAccessor dev{i2c_bus, dev_cfg};
-    auto value = dev.readRegister(0x00);
-    if (!value) return;
+    auto value = dev.readRegister8(0x00);
+    if (!value.has_value()) return;
     // value.value() を使う。
 }
 
@@ -98,6 +98,16 @@ handle ではありません。既存 native object を使う場合は caller �
 [`I2C example`](examples/v2/HowToUse/I2C/)、ownership、locking、transfer、lifetime
 の契約は [`Bus / Accessor 仕様`](spec/design/bus_accessor.md) を参照してください。
 
+表示とレベル付きログをプラットフォーム既定の出力先で有効にするには
+`m5hal::console::begin()` を呼びます。出力先の変更と診断は
+[コンソールとログ](spec/design/console_log.md)を参照してください。
+
+通信はデータの授受結果を `result_t<T>` で返します。`bus::ScopedAccess` で確保した区間を使う前に
+`has_value()` を確認し、取得失敗は `error()`、終了時の後始末は `finish()` の結果で確認します。
+単発の通信が返すのはデータの授受結果です。後始末でバスが使用不能になった場合、次の取得で回復を試みます。
+`lock_wait` はデバイスの確保待ちを設定します。I/O の待ち、I2C の SCL 停止許容、slave の受付終了には
+それぞれ別の設定があります。
+
 <!-- pair: generations -->
 ## API 世代とエントリヘッダ
 
@@ -108,7 +118,7 @@ API 世代とリリース番号は別の概念です。v0 は安定した旧世�
 |---|---|---|
 | `<M5HAL.hpp>` | 既定で v0 | 既存 source との互換性 |
 | `<M5HAL_v0.hpp>` | `m5::hal::*` (v0) | v0 の明示選択 |
-| `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | v2 の明示選択 |
+| `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | 新しいコード |
 
 非 ESP Arduino target は v2 専用です。v0 対応 target では v0 と v2 の
 エントリヘッダを同じ翻訳単位に含められますが、ファイルごとに一方を選ぶ方が

@@ -50,8 +50,8 @@ private:
 // Factories injected into the test BusView. The hardware factory plays the role
 // espidf fills in a real build; the software factory plays the always-present
 // bit-bang fallback. Neither touches GPIO (this test is about allocation).
-v2::spi::IBus* fakeSwFactory(const v2::bus::LocalResourceContext& /*resources*/,
-                             const v2::spi::LogicalBusConfig& /*logical*/)
+v2::result_t<v2::spi::IBus*> fakeSwFactory(const v2::bus::LocalResourceContext& /*resources*/,
+                                           const v2::spi::LogicalBusConfig& /*logical*/)
 {
     return new (std::nothrow) FakeBackend(v2::types::backend_kind_t::Software, -1);
 }
@@ -64,7 +64,7 @@ v2::spi::IBus* fakeHwFactory(const v2::bus::LocalResourceContext& /*resources*/,
 v2::spi::LogicalBusConfig req(v2::types::gpio_number_t clk, v2::types::gpio_number_t mosi,
                               v2::types::gpio_number_t miso, v2::types::AllocationIntent intent)
 {
-    return v2::spi::LogicalBusConfig{v2::spi::Clk{clk}, v2::spi::Mosi{mosi}, v2::spi::Miso{miso}, intent};
+    return v2::spi::LogicalBusConfig{}.setPinClk(clk).setPinMosi(mosi).setPinMiso(miso).setIntent(intent);
 }
 
 constexpr auto kHw = v2::types::backend_kind_t::Hardware;
@@ -200,7 +200,7 @@ TEST(SpiBusIntent, ExternalClaimSurvivesCommitAndMasterAutoAvoidsIt)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::automatic()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses();
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
     EXPECT_EQ(bus.value()->backendKind(), kHw);
     EXPECT_EQ(bus.value()->controllerId(), 1);
@@ -214,7 +214,7 @@ TEST(SpiBusIntent, MasterRequireClaimedControllerFailsOutOfResource)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireController(0)));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses();
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_FALSE(committed.has_value());
     EXPECT_EQ(committed.error(), v2::error::error_t::OUT_OF_RESOURCE);
 }
@@ -229,7 +229,7 @@ TEST(SpiBusIntent, ReleaseClaimedControllerAllowsMasterToUseIt)
 
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireController(0)));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto committed = h.view.commitBuses();
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitForever{});
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
     EXPECT_EQ(bus.value()->backendKind(), kHw);
     EXPECT_EQ(bus.value()->controllerId(), 0);
@@ -241,11 +241,12 @@ TEST(SpiBusIntent, MisoLessWiringIsValidIdentity)
     // identified by CLK / MOSI, and the intent path must accept it.
     SpiIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/2};
 
-    v2::spi::LogicalBusConfig lcd{v2::spi::Clk{18}, v2::spi::Mosi{23}, v2::spi::requireHardware()};
+    v2::spi::LogicalBusConfig lcd =
+        v2::spi::LogicalBusConfig{}.setPinClk(18).setPinMosi(23).setIntent(v2::spi::requireHardware());
     auto bus = h.view.acquire(lcd);
     ASSERT_TRUE(bus.has_value());
 
-    ASSERT_TRUE(h.view.commitBuses().has_value());
+    ASSERT_TRUE(h.view.commitBuses(m5::hal::v2::bus::WaitForever{}).has_value());
     EXPECT_EQ(bus.value()->backendKind(), kHw);
     EXPECT_EQ(bus.value()->controllerId(), 0);
 }
@@ -265,7 +266,7 @@ TEST(SpiFeatureIntent, CapableHardwareIsSelected)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(0);
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
     EXPECT_EQ(bus.value()->backendKind(), kHw);
     EXPECT_EQ(bus.value()->controllerId(), 0);
@@ -277,7 +278,7 @@ TEST(SpiFeatureIntent, UnsupportedHardwareFallsBackToSoftware)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx(v2::spi::preferHardware())));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(0);
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(committed.has_value()) << "err=" << v2::error::toString(committed.error());
     EXPECT_EQ(bus.value()->backendKind(), v2::types::backend_kind_t::Software);
     EXPECT_EQ(bus.value()->controllerId(), -1);
@@ -289,7 +290,7 @@ TEST(SpiFeatureIntent, RequiredHardwareDoesNotFallBackWhenFeatureIsUnsupported)
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx(v2::spi::requireHardware())));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
 
-    auto committed = h.view.commitBuses(0);
+    auto committed = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(committed.has_value());
     EXPECT_EQ(committed.error(), v2::error::error_t::OUT_OF_RESOURCE);
     EXPECT_EQ(bus.value()->backendKind(), v2::types::backend_kind_t::Software);
@@ -300,7 +301,7 @@ TEST(SpiFeatureIntent, ReacquireDemotesUnsupportedHardwareBeforeUse)
     SpiIntentHarness h{&fakeSwFactory, &fakeHwFactory, /*hw_capacity=*/1, topologyWithoutSharedRx()};
     auto bus = h.view.acquire(reqByIndex(0, v2::spi::automatic()));
     ASSERT_TRUE(bus.has_value()) << "err=" << v2::error::toString(bus.error());
-    auto first_commit = h.view.commitBuses(0);
+    auto first_commit = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(first_commit.has_value()) << "err=" << v2::error::toString(first_commit.error());
     ASSERT_EQ(bus.value()->backendKind(), kHw);
     const uint32_t hardware_generation = bus.value()->backendGeneration();
@@ -308,7 +309,7 @@ TEST(SpiFeatureIntent, ReacquireDemotesUnsupportedHardwareBeforeUse)
     auto retagged = h.view.acquire(reqByIndex(0, v2::spi::requireMosiSharedRx()));
     ASSERT_TRUE(retagged.has_value()) << "err=" << v2::error::toString(retagged.error());
     ASSERT_EQ(retagged.value().get(), bus.value().get());
-    auto second_commit = h.view.commitBuses(0);
+    auto second_commit = h.view.commitBuses(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(second_commit.has_value()) << "err=" << v2::error::toString(second_commit.error());
 
     EXPECT_EQ(bus.value()->backendKind(), v2::types::backend_kind_t::Software);

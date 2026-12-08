@@ -68,13 +68,15 @@ void* currentTaskId(void);  // 呼び出し元タスクを一意に識別する 
 - **stub フェイク**: 第 2 タスクが存在せず解放され得ないため、 無限待ちでも即
   `TIMEOUT_ERROR` を返してテストの決定性を保つ。
 - **delayUs は busy-wait**: 長時間の遅延には `delayMs` を使う。 `delayMs` は「最低 ms」 保証
-  (espidf は tick 切り上げ +1 tick)。
+  (espidf は tick 切り上げ +1 tick)。Mutexの有限待ちも切上げと位相1 tickを含み、
+  実時間の超過は2 tick未満。有限値が `portMAX_DELAY` になる場合は `UNSUPPORTED`。
 - **time の wrap**: 実クロックと同じ意味論 (`uint32_t` 減算で経過計測する)。
 
 ### Mutex API 契約
 
 - **呼出しごとの結果**: `lock()` は取得成功時に`{}`、待ち時間切れに`TIMEOUT_ERROR`を返す。
-  POSIX backendが有効な前提条件下でOS失敗を`std::system_error`として報告した場合は`IO_ERROR`。
+  FreeRTOS はハンドルがない場合に `INVALID_STATE`、有限値が `portMAX_DELAY` に達する場合に
+  `UNSUPPORTED` を返す。POSIX は有効な前提条件下の OS 失敗を `IO_ERROR` に写像する。
   `unlock()`は正常解放時に`{}`、backendが解放不能な状態を検出した場合は`INVALID_STATE`を返す。
 - **所有規律**: non-recursive。取得中のMutexを同じタスクから再取得してはならない。
   `unlock()`は`lock()`に成功した同一タスクが一度だけ呼ぶ。再取得、wrong-owner unlock、所有して
@@ -155,7 +157,8 @@ latching binary event。 「タスクを起こす通知」 の最小プリミテ
   異なるタスクからの呼び出しは異なる値を返す」ことだけが契約であり、値そのものに意味はない
   (アドレスとして解釈・デリファレンスしてはならない、opaque ハンドル)。
   [service.md](service.md) の R1/R3/R6 (svc タスク自身かどうかの自己判定) はこの同値性のみに
-  依存する。variant ごとの実体:
+  依存する。スケジューラ開始前などのnullは識別不能と扱い、未所有のnullと同一タスク判定しない。
+  この場合は通常のlock/待ちを行う。variant ごとの実体:
 
   | variant | 実体 |
   |---|---|
@@ -252,8 +255,9 @@ platform variant は現在 runtime を申告しない。 申告する platform �
 
 `bus::IBus` は `runtime::Mutex _mutex` を常時内蔵し、Accessor lifecycleから呼ぶprotected seam
 `acquireAccessLock(owner, timeout_ms)` は mutex の
-待ち合わせに従う。 競合は **`TIMEOUT_ERROR`** (詳細は [bus_accessor.md](bus_accessor.md)
-§排他制御の意味論)。 UART はチャネル別に mutex を 2 本持つ ([uart.md](uart.md) §channel
+待ち合わせに従う。Bus は同じタスクの再取得を先に `INVALID_STATE` で拒否する。
+引数なしの slave 開始はロック試行の `TIMEOUT_ERROR` を `BUSY` に変換する
+([Bus / Accessor の排他制御](bus_accessor.md#排他制御の意味論-accessor内部))。 UART はチャネル別に mutex を 2 本持つ ([uart.md](uart.md) §channel
 semantics)。
 
 `service::fastTick` 系 (perf counter) は service 層に残る — runtime::time とは役割が別

@@ -12,6 +12,123 @@
 
 namespace m5::hal::v2::remote {
 
+result_t<void> RemoteServerHandler::resetConnection()
+{
+    if (server != nullptr) {
+        server->abortPendingStream();
+    }
+    if (pool != nullptr) {
+        return pool->releaseAll();
+    }
+    return {};
+}
+
+// Keep Hello's temporary capability buffers off the Request stack, which
+// also holds the active bus transfer and its driver call chain.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+result_t<void>
+RemoteServerHandler::handleHello(uint8_t seq, data::MuxFrameEncoder& enc)
+{
+    M5HAL_DIAG("hello reset gpio=%d pool=%d", gpio != nullptr, pool != nullptr);
+    (void)resetConnection();
+    clearGpioSubscriptions();
+    clearGpioMonitorMasks();
+    clearGpioSnapshot();
+
+    // HelloResp: [proto_ver][flags][n]([bus_kind][bus_id])*n [gpio_port][gpio_pin:u16]?
+    // (spec/design/remote.md §hello). n mirrors the server's statically
+    // registered bus capabilities; the host decodes with decodeHelloCaps.
+    // Worst-case fixed section: [ver][flags][n] + 2 bytes per
+    // capability + [gpio_port][gpio_pin:u16]. The extension envelope
+    // below is bounds-checked dynamically; this section is not.
+    static_assert(3 + 2 * Capabilities::kMaxEntries + 3 <= frame::kMaxPayload,
+                  "HelloResp fixed section must fit kMaxPayload at kMaxEntries capabilities");
+    uint8_t hello_body[frame::kMaxPayload];
+    // The structured extension flag is owned by the encoder below; do not
+    // let an application advertise it without the corresponding body.
+    uint8_t flags = static_cast<uint8_t>(hello_flags & ~(kHelloFlagBusCapabilities | kHelloFlagWaitAndOutcome));
+    if (pool != nullptr) {
+        flags |= kHelloFlagBusCreate;
+    }
+    if (gpio != nullptr) {
+        flags |= kHelloFlagGpio;
+    }
+    hello_body[0] = kProtocolVersion;
+    hello_body[1] = flags;
+
+    size_t cap_count = server != nullptr ? server->capabilityCount() : 0;
+    if (cap_count > Capabilities::kMaxEntries) {
+        cap_count = Capabilities::kMaxEntries;
+    }
+    hello_body[2]    = static_cast<uint8_t>(cap_count);
+    size_t hello_len = 3;
+    for (size_t i = 0; i < cap_count; ++i) {
+        const auto entry          = server->capabilityAt(i);
+        hello_body[hello_len]     = static_cast<uint8_t>(entry.kind);
+        hello_body[hello_len + 1] = entry.bus_id;
+        hello_len += 2;
+    }
+    if (gpio != nullptr) {
+        uint16_t pin_cnt          = gpio->getPinCount();
+        hello_body[hello_len]     = gpio->getPortCount();
+        hello_body[hello_len + 1] = static_cast<uint8_t>(pin_cnt & 0xFFu);
+        hello_body[hello_len + 2] = static_cast<uint8_t>((pin_cnt >> 8) & 0xFFu);
+        hello_len += 3;
+    }
+
+    // Protocol 2 always carries the server interval ceiling. Keep
+    // this required TLV even if optional instance records do not fit.
+    const size_t envelope_len_pos = hello_len++;
+    if (server != nullptr) {
+        hello_body[hello_len++] = kHelloExtensionWaitAndOutcome;
+        hello_body[hello_len++] = 4;
+        detail::bus_capabilities_wire::putU32LE(hello_body + hello_len,
+                                                bus::detail::waitMilliseconds(server->accessWaitLimit()));
+        hello_len += 4;
+        flags |= kHelloFlagWaitAndOutcome;
+    }
+    const size_t capability_start = hello_len;
+    if (cap_count != 0 && hello_len + 3 <= sizeof(hello_body)) {
+        hello_body[hello_len++]  = kHelloExtensionBusCapabilities;
+        const size_t tlv_len_pos = hello_len++;
+        hello_body[hello_len++]  = static_cast<uint8_t>(cap_count);
+        bool encoded_all         = true;
+        for (size_t i = 0; i < cap_count; ++i) {
+            const auto entry = server->capabilityAt(i);
+            uint8_t record[detail::kBusCapabilitiesWireMaxKnownRecordSize];
+            auto encoded =
+                detail::encodeBusCapabilitiesWire(entry.capabilities, {record, sizeof(record)}, entry.i2c_stall_limit);
+            if (!encoded.has_value() || encoded.value() > 255 || encoded.value() + 3 > sizeof(hello_body) - hello_len) {
+                encoded_all = false;
+                break;
+            }
+            hello_body[hello_len++] = static_cast<uint8_t>(entry.kind);
+            hello_body[hello_len++] = entry.bus_id;
+            hello_body[hello_len++] = static_cast<uint8_t>(encoded.value());
+            ::memcpy(hello_body + hello_len, record, encoded.value());
+            hello_len += encoded.value();
+        }
+        const size_t tlv_len = hello_len - tlv_len_pos - 1;
+        if (!encoded_all || tlv_len > 255 || hello_len - envelope_len_pos - 1 > 255) {
+            hello_len = capability_start;
+        } else {
+            hello_body[tlv_len_pos] = static_cast<uint8_t>(tlv_len);
+            flags |= kHelloFlagBusCapabilities;
+        }
+    }
+    hello_body[envelope_len_pos] = static_cast<uint8_t>(hello_len - envelope_len_pos - 1);
+    hello_body[1]                = flags;
+    if (auto queued = enc.writeFrame(frame::Kind::HelloResp, seq, {hello_body, hello_len}); !queued.has_value()) {
+        M5HAL_DIAG("hello response dropped, encoder full seq=%u", static_cast<unsigned>(seq));
+        return m5::stl::make_unexpected(queued.error());
+    }
+    return {};
+}
+
 result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t seq, data::ConstDataSpan payload,
                                             data::MuxFrameEncoder& enc, data::MuxFrameDecoder& dec)
 {
@@ -51,102 +168,8 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             }
             return {};
 
-        case frame::Kind::HelloReq: {
-            M5HAL_DIAG("hello reset gpio=%d pool=%d", h->gpio != nullptr, h->pool != nullptr);
-            if (h->pool != nullptr) {
-                h->pool->releaseAll();
-            }
-            if (h->server != nullptr) {
-                h->server->abortPendingStream();
-            }
-            h->clearGpioSubscriptions();
-            h->clearGpioMonitorMasks();
-            h->clearGpioSnapshot();
-
-            // HelloResp: [proto_ver][flags][n]([bus_kind][bus_id])*n [gpio_port][gpio_pin:u16]?
-            // (spec/design/remote.md §hello). n mirrors the server's statically
-            // registered bus capabilities; the host decodes with decodeHelloCaps.
-            // Worst-case fixed section: [ver][flags][n] + 2 bytes per
-            // capability + [gpio_port][gpio_pin:u16]. The extension envelope
-            // below is bounds-checked dynamically; this section is not.
-            static_assert(3 + 2 * Capabilities::kMaxEntries + 3 <= frame::kMaxPayload,
-                          "HelloResp fixed section must fit kMaxPayload at kMaxEntries capabilities");
-            uint8_t hello_body[frame::kMaxPayload];
-            // The structured extension flag is owned by the encoder below; do not
-            // let an application advertise it without the corresponding body.
-            uint8_t flags = static_cast<uint8_t>(h->hello_flags & ~kHelloFlagBusCapabilities);
-            if (h->pool != nullptr) {
-                flags |= kHelloFlagBusCreate;
-            }
-            if (h->gpio != nullptr) {
-                flags |= kHelloFlagGpio;
-            }
-            hello_body[0] = kProtocolVersion;
-            hello_body[1] = flags;
-
-            size_t cap_count = h->server != nullptr ? h->server->capabilityCount() : 0;
-            if (cap_count > Capabilities::kMaxEntries) {
-                cap_count = Capabilities::kMaxEntries;
-            }
-            hello_body[2]    = static_cast<uint8_t>(cap_count);
-            size_t hello_len = 3;
-            for (size_t i = 0; i < cap_count; ++i) {
-                const auto entry          = h->server->capabilityAt(i);
-                hello_body[hello_len]     = static_cast<uint8_t>(entry.kind);
-                hello_body[hello_len + 1] = entry.bus_id;
-                hello_len += 2;
-            }
-            if (h->gpio != nullptr) {
-                uint16_t pin_cnt          = h->gpio->getPinCount();
-                hello_body[hello_len]     = h->gpio->getPortCount();
-                hello_body[hello_len + 1] = static_cast<uint8_t>(pin_cnt & 0xFFu);
-                hello_body[hello_len + 2] = static_cast<uint8_t>((pin_cnt >> 8) & 0xFFu);
-                hello_len += 3;
-            }
-
-            // Optional v1 extension envelope. Old hosts ignore this tail; a
-            // new host uses the flag and TLV lengths instead of guessing from
-            // otherwise-unmarked trailing bytes.
-            const size_t extension_start = hello_len;
-            if (cap_count != 0 && hello_len + 5 <= sizeof(hello_body)) {
-                const size_t envelope_len_pos = hello_len++;
-                hello_body[hello_len++]       = kHelloExtensionBusCapabilities;
-                const size_t tlv_len_pos      = hello_len++;
-                hello_body[hello_len++]       = static_cast<uint8_t>(cap_count);
-                bool encoded_all              = true;
-                for (size_t i = 0; i < cap_count; ++i) {
-                    const auto entry = h->server->capabilityAt(i);
-                    uint8_t record[detail::kBusCapabilitiesWireMaxKnownRecordSize];
-                    auto encoded = detail::encodeBusCapabilitiesWire(entry.capabilities, {record, sizeof(record)});
-                    if (!encoded.has_value() || encoded.value() > 255 ||
-                        hello_len + 3 + encoded.value() > sizeof(hello_body)) {
-                        encoded_all = false;
-                        break;
-                    }
-                    hello_body[hello_len++] = static_cast<uint8_t>(entry.kind);
-                    hello_body[hello_len++] = entry.bus_id;
-                    hello_body[hello_len++] = static_cast<uint8_t>(encoded.value());
-                    ::memcpy(hello_body + hello_len, record, encoded.value());
-                    hello_len += encoded.value();
-                }
-                const size_t tlv_len      = hello_len - tlv_len_pos - 1;
-                const size_t envelope_len = hello_len - envelope_len_pos - 1;
-                if (!encoded_all || tlv_len > 255 || envelope_len > 255) {
-                    hello_len = extension_start;
-                } else {
-                    hello_body[tlv_len_pos]      = static_cast<uint8_t>(tlv_len);
-                    hello_body[envelope_len_pos] = static_cast<uint8_t>(envelope_len);
-                    flags |= kHelloFlagBusCapabilities;
-                    hello_body[1] = flags;
-                }
-            }
-            if (auto queued = enc.writeFrame(frame::Kind::HelloResp, seq, {hello_body, hello_len});
-                !queued.has_value()) {
-                M5HAL_DIAG("hello response dropped, encoder full seq=%u", static_cast<unsigned>(seq));
-                return m5::stl::make_unexpected(queued.error());
-            }
-            return {};
-        }
+        case frame::Kind::HelloReq:
+            return h->handleHello(seq, enc);
 
         case frame::Kind::Request: {
             if (h->server == nullptr) {
@@ -154,8 +177,10 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             }
             h->clearGpioSnapshot();
             h->server->beginFrameRequest(seq, enc, dec);
-            uint8_t resp_buf[frame::kMaxPayload];
-            data::MemorySink resp_sink(resp_buf, sizeof(resp_buf));
+            // The caller provides response storage so the bus runs without
+            // a frame-sized buffer on its task stack.
+            const auto scratch = h->server->_scratch.first(frame::kMaxPayload);
+            data::MemorySink resp_sink{scratch};
             auto status         = h->server->processScript(payload, resp_sink);
             const bool deferred = h->server->responseDeferred();
             h->server->endFrameRequest();
@@ -184,7 +209,7 @@ result_t<void> RemoteServerHandler::handler(void* ctx, frame::Kind kind, uint8_t
             if (!status.has_value()) {
                 return writeError(enc, seq, status.error());
             }
-            auto response = h->writeGpioSnapshotThenResponse(enc, seq, {resp_buf, resp_sink.written()});
+            auto response = h->writeGpioSnapshotThenResponse(enc, seq, {scratch.data, resp_sink.written()});
             h->clearGpioSnapshot();
             return response;
         }

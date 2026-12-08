@@ -40,7 +40,7 @@ TEST(BusCapabilitiesWire, EmptySnapshotRoundTripsAndEmptyInputIsRejected)
     std::array<uint8_t, remote::detail::kBusCapabilitiesWireMaxKnownRecordSize> storage{};
     auto encoded = encodeBusCapabilitiesWire(empty, {storage.data(), storage.size()});
     ASSERT_TRUE(encoded.has_value()) << "err=" << error::toString(encoded.error());
-    EXPECT_EQ(encoded.value(), remote::detail::kBusCapabilitiesWireHeaderSize);
+    EXPECT_EQ(encoded.value(), remote::detail::kBusCapabilitiesWireHeaderSize + 1);
 
     auto decoded = decodeBusCapabilitiesWire({storage.data(), encoded.value()});
     ASSERT_TRUE(decoded.has_value()) << "err=" << error::toString(decoded.error());
@@ -63,11 +63,15 @@ TEST(BusCapabilitiesWire, AllKnownValuesRoundTripAtMaximumKnownSize)
 {
     const auto input = makeAllKnownCapabilities(0x78563412u);
     std::array<uint8_t, remote::detail::kBusCapabilitiesWireMaxKnownRecordSize> storage{};
-    auto encoded = encodeBusCapabilitiesWire(input, {storage.data(), storage.size()});
+    auto encoded =
+        encodeBusCapabilitiesWire(input, {storage.data(), storage.size()}, bus::WaitFor::us(uint64_t{1} << 40));
     ASSERT_TRUE(encoded.has_value()) << "err=" << error::toString(encoded.error());
     ASSERT_EQ(encoded.value(), remote::detail::kBusCapabilitiesWireMaxKnownRecordSize);
 
-    auto decoded = decodeBusCapabilitiesWire({storage.data(), encoded.value()});
+    std::optional<bus::WaitFor> maximum;
+    auto decoded = decodeBusCapabilitiesWire({storage.data(), encoded.value()}, &maximum);
+    ASSERT_TRUE(maximum.has_value());
+    EXPECT_EQ(maximum->microseconds(), uint64_t{1} << 40);
     ASSERT_TRUE(decoded.has_value()) << "err=" << error::toString(decoded.error());
     EXPECT_EQ(decoded->generation(), 0x78563412u);
     for (const auto feature : remote::detail::kKnownBusFeatures) {
@@ -85,7 +89,7 @@ TEST(BusCapabilitiesWire, AllKnownValuesRoundTripAtMaximumKnownSize)
 TEST(BusCapabilitiesWire, UnknownFeatureAndLimitIdsAreSkipped)
 {
     const uint8_t record[] = {
-        1,
+        2,
         0x44,
         0x33,
         0x22,
@@ -105,6 +109,7 @@ TEST(BusCapabilitiesWire, UnknownFeatureAndLimitIdsAreSkipped)
         0x12,
         0,
         0,
+        0,  // H absent
     };
 
     auto decoded = decodeBusCapabilitiesWire({record, sizeof(record)});
@@ -127,7 +132,7 @@ TEST(BusCapabilitiesWire, RetiredFeatureIdFromOlderPeerIsAcceptedAndIgnored)
     // peer may still advertise it; the decoder must accept the record and
     // drop the bit instead of failing (the ID stays reserved on the wire).
     const uint8_t record[] = {
-        1,
+        2,
         0x44,
         0x33,
         0x22,
@@ -136,6 +141,7 @@ TEST(BusCapabilitiesWire, RetiredFeatureIdFromOlderPeerIsAcceptedAndIgnored)
         static_cast<uint8_t>(bus::BusFeature::RetiredSlaveLegacyWireFrame),
         static_cast<uint8_t>(bus::BusFeature::SlaveByteTx),
         0,
+        0,  // H absent
     };
 
     auto decoded = decodeBusCapabilitiesWire({record, sizeof(record)});
@@ -152,7 +158,7 @@ TEST(BusCapabilitiesWire, RetiredFeatureIdFromOlderPeerIsAcceptedAndIgnored)
 TEST(BusCapabilitiesWire, DuplicateKnownIdsPermitSameMeaningAndRejectConflict)
 {
     const uint8_t same[] = {
-        1,
+        2,
         7,
         0,
         0,
@@ -171,6 +177,7 @@ TEST(BusCapabilitiesWire, DuplicateKnownIdsPermitSameMeaningAndRejectConflict)
         0x84,
         0x1E,
         0,
+        0,  // H absent
     };
     auto accepted = decodeBusCapabilitiesWire({same, sizeof(same)});
     ASSERT_TRUE(accepted.has_value()) << "err=" << error::toString(accepted.error());
@@ -183,10 +190,36 @@ TEST(BusCapabilitiesWire, DuplicateKnownIdsPermitSameMeaningAndRejectConflict)
     for (size_t i = 0; i < conflict.size(); ++i) {
         conflict[i] = same[i];
     }
-    conflict.back() = 1;
-    auto rejected   = decodeBusCapabilitiesWire({conflict.data(), conflict.size()});
+    conflict[conflict.size() - 2] = 1;
+    auto rejected                 = decodeBusCapabilitiesWire({conflict.data(), conflict.size()});
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), error::error_t::PROTOCOL_ERROR);
+}
+
+TEST(BusCapabilitiesWire, StallPresenceAndRetiredTimeoutIdsAreCheckedIndependently)
+{
+    // IDs 17 and 4 retain their old meanings only as reserved holes. A peer
+    // must never reinterpret them as the new SCL configuration capability.
+    uint8_t record[]                    = {2, 0, 0, 0, 0, 1, 17, 1, 4, 1, 0, 0, 0, 0};
+    std::optional<bus::WaitFor> maximum = bus::WaitFor::us(1);
+    auto decoded                        = decodeBusCapabilitiesWire({record, sizeof(record)}, &maximum);
+    ASSERT_TRUE(decoded.has_value()) << error::toString(decoded.error());
+    EXPECT_FALSE(decoded->supports(bus::BusFeature::MasterStallLimitConfigurable));
+    EXPECT_FALSE(decoded->supports(bus::BusFeature::RetiredMasterWireTimeout));
+    EXPECT_FALSE(maximum.has_value());
+    record[sizeof(record) - 1] = 2;
+    auto invalid               = decodeBusCapabilitiesWire({record, sizeof(record)}, &maximum);
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), error::error_t::PROTOCOL_ERROR);
+    std::array<uint8_t, sizeof(record) + 8> invalid_with_body{};
+    for (size_t i = 0; i < sizeof(record); ++i) invalid_with_body[i] = record[i];
+    auto invalid_full = decodeBusCapabilitiesWire({invalid_with_body.data(), invalid_with_body.size()});
+    ASSERT_FALSE(invalid_full.has_value());
+    EXPECT_EQ(invalid_full.error(), error::error_t::PROTOCOL_ERROR);
+    record[sizeof(record) - 1] = 1;
+    auto truncated             = decodeBusCapabilitiesWire({record, sizeof(record)}, &maximum);
+    ASSERT_FALSE(truncated.has_value());
+    EXPECT_EQ(truncated.error(), error::error_t::PROTOCOL_ERROR);
 }
 
 TEST(BusCapabilitiesWire, EveryTruncatedPrefixAndTrailingGarbageIsRejected)
@@ -213,12 +246,12 @@ TEST(BusCapabilitiesWire, EveryTruncatedPrefixAndTrailingGarbageIsRejected)
 
 TEST(BusCapabilitiesWire, CountOverflowAndUnknownSchemaAreRejectedPrecisely)
 {
-    const uint8_t feature_overflow[] = {1, 0, 0, 0, 0, 0xFF, 0};
+    const uint8_t feature_overflow[] = {2, 0, 0, 0, 0, 0xFF, 0};
     auto features                    = decodeBusCapabilitiesWire({feature_overflow, sizeof(feature_overflow)});
     ASSERT_FALSE(features.has_value());
     EXPECT_EQ(features.error(), error::error_t::PROTOCOL_ERROR);
 
-    const uint8_t limit_overflow[] = {1, 0, 0, 0, 0, 0, 0xFF};
+    const uint8_t limit_overflow[] = {2, 0, 0, 0, 0, 0, 0xFF};
     auto limits                    = decodeBusCapabilitiesWire({limit_overflow, sizeof(limit_overflow)});
     ASSERT_FALSE(limits.has_value());
     EXPECT_EQ(limits.error(), error::error_t::PROTOCOL_ERROR);
@@ -228,7 +261,7 @@ TEST(BusCapabilitiesWire, CountOverflowAndUnknownSchemaAreRejectedPrecisely)
     ASSERT_FALSE(zero.has_value());
     EXPECT_EQ(zero.error(), error::error_t::UNSUPPORTED);
 
-    schema_zero[0] = 2;
+    schema_zero[0] = 3;
     auto future    = decodeBusCapabilitiesWire({schema_zero, sizeof(schema_zero)});
     ASSERT_FALSE(future.has_value());
     EXPECT_EQ(future.error(), error::error_t::UNSUPPORTED);
@@ -244,7 +277,7 @@ TEST(BusCapabilitiesWire, EncoderReportsCapacityAndNullStorageErrorsWithoutWriti
     const auto input = makeAllKnownCapabilities(3);
     std::array<uint8_t, remote::detail::kBusCapabilitiesWireMaxKnownRecordSize> storage{};
     storage.fill(0xCC);
-    auto short_buffer = encodeBusCapabilitiesWire(input, {storage.data(), storage.size() - 1});
+    auto short_buffer = encodeBusCapabilitiesWire(input, {storage.data(), storage.size() - 1}, bus::WaitFor::us(123));
     ASSERT_FALSE(short_buffer.has_value());
     EXPECT_EQ(short_buffer.error(), error::error_t::BUFFER_OVERFLOW);
     for (const auto byte : storage) {

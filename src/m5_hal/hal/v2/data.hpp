@@ -27,6 +27,10 @@
  */
 namespace m5::hal::v2::data {
 
+namespace detail {
+struct SourceReadiness;
+}
+
 /*!
   @brief Non-owning, read-only `(ptr, size)` wrapper.
 
@@ -175,7 +179,24 @@ public:
     {
         return eof();
     }
+
+private:
+    // An internal producer can opt into re-polling by a compatible backend.
+    friend struct detail::SourceReadiness;
+    virtual bool awaitsRefill() const
+    {
+        return false;
+    }
 };
+
+namespace detail {
+struct SourceReadiness {
+    static bool awaitsRefill(const Source& source)
+    {
+        return source.awaitsRefill();
+    }
+};
+}  // namespace detail
 
 /*!
   @brief Abstract base for a streaming data Sink (consumer side: pushed via reserve/commit).

@@ -14,8 +14,7 @@ void initIdlePin(IBus& bus, types::gpio_number_t pin)
     auto* gpio = bus.localResourceContext().gpio;
     if (pin >= 0 && gpio != nullptr) {
         auto p = gpio->getPin(pin);
-        if (p.isValid()) {
-            p.setMode(types::gpio_mode_t::Output);
+        if (p.isValid() && p.setMode(types::gpio_mode_t::Output).has_value()) {
             p.writeHigh();
         }
     }
@@ -37,7 +36,7 @@ uint32_t composeBigEndian(data::ConstDataSpan bytes)
 
 m5::hal::v2::result_t<TransferDesc> commandDesc(const MasterAccessConfig& cfg, uint32_t command)
 {
-    const uint8_t command_bytes = transferBytesForBits(cfg.spi_command_length);
+    const uint8_t command_bytes = transferBytesForBits(cfg.command_bits);
     if (command_bytes == 0 || command_bytes > 4) {
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_ARGUMENT);
     }
@@ -59,7 +58,7 @@ m5::hal::v2::result_t<TransferDesc> commandAddressDesc(const MasterAccessConfig&
         return desc;
     }
 
-    const uint8_t address_bytes = transferBytesForBits(cfg.spi_address_length);
+    const uint8_t address_bytes = transferBytesForBits(cfg.address_bits);
     if (address_bytes == 0 || address_bytes > 4) {
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_ARGUMENT);
     }
@@ -89,9 +88,109 @@ IBus& MasterAccessor::getBus(void) const
     return static_cast<IBus&>(*_bus);
 }
 
+result_t<void> MasterAccessor::bind(IBus& bus)
+{
+    if (inAccess()) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    _bindBus(bus);
+    // Configuration is valid before binding; initialize pins only once a bus
+    // supplies their resource context, including when binding to a new bus.
+    initIdlePin(bus, _context.config.pin_cs);
+    return {};
+}
+
 bool MasterAccessor::transferBusy(void)
 {
-    return getBus().transferBusy(_context);
+    if (!_inOperationAccess()) {
+        return false;
+    }
+    if (_advancing_transfer) {
+        return true;
+    }
+    // A terminal transfer can still leave descriptors for access cleanup.
+    if (_last_transfer_status.completion != bus::CompletionLevel::Accepted) {
+        return false;
+    }
+    detail::TransferProgressScope progress{_advancing_transfer};
+    if (getBus().transferBusy(_context)) {
+        return true;
+    }
+    // A boolean poll cannot report the completion error. Keep it for
+    // the next operation or endAccess() while exposing it in the status.
+    _completion_error_pending = !finishTransfer().has_value();
+    return false;
+}
+
+result_t<void> detail::DeferredTx::begin(MasterAccessor& accessor, bool deferred_tx, bus::EndResult& ending)
+{
+    const auto& runtime = accessor._context.runtime;
+    const auto previous = runtime.generation;
+    ending              = bus::EndResult::notRun();
+    auto begun          = accessor.beginAccessInternal(accessor.getConfig().lock_wait, deferred_tx);
+    if (!begun.has_value() && runtime.generation != previous) {
+        ending = bus::EndResult::failure(begun.error(), runtime.ending, runtime.ending_error);
+        if (runtime.stage == bus::TransferStage::Recover && runtime.ending != bus::EndState::Stuck) {
+            ending = bus::EndResult::failure(begun.error(), bus::EndState::Stuck, begun.error());
+        }
+    }
+    return begun;
+}
+
+result_t<bool> detail::DeferredTx::poll(MasterAccessor& accessor)
+{
+    if (!accessor.inAccess()) return true;
+    if (accessor._advancing_transfer) return false;
+    auto& bus     = accessor.getBus();
+    auto& context = accessor._context;
+    if (!bus._operation_slot.valid(context, &bus, bus._lock_owner)) {
+        return false;
+    }
+    TransferProgressScope progress{accessor._advancing_transfer};
+    auto drained = bus.deferredTxDrainedBackend(context);
+    if (!drained.has_value() || !*drained) return drained;
+    if (accessor._last_transfer_status.completion == bus::CompletionLevel::Accepted) {
+        accessor._completion_error_pending = !accessor.finishTransfer().has_value();
+    }
+    return true;
+}
+
+bus::EndResult detail::DeferredTx::finishStuck(MasterAccessor& accessor, error::error_t error)
+{
+    // The backend has detached caller storage. Retire the Access without
+    // waiting on the descriptors it must keep for recovery.
+    return accessor._endTransferAccess(accessor._context, [&](auto& context) {
+        accessor.getBus()._operation_slot.invalidate(context);
+        accessor._last_transfer_status.completion = bus::CompletionLevel::Aborted;
+        accessor._last_transfer_status.error      = error;
+        accessor._last_transfer_status.totals.clear();
+        accessor._completion_error_pending = false;
+        return bus::EndResult::failure(error, bus::EndState::Stuck, error);
+    });
+}
+
+bus::EndResult detail::DeferredTx::recover(MasterAccessor& accessor)
+{
+    auto& bus = accessor.getBus();
+    if (bus.accessBroken()) {
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, error::error_t::INVALID_STATE);
+    }
+    auto locked = bus.acquireAccessLock(accessor, 0);
+    if (!locked.has_value()) {
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, locked.error());
+    }
+    bus::OperationRuntime runtime;
+    runtime.begin(service::sharedNowUs(), bus::WaitFor::ms(0), bus::OperationMode::TxRx);
+    auto recovered = bus.recoverAccess(runtime);
+    auto unlocked  = bus.releaseAccessLock(accessor);
+    if (!unlocked.has_value()) {
+        bus.markAccessBroken();
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, unlocked.error());
+    }
+    if (!recovered.has_value()) {
+        return bus::EndResult::failure(error::error_t::OK, bus::EndState::Stuck, recovered.error());
+    }
+    return bus::EndResult::released();
 }
 
 m5::hal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& cfg)
@@ -99,34 +198,60 @@ m5::hal::v2::result_t<void> MasterAccessor::setConfig(const MasterAccessConfig& 
     if (inAccess()) {
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_STATE);
     }
-    if (cfg.pin_cs != _context.config.pin_cs) {
+    if (!detail::validModeAndBitOrder(cfg.spi_mode, cfg.bit_order)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    if (_bus != nullptr && cfg.pin_cs != _context.config.pin_cs) {
         initIdlePin(getBus(), cfg.pin_cs);
     }
     _context.config = cfg;
     return {};
 }
 
-m5::hal::v2::result_t<void> MasterAccessor::beginAccess(uint32_t timeout_ms)
+result_t<void> MasterAccessor::beginAccess()
 {
-    return _beginOperationAccess(_context, timeout_ms, bus::OperationMode::TxRx,
-                                 [&](auto& context) { return getBus().beginOperation(context); });
+    return beginAccess(_context.config.lock_wait);
 }
 
-m5::hal::v2::result_t<void> MasterAccessor::endAccess(uint32_t timeout_ms)
+m5::hal::v2::result_t<void> MasterAccessor::beginAccess(bus::Wait wait)
 {
-    return _endOperationAccess(_context, timeout_ms, [&](auto& context) {
-        error::error_t wait_error = error::error_t::OK;
-        if (getBus().transferBusy(context)) {
-            auto waited = getBus().waitTransfer(context);
-            if (!waited.has_value()) {
-                wait_error = waited.error();
-            }
+    return beginAccessInternal(wait, false);
+}
+
+result_t<void> MasterAccessor::beginAccessInternal(bus::Wait wait, bool deferred_tx)
+{
+    if (!detail::validModeAndBitOrder(_context.config.spi_mode, _context.config.bit_order)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
+    return _beginOperationAccess(_context, wait, bus::OperationMode::TxRx, [&](auto& context) -> result_t<void> {
+        // Hold the Access lock during the capability check and physical begin
+        // so the provider cannot be replaced between them.
+        if (deferred_tx && !detail::DeferredTx::supported(getBus())) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
         }
-        auto ended = getBus().endOperation(context);
-        if (error::isError(wait_error)) {
-            return result_t<void>{m5::stl::make_unexpected(wait_error)};
-        }
-        return ended;
+        return getBus().beginOperation(context);
+    });
+}
+
+result_t<void> MasterAccessor::endAccess()
+{
+    return bus::detail::accessEndResult(endAccessInternal());
+}
+
+bus::EndResult MasterAccessor::endAccessInternal()
+{
+    if (_advancing_transfer) {
+        return bus::EndResult::failure(error::error_t::BUSY, bus::EndState::NotRun);
+    }
+    return _endTransferAccess(_context, [&](auto& context) {
+        auto waited = finishPendingTransfer();
+        auto ended  = getBus().endOperation(context);
+        // Waiting belongs to the operation axis. Keep the backend's report
+        // of CS release even when its completion operation failed.
+        if (!waited.has_value())
+            return bus::detail::observedEnd(waited.error(), context.runtime.ending, context.runtime.ending_error);
+        return bus::detail::observedEndOperation(ended.has_value() ? error::error_t::OK : ended.error(),
+                                                 context.runtime.ending, context.runtime.ending_error);
     });
 }
 
@@ -145,10 +270,16 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const Transf
     if (!_inOperationAccess()) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
+    // A pending TX can still be reading this MemorySource when DMA needs
+    // its next chunk. Join it before replacing the borrowed span.
+    auto previous = finishPendingTransfer();
+    if (!previous.has_value()) {
+        return m5::stl::make_unexpected(previous.error());
+    }
     _span_src = data::MemorySource{src_bytes};
-    _span_dst = data::MemorySink{dst_bytes};
-    return startTransfer(desc, src_bytes.size ? &_span_src : nullptr, src_bytes.size,
-                         dst_bytes.size ? &_span_dst : nullptr, dst_bytes.size);
+    data::MemorySink dst{dst_bytes};
+    return startTransfer(desc, src_bytes.size ? &_span_src : nullptr, src_bytes.size, dst_bytes.size ? &dst : nullptr,
+                         dst_bytes.size);
 }
 
 m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const TransferDesc& desc, data::Source* src,
@@ -163,21 +294,17 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transfer(const Transf
 m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const TransferDesc& desc, data::Source* src,
                                                                          size_t tx_len, data::Sink* dst, size_t rx_len)
 {
+    auto previous = finishPendingTransfer();
+    if (!previous.has_value()) {
+        return m5::stl::make_unexpected(previous.error());
+    }
+    detail::TransferProgressScope progress{_advancing_transfer};
     ++_next_transfer_id;
     if (_next_transfer_id == 0) {
         ++_next_transfer_id;
     }
     _last_transfer_status             = {};
     _last_transfer_status.transfer_id = _next_transfer_id;
-
-    if (getBus().transferBusy(_context)) {
-        auto previous = getBus().waitTransfer(_context);
-        if (!previous.has_value()) {
-            _last_transfer_status.error      = previous.error();
-            _last_transfer_status.completion = bus::CompletionLevel::Aborted;
-            return m5::stl::make_unexpected(previous.error());
-        }
-    }
 
     auto started = getBus().transfer(_context, desc, (src != nullptr && tx_len > 0) ? src : nullptr, tx_len,
                                      (dst != nullptr && rx_len > 0) ? dst : nullptr, rx_len);
@@ -187,21 +314,55 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::startTransfer(const T
     }
     _last_transfer_status.completion = bus::CompletionLevel::Accepted;
 
+    // TX-only DMA can run while the caller does other work. RX must be
+    // available to the caller on return, and synchronous backends can
+    // publish their completed byte counts immediately.
+    if (src != nullptr && tx_len != 0 && rx_len == 0 && getBus().transferBusy(_context)) {
+        _last_transfer_status.totals = {tx_len, 0};
+        return _last_transfer_status.totals;
+    }
+    return finishTransfer();
+}
+
+result_t<bus::TransferTotals> MasterAccessor::finishTransfer()
+{
+    detail::TransferProgressScope progress{_advancing_transfer};
     auto waited = getBus().waitTransfer(_context);
     if (!waited.has_value()) {
+        _last_transfer_status.totals.clear();
         _last_transfer_status.error      = waited.error();
         _last_transfer_status.completion = bus::CompletionLevel::Aborted;
         return m5::stl::make_unexpected(waited.error());
     }
     _last_transfer_status.totals     = waited.value();
+    _last_transfer_status.error      = error::error_t::OK;
     _last_transfer_status.completion = bus::CompletionLevel::Complete;
     return waited.value();
+}
+
+result_t<void> MasterAccessor::finishPendingTransfer()
+{
+    // Callbacks can observe progress without replacing the active transfer.
+    if (_advancing_transfer) {
+        return m5::stl::make_unexpected(error::error_t::BUSY);
+    }
+    if (_last_transfer_status.completion == bus::CompletionLevel::Accepted) {
+        auto finished = finishTransfer();
+        if (!finished.has_value()) return m5::stl::make_unexpected(finished.error());
+    }
+    if (std::exchange(_completion_error_pending, false)) {
+        return m5::stl::make_unexpected(_last_transfer_status.error);
+    }
+    return {};
 }
 
 m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const TransferDesc& desc,
                                                                         data::ConstDataSpan src_bytes,
                                                                         data::DataSpan dst_bytes)
 {
+    if (_inOperationAccess()) {
+        return transfer(desc, src_bytes, dst_bytes);
+    }
     data::MemorySource tx_src{src_bytes};
     data::MemorySink rx_dst{dst_bytes};
     return transferSync(desc, (src_bytes.size > 0) ? &tx_src : nullptr, src_bytes.size,
@@ -213,23 +374,22 @@ m5::hal::v2::result_t<bus::TransferTotals> MasterAccessor::transferSync(const Tr
 {
     const bool borrowed = _inOperationAccess();
     if (!borrowed) {
-        auto begun = beginAccess();
+        auto begun = _beginOneShot(_context, [&] { return beginAccess(); });
         if (!begun.has_value()) {
             return m5::stl::make_unexpected(begun.error());
         }
     }
     auto transferred = transfer(desc, src, tx_len, dst, rx_len);
-    result_t<void> ended{};
-    if (!borrowed) {
-        ended = endAccess();
+    if (borrowed) {
+        return transferred;
     }
-    if (!transferred.has_value()) {
-        return m5::stl::make_unexpected(transferred.error());
+    if (transferred.has_value() && _last_transfer_status.completion == bus::CompletionLevel::Accepted) {
+        transferred = finishTransfer();
     }
-    if (!ended.has_value()) {
-        return m5::stl::make_unexpected(ended.error());
-    }
-    return transferred.value();
+    // One-shot helpers report the data result. Close still records any
+    // cleanup failure for bus recovery.
+    (void)endAccessInternal();
+    return transferred;
 }
 
 m5::hal::v2::result_t<size_t> MasterAccessor::write(data::ConstDataSpan src_bytes)
@@ -319,11 +479,11 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandAddress(uint32_t comma
 
 m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandData(data::ConstDataSpan src_bytes)
 {
-    const size_t command_bytes = transferBytesForBits(_context.config.spi_command_length);
-    // spi_command_length == 0 is an error: writeCommandData always requires a
+    const size_t command_bytes = transferBytesForBits(_context.config.command_bits);
+    // command_bits == 0 is an error: writeCommandData always requires a
     // command phase. Callers that want a plain write should call write()
     // directly. Silently falling through to write() here would make
-    // spi_command_length optional, contradicting the invariant that the
+    // command_bits optional, contradicting the invariant that the
     // command-sugar family mandates a configured command length.
     if (command_bytes == 0) {
         return m5::stl::make_unexpected(m5::hal::v2::error::error_t::INVALID_ARGUMENT);
@@ -342,7 +502,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandData(data::ConstDataSp
     desc.command_bytes    = static_cast<uint8_t>(command_bytes);
     desc.command_dc_level = 0;
     desc.data_dc_level    = 1;
-    desc.dummy_cycles     = _context.config.spi_write_dummy_cycle;
+    desc.dummy_cycles     = _context.config.write_dummy_cycles;
     auto result           = transferSync(
         desc, data::ConstDataSpan{src_bytes.data + command_bytes, src_bytes.size - command_bytes}, data::DataSpan{});
     if (!result.has_value()) {
@@ -358,7 +518,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command,
         return m5::stl::make_unexpected(desc.error());
     }
     desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.spi_write_dummy_cycle;
+    desc->dummy_cycles  = _context.config.write_dummy_cycles;
     auto result         = transferSync(desc.value(), src_bytes, data::DataSpan{});
     if (!result.has_value()) {
         return m5::stl::make_unexpected(result.error());
@@ -373,7 +533,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command,
         return m5::stl::make_unexpected(desc.error());
     }
     desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.spi_write_dummy_cycle;
+    desc->dummy_cycles  = _context.config.write_dummy_cycles;
     auto result         = transferSync(desc.value(), &src, len, nullptr, 0);
     if (!result.has_value()) {
         return m5::stl::make_unexpected(result.error());
@@ -384,7 +544,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandData(uint32_t command,
 m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t command, uint32_t address,
                                                                       data::ConstDataSpan src_bytes)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.spi_write_dummy_cycle);
+    auto desc = commandAddressDesc(_context.config, command, address, _context.config.write_dummy_cycles);
     if (!desc.has_value()) {
         return m5::stl::make_unexpected(desc.error());
     }
@@ -399,7 +559,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t c
 m5::hal::v2::result_t<size_t> MasterAccessor::writeCommandAddressData(uint32_t command, uint32_t address,
                                                                       data::Source& src, size_t len)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.spi_write_dummy_cycle);
+    auto desc = commandAddressDesc(_context.config, command, address, _context.config.write_dummy_cycles);
     if (!desc.has_value()) {
         return m5::stl::make_unexpected(desc.error());
     }
@@ -418,7 +578,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, 
         return m5::stl::make_unexpected(desc.error());
     }
     desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.spi_read_dummy_cycle;
+    desc->dummy_cycles  = _context.config.read_dummy_cycles;
     auto result         = transferSync(desc.value(), data::ConstDataSpan{}, dst_bytes);
     if (!result.has_value()) {
         return m5::stl::make_unexpected(result.error());
@@ -433,7 +593,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, 
         return m5::stl::make_unexpected(desc.error());
     }
     desc->data_dc_level = 1;
-    desc->dummy_cycles  = _context.config.spi_read_dummy_cycle;
+    desc->dummy_cycles  = _context.config.read_dummy_cycles;
     auto result         = transferSync(desc.value(), nullptr, 0, &dst, len);
     if (!result.has_value()) {
         return m5::stl::make_unexpected(result.error());
@@ -444,7 +604,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::readCommandData(uint32_t command, 
 m5::hal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t command, uint32_t address,
                                                                      data::DataSpan dst_bytes)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.spi_read_dummy_cycle);
+    auto desc = commandAddressDesc(_context.config, command, address, _context.config.read_dummy_cycles);
     if (!desc.has_value()) {
         return m5::stl::make_unexpected(desc.error());
     }
@@ -459,7 +619,7 @@ m5::hal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t co
 m5::hal::v2::result_t<size_t> MasterAccessor::readCommandAddressData(uint32_t command, uint32_t address,
                                                                      data::Sink& dst, size_t len)
 {
-    auto desc = commandAddressDesc(_context.config, command, address, _context.config.spi_read_dummy_cycle);
+    auto desc = commandAddressDesc(_context.config, command, address, _context.config.read_dummy_cycles);
     if (!desc.has_value()) {
         return m5::stl::make_unexpected(desc.error());
     }
@@ -487,6 +647,9 @@ m5::hal::v2::result_t<size_t> MasterAccessor::sendDummyClock(size_t count)
 
 m5::hal::v2::result_t<void> IBus::beginOperation(bus::OperationContext<MasterAccessConfig>& context)
 {
+    if (!detail::validModeAndBitOrder(context.config.spi_mode, context.config.bit_order)) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    }
     auto registered = _operation_slot.registerContext(context, this, _lock_owner);
     if (!registered.has_value()) {
         return registered;
@@ -534,6 +697,11 @@ m5::hal::v2::result_t<bus::TransferTotals> IBus::waitTransfer(bus::OperationCont
 bool IBus::transferBusy(bus::OperationContext<MasterAccessConfig>& context)
 {
     return _operation_slot.valid(context, this, _lock_owner) && transferBusyBackend(context);
+}
+
+result_t<bool> IBus::deferredTxDrainedBackend(bus::OperationContext<MasterAccessConfig>& context)
+{
+    return !transferBusyBackend(context);
 }
 
 m5::hal::v2::result_t<void> IBus::beginOperationBackend(bus::OperationContext<MasterAccessConfig>& context)

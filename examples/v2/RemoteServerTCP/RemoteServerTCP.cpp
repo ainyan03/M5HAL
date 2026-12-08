@@ -22,7 +22,6 @@
 #include <WiFi.h>
 #else
 #include <esp_event.h>
-#include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
@@ -86,7 +85,6 @@ static void setupServerPolicy()
 // ---- arduino ----
 static bool connectWiFi()
 {
-    Serial.begin(115200);
     delay(100);
 
     WiFi.mode(WIFI_STA);
@@ -102,11 +100,12 @@ static bool connectWiFi()
     }
 
     if (WiFi.status() != WL_CONNECTED) {
-        Serial.printf("WiFi connection failed after %lu ms; stopping\n", static_cast<unsigned long>(timeout_ms));
+        m5hal::console::printf("WiFi connection failed after %lu ms; stopping\n",
+                               static_cast<unsigned long>(timeout_ms));
         return false;
     }
 
-    Serial.printf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
+    m5hal::console::printf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
     return true;
 }
 
@@ -119,6 +118,7 @@ static void stopForever()
 
 void setup()
 {
+    (void)m5hal::console::begin();
     if (!connectWiFi()) {
         stopForever();
     }
@@ -126,12 +126,13 @@ void setup()
     setupServerPolicy();
     auto r = g_server.begin(TCP_PORT);
     if (!r.has_value()) {
-        Serial.printf("TCP listen failed: %s (%d)\n", m5hal::error::toString(r.error()), static_cast<int>(r.error()));
+        m5hal::console::printf("TCP listen failed: %s (%d)\n", m5hal::error::toString(r.error()),
+                               static_cast<int>(r.error()));
         stopForever();
     }
 
-    Serial.printf("Remote TCP server listening at %s:%u\n", WiFi.localIP().toString().c_str(),
-                  static_cast<unsigned>(g_server.boundPort()));
+    m5hal::console::printf("Remote TCP server listening at %s:%u\n", WiFi.localIP().toString().c_str(),
+                           static_cast<unsigned>(g_server.boundPort()));
 }
 
 void loop()
@@ -150,7 +151,7 @@ static bool checkEsp(esp_err_t err, const char* what)
     if (err == ESP_OK) {
         return true;
     }
-    ESP_LOGE(TAG, "%s failed: %s", what, esp_err_to_name(err));
+    M5HAL_LOGE(TAG, "%s failed: %s", what, esp_err_to_name(err));
     return false;
 }
 
@@ -180,7 +181,7 @@ static bool connectWiFi(esp_netif_t** out_netif)
 
     esp_netif_t* netif = esp_netif_create_default_wifi_sta();
     if (netif == nullptr) {
-        ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
+        M5HAL_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
         return false;
     }
 
@@ -216,18 +217,19 @@ static bool connectWiFi(esp_netif_t** out_netif)
     while ((xTaskGetTickCount() - start_tick) < timeout_tick) {
         if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
             *out_netif = netif;
-            ESP_LOGI(TAG, "WiFi connected: " IPSTR, IP2STR(&ip_info.ip));
+            M5HAL_LOGI(TAG, "WiFi connected: " IPSTR, IP2STR(&ip_info.ip));
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 
-    ESP_LOGE(TAG, "WiFi connection failed after 20000 ms; stopping");
+    M5HAL_LOGE(TAG, "WiFi connection failed after 20000 ms; stopping");
     return false;
 }
 
 extern "C" void app_main(void)
 {
+    (void)m5hal::console::begin();
     esp_netif_t* netif = nullptr;
     if (!connectWiFi(&netif)) {
         while (true) {
@@ -238,7 +240,7 @@ extern "C" void app_main(void)
     setupServerPolicy();
     auto r = g_server.begin(TCP_PORT);
     if (!r.has_value()) {
-        ESP_LOGE(TAG, "TCP listen failed: %s (%d)", m5hal::error::toString(r.error()), static_cast<int>(r.error()));
+        M5HAL_LOGE(TAG, "TCP listen failed: %s (%d)", m5hal::error::toString(r.error()), static_cast<int>(r.error()));
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
@@ -246,8 +248,8 @@ extern "C" void app_main(void)
 
     esp_netif_ip_info_t ip_info = {};
     (void)esp_netif_get_ip_info(netif, &ip_info);
-    ESP_LOGI(TAG, "Remote TCP server listening at " IPSTR ":%u", IP2STR(&ip_info.ip),
-             static_cast<unsigned>(g_server.boundPort()));
+    M5HAL_LOGI(TAG, "Remote TCP server listening at " IPSTR ":%u", IP2STR(&ip_info.ip),
+               static_cast<unsigned>(g_server.boundPort()));
 
     // Serve from a dedicated task: service() executes bus transfers (I2S DMA
     // setup, mono expansion bounce buffers, ...) whose stack depth exceeds the
@@ -259,7 +261,7 @@ extern "C" void app_main(void)
         }
     };
     if (::xTaskCreate(serve, "m5hal_srv", 8192, nullptr, 5, nullptr) != pdPASS) {
-        ESP_LOGE(TAG, "server task create failed");
+        M5HAL_LOGE(TAG, "server task create failed");
     }
 }
 

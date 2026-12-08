@@ -5,8 +5,8 @@
 // (see ../../README.md for the harness design). Covers the handful of core
 // types/macros the ISR-driven backends under test/v2/native_espidf need:
 // tick types, critical-section stand-ins, and the pd* result codes. No
-// scheduler exists in this harness -- see freertos/task.h and
-// freertos/semphr.h for what that implies for xTaskCreate / semaphores.
+// The default harness has no scheduler; SPI lifecycle harnesses opt into the
+// host-thread task model in freertos/task.h.
 
 #include <cstdint>
 
@@ -24,7 +24,10 @@ constexpr TickType_t portMAX_DELAY = 0xFFFFFFFFu;
 // Use the common 100 Hz embedded configuration. A non-1:1 millisecond/tick
 // ratio makes timeout conversion tests capable of detecting truncation in a
 // path that promises to round finite waits up.
-constexpr uint32_t configTICK_RATE_HZ      = 100;
+#ifndef M5HAL_TEST_FREERTOS_TICK_RATE_HZ
+#define M5HAL_TEST_FREERTOS_TICK_RATE_HZ 100
+#endif
+constexpr uint32_t configTICK_RATE_HZ      = M5HAL_TEST_FREERTOS_TICK_RATE_HZ;
 constexpr UBaseType_t configMAX_PRIORITIES = 25;
 #define configSUPPORT_STATIC_ALLOCATION 1
 #define INCLUDE_vTaskSuspend            1
@@ -68,10 +71,25 @@ inline void portYIELD_FROM_ISR()
 {
 }
 
-#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS)
+#if defined(M5HAL_TEST_ESPIDF_SPI_SLAVE_HOST_HARNESS) || defined(M5HAL_TEST_ESPIDF_SPI_MASTER_HOST_HARNESS)
 #include <thread>
+namespace m5hal_hostharness {
+
+struct TaskYieldHook {
+    void (*callback)(void*) = nullptr;
+    void* arg               = nullptr;
+};
+inline thread_local TaskYieldHook nextTaskYield{};
+
+}  // namespace m5hal_hostharness
+
 inline void taskYIELD()
 {
+    const auto hook                  = m5hal_hostharness::nextTaskYield;
+    m5hal_hostharness::nextTaskYield = {};
+    if (hook.callback != nullptr) {
+        hook.callback(hook.arg);
+    }
     std::this_thread::yield();
 }
 #endif

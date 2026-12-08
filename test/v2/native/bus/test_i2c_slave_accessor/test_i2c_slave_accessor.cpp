@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 #include <M5HAL_v2.hpp>
 
@@ -15,12 +16,12 @@ namespace {
 
 using namespace m5::hal::v2;
 
-#define ASSERT_OK(expression)                          \
-    do {                                               \
-        auto result = (expression);                    \
-        if (!result.has_value()) {                     \
-            FAIL() << error::toString(result.error()); \
-        }                                              \
+#define ASSERT_OK(expression)                                                   \
+    do {                                                                        \
+        auto result = (expression);                                             \
+        if (!m5hal_test_support::resultCompleted(result)) {                     \
+            FAIL() << error::toString(m5hal_test_support::resultError(result)); \
+        }                                                                       \
     } while (false)
 
 class FakeSlaveBus : public i2c::ISlaveBus {
@@ -84,12 +85,14 @@ protected:
         return {};
     }
 
-    result_t<void> endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context) override
+    result_t<void> endOperationBackend(bus::OperationContext<i2c::SlaveAccessConfig>& context,
+                                       const bus::OperationRuntime& close_budget) override
     {
         ++end_backend_calls;
-        ended_generation = context.runtime.generation;
-        ended_mode       = context.runtime.mode;
-        auto& accessor   = operationOwner(context);
+        observed_close_budget_us = close_budget.budget.microseconds();
+        ended_generation         = context.runtime.generation;
+        ended_mode               = context.runtime.mode;
+        auto& accessor           = operationOwner(context);
         if (!active || owner != &accessor) {
             return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
         }
@@ -171,18 +174,19 @@ public:
         return {};
     }
 
-    bool active                   = false;
-    bool fail_begin               = false;
-    bool fail_end                 = false;
-    bool fail_unlock              = false;
-    bus::IAccessor* owner         = nullptr;
-    uint32_t generation           = 0;
-    uint32_t ended_generation     = 0;
-    uint32_t frame_id             = 0;
-    size_t begin_backend_calls    = 0;
-    size_t end_backend_calls      = 0;
-    bus::OperationMode ended_mode = bus::OperationMode::Control;
-    Context* captured_context     = nullptr;
+    bool active                       = false;
+    bool fail_begin                   = false;
+    bool fail_end                     = false;
+    bool fail_unlock                  = false;
+    bus::IAccessor* owner             = nullptr;
+    uint64_t observed_close_budget_us = 0;
+    uint32_t generation               = 0;
+    uint32_t ended_generation         = 0;
+    uint32_t frame_id                 = 0;
+    size_t begin_backend_calls        = 0;
+    size_t end_backend_calls          = 0;
+    bus::OperationMode ended_mode     = bus::OperationMode::Control;
+    Context* captured_context         = nullptr;
     std::vector<int> operation_log;
     i2c::I2cObservedFrameWriter leaked_writer;
     i2c::I2cObservedFrameReservation leaked_frame;
@@ -251,25 +255,48 @@ TEST(I2cSlaveAccessor, AccessLifecycleIsNonNestedAndBeginFailureUnlocks)
     AccessorFixture<8, 8, 2, 2, 4> first{bus};
     AccessorFixture<8, 8, 2, 2, 4> second{bus};
 
-    ASSERT_OK(first.accessor.beginAccess(0));
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     EXPECT_TRUE(first.accessor.inAccess());
-    EXPECT_EQ(first.accessor.beginAccess(0).error(), error::error_t::INVALID_STATE);
-    EXPECT_EQ(second.accessor.beginAccess(0).error(), error::error_t::TIMEOUT_ERROR);
-    ASSERT_OK(first.accessor.endAccess(0));
+    EXPECT_EQ(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
+    ASSERT_OK(first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     EXPECT_FALSE(first.accessor.inAccess());
 
     bus.fail_begin = true;
-    EXPECT_EQ(first.accessor.beginAccess(0).error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::IO_ERROR);
     bus.fail_begin = false;
-    ASSERT_OK(second.accessor.beginAccess(0));
-    ASSERT_OK(second.accessor.endAccess(0));
+    ASSERT_OK(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 
     bus.fail_end = true;
-    ASSERT_OK(first.accessor.beginAccess(0));
-    EXPECT_EQ(first.accessor.endAccess(0).error(), error::error_t::IO_ERROR);
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    EXPECT_EQ(first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::IO_ERROR);
     bus.fail_end = false;
-    ASSERT_OK(second.accessor.beginAccess(0));
-    ASSERT_OK(second.accessor.endAccess(0));
+    ASSERT_OK(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+}
+
+TEST(I2cSlaveAccessor, SeparateEndBudgetNeverChangesTheAccessOrigin)
+{
+    FakeSlaveBus backend;
+    AccessorFixture<4, 4, 0, 0, 0> fixture{backend};
+    ASSERT_TRUE(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    auto& runtime     = backend.capturedContext().runtime;
+    const auto origin = runtime.started_us;
+    ASSERT_TRUE(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(37)).has_value());
+    EXPECT_EQ(backend.observed_close_budget_us, 37000u);
+    EXPECT_EQ(runtime.started_us, origin);
+    EXPECT_TRUE(runtime.budget.forever());
+
+    ASSERT_TRUE(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).has_value());
+    const auto second_origin = runtime.started_us;
+    backend.fail_end         = true;
+    const auto ended         = fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(29));
+    ASSERT_FALSE(ended.has_value());
+    EXPECT_EQ(ended.error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(backend.observed_close_budget_us, 29000u);
+    EXPECT_EQ(runtime.started_us, second_origin);
+    EXPECT_TRUE(runtime.budget.forever());
 }
 
 TEST(I2cSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
@@ -283,27 +310,27 @@ TEST(I2cSlaveCheckedFacade, RejectsEndedWrongBusAndWrongAccessorContexts)
     auto inactive_begin = first_bus.beginOperation(never_started.context);
     ASSERT_FALSE(inactive_begin.has_value());
     EXPECT_EQ(inactive_begin.error(), error::error_t::INVALID_STATE);
-    auto inactive_end = first_bus.endOperation(never_started.context);
+    auto inactive_end = first_bus.endOperation(never_started.context, never_started.context.runtime);
     ASSERT_FALSE(inactive_end.has_value());
     EXPECT_EQ(inactive_end.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(first_bus.begin_backend_calls, 0u);
     EXPECT_EQ(first_bus.end_backend_calls, 0u);
 
-    ASSERT_OK(first.accessor.beginAccess(0));
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto& context  = first_bus.capturedContext();
-    auto wrong_bus = second_bus.endOperation(context);
+    auto wrong_bus = second_bus.endOperation(context, context.runtime);
     ASSERT_FALSE(wrong_bus.has_value());
     EXPECT_EQ(wrong_bus.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(second_bus.end_backend_calls, 0u);
-    ASSERT_OK(first.accessor.endAccess(0));
+    ASSERT_OK(first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 
     const size_t end_calls = first_bus.end_backend_calls;
-    auto ended             = first_bus.endOperation(context);
+    auto ended             = first_bus.endOperation(context, context.runtime);
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(first_bus.end_backend_calls, end_calls);
 
-    context.runtime.begin(0, 0, bus::OperationMode::Slave);
+    context.runtime.begin(0, ::m5::hal::v2::bus::WaitFor::us(0), bus::OperationMode::Slave);
     ASSERT_OK(first_bus.lockFor(second.accessor));
     const size_t begin_calls = first_bus.begin_backend_calls;
     auto wrong_accessor      = first_bus.beginOperation(context);
@@ -319,14 +346,14 @@ TEST(I2cSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     AccessorFixture<4, 4, 0, 1, 1> first{bus};
     AccessorFixture<4, 4, 0, 1, 1> second{bus};
 
-    ASSERT_OK(first.accessor.beginAccess(0));
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto& context                        = bus.capturedContext();
     const uint32_t registered_generation = context.runtime.generation;
     const size_t end_calls               = bus.end_backend_calls;
     ++context.runtime.generation;
     context.runtime.mode = bus::OperationMode::Tx;
 
-    auto ended = first.accessor.endAccess(0);
+    auto ended = first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls + 1);
@@ -335,8 +362,8 @@ TEST(I2cSlaveCheckedFacade, CorruptRuntimeIsRestoredForBackendCleanup)
     EXPECT_FALSE(bus.active);
     EXPECT_FALSE(first.accessor.inAccess());
 
-    ASSERT_OK(second.accessor.beginAccess(0));
-    ASSERT_OK(second.accessor.endAccess(0));
+    ASSERT_OK(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLock)
@@ -345,14 +372,14 @@ TEST(I2cSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLo
     AccessorFixture<4, 4, 0, 1, 1> first{bus};
     AccessorFixture<4, 4, 0, 1, 1> second{bus};
 
-    ASSERT_OK(first.accessor.beginAccess(0));
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto& context          = bus.capturedContext();
     const size_t end_calls = bus.end_backend_calls;
     ++context.runtime.generation;
 
     ASSERT_OK(bus.unlockFor(first.accessor));
     ASSERT_OK(bus.lockFor(second.accessor));
-    auto skipped = bus.endOperation(context);
+    auto skipped = bus.endOperation(context, context.runtime);
     ASSERT_FALSE(skipped.has_value());
     EXPECT_EQ(skipped.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls);
@@ -360,14 +387,14 @@ TEST(I2cSlaveCheckedFacade, FailedRuntimeRestoreSkipsBackendAndRecoversSlotAndLo
     ASSERT_OK(bus.unlockFor(second.accessor));
     ASSERT_OK(bus.lockFor(first.accessor));
 
-    auto ended = first.accessor.endAccess(0);
+    auto ended = first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_FALSE(ended.has_value());
     EXPECT_EQ(ended.error(), error::error_t::INVALID_STATE);
     EXPECT_EQ(bus.end_backend_calls, end_calls);
     EXPECT_FALSE(first.accessor.inAccess());
 
-    ASSERT_OK(second.accessor.beginAccess(0));
-    ASSERT_OK(second.accessor.endAccess(0));
+    ASSERT_OK(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(second.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, BeginRollbackUnlockFailureMarksBusBroken)
@@ -377,10 +404,10 @@ TEST(I2cSlaveAccessor, BeginRollbackUnlockFailureMarksBusBroken)
     AccessorFixture<2, 2, 0, 1, 1> second{bus};
     bus.fail_begin  = true;
     bus.fail_unlock = true;
-    EXPECT_EQ(first.accessor.beginAccess(0).error(), error::error_t::IO_ERROR);
+    EXPECT_EQ(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::IO_ERROR);
     bus.fail_begin  = false;
     bus.fail_unlock = false;
-    EXPECT_EQ(second.accessor.beginAccess(0).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
 }
 
 TEST(I2cSlaveAccessor, EndUnlockFailureMarksBusBrokenAfterCleanup)
@@ -388,19 +415,21 @@ TEST(I2cSlaveAccessor, EndUnlockFailureMarksBusBrokenAfterCleanup)
     FakeSlaveBus bus;
     AccessorFixture<2, 2, 0, 1, 1> first{bus};
     AccessorFixture<2, 2, 0, 1, 1> second{bus};
-    ASSERT_OK(first.accessor.beginAccess(0));
+    ASSERT_OK(first.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     bus.fail_unlock = true;
-    EXPECT_EQ(first.accessor.endAccess(0).error(), error::error_t::INVALID_ARGUMENT);
+    EXPECT_EQ(first.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_ARGUMENT);
     EXPECT_FALSE(first.accessor.inAccess());
+    EXPECT_EQ(bus.capturedContext().runtime.ending, bus::EndState::Stuck);
+    EXPECT_EQ(bus.capturedContext().runtime.ending_error, error::error_t::INVALID_ARGUMENT);
     bus.fail_unlock = false;
-    EXPECT_EQ(second.accessor.beginAccess(0).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(second.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
 }
 
 TEST(I2cSlaveAccessor, ExactRepeatedStartDetailsAndPayloadPopTogether)
 {
     FakeSlaveBus bus;
     AccessorFixture<8, 8, 0, 2, 4> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 
     const uint8_t received[] = {0x20, 0xAB};
     const std::vector<i2c::I2cFrameSegment> segments{
@@ -408,7 +437,7 @@ TEST(I2cSlaveAccessor, ExactRepeatedStartDetailsAndPayloadPopTogether)
         {2, 3, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::RepeatedStart, 0},
     };
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, segments, 99));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -428,7 +457,7 @@ TEST(I2cSlaveAccessor, ExactWriterRejectsNonContiguousOrMisflaggedSegments)
 {
     FakeSlaveBus bus;
     AccessorFixture<2, 2, 0, 1, 2> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto writer = fixture.accessor.backendRxFrames();
     auto frame  = writer.beginFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -443,17 +472,17 @@ TEST(I2cSlaveAccessor, ExactWriterRejectsNonContiguousOrMisflaggedSegments)
     EXPECT_EQ(writer.appendSegment(*frame, {1, 1, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::None, 0}).error(),
               error::error_t::INVALID_ARGUMENT);
     ASSERT_OK(writer.cancelFrame(*frame));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, SegmentDetailsMayBeUnavailableWithoutFabrication)
 {
     FakeSlaveBus bus;
     AccessorFixture<4, 4, 0, 1, 0> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     const uint8_t received = 7;
     ASSERT_OK(bus.simulateFrame({&received, 1}, {}, 1, false));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
     EXPECT_EQ(frame->frame.metadata.segment_count, 0u);
@@ -464,14 +493,14 @@ TEST(I2cSlaveAccessor, SegmentExhaustionDropsOnlyDetailAndPreservesCommonFrame)
 {
     FakeSlaveBus bus;
     AccessorFixture<4, 4, 0, 1, 1> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     const uint8_t received[] = {0x20, 0xAB};
     const std::vector<i2c::I2cFrameSegment> segments{
         {0, 2, i2c::I2cFrameDirection::Write, i2c::I2cSegmentFlags::None, 0},
         {2, 3, i2c::I2cFrameDirection::Read, i2c::I2cSegmentFlags::RepeatedStart, 0},
     };
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, segments, 5));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
     EXPECT_EQ(frame->frame.metadata.wire_bytes, 5u);
@@ -487,10 +516,10 @@ TEST(I2cSlaveAccessor, PreloadedTxAndCompletedRxPersistAcrossAccessBoundary)
     AccessorFixture<4, 4, 0, 1, 1> fixture{bus, framedRxConfig()};
     const uint8_t response[] = {0x11, 0x22};
     ASSERT_OK(fixture.accessor.write({response, sizeof(response)}));
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     const uint8_t received[] = {1, 2};
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, {}, 2, false));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     EXPECT_EQ(fixture.accessor.writable(), 2u);
     auto frame = fixture.accessor.rxFrames().peekFrame();
     ASSERT_TRUE(frame.has_value()) << error::toString(frame.error());
@@ -506,13 +535,13 @@ TEST(I2cSlaveAccessor, ReservationsCannotCrossAccessBoundary)
     AccessorFixture<4, 4, 1, 1, 1> fixture{bus, config};
     auto pending = fixture.accessor.txFrames().reserveFrame(1);
     ASSERT_TRUE(pending.has_value()) << error::toString(pending.error());
-    EXPECT_EQ(fixture.accessor.beginAccess(0).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
     ASSERT_OK(fixture.accessor.txFrames().cancelFrame(*pending));
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 
     auto leaked = fixture.accessor.txFrames().reserveFrame(1);
     ASSERT_TRUE(leaked.has_value()) << error::toString(leaked.error());
-    EXPECT_EQ(fixture.accessor.endAccess(0).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
     EXPECT_FALSE(fixture.accessor.inAccess());
     EXPECT_EQ(fixture.accessor.txFrames().commitFrame(*leaked, {}).error(), error::error_t::INVALID_STATE);
 }
@@ -521,12 +550,12 @@ TEST(I2cSlaveAccessor, BackendReservationLeakIsCancelledDuringEnd)
 {
     FakeSlaveBus bus;
     AccessorFixture<4, 4, 0, 1, 1> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     ASSERT_OK(bus.leaveObservedFrameOpen());
-    EXPECT_EQ(fixture.accessor.endAccess(0).error(), error::error_t::INVALID_STATE);
+    EXPECT_EQ(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)).error(), error::error_t::INVALID_STATE);
     EXPECT_FALSE(fixture.accessor.inAccess());
-    ASSERT_OK(fixture.accessor.beginAccess(0));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, FrameAndOverflowEventsRemainLevelObservable)
@@ -535,7 +564,7 @@ TEST(I2cSlaveAccessor, FrameAndOverflowEventsRemainLevelObservable)
     AccessorFixture<2, 1, 0, 1, 0> fixture{bus, framedRxConfig()};
     EventObservation observation;
     ASSERT_OK(fixture.accessor.setEventCallback(&observeEvent, &observation));
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     const uint8_t received[] = {1, 2};
     ASSERT_OK(bus.simulateFrame({received, sizeof(received)}, {}, 2, false));
     ASSERT_OK(fixture.accessor.dispatchEvents());
@@ -544,23 +573,23 @@ TEST(I2cSlaveAccessor, FrameAndOverflowEventsRemainLevelObservable)
     EXPECT_TRUE(slave::any(observation.last.events & slave::SlaveEvent::Overflow));
     EXPECT_EQ(fixture.accessor.rxStatus().dropped_bytes, 1u);
     ASSERT_OK(fixture.accessor.acknowledgeEvents(observation.last.events));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 TEST(I2cSlaveAccessor, ExplicitClearIsInactiveOnlyAndKeepsRingsAligned)
 {
     FakeSlaveBus bus;
     AccessorFixture<2, 2, 0, 1, 1> fixture{bus, framedRxConfig()};
-    ASSERT_OK(fixture.accessor.beginAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     const uint8_t received = 3;
     ASSERT_OK(
         bus.simulateFrame({&received, 1}, {{0, 1, i2c::I2cFrameDirection::Write, i2c::I2cSegmentFlags::None, 0}}, 1));
     EXPECT_EQ(fixture.accessor.clearRx().error(), error::error_t::INVALID_STATE);
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
     ASSERT_OK(fixture.accessor.clearRx());
     EXPECT_EQ(fixture.accessor.rxFrames().readableFrames(), 0u);
-    ASSERT_OK(fixture.accessor.beginAccess(0));
-    ASSERT_OK(fixture.accessor.endAccess(0));
+    ASSERT_OK(fixture.accessor.beginAccess(m5::hal::v2::bus::WaitFor::ms(0)));
+    ASSERT_OK(fixture.accessor.endAccess(m5::hal::v2::bus::WaitFor::ms(0)));
 }
 
 int main(int argc, char** argv)
@@ -568,4 +597,105 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
+}
+
+TEST(I2cSlaveWait, OmittedBeginWaitReturnsBusyOnContention)
+{
+    class ContendedBus : public FakeSlaveBus {
+    public:
+        uint32_t observed_wait_ms = UINT32_MAX;
+        error::error_t lock_error = error::error_t::TIMEOUT_ERROR;
+
+    protected:
+        result_t<void> acquireAccessLock(bus::IAccessor&, uint32_t timeout_ms) override
+        {
+            observed_wait_ms = timeout_ms;
+            return m5::stl::make_unexpected(lock_error);
+        }
+    } backend;
+    AccessorFixture<4, 4, 0, 0, 0> fixture{backend};
+    auto rejected = fixture.accessor.beginAccess();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::BUSY);
+    EXPECT_EQ(backend.observed_wait_ms, 0u);
+    EXPECT_EQ(backend.begin_backend_calls, 0u);
+
+    auto explicit_wait = fixture.accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_FALSE(explicit_wait.has_value());
+    EXPECT_EQ(explicit_wait.error(), error::error_t::TIMEOUT_ERROR);
+
+    backend.lock_error = error::error_t::INVALID_STATE;
+    auto invalid_lock  = fixture.accessor.beginAccess();
+    ASSERT_FALSE(invalid_lock.has_value());
+    EXPECT_EQ(invalid_lock.error(), error::error_t::INVALID_STATE);
+}
+
+TEST(I2cSlaveWait, OmittedEndUsesTheSlaveBusDefault)
+{
+    FakeSlaveBus backend;
+    i2c::SlaveBusConfig cfg;
+    auto initialized = backend.init(cfg);
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    AccessorFixture<4, 4, 0, 0, 0> fixture{backend};
+    auto begun = fixture.accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+    EXPECT_TRUE(backend.capturedContext().runtime.budget.forever());
+    AccessorFixture<4, 4, 0, 0, 0> other{backend};
+    auto rejected = other.accessor.beginAccess();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_STATE);
+    auto ended = fixture.accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+    EXPECT_EQ(backend.observed_close_budget_us, 1000000u);
+    auto overridden = fixture.accessor.beginAccess(bus::WaitFor::ms(3));
+    ASSERT_TRUE(overridden.has_value()) << error::toString(overridden.error());
+    EXPECT_TRUE(backend.capturedContext().runtime.budget.forever());
+    auto end_override = fixture.accessor.endAccess(bus::WaitFor::ms(7));
+    ASSERT_TRUE(end_override.has_value()) << error::toString(end_override.error());
+    EXPECT_EQ(backend.observed_close_budget_us, 7000u);
+}
+TEST(I2cSlaveWait, RegisterMapRejectsSameTaskWhileQueueOwnsTheBus)
+{
+    struct RegMapBus : public FakeSlaveBus {
+        result_t<void> bindIsrRegMap(bus::IAccessor*, i2c::IsrRegMapBinding*) override
+        {
+            return {};
+        }
+        void unbindIsrRegMap(i2c::IsrRegMapBinding*) override
+        {
+        }
+    } backend;
+    i2c::SlaveBusConfig cfg;
+    auto initialized = backend.init(cfg);
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    uint8_t registers[8]{};
+    i2c::SlaveRegMapAccessor accessor{backend, {registers, sizeof(registers)}};
+    AccessorFixture<4, 4, 0, 0, 0> queue{backend};
+    auto holding = queue.accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_TRUE(holding.has_value()) << error::toString(holding.error());
+    auto rejected = accessor.beginAccess();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::INVALID_STATE);
+    auto released = queue.accessor.endAccess();
+    ASSERT_TRUE(released.has_value()) << error::toString(released.error());
+    auto begun = accessor.beginAccess();
+    ASSERT_TRUE(begun.has_value()) << error::toString(begun.error());
+    EXPECT_TRUE(backend.capturedContext().runtime.budget.forever());
+    auto ended = accessor.endAccess();
+    ASSERT_TRUE(ended.has_value()) << error::toString(ended.error());
+    EXPECT_EQ(backend.observed_close_budget_us, 1000000u);
+}
+
+TEST(I2cSlaveWait, RejectsAnUnrepresentableEndWaitBeforeStartingReception)
+{
+    FakeSlaveBus backend;
+    i2c::SlaveBusConfig cfg;
+    cfg.end_wait = bus::WaitFor::ms(UINT32_MAX);
+    auto initialized = backend.init(cfg);
+    ASSERT_TRUE(initialized.has_value()) << error::toString(initialized.error());
+    AccessorFixture<4, 4, 0, 0, 0> fixture{backend};
+    auto rejected = fixture.accessor.beginAccess(bus::WaitFor::ms(0));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), error::error_t::UNSUPPORTED);
+    EXPECT_FALSE(fixture.accessor.inAccess());
 }

@@ -52,6 +52,7 @@ namespace m5::hal::v2::i2c {
 enum class TxUnderrun : uint8_t { Fill, Stretch };
 
 struct SlaveBusConfig : public bus::IBusConfig {
+    bus::Wait end_wait = bus::detail::kDefaultSlaveEndWait;
     types::gpio_number_t pin_scl = -1;
     types::gpio_number_t pin_sda = -1;
     uint16_t address             = 0;      // 7-bit address 値
@@ -60,6 +61,8 @@ struct SlaveBusConfig : public bus::IBusConfig {
     uint8_t tx_fill_byte         = 0xFF;
     uint32_t stretch_timeout_ms  = 100;    // TxUnderrun::Stretch の応答待ち上限 (超過で TxUnderrun::Fill へ)
     int8_t controller            = -1;     // 占有するハードウェアコントローラ (§コントローラの占有)
+    constexpr SlaveBusConfig& setEndWait(bus::Wait value) &;
+    constexpr SlaveBusConfig setEndWait(bus::Wait value) &&;
 };
 
 struct SlaveAccessConfig : public bus::IAccessConfig {
@@ -67,13 +70,16 @@ struct SlaveAccessConfig : public bus::IAccessConfig {
     slave::QueueMode rx_mode = slave::QueueMode::Byte;
 };
 
-class SlaveAccessor {
+class SlaveAccessor : public bus::IAccessor {
+public:
     SlaveAccessor(ISlaveBus&, slave::QueueStorage<> tx, slave::QueueStorage<> rx,
                   I2cSegmentStorage, const SlaveAccessConfig& = {});
-    result_t<void> beginAccess(uint32_t timeout_ms = TIMEOUT_FOREVER);
-    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    result_t<void> beginAccess();
+    result_t<void> beginAccess(bus::Wait wait);
+    result_t<void> endAccess();
+    result_t<void> endAccess(bus::Wait wait);
     result_t<size_t> write(data::ConstDataSpan); // local TX enqueue
-    result_t<size_t> read(data::DataSpan);       // local RX dequeue
+    [[nodiscard]] result_t<size_t> read(data::DataSpan);       // local RX dequeue
     slave::FrameSinkView txFrames();
     I2cFrameSourceView rxFrames();
     result_t<void> setEventCallback(slave::SlaveEventCallback, void* user);
@@ -82,6 +88,7 @@ class SlaveAccessor {
 };
 
 class SlaveRegMapAccessor : public bus::IAccessor {  // ISR fast path + step API
+public:
     using OnReadFn  = RegMapOnReadFn;
     using OnWriteFn = RegMapOnWriteFn;
 
@@ -92,8 +99,10 @@ class SlaveRegMapAccessor : public bus::IAccessor {  // ISR fast path + step API
     // 有界 quiesce の後 binding を必ず解放する。fast path を提供しない backend
     // では beginAccess が UNSUPPORTED を返す (暗黙の縮退はしない)。byte queue
     // I/O・イベント・queue 診断は公開しない — reg_file と hook が観測面の全て。
-    result_t<void> beginAccess(uint32_t timeout_ms = types::TIMEOUT_FOREVER);
-    result_t<void> endAccess(uint32_t timeout_ms = 1000);
+    result_t<void> beginAccess();
+    result_t<void> beginAccess(bus::Wait wait);
+    result_t<void> endAccess();
+    result_t<void> endAccess(bus::Wait wait);
     bool inAccess(void) const;
 
     // アプリ側レジスタアクセス (ワイヤ非依存、hook を発火しない)
@@ -114,13 +123,15 @@ class SlaveRegMapAccessor : public bus::IAccessor {  // ISR fast path + step API
     // ISR が担い、ステップ API は wire に接続されない
     void   beginExchange();                  // 次の ingest バイト = ポインタ
     void   ingest(data::ConstDataSpan src);  // 書込相: 先頭=ポインタ、以降=書込
-    size_t composeReply(data::DataSpan dst); // ポインタ窓から応答 compose
+    size_t composeReply(data::DataSpan dst, size_t offset = 0); // ポインタ窓から応答
 };
 
 }
 ```
 
 ## backend の構築とコントローラの占有
+
+`SlaveBusConfig` のセッターの全一覧は [slave.hpp](../../src/m5_hal/hal/v2/i2c/slave.hpp) を参照。
 
 **backend の構築**: 実機 (ESP32-S3 系) は `SlaveBus_espidf bus; bus.init(cfg);` で済む
 (`cfg` は `SlaveBusConfig`)。 software / native backend (`SlaveBus_software`) は SCL/SDA を
@@ -140,8 +151,7 @@ allocation lockを保持したままbus lockを待つため、Access内からの
 ```cpp
 auto claim = M5_Hal.I2C.claimController();  // 既定 = Auto
 if (!claim.has_value()) { /* 全コントローラ使用中、または不適格 */ }
-cfg.controller = claim.value();
-auto init = slave_bus.init(cfg);
+auto init = slave_bus.init(cfg.setController(claim.value()));
 if (!init.has_value()) {
     // init に失敗した slave は港を掴んでいない — claim だけ返却する
     M5_Hal.I2C.releaseClaimedController(claim.value());
@@ -154,7 +164,7 @@ if (slave_bus.close().has_value()) {
 }
 ```
 
-占有した区画は master 側の `commitBuses()` (バス再配置) を生き延び、 自動割当も明示指名
+占有した区画は master 側の `commitBuses(m5::hal::v2::bus::WaitForever{})` (バス再配置) を生き延び、 自動割当も明示指名
 (`requireController`/`preferController`) もこの区画を master へ渡さない。 逆に master が
 先に同じコントローラを保持している場合、 `claimController` は `OUT_OF_RESOURCE` を返す
 (明示指名で不適格なコントローラを指した場合は `INVALID_ARGUMENT`)。
@@ -438,3 +448,13 @@ virtual void unbindIsrRegMap(IsrRegMapBinding *binding);
 - [i2c.md](i2c.md) — I2C master 体系・設定型・pin 規約
 - [bus_accessor.md](bus_accessor.md) — Bus / Accessor 責務分離 + RAII + 排他制御の意味論
 - [data_io.md](data_io.md) — Source / Sink + Limited 装飾
+
+## 受付の待ち
+
+byte queue と regmap の `beginAccess()` はロックを一度だけ試み、競合時は `BUSY` を返す。
+`beginAccess(bus::Wait)` はその呼び出しの確保待ちを指定する。
+`endAccess()` は `SlaveBusConfig::end_wait`（既定1000 ms）で片付ける。
+終了猶予は確保の待ちと `stretch_timeout_ms` から独立する。
+`bus::ScopedAccess{slave}` は引数なしと同じ即時試行で開く。`finish()` で終了結果を確かめる。開始結果の詳細は [slave の開始結果](slave_queue.md#受付開始の結果)を参照。
+`endAccess(bus::Wait)` に表現できない有限値を渡すと `UNSUPPORTED` を返し、受付を継続する。
+`SlaveAccessConfig` のqueue mode設定へ待ちは追加しない。

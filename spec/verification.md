@@ -17,13 +17,13 @@ PlatformIO env の配置と選択方法は [`pio_envs/README.md`](https://github
 | 文書・静的検査 | Markdown構造とリンク、設定macro、公開API表記、廃止APIの混入 | compile/link、runtime | [`.github/scripts/`](https://github.com/m5stack/M5HAL/tree/main/.github/scripts/) |
 | native unit | host上で決定的に再現できるAPI意味論、状態遷移、protocol処理 | SDK実装、物理配線、電気特性 | [`test/v2/native/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native/) |
 | native fuzz/property | frame codecとreceive-only bytecodeの境界・任意入力耐性 (ASan/UBSan) | hardware actuation、coverage率保証 | [`test/v2/fuzz/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/fuzz/) |
-| ESP-IDF fake | 実物backendをfake SDK/driver上で動かせる割込み順序、timeout、cleanup | 実peripheral、DMA、bus timing | [`test/v2/native_espidf/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native_espidf/) |
+| framework fake | 実物backendをfake SDK/driver上で動かせる短write、割込み順序、timeout、cleanup | 実peripheral、DMA、bus timing | [`test/v2/native_arduino/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native_arduino/) / [`test/v2/native_espidf/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/native_espidf/) |
 | compile fence | 公開header/API surfaceが対象platform・framework・世代でcompile/linkすること | 実機runtime | [`pio_envs/`](https://github.com/m5stack/M5HAL/tree/main/pio_envs/) と [CI workflow](https://github.com/m5stack/M5HAL/tree/main/.github/workflows/) |
 | embedded self-test | 1台のdeviceで自己判定できるwire semantic | host/device連携、測定器による波形品質 | [`test/v2/embedded/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/embedded/) |
 | HIL | 実配線した複数endpoint間の転送とlifecycle | 自動CI、一般的な電気特性保証 | [`test/v2/hil/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/hil/) |
 
 公開APIの正準compile fixtureは
-[`examples/v2/BuildTest/BuildTest.cpp`](../examples/v2/BuildTest/BuildTest.cpp) に集約する。全public型・関数・overload・default引数を参照し、Arduino ESP32、official ESP-IDF、POSIX native、SPRESENSEのwrapperから同じfileをcompile/linkする。旧APIの再流入は別のobsolete/negative fenceで拒否する。設計契約そのものは [`design/`](design/) を正本とする。
+[`test/v2/build_check/BuildTest.cpp`](https://github.com/m5stack/M5HAL/blob/main/test/v2/build_check/BuildTest.cpp) に集約する。全public型・関数・overload・default引数を参照し、Arduino ESP32、official ESP-IDF、POSIX native、SPRESENSEのwrapperから同じfileをcompile/linkする。旧APIの再流入は別のobsolete/negative fenceで拒否する。設計契約そのものは [`design/`](design/) を正本とする。
 
 ## ローカル実行
 
@@ -39,14 +39,16 @@ python3 .github/scripts/check-spec-api.py
 python3 .github/scripts/check-obsolete-api.py
 ```
 
-### native unitとESP-IDF fake
+### native unitとframework fake
 
 ```sh
 pio test -e test_native
 pio test -e test_native_ndebug
+pio test -e test_native_arduino_fake
 pio test -e test_native_espidf_fake
 pio test -e test_native_espidf_fake_be
 pio test -e test_native_espidf_fake_spi_slave
+pio test -e test_native_espidf_fake_spi_master
 ```
 
 対象を絞る場合はPlatformIOの `-f` を使う。通常のnative suiteと低頻度のThreadSanitizer envは

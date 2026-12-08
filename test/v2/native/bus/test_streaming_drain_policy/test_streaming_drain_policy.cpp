@@ -33,6 +33,13 @@ using m5::hal::v2::result_t;
 // accepts everything (so tests only script the interesting prefix).
 class ScriptedStreamBus : public v2::uart::Bus_streaming {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::uart::AccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     struct Step {
         size_t accept      = SIZE_MAX;  // SIZE_MAX = accept the whole span
         error::error_t err = error::error_t::OK;
@@ -255,10 +262,10 @@ private:
 
 v2::uart::AccessConfig accessConfig()
 {
-    v2::uart::AccessConfig cfg;
-    cfg.write_timeout_ms      = 10;
-    cfg.first_byte_timeout_ms = 111;
-    cfg.inter_byte_timeout_ms = 22;
+    v2::uart::AccessConfig cfg{};
+    cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(10);
+    cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(111);
+    cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(22);
     return cfg;
 }
 
@@ -464,8 +471,8 @@ TEST(StreamingDrainPolicy, FirstByteThenInterByteTimeoutSelection)
     ASSERT_TRUE(read.has_value());
     EXPECT_EQ(read.value(), 2u);
     ASSERT_EQ(bus.read_timeouts.size(), 3u);
-    EXPECT_EQ(bus.read_timeouts[0], 111u);  // first_byte_timeout_ms
-    EXPECT_EQ(bus.read_timeouts[1], 22u);   // inter_byte_timeout_ms after progress
+    EXPECT_EQ(bus.read_timeouts[0], 111u);  // first_byte_timeout
+    EXPECT_EQ(bus.read_timeouts[1], 22u);   // inter_byte_timeout after progress
     EXPECT_EQ(bus.read_timeouts[2], 22u);
 }
 

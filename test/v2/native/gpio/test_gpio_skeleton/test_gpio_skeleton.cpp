@@ -43,7 +43,7 @@ TEST(GpioSkeleton, PinWriteReadViaGetPin)
 {
     StubGPIO gpio;
     auto pin = gpio.getPin(7);
-    pin.setMode(gpio_mode_t::Output);
+    EXPECT_TRUE(pin.setMode(gpio_mode_t::Output).has_value());
     pin.write(true);
     EXPECT_TRUE(pin.read());
     pin.write(false);
@@ -57,7 +57,7 @@ TEST(GpioSkeleton, PortDirectAndPinViewsAreConsistent)
     ASSERT_NE(port, nullptr);
 
     // Write through the Port directly, read back through a Pin.
-    port->setMode(3, gpio_mode_t::Output);
+    EXPECT_TRUE(port->setMode(3, gpio_mode_t::Output).has_value());
     port->write(3, true);
     EXPECT_TRUE(gpio.getPin(3).read());
 
@@ -100,10 +100,10 @@ TEST(GpioSkeleton, FlatInjectExposesConcreteAsM5HalGpioGPIO)
 TEST(GpioSkeleton, BitfieldModeIsAcceptedViaPin)
 {
     StubGPIO gpio;
-    gpio.getPin(0).setMode(gpio_mode_t::InputPullup);
-    gpio.getPin(1).setMode(gpio_mode_t::InputPulldown);
-    gpio.getPin(2).setMode(gpio_mode_t::OutputOpenDrain);
-    gpio.getPin(3).setMode(gpio_mode_t::OutputOpenDrainPullup);
+    EXPECT_TRUE(gpio.getPin(0).setMode(gpio_mode_t::InputPullup).has_value());
+    EXPECT_TRUE(gpio.getPin(1).setMode(gpio_mode_t::InputPulldown).has_value());
+    EXPECT_TRUE(gpio.getPin(2).setMode(gpio_mode_t::OutputOpenDrain).has_value());
+    EXPECT_TRUE(gpio.getPin(3).setMode(gpio_mode_t::OutputOpenDrainPullup).has_value());
     SUCCEED();
 }
 

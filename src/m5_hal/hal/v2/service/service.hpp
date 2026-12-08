@@ -211,12 +211,12 @@ M5HAL_INLINE_V2 namespace v2
 
     constexpr uint32_t kInvalidTickDomain = 0xFFFFFFFFu;
 
-    /*! @brief Cross-core monotonic microseconds, for whole-transfer
-        DEADLINES only (never for edge scheduling — reading it costs ~100+
-        cycles on ESP32, see esp_timer_get_time). Unlike fastTick() this
-        clock is shared between cores, so durations measured across poll
-        streams stay valid. Compare as a difference against a saved start
-        (sharedNowUs() - start >= budget), never as absolute values. */
+    /*! @brief Monotonic microseconds for elapsed-time checks such as acquisition.
+        ESP32 shares this clock between cores. Use fastTick() for edge
+        scheduling and compare sharedNowUs() readings as differences from
+        a saved start (sharedNowUs() - start >= budget).
+        Non-ESP Arduino extends a 32-bit micros() clock: sample at least once
+        per 2^32 microseconds (~71 minutes); multicore use is unverified. */
     uint64_t sharedNowUs();
 
     /*! @brief One poll stream's elapsed-time measurement point: (previous

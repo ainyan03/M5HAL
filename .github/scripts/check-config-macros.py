@@ -91,6 +91,15 @@ LEGACY_NAMES = {
     "M5HAL_HPP",
 }
 
+# A removed input is checked by definedness only to emit its migration error.
+# Match the entire guard so other uses of the old input still get flagged.
+LEGACY_INPUT_MIGRATIONS = {
+    "src/m5_hal/hal/v2/i2c/i2c.hpp": (
+        "M5HAL_CONFIG_I2C_SOFTWARE_STALL_LIMIT_DEFAULT_US",
+        "M5HAL_CONFIG_I2C_STALL_LIMIT_DEFAULT_US",
+    ),
+}
+
 RESERVED_OUTPUT_GUARDS = {
     "src/M5HAL_v2.hpp": {
         "M5HAL_V2_SELECTED_VARIANT_GPIO",
@@ -165,6 +174,15 @@ def source_defaults() -> tuple[set[str], list[str]]:
                 continue
             relative = path.relative_to(ROOT)
             text = path.read_text(encoding="utf-8", errors="ignore")
+            migration = LEGACY_INPUT_MIGRATIONS.get(relative.as_posix())
+            migration_guard = None
+            if migration:
+                old, new = migration
+                guard = rf'^#if defined\({old}\)\n#error "[^"\n]*\b{new}\b[^"\n]*"\n#endif$'
+                if match := re.search(guard, text, re.MULTILINE):
+                    migration_guard = text.count("\n", 0, match.start()) + 1
+                else:
+                    errors.append(f"{relative}: missing migration guard for {old} to {new}")
             stack: list[dict[str, object]] = []
             for line, directive, body in logical_directives(text):
                 name_match = NAME_AT_START_RE.match(body)
@@ -174,6 +192,8 @@ def source_defaults() -> tuple[set[str], list[str]]:
                     errors.append(f"{relative}:{line}: {name} must be read by value")
                 elif directive in {"if", "elif"}:
                     for match in DEFINED_INPUT_RE.finditer(body):
+                        if line == migration_guard and migration and match.group(1) == migration[0]:
+                            continue
                         errors.append(
                             f"{relative}:{line}: {match.group(1)} must be read by value"
                         )

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 // Native gtest for the staged I2C backend seam (tier-A/B default
 // implementations bridging to tier-B chunk hooks and the tier-C
 // contiguous hook). Verifies the chunk protocol order, the cleanup
@@ -54,27 +55,32 @@ protected:
     {
         return split;
     }
-    result_t<void> transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>&,
+    result_t<void> transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                              const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
                                              data::ConstDataSpan tx, data::DataSpan rx) override
     {
-        (void)desc;
-        Call call;
-        call.prefix_bytes.assign(prefix.data, prefix.data + prefix.size);
-        call.tx_bytes.assign(tx.data, tx.data + tx.size);
-        call.prefix_ptr = prefix.data;
-        call.tx_ptr     = tx.data;
-        call.rx_ptr     = rx.data;
-        call.rx_len     = rx.size;
-        call.all_empty  = (prefix.size == 0 && tx.size == 0 && rx.size == 0);
-        for (size_t i = 0; i < rx.size; ++i) {
-            rx.data[i] = static_cast<uint8_t>(rx_seed + i);
-        }
-        calls.push_back(std::move(call));
-        if (error::isError(fail_with)) {
-            return m5::stl::make_unexpected(fail_with);
-        }
-        return {};
+        auto result = [&]() -> result_t<void> {
+            (void)desc;
+            Call call;
+            call.prefix_bytes.assign(prefix.data, prefix.data + prefix.size);
+            call.tx_bytes.assign(tx.data, tx.data + tx.size);
+            call.prefix_ptr = prefix.data;
+            call.tx_ptr     = tx.data;
+            call.rx_ptr     = rx.data;
+            call.rx_len     = rx.size;
+            call.all_empty  = (prefix.size == 0 && tx.size == 0 && rx.size == 0);
+            for (size_t i = 0; i < rx.size; ++i) {
+                rx.data[i] = static_cast<uint8_t>(rx_seed + i);
+            }
+            calls.push_back(std::move(call));
+            if (error::isError(fail_with)) {
+                return m5::stl::make_unexpected(fail_with);
+            }
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 };
 
@@ -135,15 +141,20 @@ protected:
         }
         return {};
     }
-    result_t<void> endTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>&, bool aborted) override
+    result_t<void> endTransferBackend(bus::OperationContext<i2c::MasterAccessConfig>& context, bool aborted) override
     {
-        events.push_back("end");
-        ++end_calls;
-        end_aborted = aborted;
-        if (error::isError(fail_end)) {
-            return m5::stl::make_unexpected(fail_end);
-        }
-        return {};
+        auto result = [&]() -> result_t<void> {
+            events.push_back("end");
+            ++end_calls;
+            end_aborted = aborted;
+            if (error::isError(fail_end)) {
+                return m5::stl::make_unexpected(fail_end);
+            }
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 };
 
@@ -291,8 +302,8 @@ private:
 
 i2c::MasterAccessConfig accessConfig(void)
 {
-    i2c::MasterAccessConfig cfg;
-    cfg.i2c_addr = 0x42;
+    i2c::MasterAccessConfig cfg{};
+    cfg.address = 0x42;
     return cfg;
 }
 
@@ -306,8 +317,8 @@ TEST(I2cSeamContiguous, SpanWritePassesCallerBufferZeroCopy)
     const uint8_t payload[] = {0x11, 0x22, 0x33, 0x44};
 
     auto written = dev.write(payload, sizeof(payload));
-    ASSERT_TRUE(written.has_value());
-    EXPECT_EQ(written.value(), sizeof(payload));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), sizeof(payload));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -324,8 +335,8 @@ TEST(I2cSeamContiguous, RegisterWriteMergesPrefixIntoOneBuffer)
     const uint8_t payload[] = {0xAA, 0xBB, 0xCC};
 
     auto written = dev.writeRegister(0x10, payload, sizeof(payload));
-    ASSERT_TRUE(written.has_value());
-    EXPECT_EQ(written.value(), sizeof(payload));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), sizeof(payload));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -343,7 +354,7 @@ TEST(I2cSeamContiguous, SplitCapableBackendGetsPrefixAndPayloadSeparately)
     const uint8_t payload[] = {0xAA, 0xBB, 0xCC};
 
     auto written = dev.writeRegister(0x10, payload, sizeof(payload));
-    ASSERT_TRUE(written.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -360,8 +371,8 @@ TEST(I2cSeamContiguous, SpanReadPassesCallerBufferZeroCopy)
     uint8_t buffer[4] = {};
 
     auto read = dev.read(buffer, sizeof(buffer));
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value(), sizeof(buffer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(read)), sizeof(buffer));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -379,8 +390,8 @@ TEST(I2cSeamContiguous, RegisterReadIsOneCallWithPrefixAsTx)
     uint8_t buffer[2] = {};
 
     auto read = dev.readRegister(0x7E, buffer, sizeof(buffer));
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value(), sizeof(buffer));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(read)), sizeof(buffer));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -396,7 +407,7 @@ TEST(I2cSeamContiguous, ProbeReachesBackendAllEmpty)
     i2c::MasterAccessor dev{fake, accessConfig()};
 
     auto probed = dev.probe();
-    ASSERT_TRUE(probed.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(probed));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     EXPECT_TRUE(fake.calls.front().all_empty);
@@ -410,8 +421,8 @@ TEST(I2cSeamContiguous, FragmentedSourceIsStagedContiguously)
     ChunkedSource source{payload, sizeof(payload), 2};
 
     auto written = dev.write(source, sizeof(payload));
-    ASSERT_TRUE(written.has_value());
-    EXPECT_EQ(written.value(), sizeof(payload));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), sizeof(payload));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     const auto& call = fake.calls.front();
@@ -427,8 +438,8 @@ TEST(I2cSeamContiguous, ShortSourceTruncatesTotals)
     ChunkedSource source{payload, sizeof(payload), 2};
 
     auto written = dev.write(source, 10);  // upper bound larger than the source
-    ASSERT_TRUE(written.has_value());
-    EXPECT_EQ(written.value(), sizeof(payload));
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(written)), sizeof(payload));
 
     ASSERT_EQ(fake.calls.size(), 1u);
     EXPECT_EQ(fake.calls.front().tx_bytes.size(), sizeof(payload));
@@ -441,8 +452,8 @@ TEST(I2cSeamContiguous, ShortLendingSinkTruncatesWireRead)
     ShortLendSink sink{2};
 
     auto read = dev.read(sink, 5);
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value(), 2u);  // truncate, never over-read the device
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(read)), 2u);  // truncate, never over-read the device
 
     ASSERT_EQ(fake.calls.size(), 1u);
     EXPECT_EQ(fake.calls.front().rx_len, 2u);
@@ -458,11 +469,11 @@ TEST(I2cSeamContiguous, ZeroLendingSinkDegradesToWriteOnly)
     ChunkedSource source{payload, sizeof(payload), 1};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(i2c::TransferDesc{}, &source, sizeof(payload), &sink, 4);
-    ASSERT_TRUE(totals.has_value());
-    EXPECT_EQ(totals->tx, sizeof(payload));
-    EXPECT_EQ(totals->rx, 0u);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->tx, sizeof(payload));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->rx, 0u);
 
     ASSERT_EQ(fake.calls.size(), 1u);
     EXPECT_EQ(fake.calls.front().rx_len, 0u);           // no read phase
@@ -476,8 +487,8 @@ TEST(I2cSeamContiguous, PureReadZeroLendEmitsNothing)
     ShortLendSink sink{0};
 
     auto read = dev.read(sink, 4);
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value(), 0u);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ((*m5hal_test_support::resultValuePointer(read)), 0u);
     // A declared read whose sink lends nothing must not morph into a
     // probe: tier C is never called, nothing reaches the wire.
     EXPECT_EQ(fake.calls.size(), 0u);
@@ -491,10 +502,10 @@ TEST(I2cSeamContiguous, DeclaredWriteWithEmptySourceStillProbes)
     ChunkedSource source{payload, 0, 1};  // declared tx, immediately EOF
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(i2c::TransferDesc{}, &source, 3, nullptr, 0);
-    ASSERT_TRUE(totals.has_value());
-    EXPECT_EQ(totals->tx, 0u);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->tx, 0u);
 
     // Parity with the pre-seam backends: a declared write that yields no
     // bytes and has no read phase degrades to the probe wire shape.
@@ -510,8 +521,8 @@ TEST(I2cSeamContiguous, BackendErrorPropagates)
     const uint8_t payload[] = {0x01};
 
     auto written = dev.write(payload, sizeof(payload));
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::I2C_NO_ACK);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultOperation(written), error::error_t::I2C_NO_ACK);
 }
 
 TEST(I2cSeamContiguous, HollowBusReportsUnsupported)
@@ -521,8 +532,8 @@ TEST(I2cSeamContiguous, HollowBusReportsUnsupported)
     const uint8_t payload[] = {0x01};
 
     auto written = dev.write(payload, sizeof(payload));
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::UNSUPPORTED);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultOperation(written), error::error_t::UNSUPPORTED);
 }
 
 TEST(I2cSeamContiguous, StalledSourceErrorsWithoutTouchingWire)
@@ -533,8 +544,8 @@ TEST(I2cSeamContiguous, StalledSourceErrorsWithoutTouchingWire)
     StallingSource source{payload, sizeof(payload)};  // stalls after 2 of 5 bytes
 
     auto written = dev.write(source, 5);
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::BUFFER_UNDERFLOW);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultOperation(written), error::error_t::BUFFER_UNDERFLOW);
     EXPECT_EQ(fake.calls.size(), 0u);  // the truncated payload never reaches the wire
 }
 
@@ -547,10 +558,10 @@ TEST(I2cSeamContiguous, SinkReserveErrorAbortsBeforeWire)
     FailingReserveSink sink;
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(i2c::TransferDesc{}, &source, sizeof(payload), &sink, 4);
-    ASSERT_FALSE(totals.has_value());
-    EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(totals));
+    EXPECT_EQ(m5hal_test_support::resultOperation(totals), error::error_t::IO_ERROR);
     EXPECT_EQ(fake.calls.size(), 0u);  // aborted before tier C ran
 }
 
@@ -561,8 +572,8 @@ TEST(I2cSeamContiguous, SinkCommitErrorPropagatesAfterWire)
     FailingCommitSink sink;
 
     auto read = dev.read(sink, 4);
-    ASSERT_FALSE(read.has_value());
-    EXPECT_EQ(read.error(), error::error_t::IO_ERROR);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ(m5hal_test_support::resultOperation(read), error::error_t::IO_ERROR);
     EXPECT_EQ(fake.calls.size(), 1u);  // the wire read did happen; the sink failed after
 }
 
@@ -578,11 +589,11 @@ TEST(I2cSeamChunk, ProtocolOrderIsBeginWritesReadEnd)
     ShortLendSink sink{4};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(i2c::TransferDesc{uint8_t{0x20}}, &source, sizeof(payload), &sink, 4);
-    ASSERT_TRUE(totals.has_value());
-    EXPECT_EQ(totals->tx, sizeof(payload));
-    EXPECT_EQ(totals->rx, 4u);
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(totals));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->tx, sizeof(payload));
+    EXPECT_EQ(m5hal_test_support::resultValuePointer(totals)->rx, 4u);
 
     const std::vector<std::string> expected{"begin", "write", "write", "write", "read", "end"};
     EXPECT_EQ(fake.events, expected);
@@ -610,8 +621,8 @@ TEST(I2cSeamChunk, WriteErrorStillRunsEndOnceAndWins)
     ChunkedSource source{payload, sizeof(payload), 2};
 
     auto written = dev.write(source, sizeof(payload));
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::I2C_NO_ACK);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultError(written), error::error_t::I2C_NO_ACK);
     EXPECT_EQ(fake.end_calls, 1u);
     EXPECT_TRUE(fake.end_aborted);
 
@@ -627,8 +638,8 @@ TEST(I2cSeamChunk, ReadErrorStillRunsEnd)
     ShortLendSink sink{4};
 
     auto read = dev.read(sink, 4);
-    ASSERT_FALSE(read.has_value());
-    EXPECT_EQ(read.error(), error::error_t::TIMEOUT_ERROR);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(read));
+    EXPECT_EQ(m5hal_test_support::resultError(read), error::error_t::TIMEOUT_ERROR);
     EXPECT_EQ(fake.end_calls, 1u);
 }
 
@@ -640,8 +651,8 @@ TEST(I2cSeamChunk, BeginErrorSkipsEnd)
     const uint8_t payload[] = {1};
 
     auto written = dev.write(payload, sizeof(payload));
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::I2C_BUS_ERROR);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultError(written), error::error_t::I2C_BUS_ERROR);
     EXPECT_EQ(fake.end_calls, 0u);
     const std::vector<std::string> expected{"begin"};
     EXPECT_EQ(fake.events, expected);
@@ -655,8 +666,8 @@ TEST(I2cSeamChunk, EndErrorSurfacesWhenBodySucceeds)
     const uint8_t payload[] = {1};
 
     auto written = dev.write(payload, sizeof(payload));
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::IO_ERROR);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultError(written), error::error_t::IO_ERROR);
     EXPECT_EQ(fake.end_calls, 1u);
 }
 
@@ -668,8 +679,8 @@ TEST(I2cSeamChunk, StalledSourceStillRunsEnd)
     StallingSource source{payload, sizeof(payload)};
 
     auto written = dev.write(source, 5);
-    ASSERT_FALSE(written.has_value());
-    EXPECT_EQ(written.error(), error::error_t::BUFFER_UNDERFLOW);
+    ASSERT_FALSE(m5hal_test_support::resultCompleted(written));
+    EXPECT_EQ(m5hal_test_support::resultError(written), error::error_t::BUFFER_UNDERFLOW);
     EXPECT_EQ(fake.end_calls, 1u);
     EXPECT_TRUE(fake.end_aborted);  // a stalled abort must not read as a probe
     const std::vector<std::string> expected{"begin", "write", "end"};
@@ -682,7 +693,7 @@ TEST(I2cSeamChunk, ProbeIsBeginEndOnly)
     i2c::MasterAccessor dev{fake, accessConfig()};
 
     auto probed = dev.probe();
-    ASSERT_TRUE(probed.has_value());
+    ASSERT_TRUE(m5hal_test_support::resultCompleted(probed));
 
     const std::vector<std::string> expected{"begin", "end"};
     EXPECT_EQ(fake.events, expected);
@@ -699,4 +710,42 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     m5hal_test_support::installGtestWatchdog();
     return RUN_ALL_TESTS();
+}
+
+TEST(I2cSeamEnding, CustomChunksKeepUnknownAndNeverCauseAnExtraProbe)
+{
+    class CustomChunks : public i2c::IBus {
+    public:
+        unsigned chunks     = 0;
+        unsigned contiguous = 0;
+
+    protected:
+        result_t<void> writeChunkBackend(bus::OperationContext<i2c::MasterAccessConfig>&, data::ConstDataSpan) override
+        {
+            ++chunks;
+            return {};
+        }
+        result_t<void> readChunkBackend(bus::OperationContext<i2c::MasterAccessConfig>&, data::DataSpan span) override
+        {
+            ++chunks;
+            if (span.size) span.data[0] = 0x42;
+            return {};
+        }
+        result_t<void> transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>&,
+                                                 const i2c::TransferDesc&, data::ConstDataSpan, data::ConstDataSpan,
+                                                 data::DataSpan) override
+        {
+            ++contiguous;
+            return {};
+        }
+    } backend;
+    i2c::MasterAccessor accessor{backend, i2c::MasterAccessConfig{}};
+    uint8_t value = 0x11;
+    auto written  = accessor.write(&value, 1);
+    EXPECT_EQ(m5hal_test_support::resultOperation(written), error::error_t::OK);
+    auto read = accessor.read(&value, 1);
+    EXPECT_EQ(m5hal_test_support::resultOperation(read), error::error_t::OK);
+    EXPECT_EQ(value, 0x42);
+    EXPECT_EQ(backend.chunks, 2u);
+    EXPECT_EQ(backend.contiguous, 0u);
 }

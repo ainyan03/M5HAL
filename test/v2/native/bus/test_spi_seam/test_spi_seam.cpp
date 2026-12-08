@@ -31,6 +31,13 @@ using m5::hal::v2::result_t;
 // as an event string, with per-hook failure injection.
 class ChunkFakeBus : public spi::IBus {
 public:
+    ::m5::hal::v2::result_t<void> endOperationBackend(
+        ::m5::hal::v2::bus::OperationContext<::m5::hal::v2::spi::MasterAccessConfig>& context) override
+    {
+        context.runtime.ending = ::m5::hal::v2::bus::EndState::Released;
+        return {};
+    }
+
     struct Chunk {
         std::vector<uint8_t> tx_bytes;
         const uint8_t* tx_ptr = nullptr;
@@ -254,7 +261,7 @@ TEST(SpiSeamChunk, FullDuplexPairsChunksByShorterLend)
     ShortLendSink sink{4};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -287,7 +294,7 @@ TEST(SpiSeamChunk, TxRemainderContinuesWithEmptyRxSide)
     ShortLendSink sink{8};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 2);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -391,7 +398,7 @@ TEST(SpiSeamChunk, ZeroLendingSinkDegradesToWriteOnly)
     ChunkedSource source{payload, sizeof(payload), 1};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_TRUE(totals.has_value());
     EXPECT_EQ(totals->tx, sizeof(payload));
@@ -510,7 +517,7 @@ TEST(SpiSeamChunk, SinkReserveErrorAbortsBeforeAnyChunk)
     FailingReserveSink sink;
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, 4);
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);
@@ -528,7 +535,7 @@ TEST(SpiSeamChunk, MultipleTransfersInOneAccessBracketIndependently)
     uint8_t buffer[2]      = {};
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto written = dev.write(first, sizeof(first));
     ASSERT_TRUE(written.has_value());
     EXPECT_EQ(written.value(), sizeof(first));
@@ -555,7 +562,7 @@ TEST(SpiSeamChunk, FullDuplexCommitErrorStillConsumesTransmittedTx)
     FailingCommitSink sink;
 
     bus::ScopedAccess access{dev};
-    ASSERT_TRUE(access.ok());
+    ASSERT_TRUE(access.has_value()) << m5::hal::v2::error::toString(access.error());
     auto totals = dev.transfer(spi::TransferDesc{}, &source, sizeof(payload), &sink, sizeof(payload));
     ASSERT_FALSE(totals.has_value());
     EXPECT_EQ(totals.error(), error::error_t::IO_ERROR);

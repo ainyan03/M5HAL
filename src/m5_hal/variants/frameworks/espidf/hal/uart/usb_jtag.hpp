@@ -53,6 +53,7 @@ public:
     }
 
 protected:
+    result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
     bus::CloseOutcome closeBackend(void) override
     {
         return teardownBackend();
@@ -70,7 +71,7 @@ private:
     static constexpr uint32_t kTxDriverBufferSize = 2048;
     static constexpr size_t kRxCacheSize          = 512;
 
-    static TickType_t ticks(uint32_t timeout_ms)
+    static result_t<TickType_t> ticks(uint32_t timeout_ms)
     {
         return ::m5::hal::v2::detail::timeoutMsToTicks(timeout_ms);
     }

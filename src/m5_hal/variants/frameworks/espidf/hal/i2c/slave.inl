@@ -439,10 +439,10 @@ namespace m5::hal::v2::i2c {
 // four times.
 // ---------------------------------------------------------------------------
 
-bool SlaveBus_espidf::waitBusIdleWithinBudget(const bus::OperationContext<i2c::SlaveAccessConfig>& context)
+bool SlaveBus_espidf::waitBusIdleWithinBudget(const bus::OperationRuntime& close_budget)
 {
     while (::i2c_ll_is_bus_busy(_hw)) {
-        if (bus::remainingTimeout(context.runtime, runtime::millis()) == 0) {
+        if (bus::remainingTimeout(close_budget, service::sharedNowUs()) == 0) {
             return true;
         }
         ::vTaskDelay(1);

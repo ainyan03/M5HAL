@@ -48,7 +48,8 @@ v0 API 利用者が v2 API に移行する際の指針を示す。
 2. 同一 TU で v0 / v2 を併用する場合は [design/v0_v2_coexistence.md](../design/v0_v2_coexistence.md) §同一 TU 安全性の保証 (coexist fence) の前提を満たす
 3. 旧 I/O 抽象を `Source` / `Sink` に置き換える (詳細は [design/data_io.md](../design/data_io.md) §向き (direction) の規約)
 4. 旧 I2C 操作を `transfer` または v2 sugar に置き換える (詳細は [design/i2c.md](../design/i2c.md))
-5. 旧 GPIO 抽象を `Pin` / `IPort` / `GPIOGroup` ベースへ置き換える (詳細は [design/gpio.md](../design/gpio.md))
+5. レジスタの値には `readRegister8` / `writeRegister8` など、幅とバイト順を示す API を使う。
+6. 旧 GPIO 抽象を `Pin` / `IPort` / `GPIOGroup` ベースへ置き換える (詳細は [design/gpio.md](../design/gpio.md))
 
 ## 関連
 

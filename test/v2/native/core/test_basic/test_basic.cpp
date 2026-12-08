@@ -1,3 +1,4 @@
+#include "support/transfer_result_assert.hpp"
 // SPDX-License-Identifier: MIT
 // Smoke test for the native build environment: verifies that
 // PlatformIO + googletest are wired up before the rest of the v2 suite.
@@ -7,10 +8,11 @@
 
 namespace {
 
-#define EXPECT_SERVICE_OK(expression)                                                                \
-    do {                                                                                             \
-        const auto result_ = (expression);                                                           \
-        EXPECT_TRUE(result_.has_value()) << "err=" << m5::hal::v2::error::toString(result_.error()); \
+#define EXPECT_SERVICE_OK(expression)                                                            \
+    do {                                                                                         \
+        const auto result_ = (expression);                                                       \
+        EXPECT_TRUE(m5hal_test_support::resultCompleted(result_))                                \
+            << "err=" << m5::hal::v2::error::toString(m5hal_test_support::resultError(result_)); \
     } while (false)
 
 #define EXPECT_SERVICE_RUN(expression, expected_progress)                                            \
@@ -84,12 +86,12 @@ TEST(OperationRuntime, UsesWrapSafeRemainingBudgetAndNonzeroGeneration)
 
     bus::OperationRuntime runtime;
     runtime.generation = UINT32_MAX;
-    runtime.begin(UINT32_MAX - 3u, 10u, bus::OperationMode::TxRx);
+    runtime.begin(UINT64_MAX - 3999u, bus::WaitFor::us(10000), bus::OperationMode::TxRx);
     EXPECT_EQ(runtime.generation, 1u);
-    EXPECT_EQ(bus::remainingTimeout(runtime, 2u), 4u);
-    EXPECT_EQ(bus::remainingTimeout(runtime, 7u), 0u);
+    EXPECT_EQ(bus::remainingTimeout(runtime, 2000u), 4u);
+    EXPECT_EQ(bus::remainingTimeout(runtime, 7000u), 0u);
 
-    runtime.begin(123u, types::TIMEOUT_FOREVER, bus::OperationMode::Slave);
+    runtime.begin(123u, bus::WaitForever{}, bus::OperationMode::Slave);
     EXPECT_EQ(bus::remainingTimeout(runtime, 456u), types::TIMEOUT_FOREVER);
     EXPECT_EQ(runtime.mode, bus::OperationMode::Slave);
 }

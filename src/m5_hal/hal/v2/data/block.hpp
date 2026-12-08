@@ -24,7 +24,7 @@ class MuxFrameDecoder;
 
 class BlockSource : public Source {
 public:
-    static constexpr size_t kMaxBlocks = 16;
+    static constexpr size_t kMaxBlocks = 32;
 
     BlockSource() : BlockSource{memory::defaultAllocator()}
     {
@@ -46,10 +46,10 @@ public:
 
     bool addBlock(uint8_t* block, size_t valid_len)
     {
-        if (_count >= kMaxBlocks || block == nullptr || valid_len == 0) {
+        if (_count >= kMaxBlocks || block == nullptr || valid_len == 0 || valid_len > UINT16_MAX) {
             return false;
         }
-        _blocks[_count] = {block, valid_len, 0};
+        _blocks[_count] = {block, static_cast<uint16_t>(valid_len), 0};
         ++_count;
         return true;
     }
@@ -111,8 +111,8 @@ public:
             auto& front   = _blocks[0];
             size_t remain = front.valid - front.cursor;
             if (N < remain) {
-                front.cursor += N;
-                N = 0;
+                front.cursor = static_cast<uint16_t>(front.cursor + N);
+                N            = 0;
             } else {
                 N -= remain;
                 consumeFront();
@@ -149,9 +149,9 @@ private:
     }
 
     struct Block {
-        uint8_t* data = nullptr;
-        size_t valid  = 0;
-        size_t cursor = 0;
+        uint8_t* data   = nullptr;
+        uint16_t valid  = 0;
+        uint16_t cursor = 0;
     };
 
     void consumeFront()

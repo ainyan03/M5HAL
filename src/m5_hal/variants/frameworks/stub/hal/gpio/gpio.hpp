@@ -39,10 +39,11 @@ protected:
         M5HAL_ASSERT(encoded_num < _width, "encoded_num out of range");
         return (_state & (1u << encoded_num)) != 0;
     }
-    void _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
+    result_t<void> _setPinModeEncoded(uint32_t encoded_num, types::gpio_mode_t mode) override
     {
         M5HAL_ASSERT(encoded_num < _width, "encoded_num out of range");
         _modes[encoded_num] = mode;
+        return {};
     }
     types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {

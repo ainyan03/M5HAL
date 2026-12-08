@@ -104,16 +104,16 @@ private:
 
     static m5hal::uart::AccessConfig makeUartConfig(uint32_t baud)
     {
-        m5hal::uart::AccessConfig cfg;
-        cfg.baud_rate             = baud;
-        cfg.first_byte_timeout_ms = 2;
-        cfg.inter_byte_timeout_ms = 2;
-        cfg.write_timeout_ms      = 1000;
+        m5hal::uart::AccessConfig cfg = m5hal::uart::AccessConfig{};
+        cfg.baud_rate                 = baud;
+        cfg.first_byte_timeout        = m5::hal::v2::bus::WaitFor::ms(2);
+        cfg.inter_byte_timeout        = m5::hal::v2::bus::WaitFor::ms(2);
+        cfg.write_timeout             = m5::hal::v2::bus::WaitFor::ms(1000);
         return cfg;
     }
 
     m5hal::uart::Bus_posix _bus;
-    m5hal::uart::AccessConfig _uart_cfg;
+    m5hal::uart::AccessConfig _uart_cfg = m5hal::uart::AccessConfig{};
     m5hal::uart::RxAccessor _rx;
     m5hal::uart::TxAccessor _tx;
     PosixRemoteConnectionCore _core;

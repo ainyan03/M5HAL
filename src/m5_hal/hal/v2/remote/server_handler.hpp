@@ -64,8 +64,10 @@ struct RemoteServerHandler {
     static result_t<void> gpioModeSet(void* ctx, types::gpio_number_t pin, types::gpio_mode_t mode);
     static void gpioPinsClaimed(void* ctx, const types::gpio_number_t* pins, size_t count);
     static result_t<void> poll(void* ctx, data::MuxFrameEncoder& enc);
+    result_t<void> resetConnection();
 
 private:
+    result_t<void> handleHello(uint8_t seq, data::MuxFrameEncoder& enc);
     void clearGpioSubscriptions();
     void clearGpioMonitorMasks();
     void clearGpioSnapshot();

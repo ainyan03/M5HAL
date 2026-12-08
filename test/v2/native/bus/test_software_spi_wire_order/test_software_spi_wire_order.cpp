@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "support/transfer_result_assert.hpp"
 #include <M5HAL_v2.hpp>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
@@ -53,8 +54,9 @@ protected:
     {
         return encoded_num < 32 && ((_levels >> encoded_num) & 1u) != 0;
     }
-    void _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
+    m5::hal::v2::result_t<void> _setPinModeEncoded(uint32_t, v2::types::gpio_mode_t) override
     {
+        return {};
     }
     v2::types::gpio_local_pin_t _toLocalPin(uint32_t encoded_num) const override
     {
@@ -189,14 +191,14 @@ TEST(SoftwareSpiWireOrder, MosiValidOnLaunchAndSampleEdgesAllModes)
         cfg.pin_miso = v2::types::makeGpioNumber(kSlot, kPinMiso);
         ASSERT_TRUE(bus.init(cfg).has_value()) << "mode " << unsigned(mode);
 
-        v2::spi::MasterAccessConfig mcfg;
+        v2::spi::MasterAccessConfig mcfg{};
         mcfg.pin_cs   = v2::types::makeGpioNumber(kSlot, kPinCs);
         mcfg.freq     = 1000000;
-        mcfg.spi_mode = mode;
+        mcfg.spi_mode = static_cast<v2::spi::Mode>(mode);
         v2::spi::MasterAccessor dev{bus, mcfg};
 
         log.clear();
-        ASSERT_TRUE(dev.beginAccess(0).has_value()) << "mode " << unsigned(mode);
+        ASSERT_TRUE(dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0)).has_value()) << "mode " << unsigned(mode);
         uint8_t rx[2] = {0, 0};
         auto start    = dev.transfer(v2::spi::TransferDesc{}, m5::hal::v2::data::ConstDataSpan{tx, sizeof(tx)},
                                      m5::hal::v2::data::DataSpan{rx, sizeof(rx)});
@@ -226,7 +228,7 @@ TEST(SoftwareSpiWireOrder, PhaseSpecificDcOverridesLegacyLevel)
     auto initialized = bus.init(cfg);
     ASSERT_TRUE(initialized.has_value()) << "err=" << v2::error::toString(initialized.error());
 
-    v2::spi::MasterAccessConfig mcfg;
+    v2::spi::MasterAccessConfig mcfg{};
     mcfg.pin_cs = v2::types::makeGpioNumber(kSlot, kPinCs);
     mcfg.freq   = 1000000;
     v2::spi::MasterAccessor dev{bus, mcfg};
@@ -241,12 +243,12 @@ TEST(SoftwareSpiWireOrder, PhaseSpecificDcOverridesLegacyLevel)
 
     const uint8_t tx = 0xA5;
     log.clear();
-    auto begun = dev.beginAccess(0);
+    auto begun = dev.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
     auto result = dev.transfer(desc, v2::data::ConstDataSpan{&tx, 1}, v2::data::DataSpan{});
     ASSERT_TRUE(result.has_value()) << "err=" << v2::error::toString(result.error());
     auto ended = dev.endAccess();
-    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
 
     std::vector<bool> dc_levels;
     for (const auto& event : log) {
@@ -283,16 +285,16 @@ TEST(SoftwareSpiWireOrder, DcLevelStateIsPerBusWithoutCapacityLimit)
         ASSERT_TRUE(initialized.has_value()) << "err=" << v2::error::toString(initialized.error());
     }
 
-    v2::spi::MasterAccessConfig mcfg;
+    v2::spi::MasterAccessConfig mcfg{};
     mcfg.pin_cs = v2::types::makeGpioNumber(kSlot, kPinCs);
     mcfg.freq   = 1000000;
     for (auto& bus : buses) {
         v2::spi::MasterAccessor accessor{bus, mcfg};
         log.clear();
-        auto begun = accessor.beginAccess(0);
+        auto begun = accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
         ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
-        auto ended = accessor.endAccess(0);
-        ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+        auto ended = accessor.endAccess();
+        ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
         EXPECT_EQ(dcWriteCount(log), 0u) << "init already established D/C High for every bus instance";
     }
 
@@ -301,27 +303,27 @@ TEST(SoftwareSpiWireOrder, DcLevelStateIsPerBusWithoutCapacityLimit)
     low.dc_level_valid = true;
     low.dc_level       = false;
     const uint8_t tx   = 0x5A;
-    auto first_opened  = first.beginAccess(0);
+    auto first_opened  = first.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(first_opened.has_value()) << "err=" << v2::error::toString(first_opened.error());
     auto sent = first.transfer(low, v2::data::ConstDataSpan{&tx, 1}, v2::data::DataSpan{});
     ASSERT_TRUE(sent.has_value()) << "err=" << v2::error::toString(sent.error());
     auto first_closed = first.endAccess();
-    ASSERT_TRUE(first_closed.has_value()) << "err=" << v2::error::toString(first_closed.error());
+    ASSERT_TRUE(first_closed.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(first_closed));
 
     log.clear();
     v2::spi::MasterAccessor second{buses[1], mcfg};
-    auto second_begun = second.beginAccess(0);
+    auto second_begun = second.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(second_begun.has_value()) << "err=" << v2::error::toString(second_begun.error());
     EXPECT_EQ(dcWriteCount(log), 0u) << "one bus's Low state must not change another bus's High state";
-    auto second_ended = second.endAccess(0);
-    ASSERT_TRUE(second_ended.has_value()) << "err=" << v2::error::toString(second_ended.error());
+    auto second_ended = second.endAccess();
+    ASSERT_TRUE(second_ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(second_ended));
 
     log.clear();
-    auto first_begun = first.beginAccess(0);
+    auto first_begun = first.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(first_begun.has_value()) << "err=" << v2::error::toString(first_begun.error());
     EXPECT_EQ(dcWriteCount(log), 1u) << "the bus that ended Low must restore D/C High";
-    auto first_ended = first.endAccess(0);
-    ASSERT_TRUE(first_ended.has_value()) << "err=" << v2::error::toString(first_ended.error());
+    auto first_ended = first.endAccess();
+    ASSERT_TRUE(first_ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(first_ended));
 
     for (auto& bus : buses) {
         auto closed = bus.close();
@@ -331,11 +333,11 @@ TEST(SoftwareSpiWireOrder, DcLevelStateIsPerBusWithoutCapacityLimit)
     ASSERT_TRUE(reinitialized.has_value()) << "err=" << v2::error::toString(reinitialized.error());
     log.clear();
     v2::spi::MasterAccessor reinit_accessor{buses[0], mcfg};
-    auto reinit_begun = reinit_accessor.beginAccess(0);
+    auto reinit_begun = reinit_accessor.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(reinit_begun.has_value()) << "err=" << v2::error::toString(reinit_begun.error());
     EXPECT_EQ(dcWriteCount(log), 0u) << "reinit must establish a fresh D/C High state";
-    auto reinit_ended = reinit_accessor.endAccess(0);
-    ASSERT_TRUE(reinit_ended.has_value()) << "err=" << v2::error::toString(reinit_ended.error());
+    auto reinit_ended = reinit_accessor.endAccess();
+    ASSERT_TRUE(reinit_ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(reinit_ended));
     auto reclosed = buses[0].close();
     ASSERT_TRUE(reclosed.has_value()) << "err=" << v2::error::toString(reclosed.error());
 
@@ -354,7 +356,7 @@ TEST(SoftwareSpiWireOrder, ReusedBusAddressStartsWithFreshDcState)
     v2::spi::BusConfig cfg;
     cfg.pin_clk = v2::types::makeGpioNumber(kSlot, kPinClk);
     cfg.pin_dc  = v2::types::makeGpioNumber(kSlot, kPinDc);
-    v2::spi::MasterAccessConfig mcfg;
+    v2::spi::MasterAccessConfig mcfg{};
     mcfg.pin_cs = v2::types::makeGpioNumber(kSlot, kPinCs);
     mcfg.freq   = 1000000;
 
@@ -367,12 +369,12 @@ TEST(SoftwareSpiWireOrder, ReusedBusAddressStartsWithFreshDcState)
     low.dc_level_valid = true;
     low.dc_level       = false;
     v2::spi::MasterAccessor first_device{*first, mcfg};
-    auto first_opened = first_device.beginAccess(0);
+    auto first_opened = first_device.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(first_opened.has_value()) << "err=" << v2::error::toString(first_opened.error());
     auto lowered = first_device.transfer(low, v2::data::ConstDataSpan{}, v2::data::DataSpan{});
     ASSERT_TRUE(lowered.has_value()) << "err=" << v2::error::toString(lowered.error());
     auto first_closed = first_device.endAccess();
-    ASSERT_TRUE(first_closed.has_value()) << "err=" << v2::error::toString(first_closed.error());
+    ASSERT_TRUE(first_closed.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(first_closed));
     first->~SoftwareBus();
 
     auto* second = new (storage) SoftwareBus();
@@ -380,11 +382,11 @@ TEST(SoftwareSpiWireOrder, ReusedBusAddressStartsWithFreshDcState)
     ASSERT_TRUE(initialized.has_value()) << "err=" << v2::error::toString(initialized.error());
     log.clear();
     v2::spi::MasterAccessor second_device{*second, mcfg};
-    auto begun = second_device.beginAccess(0);
+    auto begun = second_device.beginAccess(::m5::hal::v2::bus::WaitFor::ms(0));
     ASSERT_TRUE(begun.has_value()) << "err=" << v2::error::toString(begun.error());
     EXPECT_EQ(dcWriteCount(log), 0u) << "new instance must use its initialized High state, not address history";
-    auto ended = second_device.endAccess(0);
-    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(ended.error());
+    auto ended = second_device.endAccess();
+    ASSERT_TRUE(ended.has_value()) << "err=" << v2::error::toString(m5hal_test_support::resultOperation(ended));
     second->~SoftwareBus();
 
     auto removed = v2::M5_Hal.Gpio.removeGPIO(kSlot);

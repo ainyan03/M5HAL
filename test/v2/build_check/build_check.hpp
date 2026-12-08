@@ -33,6 +33,57 @@ namespace spi   = ::m5::hal::v2::spi;
 namespace types = ::m5::hal::v2::types;
 namespace uart  = ::m5::hal::v2::uart;
 
+template <typename Config, typename, typename... Args>
+struct accepts_positional_braces : std::false_type {};
+
+template <typename Config, typename... Args>
+struct accepts_positional_braces<Config, std::void_t<decltype(Config{std::declval<Args>()...})>, Args...>
+    : std::true_type {};
+
+static_assert(
+    !accepts_positional_braces<i2c::LogicalBusConfig, void, types::gpio_number_t, types::gpio_number_t>::value);
+static_assert(!accepts_positional_braces<spi::LogicalBusConfig, void, types::gpio_number_t, types::gpio_number_t,
+                                         types::gpio_number_t>::value);
+static_assert(
+    !accepts_positional_braces<uart::LogicalBusConfig, void, types::gpio_number_t, types::gpio_number_t>::value);
+static_assert(!accepts_positional_braces<i2s::LogicalBusConfig, void, types::gpio_number_t, types::gpio_number_t,
+                                         types::gpio_number_t, types::gpio_number_t>::value);
+static_assert(
+    !accepts_positional_braces<pdm::LogicalBusConfig, void, types::gpio_number_t, types::gpio_number_t>::value);
+
+#if defined(__cpp_lib_is_aggregate)
+static_assert(!std::is_aggregate_v<i2c::BusConfig> && !std::is_aggregate_v<i2c::LogicalBusConfig> &&
+              !std::is_aggregate_v<i2c::MasterAccessConfig> && !std::is_aggregate_v<i2c::SlaveBusConfig> &&
+              !std::is_aggregate_v<i2c::SlaveAccessConfig>);
+static_assert(!std::is_aggregate_v<spi::BusConfig> && !std::is_aggregate_v<spi::LogicalBusConfig> &&
+              !std::is_aggregate_v<spi::MasterAccessConfig> && !std::is_aggregate_v<spi::SlaveBusConfig> &&
+              !std::is_aggregate_v<spi::SlaveAccessConfig>);
+static_assert(!std::is_aggregate_v<uart::BusConfig> && !std::is_aggregate_v<uart::LogicalBusConfig> &&
+              !std::is_aggregate_v<uart::AccessConfig>);
+static_assert(!std::is_aggregate_v<i2s::BusConfig> && !std::is_aggregate_v<i2s::LogicalBusConfig> &&
+              !std::is_aggregate_v<i2s::AccessConfig>);
+static_assert(!std::is_aggregate_v<pdm::BusConfig> && !std::is_aggregate_v<pdm::LogicalBusConfig> &&
+              !std::is_aggregate_v<pdm::AccessConfig>);
+#endif
+
+static_assert(std::is_same_v<decltype(std::declval<i2c::BusConfig&>().setPinScl(22)), i2c::BusConfig&>);
+static_assert(std::is_same_v<decltype(i2c::BusConfig{}.setPinScl(22)), i2c::BusConfig>);
+static_assert(std::is_same_v<decltype(spi::MasterAccessConfig{}.setupWithDcBit()), spi::MasterAccessConfig>);
+static_assert(
+    std::is_same_v<decltype(i2c::MasterAccessConfig{}.setStallLimit(bus::WaitFor::ms(1))), i2c::MasterAccessConfig>);
+constexpr auto kSpiConfig = spi::MasterAccessConfig{}.setupWithPinDc(5).setPinCs(12).setCommandBits(16);
+static_assert(kSpiConfig.pin_cs == 12 && kSpiConfig.pin_dc == 5 && kSpiConfig.command_bits == 16);
+
+template <typename Config, typename = void>
+struct has_lock_wait : std::false_type {};
+
+template <typename Config>
+struct has_lock_wait<Config, std::void_t<decltype(std::declval<Config>().lock_wait)>> : std::true_type {};
+
+static_assert(!has_lock_wait<bus::IBusConfig>::value);
+static_assert(!has_lock_wait<i2c::LogicalBusConfig>::value);
+static_assert(has_lock_wait<bus::IWaitAccessConfig>::value);
+
 template <typename T, typename = void>
 struct has_kind_generic_init : std::false_type {};
 
@@ -83,39 +134,44 @@ protected:
                                                   const i2c::TransferDesc& desc, data::Source* tx, size_t,
                                                   data::Sink* rx, size_t) override
     {
-        (void)context;
-        (void)desc;
-        size_t done = 0;  // data phase only
-        while (tx != nullptr && !tx->eof()) {
-            auto span = tx->peek(16);
-            if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
+        auto result = [&]() -> ::m5::hal::v2::result_t<void> {
+            (void)context;
+            (void)desc;
+            size_t done = 0;  // data phase only
+            while (tx != nullptr && !tx->eof()) {
+                auto span = tx->peek(16);
+                if (!span.has_value()) {
+                    return ::m5::stl::make_unexpected(span.error());
+                }
+                if (span->size == 0) {
+                    break;
+                }
+                done += span->size;
+                auto advanced = tx->advance(span->size);
+                if (!advanced.has_value()) {
+                    return ::m5::stl::make_unexpected(advanced.error());
+                }
             }
-            if (span->size == 0) {
-                break;
+            while (rx != nullptr && !rx->closed()) {
+                auto span = rx->reserve(16);
+                if (!span.has_value()) {
+                    return ::m5::stl::make_unexpected(span.error());
+                }
+                if (span->size == 0) {
+                    break;
+                }
+                done += span->size;
+                auto committed = rx->commit(span->size);
+                if (!committed.has_value()) {
+                    return ::m5::stl::make_unexpected(committed.error());
+                }
             }
-            done += span->size;
-            auto advanced = tx->advance(span->size);
-            if (!advanced.has_value()) {
-                return ::m5::stl::make_unexpected(advanced.error());
-            }
-        }
-        while (rx != nullptr && !rx->closed()) {
-            auto span = rx->reserve(16);
-            if (!span.has_value()) {
-                return ::m5::stl::make_unexpected(span.error());
-            }
-            if (span->size == 0) {
-                break;
-            }
-            done += span->size;
-            auto committed = rx->commit(span->size);
-            if (!committed.has_value()) {
-                return ::m5::stl::make_unexpected(committed.error());
-            }
-        }
-        (void)done;
-        return {};
+            (void)done;
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 };
 
@@ -142,8 +198,13 @@ protected:
 
     ::m5::hal::v2::result_t<void> endOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context) override
     {
-        (void)context;
-        return {};
+        auto result = [&]() -> ::m5::hal::v2::result_t<void> {
+            (void)context;
+            return {};
+        }();
+        context.runtime.ending =
+            result.has_value() ? ::m5::hal::v2::bus::EndState::Released : ::m5::hal::v2::bus::EndState::Unknown;
+        return result;
     }
 
     ::m5::hal::v2::result_t<void> transferBackend(bus::OperationContext<spi::MasterAccessConfig>& context,
@@ -513,15 +574,15 @@ inline void compileCommonApiSurface(void)
     detail::useResult(direct_caps.supports(detail::bus::BusFeature::MasterTransfer));
     detail::useResult(direct_caps.limit(detail::bus::BusLimit::MaxFrequencyHz));
     detail::useResult(direct_caps.generation());
-    // tag-pin ctors on the kind base: either order, positional stays out.
-    detail::useResult(i2c_bus.init(detail::i2c::IBusConfig{detail::i2c::Scl{22}, detail::i2c::Sda{21}}));
-    detail::useResult(i2c_bus.init(detail::i2c::IBusConfig{detail::i2c::Sda{21}, detail::i2c::Scl{22}}));
+    // Pin setters support either order without positional construction.
+    detail::useResult(i2c_bus.init(detail::i2c::IBusConfig{}.setPinScl(22).setPinSda(21)));
+    detail::useResult(i2c_bus.init(detail::i2c::IBusConfig{}.setPinSda(21).setPinScl(22)));
     static_assert(!std::is_constructible<detail::i2c::IBusConfig, int, int>::value,
                   "no untagged positional pin ctor (I2C)");
     static_assert(!std::is_constructible<detail::uart::IBusConfig, int, int>::value,
                   "no untagged positional pin ctor (UART)");
-    detail::i2c::MasterAccessConfig i2c_cfg;
-    i2c_cfg.i2c_addr               = 0x3C;
+    detail::i2c::MasterAccessConfig i2c_cfg{};
+    i2c_cfg.address                = 0x3C;
     i2c_cfg.freq                   = 400000;
     i2c_cfg.register_address_bytes = 2;
     detail::i2c::MasterAccessor i2c_dev{i2c_bus, i2c_cfg};
@@ -533,12 +594,21 @@ inline void compileCommonApiSurface(void)
     detail::useResult(i2c_dev.read(detail::data::DataSpan{rx, sizeof(rx)}));
     detail::useResult(i2c_dev.write(tx, sizeof(tx)));
     detail::useResult(i2c_dev.read(rx, sizeof(rx)));
-    detail::useResult(i2c_dev.writeRegister(uint8_t{0x01}, uint8_t{0x55}));
+    detail::useResult(i2c_dev.writeRegister8(uint8_t{0x01}, uint8_t{0x55}));
+    detail::useResult(i2c_dev.writeRegister16BE(0x12, uint16_t{0x34}));
+    detail::useResult(i2c_dev.writeRegister16LE(0x12, uint16_t{0x34}));
+    detail::useResult(i2c_dev.writeRegister32BE(0x12, uint32_t{0x34}));
+    detail::useResult(i2c_dev.writeRegister32LE(0x12, uint32_t{0x34}));
     detail::useResult(i2c_dev.writeRegister(uint16_t{0x1234}, tx, sizeof(tx)));
     detail::useResult(i2c_dev.readRegister(uint8_t{0x02}, rx, sizeof(rx)));
     detail::useResult(i2c_dev.readRegister(0x1234, detail::data::DataSpan{rx, sizeof(rx)}));
-    detail::useResult(i2c_dev.readRegister(0x1234));
+    detail::useResult(i2c_dev.readRegister8(0x1234));
+    detail::useResult(i2c_dev.readRegister16BE(0x12));
+    detail::useResult(i2c_dev.readRegister16LE(0x12));
+    detail::useResult(i2c_dev.readRegister32BE(0x12));
+    detail::useResult(i2c_dev.readRegister32LE(0x12));
     detail::useResult(i2c_dev.probe());
+    detail::useResult(i2c_bus.probe(0x3C, m5::hal::v2::bus::WaitFor::ms(10), 400000));
 
     detail::DummySpiBus spi_bus;
     detail::spi::IBusConfig spi_bus_cfg;
@@ -546,18 +616,25 @@ inline void compileCommonApiSurface(void)
     spi_bus_cfg.pin_mosi = 23;
     spi_bus_cfg.pin_miso = 19;
     detail::useResult(spi_bus.init(spi_bus_cfg));
-    detail::spi::MasterAccessConfig spi_cfg;
+    detail::spi::MasterAccessConfig spi_cfg{};
     spi_cfg.pin_cs                = 5;
     spi_cfg.freq                  = 40000000;
-    spi_cfg.spi_mode              = 0;
-    spi_cfg.spi_order             = 0;
-    spi_cfg.spi_command_length    = 8;
-    spi_cfg.spi_address_length    = 16;
-    spi_cfg.spi_read_dummy_cycle  = 8;
-    spi_cfg.spi_write_dummy_cycle = 0;
+    spi_cfg.spi_mode              = m5::hal::v2::spi::Mode::Mode0;
+    spi_cfg.bit_order             = m5::hal::v2::spi::BitOrder::MsbFirst;
+    spi_cfg.command_bits          = 8;
+    spi_cfg.address_bits          = 16;
+    spi_cfg.read_dummy_cycles     = 8;
+    spi_cfg.write_dummy_cycles    = 0;
     spi_cfg.spi_data_mode         = detail::spi::spi_data_mode_t::FullDuplex;
     detail::spi::MasterAccessor spi_dev{spi_bus, spi_cfg};
     detail::useResult(spi_dev.setConfig(spi_cfg));
+    using m5::hal::v2::spi::BitOrder;
+    using m5::hal::v2::spi::Mode;
+    detail::useResult(spi_dev.setConfig(detail::spi::MasterAccessConfig{}
+                                            .setSpiMode(Mode::Mode1)
+                                            .setSpiMode(Mode::Mode2)
+                                            .setSpiMode(Mode::Mode3)
+                                            .setBitOrder(BitOrder::LsbFirst)));
     detail::useResult(spi_dev.beginAccess());
     detail::useResult(spi_dev.transfer(detail::spi::TransferDesc{}, detail::data::ConstDataSpan{tx, sizeof(tx)},
                                        detail::data::DataSpan{rx, sizeof(rx)}));
@@ -589,17 +666,17 @@ inline void compileCommonApiSurface(void)
     uart_bus_cfg.pin_tx = 17;
     uart_bus_cfg.pin_rx = 16;
     detail::useResult(uart_bus.init(uart_bus_cfg));
-    // tag-pin ctors on the kind base: either order.
-    detail::useResult(uart_bus.init(detail::uart::IBusConfig{detail::uart::Tx{17}, detail::uart::Rx{16}}));
-    detail::useResult(uart_bus.init(detail::uart::IBusConfig{detail::uart::Rx{16}, detail::uart::Tx{17}}));
-    detail::uart::AccessConfig uart_cfg;
-    uart_cfg.baud_rate             = 921600;
-    uart_cfg.first_byte_timeout_ms = 10;
-    uart_cfg.inter_byte_timeout_ms = 2;
-    uart_cfg.write_timeout_ms      = 10;
-    uart_cfg.data_bits             = 8;
-    uart_cfg.stop_bits             = 1;
-    uart_cfg.parity                = detail::uart::parity_t::None;
+    // Pin setters support either order.
+    detail::useResult(uart_bus.init(detail::uart::IBusConfig{}.setPinTx(17).setPinRx(16)));
+    detail::useResult(uart_bus.init(detail::uart::IBusConfig{}.setPinRx(16).setPinTx(17)));
+    detail::uart::AccessConfig uart_cfg{};
+    uart_cfg.baud_rate          = 921600;
+    uart_cfg.first_byte_timeout = m5::hal::v2::bus::WaitFor::ms(10);
+    uart_cfg.inter_byte_timeout = m5::hal::v2::bus::WaitFor::ms(2);
+    uart_cfg.write_timeout      = m5::hal::v2::bus::WaitFor::ms(10);
+    uart_cfg.data_bits          = 8;
+    uart_cfg.stop_bits          = 1;
+    uart_cfg.parity             = detail::uart::parity_t::None;
     detail::uart::Accessor uart_dev{uart_bus, uart_cfg};
     detail::useResult(uart_dev.setConfig(uart_cfg));
     detail::useResult(uart_dev.beginAccess());
@@ -710,12 +787,61 @@ inline void compileArduinoApiSurface(void)
     ::m5::hal::v2::spi::BusConfig spi_cfg;
     ::m5::hal::v2::uart::BusConfig uart_cfg;
 
-    // Portable tag-pin constructors are independent of provider selection.
-    ::m5::hal::v2::i2c::BusConfig i2c_tag_cfg{::m5::hal::v2::i2c::Scl{22}, ::m5::hal::v2::i2c::Sda{21}};
-    ::m5::hal::v2::uart::BusConfig uart_tag_cfg{::m5::hal::v2::uart::Rx{16}, ::m5::hal::v2::uart::Tx{17}};
-    auto wire_policy   = ::m5::hal::v2::native::borrowed(Wire);
-    auto spi_policy    = ::m5::hal::v2::native::borrowed(SPI);
-    auto serial_policy = ::m5::hal::v2::native::borrowed(Serial1);
+    // Portable pin setters are independent of provider selection.
+    ::m5::hal::v2::i2c::BusConfig i2c_pin_cfg   = ::m5::hal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+    ::m5::hal::v2::uart::BusConfig uart_pin_cfg = ::m5::hal::v2::uart::BusConfig{}.setPinRx(16).setPinTx(17);
+#if defined(NO_GLOBAL_INSTANCES) && defined(ESP_PLATFORM)
+    TwoWire wire{0};
+    (void)wire.begin();
+    auto wire_policy = ::m5::hal::v2::native::borrowed(wire);
+#elif defined(NO_GLOBAL_INSTANCES) && defined(ARDUINO_ARCH_ESP8266)
+    TwoWire wire;
+    (void)wire.begin();
+    auto wire_policy = ::m5::hal::v2::native::borrowed(wire);
+#else
+    (void)Wire.begin();
+    auto wire_policy = ::m5::hal::v2::native::borrowed(Wire);
+#endif
+#if defined(NO_GLOBAL_INSTANCES) && (defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP8266))
+    SPIClass spi;
+    spi.begin();
+    auto spi_policy = ::m5::hal::v2::native::borrowed(spi);
+#else
+    SPI.begin();
+    auto spi_policy = ::m5::hal::v2::native::borrowed(SPI);
+#endif
+#if (defined(ESP_PLATFORM) && (defined(NO_GLOBAL_INSTANCES) || defined(NO_GLOBAL_SERIAL))) || \
+    (defined(ARDUINO_ARCH_ESP8266) && defined(NO_GLOBAL_INSTANCES))
+    HardwareSerial serial_port{1};
+    auto& serial = serial_port;
+#elif defined(ARDUINO_ARCH_STM32)
+    // STM32 may declare Serial1 even when the board only links another instance.
+    HardwareSerial serial_port{PA10, PA9};
+    auto& serial = serial_port;
+#elif defined(ARDUINO_ARCH_RENESAS_UNO) && defined(NO_USB)
+    // Disabling USB moves the board's hardware UART from Serial1 to Serial.
+    auto& serial = Serial;
+#else
+    auto& serial = Serial1;
+#endif
+#if defined(ARDUINO_ARCH_ESP32)
+    serial.begin(115200, SERIAL_8N1, 16, 17);
+#else
+    serial.begin(115200);
+#endif
+    auto serial_policy = ::m5::hal::v2::native::borrowed(serial);
+
+    // Keep both routes linked when the Arduino core omits its default port.
+    class Output : public Print {
+        size_t write(uint8_t) override
+        {
+            return 1;
+        }
+    } output;
+    detail::useResult(::m5::hal::v2::console::begin());
+    ::m5::hal::v2::console::setOutput(output);
+    ::m5::hal::v2::console::printf("build check");
+    ::m5::hal::v2::console::end();
 
     static_assert(sizeof(::m5::hal::v2::i2c::Bus_arduino) > 0, "Arduino I2C Bus type must be visible");
     static_assert(sizeof(::m5::hal::v2::spi::Bus_arduino) > 0, "Arduino SPI Bus type must be visible");
@@ -723,8 +849,8 @@ inline void compileArduinoApiSurface(void)
     detail::useResult(i2c_cfg);
     detail::useResult(spi_cfg);
     detail::useResult(uart_cfg);
-    detail::useResult(i2c_tag_cfg);
-    detail::useResult(uart_tag_cfg);
+    detail::useResult(i2c_pin_cfg);
+    detail::useResult(uart_pin_cfg);
     detail::useResult(wire_policy);
     detail::useResult(spi_policy);
     detail::useResult(serial_policy);
@@ -741,9 +867,9 @@ inline void compileEspidfApiSurface(void)
     static_assert(sizeof(::m5::hal::v2::i2c::Bus_espidf) > 0, "ESP-IDF I2C Bus type must be visible");
     detail::useResult(i2c_cfg);
 
-    // Portable tag-pin constructors remain available on BusConfig.
-    ::m5::hal::v2::i2c::BusConfig i2c_tag_cfg{::m5::hal::v2::i2c::Scl{22}, ::m5::hal::v2::i2c::Sda{21}};
-    detail::useResult(i2c_tag_cfg);
+    // BusConfig exposes the portable pin setters.
+    ::m5::hal::v2::i2c::BusConfig i2c_pin_cfg = ::m5::hal::v2::i2c::BusConfig{}.setPinScl(22).setPinSda(21);
+    detail::useResult(i2c_pin_cfg);
 #endif
 
 #if M5HAL_ESPIDF_I2C_SLAVE_LL || M5HAL_ESPIDF_I2C_SLAVE_LL_BE
@@ -768,9 +894,9 @@ inline void compileEspidfApiSurface(void)
     static_assert(sizeof(::m5::hal::v2::uart::Bus_espidf) > 0, "ESP-IDF UART Bus type must be visible");
     detail::useResult(uart_cfg);
 
-    // tag-pin ctors remain portable; controller choice is provider-owned.
-    ::m5::hal::v2::uart::BusConfig uart_tag_cfg{::m5::hal::v2::uart::Tx{17}, ::m5::hal::v2::uart::Rx{16}};
-    detail::useResult(uart_tag_cfg);
+    // Controller selection remains provider-owned.
+    ::m5::hal::v2::uart::BusConfig uart_pin_cfg = ::m5::hal::v2::uart::BusConfig{}.setPinTx(17).setPinRx(16);
+    detail::useResult(uart_pin_cfg);
 }
 #endif
 

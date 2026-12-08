@@ -126,6 +126,10 @@ CloseOutcome IBus::closeWithOutcome(void)
 
 result_t<void> IBus::tryAcquireCloseBarrier(void)
 {
+    const auto task = runtime::currentTaskId();
+    if (task != nullptr && _lock_task.load(std::memory_order_acquire) == task) {
+        return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+    }
     return _mutex.lock(0);
 }
 
@@ -147,6 +151,7 @@ result_t<void> IBus::markInitializationSucceeded(bool registry_bound)
 {
     auto state = _close_state.load(std::memory_order_acquire);
     if (state == CloseState::Open) {
+        resetWireState();
         return {};
     }
     if (registry_bound || state != CloseState::Closed) {
@@ -158,6 +163,7 @@ result_t<void> IBus::markInitializationSucceeded(bool registry_bound)
     // is disproven on this transition. Re-init while Open never runs the
     // barrier and must keep the poison.
     _access_broken.store(false, std::memory_order_relaxed);
+    resetWireState();
     if (!_close_state.compare_exchange_strong(state, CloseState::Open, std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
@@ -165,10 +171,47 @@ result_t<void> IBus::markInitializationSucceeded(bool registry_bound)
     return {};
 }
 
+void IBus::markWireStuck()
+{
+    auto state = _wire_state.load(std::memory_order_relaxed);
+    while (!_wire_state.compare_exchange_weak(state, (state + 2u) | 1u, std::memory_order_release,
+                                              std::memory_order_relaxed)) {
+    }
+}
+
+void IBus::resetWireState()
+{
+    _wire_state.fetch_and(~uint32_t{1}, std::memory_order_release);
+}
+
+result_t<void> IBus::recoverAccess(OperationRuntime& runtime)
+{
+    auto state = _wire_state.load(std::memory_order_acquire);
+    if ((state & 1u) == 0) return {};
+    runtime.stage  = TransferStage::Recover;
+    auto recovered = recoverAccessBackend(runtime);
+    if (!recovered.has_value()) return recovered;
+    if (!_wire_state.compare_exchange_strong(state, state & ~uint32_t{1}, std::memory_order_acq_rel) &&
+        (state & 1u) != 0) {
+        // Another channel observed a fresh failure during the check.
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+    }
+    return {};
+}
+
+result_t<void> IBus::recoverAccessBackend(const OperationRuntime&)
+{
+    return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+}
+
 result_t<void> IBus::acquireAccessLock(IAccessor& owner, uint32_t timeout_ms)
 {
     if (_close_state.load(std::memory_order_acquire) != CloseState::Open) {
         return m5::stl::make_unexpected(error::error_t::CLOSED);
+    }
+    const auto task = runtime::currentTaskId();
+    if (task != nullptr && _lock_task.load(std::memory_order_acquire) == task) {
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
     auto locked = _mutex.lock(timeout_ms);
     if (!locked.has_value()) {
@@ -182,6 +225,7 @@ result_t<void> IBus::acquireAccessLock(IAccessor& owner, uint32_t timeout_ms)
         return m5::stl::make_unexpected(error::error_t::CLOSED);
     }
     _lock_owner = &owner;
+    _lock_task.store(task, std::memory_order_release);
     return {};
 }
 
@@ -190,6 +234,7 @@ result_t<void> IBus::releaseAccessLock(IAccessor& owner)
     if (_lock_owner != &owner) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
+    _lock_task.store(nullptr, std::memory_order_release);
     _lock_owner   = nullptr;  // cleared while the mutex is still held
     auto unlocked = _mutex.unlock();
     if (!unlocked.has_value()) {

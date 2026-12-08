@@ -110,6 +110,8 @@ public:
         // "no declared ceiling", which matches the base default.
         return M5HAL_CONFIG_I2C_MASTER_MAX_CLOCK_HZ;
     }
+    result_t<bus::WaitFor> maxStallLimit() const override;
+
     bus::BusCapabilities capabilities(void) const override
     {
         auto builder = bus::detail::BusCapabilitiesBuilder{bus::IBus::capabilities()};
@@ -117,6 +119,11 @@ public:
             .enable(bus::BusFeature::Transmit)
             .enable(bus::BusFeature::Receive)
             .enable(bus::BusFeature::MasterProbe);
+#if !M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+        builder.enable(bus::BusFeature::MasterStallLimitConfigurable, maxStallLimit().has_value());
+#elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+        builder.enable(bus::BusFeature::MasterStallLimitConfigurable, _stall_source_hz != 0);
+#endif
 #if M5HAL_ESPIDF_I2C_LP_POOL
         builder.enable(bus::BusFeature::LowPowerBackend, isLowPowerControllerForI2C(controllerId()));
 #endif
@@ -143,6 +150,9 @@ public:
 #endif
 
 protected:
+#if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
+#endif
     // Tier-C (contiguous) implementation of the staged backend seam: the
     // base drains Source/Sink, stages fragments, and hands whole spans
     // over (see spec/design/i2c.md §backend 実装 seam). Totals come from
@@ -158,33 +168,37 @@ protected:
 
 private:
     bus::CloseOutcome teardownBackend(void);
-    result_t<void> initBackend(const IBusConfig& config, int8_t controller);
     friend i2c::IBus* makeHardwareBackendForI2C(const bus::LocalResourceContext&, const i2c::LogicalBusConfig&, int8_t);
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
+    result_t<void> initBackend(const IBusConfig& config, int8_t controller, bool recovering = false);
     error::error_t attachBorrowedNative(::i2c_master_bus_handle_t bus_handle);
-    result_t<void> ensureDevice(const i2c::MasterAccessConfig& cfg);
+    result_t<void> ensureDevice(const i2c::MasterAccessConfig& cfg, uint32_t scl_wait_us);
     result_t<void> removeDevice(void);
-    void recoverBusAfterWireFault(error::error_t mapped, uint32_t wire_timeout_ms);
+    result_t<void> recoverBusAfterWireFault(error::error_t mapped);
+    result_t<void> confirmBusIdle();
 
     ::i2c_master_bus_handle_t _bus_handle = nullptr;
     ::i2c_master_dev_handle_t _dev_handle = nullptr;
     bool _owns_bus                        = false;
     // Wire-fault recovery released the bus but could not rebuild it (e.g.
-    // transient NO_MEM); transfer() retries the rebuild lazily.
+    // transient NO_MEM). The next Access retries the rebuild before I/O.
     bool _rebuild_pending      = false;
     uint16_t _dev_addr         = 0;
     uint32_t _dev_freq         = 0;
     uint32_t _dev_scl_wait_us  = 0;
+    uint32_t _stall_source_hz  = 0;
     bool _dev_address_is_10bit = false;
     // The configured port (gen5 takes it via i2c_master_bus_config_t but keeps
     // no member); cached so controllerId() reports the pool's assignment.
     int _controller_port = -1;
 #elif M5HAL_ESPIDF_I2C_HAS_MASTER_GEN4
+    result_t<void> initBackend(const IBusConfig& config, int8_t controller);
     ::i2c_port_t _port = I2C_NUM_0;
     bool _installed    = false;
     // Last frequency pushed through i2c_param_config; skips the
     // re-config on every transfer when unchanged (0 = none applied).
-    uint32_t _applied_freq = 0;
+    uint32_t _applied_freq        = 0;
+    uint32_t _applied_scl_timeout = 0;
 #endif
 #if M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
     bus::FixedNativeInterner<bus::NativeIdentity, bus::BusRegistry::kCapacity>* _native_interner = nullptr;
@@ -306,8 +320,8 @@ inline bool pinsAllowedForI2C(const LogicalBusConfig& cfg, int8_t controller)
 
 // GPIO-matrix LP_I2C target (P4, a multi-element pin domain): SDA/SCL may be
 // any RTC/LP GPIO, so there is nothing to auto-fill -- only membership is
-// enforced, and only once both pins are given. An omitted pin remains part of
-// the identity and is left for the selected backend to validate during init.
+// enforced. The logical acquire path rejects any pins still omitted before
+// creating the bus identity.
 inline result_t<void> completeLogicalForI2C(LogicalBusConfig& cfg)
 {
     if ((cfg.intent.require & caps::LOW_POWER) == 0) {
@@ -349,10 +363,9 @@ inline bool pinsAllowedForI2C(const LogicalBusConfig& cfg, int8_t controller)
 inline bus::LocalKindAdapter<i2c::BusTraits>::Topology controllerTopologyForI2C(void)
 {
     bus::LocalKindAdapter<i2c::BusTraits>::Topology topo;
-    topo.controller_caps  = &hardwareControllerCapsForI2C;
-    topo.opt_in           = caps::LOW_POWER;
-    topo.complete_logical = &completeLogicalForI2C;
-    topo.pins_allowed     = &pinsAllowedForI2C;
+    topo.controller_caps = &hardwareControllerCapsForI2C;
+    topo.opt_in          = caps::LOW_POWER;
+    topo.pins_allowed    = &pinsAllowedForI2C;
     return topo;
 }
 

@@ -47,6 +47,7 @@ public:
 
 protected:
     result_t<void> beginOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
+    result_t<void> recoverAccessBackend(const bus::OperationRuntime& runtime) override;
     result_t<void> endOperationBackend(bus::OperationContext<uart::AccessConfig>& context) override;
 
     result_t<size_t> writeBackend(bus::OperationContext<uart::AccessConfig>& context, data::Source* src,
@@ -91,7 +92,8 @@ private:
     ::uart_port_t _port = UART_NUM_0;
     bool _installed     = false;
     bool _configured    = false;
-    uart::AccessConfig _applied_cfg;
+    uart::AccessConfig _applied_cfg =
+        ::m5::hal::v2::bus::detail::AccessConfigFactory::unconfigured<uart::AccessConfig>();
     // Leaf mutex (see uart::IBus class comment) guarding
     // _installed/_configured/_applied_cfg against concurrent TX/RX access.
     runtime::Mutex _state_mutex;

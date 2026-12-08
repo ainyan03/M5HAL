@@ -23,7 +23,7 @@ if (max_tx.has_value()) {
 
 ## 値と寿命
 
-`BusCapabilities`は28 byteの固定長valueで、pointer、参照、shared ownership、heap allocationを持たない。
+`BusCapabilities`は32 byteの固定長valueで、pointer、参照、shared ownership、heap allocationを持たない。
 copyしたsnapshotはBusのclose、local backend hot-swap、remote disconnect後も安全に読め、その内容は変化しない。
 
 - `supports(BusFeature)`は対応時true、未知のfeature IDを含め非対応時false
@@ -59,6 +59,8 @@ enumの数値はremote schemaのstable IDである。既存値を改番せず、
 | `IsrRegMap` | 14 | slave ISR register-map engineを提供する (regmap Accessの前提) |
 | `SlaveRxBackPressure` | 15 | slave RXのoverrunをaddress / 取引途中のwire保持とtail reserveで防ぐ。不在 = backlog超過分はdropされoverflow counterに現れる。正常終了のSTOP / `endAccess`境界を含む条件は[slave_queue.md](slave_queue.md#queue容量を超えるstreaming)に従う |
 | `MasterProbe` | 16 | 副作用なしのmaster address probe (`ADDR\|W` + ACK確認) を提供する。申告しないbackendのprobeは`UNSUPPORTED` ([i2c.md](i2c.md) §probe path。DesignWare系のようにゼロ長writeを発行できないcontrollerが該当) |
+| `RetiredMasterWireTimeout` | 17 | 旧転送全体timeoutの予約ID。送出・再利用禁止 |
+| `MasterStallLimitConfigurable` | 18 | I2Cの連続した1回のSCL停止許容を設定できる。実効上限Hは `i2c::IBus::maxStallLimit()` の64bit `WaitFor` で照会する |
 
 `FullDuplex`は`Transmit` / `Receive`の代用ではない。方向別判定は各方向のfeatureを使う。slave queueも粗い
 `SlaveQueued`へまとめず、flavorと方向を個別に判定する。
@@ -71,6 +73,7 @@ enumの数値はremote schemaのstable IDである。既存値を改番せず、
 | `MaxAtomicTxBytes` | 1 | 一つのwire write phaseに含められる最大byte数 |
 | `MaxAtomicRxBytes` | 2 | 一つのwire read phaseで受け取れる最大byte数 |
 | `MaxSlaveTransactionBytes` | 3 | slave backendが一transactionとして受理できる最大byte数 |
+| `RetiredMaxWireTimeoutMs` | 4 | 旧転送全体timeoutの予約ID。送出・再利用禁止。Hをu32 msへ丸めて入れない |
 
 I2Cの`MaxAtomicTxBytes`はprefixを含むwire write phase全体を数える。Source payloadの上限は、この値から
 `TransferDesc::prefix_len`を引いて求める。TX/RXは非対称になり得るため一つの
@@ -83,7 +86,7 @@ concrete providerは、実装済みのoperation、現在のconfig、controller�
 `MaxFrequencyHz`へ射影する。kind基底は、未実装の派生providerを過大申告しないためdata-path featureを
 一律には追加しない。
 
-runtime facadeはprovider snapshotへ、型の構造的能力として`ManagedAllocation`を合成する。direct / typed acquire
+runtime facadeはprovider snapshotへ、型の構造的能力として`ManagedAllocation`を合成する。直接初期化または portable acquire
 直後でもtrueになり得るため、現在resolver管理下かを表す状態bitとして使わない。backendの初期化、close、再初期化、
 hot-swap時は全fieldを一つのcommitとしてmirrorし、generationを増やす。queryはbefore/after sequenceが一致するまで再読するため、異なる
 世代のfeature/limitが混ざらない。取得済みsnapshotは不変で、次回queryだけが新世代を返す。
@@ -92,10 +95,10 @@ hot-swap時は全fieldを一つのcommitとしてmirrorし、generationを増や
 
 | instance | feature / limit |
 |---|---|
-| software I2C master | `MasterTransfer`, `Transmit`, `Receive`, `MasterProbe` (副作用なしprobeを打てるI2C masterは他backendも同様に申告する) |
+| software I2C master | `MasterTransfer`, `Transmit`, `Receive`, `MasterStallLimitConfigurable`, `MasterProbe` (副作用なしprobeを打てるI2C masterは他backendも同様に申告する) |
 | software SPI master | `MasterTransfer` + 配線済み方向。MOSI/MISO両方なら`FullDuplex`、MISOなしMOSIありなら`MosiSharedRx` |
-| Arduino I2C/SPI master | hardware + 実装するmaster/方向/full-duplex feature。I2Cはcoreから安全に得たRX buffer長を`MaxAtomicRxBytes`へ射影 |
-| ESP-IDF I2C/SPI master | hardware + master + 配線済み方向。I2C LPは`LowPowerBackend`、SPIの`FullDuplex`/`MosiSharedRx`は配線で決まる |
+| Arduino I2C/SPI master | hardware + 実装するmaster/方向/full-duplex feature。I2Cはcore の TX/RX buffer 容量 (ESP32 の借用は取得時に読んだ容量、照会できない core は保証値)を `MaxAtomicTxBytes` / `MaxAtomicRxBytes` へ射影 |
+| ESP-IDF I2C/SPI master | hardware + master + 配線済み方向。I2C LPは`LowPowerBackend`、SCL停止許容を設定できる I2C は `MasterStallLimitConfigurable`、SPIの`FullDuplex`/`MosiSharedRx`は配線で決まる |
 | UART streaming backend | `Transmit`, `Receive`, `FullDuplex`; native peripheral providerはhardware |
 | ESP-IDF I2S | configのDOUT/DINに応じた`Transmit` / `Receive` / `FullDuplex` |
 | ESP-IDF PDM | hardware + `Receive` |
@@ -104,17 +107,21 @@ hot-swap時は全fieldを一つのcommitとしてmirrorし、generationを増や
 
 ## remote snapshotと互換性
 
-remoteはserverのinstance snapshotを固定長recordへencodeし、hostで同じ`BusCapabilities`へdecodeする。
+remoteはserverのinstance snapshotとI2CのHを長さ付きrecordへencodeし、hostで同じ`BusCapabilities`へdecodeする。
 record自体のschemaは次のlength-bounded列である。
 
 ```text
-[schema_version:u8 = 1]
+[schema_version:u8 = 2]
 [generation:u32 LE]
 [feature_count:u8][feature_id:u8] * feature_count
 [limit_count:u8]([limit_id:u8][value:u32 LE]) * limit_count
+[i2c_stall_present:u8][H_us:u64 LE] (present=1のときだけHを付ける)
 ```
 
-既知feature/limitだけの最大recordは43 byte。未知feature/limit IDはskipする。未知schema versionは、そのrecordを
+既知recordの最大は **53 byte = 7 byte header + 17 feature IDs + 4 × 5 byte limits + 1 byte presence + 8 byte H**。
+コード定数もこの式から導き、`static_assert` で53 byteと一致させる。H不明・I2C以外はpresent=0、Hありはpresent=1。
+それ以外のpresence、Hの長さ不整合は `PROTOCOL_ERROR`。退役feature ID12/17とlimit ID4は再利用しない。
+未知feature/limit IDはskipする。未知schema versionは、そのrecordを
 保守的な空snapshotとして扱える`UNSUPPORTED`、truncate、count不整合、矛盾する既知limitの重複、余剰byteは
 `PROTOCOL_ERROR`である。encode/decodeはcallerの固定bufferを使いheap allocationしない。
 

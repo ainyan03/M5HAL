@@ -120,9 +120,15 @@ struct ILocalKindAdapter : public IAllocationKind {
       @brief Re-tag the acquire intent on an existing bus (logical hit).
 
       A re-acquire of the same wiring with a different intent updates the bus's
-      recorded intent for the next `commitBuses()` resolution.
+      recorded intent for the next `commitBuses(wait)` resolution.
      */
     virtual void retagIntent(IBus& bus, const AllocationRequest& req) = 0;
+
+    /*! @brief Validate a logical acquire before reusing and retagging an existing bus. */
+    virtual result_t<void> checkLogicalReuse(const IBus&, const AllocationRequest&) const
+    {
+        return {};
+    }
 
     /*!
       @brief Access the kind's AllocationCore (null for non-intent kinds).
@@ -184,7 +190,7 @@ public:
     using KindIBus         = typename Traits::IBus;
     using BusType          = typename Traits::BusType;
     using LogicalBusConfig = typename Traits::LogicalBusConfig;
-    using SwFactory        = KindIBus* (*)(const LocalResourceContext&, const LogicalBusConfig&);
+    using SwFactory        = result_t<KindIBus*> (*)(const LocalResourceContext&, const LogicalBusConfig&);
     using HwFactory        = KindIBus* (*)(const LocalResourceContext&, const LogicalBusConfig&, int8_t controller);
 
     /*!
@@ -254,7 +260,14 @@ public:
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
         facade->bindLocalResources(resources);
-        std::unique_ptr<KindIBus> sw{_sw_factory != nullptr ? _sw_factory(resources, logical) : nullptr};
+        if (_sw_factory == nullptr) {
+            return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
+        }
+        auto made = _sw_factory(resources, logical);
+        if (!made.has_value()) {
+            return m5::stl::make_unexpected(made.error());
+        }
+        std::unique_ptr<KindIBus> sw{made.value()};
         if (!sw) {
             return m5::stl::make_unexpected(error::error_t::OUT_OF_RESOURCE);
         }
@@ -368,7 +381,11 @@ private:
     {
         auto& self     = static_cast<BusType&>(mb);
         auto resources = localResources();
-        return _sw_factory != nullptr ? _sw_factory(resources, self.logicalConfig(intent)) : nullptr;
+        if (_sw_factory == nullptr) {
+            return nullptr;
+        }
+        auto made = _sw_factory(resources, self.logicalConfig(intent));
+        return made.has_value() ? made.value() : nullptr;
     }
 
     IBus* _makeHardware(IManagedBus& mb, const types::AllocationIntent& intent, int8_t controller) const
@@ -472,7 +489,7 @@ public:
 
     result_t<void> completeLogicalRequest(types::bus_kind_t kind, void* logical_config) override;
 
-    result_t<void> commitBuses(types::bus_kind_t kind, uint32_t timeout_ms) override;
+    result_t<void> commitBuses(types::bus_kind_t kind, bus::Wait wait) override;
 
     uint8_t hardwareInUse(types::bus_kind_t kind) const override;
 

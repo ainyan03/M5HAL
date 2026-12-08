@@ -72,12 +72,23 @@ bus::CloseOutcome Bus_espidf_usb_jtag::teardownBackend(void)
     return bus::CloseOutcome::success();
 }
 
+result_t<void> Bus_espidf_usb_jtag::endOperationBackend(bus::OperationContext<uart::AccessConfig>& context)
+{
+    // Channel ownership ends locally; this backend has no termination operation.
+    context.runtime.ending = bus::EndState::NotRun;
+    return {};
+}
+
 result_t<size_t> Bus_espidf_usb_jtag::rawWrite(const uint8_t* data, size_t len, uint32_t timeout_ms)
 {
+    auto converted_ticks = ticks(timeout_ms);
+    if (!converted_ticks.has_value()) {
+        return m5::stl::make_unexpected(converted_ticks.error());
+    }
     if (!_installed) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-    const int written = usb_serial_jtag_write_bytes(data, len, ticks(timeout_ms));
+    const int written = usb_serial_jtag_write_bytes(data, len, *converted_ticks);
     if (written < 0 || static_cast<size_t>(written) > len) {
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }
@@ -89,6 +100,10 @@ result_t<size_t> Bus_espidf_usb_jtag::rawWrite(const uint8_t* data, size_t len, 
 
 result_t<size_t> Bus_espidf_usb_jtag::rawRead(uint8_t* buf, size_t len, uint32_t timeout_ms)
 {
+    auto converted_ticks = ticks(timeout_ms);
+    if (!converted_ticks.has_value()) {
+        return m5::stl::make_unexpected(converted_ticks.error());
+    }
     if (!_installed) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
@@ -96,7 +111,7 @@ result_t<size_t> Bus_espidf_usb_jtag::rawRead(uint8_t* buf, size_t len, uint32_t
     if (cached > 0) {
         return cached;
     }
-    const int rd = usb_serial_jtag_read_bytes(buf, len, ticks(timeout_ms));
+    const int rd = usb_serial_jtag_read_bytes(buf, len, *converted_ticks);
     if (rd < 0 || static_cast<size_t>(rd) > len) {
         return m5::stl::make_unexpected(error::error_t::IO_ERROR);
     }

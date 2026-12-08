@@ -6,6 +6,7 @@
 #include "./bus.hpp"
 #include "./hal_backend.hpp"
 #include "./registry.hpp"
+#include "./acquire_log.hpp"
 
 #include <memory>
 #include <type_traits>
@@ -24,12 +25,11 @@ namespace m5::hal::v2::bus {
   i2s::BusView, pdm::BusView) delegates registry and allocation to the HAL backend through
   the identical portable-acquire / logical-acquire / commit / close surface;
   the only per-kind variation is whether `hardwareInUse()` forwards to the
-  backend (I2C / SPI) or is always zero (UART / I2S / PDM), plus the kind's
-  `createBusConfig()` pin overloads. This template holds the shared part;
-  each kind derives a thin `BusView` that adds only `createBusConfig()`. The
+  backend (I2C / SPI) or is always zero (UART / I2S / PDM). The
   `Traits` supplies: `IBus`, `IBusConfig`, `LogicalBusConfig`, `BusType`,
   `KIND`, `MANAGED_ALLOCATION`, and the identity / compatibility helpers
-  (`identityFromConfig`, `identityFromLogical`, `configCompatible`).
+  (`identityFromConfig`, `identityFromLogical`, `configCompatible`). Static
+  kinds also supply `portableConfig` to translate logical pins.
  */
 template <class Traits>
 class BusViewCore {
@@ -67,12 +67,19 @@ public:
         }
         auto ensured = ensureLocalKind();
         if (!ensured.has_value()) {
-            return m5::stl::make_unexpected(ensured.error());
+            return acquireError(ensured.error(), "Check which bus providers are enabled");
         }
         const ResourceKey id = Traits::identityFromConfig(cfg);
         auto acquired        = _backend->acquireBusPortable(KIND, id, cfg);
         if (!acquired.has_value()) {
-            return m5::stl::make_unexpected(acquired.error());
+            if constexpr (KIND == types::bus_kind_t::UART) {
+                if (_backend->localResourceDomain() != nullptr && acquired.error() == error::error_t::UNSUPPORTED) {
+                    return acquireError(
+                        acquired.error(),
+                        "On Arduino use acquire(cfg, native::borrowed(Serial1)); on POSIX use a managed NativePath");
+                }
+            }
+            return acquireError(acquired.error(), "Check the bus pins and the provider on the target");
         }
         return std::static_pointer_cast<IBus>(acquired.value());
     }
@@ -95,11 +102,19 @@ public:
         }
         auto ensured = ensureLocalKind();
         if (!ensured.has_value()) {
-            return m5::stl::make_unexpected(ensured.error());
+            return acquireError(ensured.error(), "Check which bus providers are enabled");
         }
-        return Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy));
+        auto acquired = Traits::template NativeProvider<PolicyT>::acquire(*_backend, cfg, std::forward<Policy>(policy));
+        if (!acquired.has_value()) {
+            return acquireError(acquired.error(),
+                                "Check that the native resource is initialized and supported by the provider");
+        }
+        return acquired;
     }
 
+    /*! @brief Acquire logical pins with the requested allocation intent.
+        Static kinds accept default and hardware-compatible intents without
+        controller or frequency constraints. Other intents return UNSUPPORTED. */
     [[nodiscard]] result_t<std::shared_ptr<IBus>> acquire(const LogicalBusConfig& req)
     {
         if (_backend == nullptr) {
@@ -107,7 +122,7 @@ public:
         }
         auto ensured = ensureLocalKind();
         if (!ensured.has_value()) {
-            return m5::stl::make_unexpected(ensured.error());
+            return acquireError(ensured.error(), "Check which bus providers are enabled");
         }
         // Let the backend complete/validate the request (e.g. a low-power
         // controller's fixed-pin auto-fill) BEFORE identity derivation, so
@@ -116,21 +131,33 @@ public:
         LogicalBusConfig eff = req;
         auto rc              = _backend->completeLogicalRequest(KIND, &eff);
         if (!rc.has_value()) {
-            return m5::stl::make_unexpected(rc.error());
+            return acquireError(rc.error(), "Set the required pins and check the allocation intent");
         }
-        ResourceKey id = Traits::identityFromLogical(eff);
         if (!eff.intent.valid()) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+            return acquireError(error::error_t::INVALID_ARGUMENT, "Check the allocation intent");
         }
+        if constexpr (!Traits::MANAGED_ALLOCATION) {
+            const auto& intent = eff.intent;
+            if (((intent.require | intent.prefer) & ~types::backend_caps::HARDWARE) != 0 ||
+                (intent.forbid & types::backend_caps::HARDWARE) != 0 ||
+                intent.controller_mode != types::ControllerMode::Any || intent.max_freq != 0) {
+                return acquireError(error::error_t::UNSUPPORTED,
+                                    "Use default intent or request hardware without a controller or frequency");
+            }
+            if (_backend->localResourceDomain() != nullptr) {
+                return acquire(Traits::portableConfig(eff));
+            }
+        }
+        const ResourceKey id = Traits::identityFromLogical(eff);
         AllocationRequest ar{KIND, id, eff.intent, &eff};
         auto acquired = _backend->acquireBusLogical(KIND, id, ar);
         if (!acquired.has_value()) {
-            return m5::stl::make_unexpected(acquired.error());
+            return acquireError(acquired.error(), "Check the bus pins and the provider on the target");
         }
         return std::static_pointer_cast<IBus>(acquired.value());
     }
 
-    result_t<void> commitBuses(uint32_t timeout_ms = types::TIMEOUT_FOREVER)
+    result_t<void> commitBuses(bus::Wait wait)
     {
         if (_backend == nullptr) {
             return m5::stl::make_unexpected(error::error_t::NOT_CONNECTED);
@@ -139,7 +166,7 @@ public:
         if (!ensured.has_value()) {
             return m5::stl::make_unexpected(ensured.error());
         }
-        return _backend->commitBuses(KIND, timeout_ms);
+        return _backend->commitBuses(KIND, wait);
     }
 
     /*!
@@ -185,7 +212,7 @@ public:
     /*!
       @brief Claim a hardware controller of this kind OUTSIDE the intent
              resolver (e.g. for a standalone slave that has no `IManagedBus`
-             of its own and never goes through `acquire()`/`commitBuses()`).
+             of its own and never goes through `acquire()`/`commitBuses(wait)`).
 
       Omitting `intent` (the default) claims Auto (lowest-numbered eligible
       free controller); see `AllocationCore::claimController` for the full
@@ -244,6 +271,22 @@ protected:
     ~BusViewCore() = default;
 
 private:
+    static result_t<std::shared_ptr<IBus>> acquireError(error::error_t code, const char* hint)
+    {
+        switch (detail::acquireLogLevel(code)) {
+            case log::Level::Warn:
+                M5HAL_LOGW("bus", "acquire(kind=%u): %s. %s", static_cast<unsigned>(KIND), error::toString(code), hint);
+                break;
+            case log::Level::Error:
+                M5HAL_LOGE("bus", "acquire(kind=%u): %s", static_cast<unsigned>(KIND), error::toString(code));
+                break;
+            default:
+                break;
+        }
+        (void)hint;  // Log macros can be compiled out.
+        return m5::stl::make_unexpected(code);
+    }
+
     /*!
       @brief Pull registration: hand this kind's registrar to the backend.
 

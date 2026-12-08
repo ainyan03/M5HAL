@@ -2,20 +2,25 @@
 #ifndef M5_HAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_I2C_BACKEND_MASTER_GEN5_INL
 #define M5_HAL_VARIANTS_FRAMEWORKS_ESPIDF_HAL_I2C_BACKEND_MASTER_GEN5_INL
 
+#include "../../../../../hal/v2/log.hpp"
 #include "i2c.hpp"
 
 #if defined(ESP_PLATFORM) && M5HAL_ESPIDF_I2C_HAS_MASTER_GEN5
 
 #include "backend_master_write_buffer.inl"
+#include "master_stall_limit.hpp"
+#include <hal/i2c_ll.h>
+#if __has_include(<esp_clk_tree.h>)
+#include <esp_clk_tree.h>
+#endif
 
 #include "../../detail/esp_err_map.hpp"
 
 #include <driver/gpio.h>
 #include <esp_err.h>
 #include <freertos/FreeRTOS.h>
-// ensureDevice()'s scl_wait_us clamp branches on CONFIG_IDF_TARGET_ESP32;
-// FreeRTOS.h pulls sdkconfig.h in every known IDF, but make it explicit so
-// the branch never silently evaluates false on an exotic include order.
+// The SCL timer's register representation is SoC-specific. Keep the target
+// selection explicit even when FreeRTOS.h already included sdkconfig.h.
 #if __has_include(<sdkconfig.h>)
 #include <sdkconfig.h>
 #endif
@@ -43,6 +48,15 @@ namespace impl_espidf_gen5 {
 // (backend_master_write_buffer.inl); this TU-local alias keeps the
 // `detail::` spelling working in the backend implementation below.
 namespace detail = ::m5::variants::frameworks::espidf::hal::v2::i2c::detail;
+
+stall_detail::HardwareLimits stallLimits(uint32_t source_hz)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2)
+    return {source_hz, I2C_LL_MAX_TIMEOUT, false};
+#else
+    return {source_hz, I2C_LL_MAX_TIMEOUT, true};
+#endif
+}
 
 error::error_t mapEspErr(::esp_err_t err)
 {
@@ -85,41 +99,134 @@ error::error_t mapEspErr(::esp_err_t err)
 
 bool isValidAddress(const i2c::MasterAccessConfig& cfg)
 {
-    return cfg.address_is_10bit ? (cfg.i2c_addr <= 0x03FFu) : (cfg.i2c_addr <= 0x007Fu);
+    return cfg.address_is_10bit ? (cfg.address <= 0x03FFu) : (cfg.address <= 0x007Fu);
 }
 
-// The IDF blocking API's xfer_timeout argument is a whole-transaction budget,
-// raced against the wire by a tick-quantized FreeRTOS wait (i2c_master.c:
-// pdMS_TO_TICKS + xQueueReceive). Passing wire_timeout_ms straight through
-// made that budget expire MID-TRANSFER on healthy wires whenever the transfer
-// straddled a tick boundary -- at a 100 Hz tick, 10 ms is one tick, and a
-// one-tick wait ends at the next tick interrupt after 0..10 ms of real time;
-// the driver's error path then FSM-resets the peripheral mid-byte (measured
-// abort rate = wire_time / tick_period). wire_timeout_ms is specified as a
-// bound on wire-level *progress* (i2c.hpp), not on total transfer duration,
-// so hand IDF the expected wire time plus that progress allowance plus two
-// tick periods (an N-tick wait guarantees only N-1 full tick periods of real
-// time).
-int transactionTimeoutMs(uint32_t wire_timeout_ms, uint64_t total_bytes, uint32_t freq_hz)
+// The vendor accepts a per-transaction budget in signed milliseconds.
+// Its internal mutex and event waits can each consume that budget.
+result_t<int> transactionTimeoutMs(uint32_t timeout_ms)
 {
-    if (wire_timeout_ms == types::TIMEOUT_FOREVER) {
-        return -1;  // IDF blocking API: wait forever
+    auto phase_budget = ::m5::hal::v2::detail::timeoutMsWithTickPhase(timeout_ms);
+    if (!phase_budget.has_value()) {
+        return m5::stl::make_unexpected(phase_budget.error());
     }
-    // A Sink-driven read may legitimately request SIZE_MAX ("drain the sink");
-    // saturate before the bit math below can wrap uint64.
-    constexpr uint64_t kMaxCountedBytes = (UINT64_MAX / (9u * 1000u)) - 4u;
-    if (total_bytes > kMaxCountedBytes) {
-        return INT_MAX;
+    const uint32_t with_phase = *phase_budget;
+    if (with_phase > static_cast<uint32_t>(INT_MAX)) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
-    // 9 SCL cycles per byte (8 data + ACK); +4 bytes covers the address
-    // byte(s) and START/RESTART/STOP framing across both phases.
-    const uint64_t wire_ms = ((total_bytes + 4u) * 9u * 1000u) / (freq_hz != 0 ? freq_hz : 1u) + 1u;
-    const uint64_t total   = wire_ms + wire_timeout_ms + 2u * portTICK_PERIOD_MS;
-    return static_cast<int>(total > static_cast<uint64_t>(INT_MAX) ? INT_MAX : total);
+    auto converted = ::m5::hal::v2::detail::vendorMsToTicksFloor(static_cast<uint32_t>(with_phase));
+    if (!converted.has_value() || pdMS_TO_TICKS(static_cast<uint32_t>(with_phase)) != *converted) {
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+    }
+    return static_cast<int>(with_phase);
+}
+
+result_t<uint32_t> completionBudgetMs(size_t prefix, size_t tx, size_t rx, uint32_t frequency, uint64_t stall_us)
+{
+    constexpr uint64_t kMarginUs = 20000;
+    constexpr uint64_t kMaxUs    = static_cast<uint64_t>(INT_MAX) * 1000;
+    // Allow three address bytes for a 10-bit repeated read, plus START,
+    // repeated START and STOP or the two distinct START/STOP pairs.
+    const uint64_t pulse_us   = stall_us + (1000000ull + frequency - 1) / frequency;
+    const uint64_t max_pulses = (kMaxUs - kMarginUs) / pulse_us;
+    uint64_t pulses           = 31;
+    for (auto bytes : {prefix, tx, rx}) {
+        if (pulses > max_pulses || bytes > (max_pulses - pulses) / 9) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+        pulses += static_cast<uint64_t>(bytes) * 9;
+    }
+    return static_cast<uint32_t>((pulses * pulse_us + kMarginUs + 999) / 1000);
+}
+
+struct TransferTiming {
+    uint32_t scl_wait_us;
+    uint32_t completion_budget_ms;
+    int vendor_timeout_ms;
+    bool stall_degraded;
+};
+
+// Drop the timing calculation's temporaries before entering the blocking
+// driver, whose stack also needs room for the task context saved on a wait.
+__attribute__((noinline)) result_t<TransferTiming> prepareTransferTiming(const MasterAccessConfig& cfg,
+                                                                         uint32_t stall_source_hz,
+                                                                         bool independent_probe, size_t prefix_size,
+                                                                         size_t tx_size, size_t rx_size)
+{
+    const bool is_probe  = prefix_size == 0 && tx_size == 0 && rx_size == 0;
+    const auto limits    = stallLimits(stall_source_hz);
+    uint32_t scl_wait_us = 0;
+    // Borrowed handles hide the source rate. Bound SDK-default timers with
+    // room for upward register quantization on supported controllers.
+    uint64_t effective_stall_us = is_probe ? 40000u : 4000u;
+    bool stall_degraded         = false;
+    if (is_probe) {
+        if (cfg.address_is_10bit) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+        // IDF v5.5 esp_driver_i2c/i2c_master.c:1312 sets a fixed 20000 us
+        // SCL timer for probe, independently of per-device scl_wait_us.
+        // Independent probes have no stall setting. Ordinary empty data
+        // transfers must compare an explicit request with that fixed timer,
+        // including the classic ESP32 register's truncation.
+        auto fixed = stall_detail::fixedVendorWait(limits, 20000);
+        if (fixed.has_value()) effective_stall_us = fixed->microseconds();
+        if (!independent_probe) {
+            auto compared = stall_detail::fixedSetting(cfg.stall_limit, fixed);
+            if (!compared.has_value()) {
+                return m5::stl::make_unexpected(compared.error());
+            }
+            stall_degraded = *compared;
+        }
+    } else if (stall_source_hz == 0) {
+        // A borrowed handle hides its clock. Omission keeps the SDK's
+        // effective default; an explicit guarantee cannot be established.
+        if (cfg.stall_limit) {
+            return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
+        }
+    } else {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+        const auto requested = cfg.stall_limit ? cfg.stall_limit : stall_detail::defaultRequest(limits);
+        auto setting         = stall_detail::vendorSetting(limits, requested);
+        if (!setting.has_value()) {
+            return m5::stl::make_unexpected(setting.error());
+        }
+        scl_wait_us        = setting->vendor_us;
+        effective_stall_us = setting->effective.microseconds();
+#else
+        auto fixed = stall_detail::fixedVendorWait(limits, 2000);
+        if (fixed.has_value()) effective_stall_us = fixed->microseconds();
+        auto compared = stall_detail::fixedSetting(cfg.stall_limit, fixed);
+        if (!compared.has_value()) {
+            return m5::stl::make_unexpected(compared.error());
+        }
+        stall_degraded = *compared;
+#endif
+    }
+    const uint32_t wire_hz = is_probe ? 100000u : clampMasterClockHz(cfg.freq);
+    auto budget            = completionBudgetMs(prefix_size, tx_size, rx_size, wire_hz, effective_stall_us);
+    if (!budget.has_value()) return m5::stl::make_unexpected(budget.error());
+    auto timeout = transactionTimeoutMs(*budget);
+    if (!timeout.has_value()) return m5::stl::make_unexpected(timeout.error());
+    return TransferTiming{scl_wait_us, *budget, *timeout, stall_degraded};
 }
 
 }  // namespace impl_espidf_gen5
 }  // namespace
+
+result_t<bus::WaitFor> Bus_espidf::maxStallLimit() const
+{
+    const auto limits = impl_espidf_gen5::stallLimits(_stall_source_hz);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 2)
+    auto setting = stall_detail::vendorSetting(limits, std::nullopt);
+    if (!setting.has_value()) {
+        return m5::stl::make_unexpected(setting.error());
+    }
+    return setting->effective;
+#else
+    return stall_detail::fixedVendorWait(limits, 2000);
+#endif
+}
 
 error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_handle)
 {
@@ -135,8 +242,10 @@ error::error_t Bus_espidf::attachBorrowedNative(::i2c_master_bus_handle_t bus_ha
             return closed.error_code;
         }
     }
-    _bus_handle      = bus_handle;
-    _owns_bus        = false;
+    _bus_handle = bus_handle;
+    _owns_bus   = false;
+    // The public borrowed handle does not expose its selected source clock.
+    _stall_source_hz = 0;
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         (void)teardownBackend();
@@ -154,7 +263,7 @@ result_t<void> Bus_espidf::init(const IBusConfig& config)
     return initBackend(config, detail_espidf_i2c::kPortableControllerAuto);
 }
 
-result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controller)
+result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controller, bool recovering)
 {
     if (!initializationAllowed(false)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
@@ -208,11 +317,24 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     auto err    = ::i2c_new_master_bus(&bus_config, &_bus_handle);
     auto mapped = impl_espidf_gen5::mapEspErr(err);
     if (error::isError(mapped)) {
+        ::m5::variants::frameworks::espidf::detail::logDriverSetupFailure("i2c_new_master_bus", err, mapped);
         _bus_handle = nullptr;
         return m5::stl::make_unexpected(mapped);
     }
     _owns_bus        = true;
     _rebuild_pending = false;
+    _stall_source_hz = 0;
+#if __has_include(<esp_clk_tree.h>)
+    // Same source and precision as i2c_select_periph_clock() in
+    // esp_driver_i2c/i2c_common.c; the union also carries an LP source.
+    if (::esp_clk_tree_src_get_freq_hz(static_cast<soc_module_clk_t>(bus_config.clk_source),
+                                       ESP_CLK_TREE_SRC_FREQ_PRECISION_APPROX, &_stall_source_hz) != ESP_OK) {
+        _stall_source_hz = 0;
+    }
+#endif
+    // Only public initialization resets lifecycle state. A rebuilt driver
+    // still needs idle verification before recovery can clear the wire fault.
+    if (recovering) return {};
     auto initialized = markInitializationSucceeded(false);
     if (!initialized.has_value()) {
         (void)teardownBackend();
@@ -239,6 +361,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
         _bus_handle            = nullptr;
         _owns_bus              = false;
         _rebuild_pending       = false;
+        _stall_source_hz       = 0;
         auto released_identity = releaseNativeIdentity();
         if (!released_identity.has_value()) {
             return bus::CloseOutcome::partialOrUnknown(released_identity.error());
@@ -248,6 +371,7 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     _bus_handle            = nullptr;
     _owns_bus              = false;
     _rebuild_pending       = false;
+    _stall_source_hz       = 0;
     auto released_identity = releaseNativeIdentity();
     if (!released_identity.has_value()) {
         return bus::CloseOutcome::partialOrUnknown(released_identity.error());
@@ -289,105 +413,78 @@ result_t<void> Bus_espidf::removeDevice(void)
 //     data pointer without a NULL guard -- measured on hardware as a
 //     deterministic StoreProhibited (EXCVADDR=0) when a stretch-timeout burst
 //     races transaction teardown. Rebuilding the bus is the only
-//     application-level way to reset that state, so escalate to a full
-//     rebuild when this backend owns the bus.
-//  3. The slave that caused the fault is typically still stretching SCL;
-//     issuing the next transaction while it holds the bus walks straight back
-//     into the same fault path. Wait for both lines to release, then give the
-//     slave a short settle before the caller can retry. This wait is wire
-//     work, so it shares the caller's declared wire tolerance: it is capped
-//     by wire_timeout_ms (a 0 / tight budget skips it) on top of the fixed
-//     ceiling below, keeping probe/scan latency bounds intact.
-void Bus_espidf::recoverBusAfterWireFault(error::error_t mapped, uint32_t wire_timeout_ms)
+//     application-level way to reset that state, so rebuild owned buses.
+//  3. Idle/settle phases use independent finite recovery limits.
+// A known reset/rebuild/idle failure is returned to the caller as Stuck.
+result_t<void> Bus_espidf::recoverBusAfterWireFault(error::error_t mapped)
 {
     if (mapped != error::error_t::TIMEOUT_ERROR && mapped != error::error_t::I2C_BUS_ERROR) {
-        return;
+        return {};
     }
     if (_bus_handle == nullptr) {
-        return;
+        return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     }
-    (void)::i2c_master_bus_reset(_bus_handle);
-
+    // Reset errors describe recovery itself; INVALID_STATE here is not the
+    // ambiguous transaction status that the wire mapper translates to BUS_ERROR.
+    auto reset = ::m5::variants::frameworks::espidf::detail::mapEspErrCommon(
+        ::i2c_master_bus_reset(_bus_handle), error::error_t::I2C_BUS_ERROR, error::error_t::INVALID_STATE);
+    if (error::isError(reset)) {
+        return m5::stl::make_unexpected(reset);
+    }
     if (_owns_bus) {
-        // Explicit teardown-then-init: avoid creating a second bus on the same
-        // port when deletion of the old bus fails.
-        IBusConfig config;
-        config.pin_scl = _config.pin_scl;
-        config.pin_sda = _config.pin_sda;
-        auto closed    = teardownBackend();
+        // Preserve the bus-operation default as well as wiring on rebuild.
+        const auto config    = _config;
+        const int controller = _controller_port;
+        auto closed          = teardownBackend();
         if (closed.disposition != bus::CloseDisposition::Success) {
-            // Keep the old handle: it was FSM-reset above, so it stays usable
-            // even though the driver-internal soft state could not be cleared.
-            M5_LIB_LOGW("I2C wire-fault recovery: rebuild skipped (teardown failed); continuing on reset bus");
-        } else if (!initBackend(config, static_cast<int8_t>(_controller_port)).has_value()) {
-            // A transient failure (e.g. NO_MEM) must not permanently kill an
-            // owned bus: transfer() retries the rebuild lazily on the next
-            // call instead of reporting the null handle as caller misuse.
+            return m5::stl::make_unexpected(closed.error_code);
+        }
+        auto rebuilt = initBackend(config, static_cast<int8_t>(controller), true);
+        if (!rebuilt.has_value()) {
             _rebuild_pending = true;
-            M5_LIB_LOGW("I2C wire-fault recovery could not rebuild the bus; will retry on next transfer");
-            return;
+            return m5::stl::make_unexpected(rebuilt.error());
         }
     }
+    return confirmBusIdle();
+}
 
-    constexpr uint32_t kIdlePollStepUs = 50;
-    // Just past the classic ESP32 SCL-timeout register ceiling (13.1 ms, see
-    // ensureDevice): the longest stretch the peripheral itself would have
-    // tolerated before declaring the fault we are recovering from.
+result_t<void> Bus_espidf::confirmBusIdle()
+{
     constexpr uint32_t kIdleWaitBudgetUs = 15000;
-    // Settle pacing of this magnitude is what field reports on the same fault
-    // class found effective (esp-idf issue 18105).
-    constexpr uint32_t kSettleUs = 2000;
-    // timeoutMsToUsecU32 saturates (TIMEOUT_FOREVER included), so the fixed
-    // ceilings below still bound the forever case.
-    const uint32_t caller_budget_us = ::m5::hal::v2::detail::timeoutMsToUsecU32(wire_timeout_ms);
-    const uint32_t idle_budget_us   = caller_budget_us < kIdleWaitBudgetUs ? caller_budget_us : kIdleWaitBudgetUs;
+    constexpr uint32_t kIdlePollStepUs   = 50;
+    constexpr uint32_t kSettleUs         = 2000;
+    const uint64_t idle_started          = service::sharedNowUs();
     if (_config.pin_scl >= 0 && _config.pin_sda >= 0) {
-        for (uint32_t waited = 0; waited < idle_budget_us; waited += kIdlePollStepUs) {
-            if (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) != 0 &&
-                ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) != 0) {
-                break;
+        while (::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_scl)) == 0 ||
+               ::gpio_get_level(static_cast<::gpio_num_t>(_config.pin_sda)) == 0) {
+            if (service::sharedNowUs() - idle_started >= kIdleWaitBudgetUs) {
+                return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
             }
-            // delayUs busy-waits on ESP-IDF; yield each step so equal-priority
-            // tasks are not starved while the accessor still holds the bus.
             runtime::yield();
             runtime::delayUs(kIdlePollStepUs);
         }
     }
-    const uint32_t settle_us = caller_budget_us < kSettleUs ? caller_budget_us : kSettleUs;
-    for (uint32_t settled = 0; settled < settle_us; settled += 100) {
-        runtime::yield();
-        runtime::delayUs(100);
-    }
+    runtime::delayUs(kSettleUs);
+    return {};
 }
 
-result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg)
+result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg, uint32_t scl_wait_us)
 {
 #if !SOC_I2C_SUPPORT_10BIT_ADDR
     if (cfg.address_is_10bit) {
         // This target's I2C peripheral does not expose 10-bit addressing.
-        return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+        return m5::stl::make_unexpected(error::error_t::UNSUPPORTED);
     }
 #endif
-    bool clamped         = false;
-    const uint32_t freq  = clampMasterClockHz(cfg.freq, &clamped);
-    uint32_t scl_wait_us = ::m5::hal::v2::detail::timeoutMsToUsecU32(cfg.wire_timeout_ms);
-#if defined(CONFIG_IDF_TARGET_ESP32)
-    // Classic ESP32: the SCL-timeout register is 20 bits of APB (80 MHz)
-    // cycles and the LL conversion does not clamp -- past ~13.1 ms the value
-    // silently TRUNCATES mod 2^20 (the 1000 ms default wrapped to an
-    // effective ~3.9 ms). Saturate at the register ceiling instead.
-    constexpr uint32_t kMaxSclWaitUs = 13107;
-    if (scl_wait_us > kMaxSclWaitUs) {
-        scl_wait_us = kMaxSclWaitUs;
-    }
-#endif
-    if (_dev_handle != nullptr && _dev_addr == cfg.i2c_addr && _dev_freq == freq && _dev_scl_wait_us == scl_wait_us &&
+    bool clamped        = false;
+    const uint32_t freq = clampMasterClockHz(cfg.freq, &clamped);
+    if (_dev_handle != nullptr && _dev_addr == cfg.address && _dev_freq == freq && _dev_scl_wait_us == scl_wait_us &&
         _dev_address_is_10bit == cfg.address_is_10bit) {
         return {};
     }
     if (clamped) {
-        M5_LIB_LOGW("I2C master clock %u Hz exceeds the peripheral ceiling; clamped to %u Hz",
-                    static_cast<unsigned>(cfg.freq), static_cast<unsigned>(freq));
+        M5HAL_LOGW("i2c", "I2C master clock %u Hz exceeds the peripheral ceiling; clamped to %u Hz",
+                   static_cast<unsigned>(cfg.freq), static_cast<unsigned>(freq));
     }
 
     auto removed = removeDevice();
@@ -397,7 +494,7 @@ result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg)
 
     ::i2c_device_config_t dev_config = {};
     dev_config.dev_addr_length       = impl_espidf_gen5::addressBitLen(cfg.address_is_10bit);
-    dev_config.device_address        = cfg.i2c_addr;
+    dev_config.device_address        = cfg.address;
     dev_config.scl_speed_hz          = freq;
     // i2c_device_config_t::scl_wait_us was added to the bus-device API in IDF
     // v5.2.2 (backported into the v5.2 line); skip it on older patches.
@@ -412,7 +509,7 @@ result_t<void> Bus_espidf::ensureDevice(const i2c::MasterAccessConfig& cfg)
         return m5::stl::make_unexpected(mapped);
     }
 
-    _dev_addr             = cfg.i2c_addr;
+    _dev_addr             = cfg.address;
     _dev_freq             = freq;
     _dev_scl_wait_us      = scl_wait_us;
     _dev_address_is_10bit = cfg.address_is_10bit;
@@ -432,102 +529,95 @@ bool Bus_espidf::splitPrefixSupportedBackend(void) const
 #endif
 }
 
+result_t<void> Bus_espidf::recoverAccessBackend(const bus::OperationRuntime&)
+{
+    if (_bus_handle != nullptr) return recoverBusAfterWireFault(error::error_t::I2C_BUS_ERROR);
+    if (!_rebuild_pending) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
+
+    const auto config = _config;
+    auto rebuilt      = initBackend(config, static_cast<int8_t>(_controller_port), true);
+    if (!rebuilt.has_value()) return rebuilt;
+    return confirmBusIdle();
+}
+
 result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::MasterAccessConfig>& context,
                                                      const i2c::TransferDesc& desc, data::ConstDataSpan prefix,
                                                      data::ConstDataSpan tx, data::DataSpan rx)
 {
-    (void)desc;
-    const auto& cfg = context.config;
-    if (_bus_handle == nullptr) {
-        if (!_rebuild_pending) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
-        }
-        // Deferred wire-fault recovery (see recoverBusAfterWireFault): retry
-        // the rebuild here; if it keeps failing, report the bus as faulted
-        // rather than as caller misuse.
-        IBusConfig config;
-        config.pin_scl = _config.pin_scl;
-        config.pin_sda = _config.pin_sda;
-        if (!initBackend(config, static_cast<int8_t>(_controller_port)).has_value()) {
-            return m5::stl::make_unexpected(error::error_t::I2C_BUS_ERROR);
-        }
-    }
+    context.runtime.ending = bus::EndState::NotRun;
+    const auto& cfg        = context.config;
+    if (_bus_handle == nullptr) return m5::stl::make_unexpected(error::error_t::INVALID_STATE);
     if (cfg.freq == 0 || !impl_espidf_gen5::isValidAddress(cfg)) {
         return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
-
-    const bool have_tx = (prefix.size + tx.size) > 0;
-    const bool have_rx = rx.size > 0;
-    const int timeout  = impl_espidf_gen5::transactionTimeoutMs(
-        cfg.wire_timeout_ms, static_cast<uint64_t>(prefix.size) + tx.size + rx.size, clampMasterClockHz(cfg.freq));
-
-    if (!have_tx && !have_rx) {
-        if (cfg.address_is_10bit) {
-            return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    const bool have_tx = prefix.size != 0 || tx.size != 0;
+    const bool have_rx = rx.size != 0;
+    const auto timing  = impl_espidf_gen5::prepareTransferTiming(cfg, _stall_source_hz, desc.isIndependentProbe(),
+                                                                 prefix.size, tx.size, rx.size);
+    if (!timing.has_value()) return m5::stl::make_unexpected(timing.error());
+    bool started = false;
+    auto runWire = [&](auto&& call) -> result_t<void> {
+        if (!started && bus::remainingTimeout(context.runtime, service::sharedNowUs()) == 0)
+            return m5::stl::make_unexpected(error::error_t::TIMEOUT_ERROR);
+        started = true;
+        recordTimeoutDegradation(false, timing->stall_degraded);
+        context.runtime.ending     = bus::EndState::Unknown;
+        const auto wire_started_us = service::sharedNowUs();
+        const auto mapped          = impl_espidf_gen5::mapEspErr(call(timing->vendor_timeout_ms));
+        if (error::isError(mapped)) {
+            const bool recover = mapped == error::error_t::TIMEOUT_ERROR || mapped == error::error_t::I2C_BUS_ERROR;
+            // The SDK can report the same status for a wire stall and for
+            // its own wait expiring. Only a fault at or beyond this full
+            // completion budget indicates the SDK watchdog was reached.
+            const bool sdk_expired = recover && service::sharedNowUs() - wire_started_us >=
+                                                    static_cast<uint64_t>(timing->completion_budget_ms) * 1000;
+            auto recovered = recoverBusAfterWireFault(mapped);
+            if (!recovered.has_value()) {
+                context.runtime.ending       = bus::EndState::Stuck;
+                context.runtime.ending_error = recovered.error();
+                context.runtime.stage        = bus::TransferStage::Recover;
+            } else if (recover) {
+                context.runtime.ending = bus::EndState::Released;
+            }
+            return m5::stl::make_unexpected(sdk_expired ? error::error_t::IO_ERROR : mapped);
         }
+        context.runtime.ending = bus::EndState::Released;
+        return {};
+    };
+    if (!have_tx && !have_rx) {
         auto removed = removeDevice();
         if (!removed.has_value()) {
             return m5::stl::make_unexpected(removed.error());
         }
-
-        auto err    = ::i2c_master_probe(_bus_handle, cfg.i2c_addr, timeout);
-        auto mapped = impl_espidf_gen5::mapEspErr(err);
-        if (error::isError(mapped)) {
-            recoverBusAfterWireFault(mapped, cfg.wire_timeout_ms);
-            return m5::stl::make_unexpected(mapped);
-        }
-        return {};
+        return runWire([&](int timeout) { return ::i2c_master_probe(_bus_handle, cfg.address, timeout); });
     }
-
-    auto ensured = ensureDevice(cfg);
+    auto ensured = ensureDevice(cfg, timing->scl_wait_us);
     if (!ensured.has_value()) {
-        return m5::stl::make_unexpected(ensured.error());
+        return ensured;
     }
-
-    auto finish = [&](::esp_err_t result) -> result_t<void> {
-        auto result_map = impl_espidf_gen5::mapEspErr(result);
-        if (error::isError(result_map)) {
-            recoverBusAfterWireFault(result_map, cfg.wire_timeout_ms);
-            return m5::stl::make_unexpected(result_map);
-        }
-        return {};
-    };
-
     if (!have_rx) {
 #if M5HAL_ESPIDF_I2C_GEN5_HAS_MULTI_BUFFER
         if (prefix.size > 0 && tx.size > 0) {
-            // Split-prefix write: chain both spans in one transaction,
-            // copy-free (raw byte continuation after ADDR|W).
-            ::i2c_master_transmit_multi_buffer_info_t buffers[2] = {};
-            buffers[0].write_buffer                              = const_cast<uint8_t*>(prefix.data);
-            buffers[0].buffer_size                               = prefix.size;
-            buffers[1].write_buffer                              = const_cast<uint8_t*>(tx.data);
-            buffers[1].buffer_size                               = tx.size;
-            return finish(::i2c_master_multi_buffer_transmit(_dev_handle, buffers, 2, timeout));
+            ::i2c_master_transmit_multi_buffer_info_t buffers[2]{};
+            buffers[0].write_buffer = const_cast<uint8_t*>(prefix.data);
+            buffers[0].buffer_size  = prefix.size;
+            buffers[1].write_buffer = const_cast<uint8_t*>(tx.data);
+            buffers[1].buffer_size  = tx.size;
+            return runWire(
+                [&](int timeout) { return ::i2c_master_multi_buffer_transmit(_dev_handle, buffers, 2, timeout); });
         }
 #else
         if (prefix.size > 0) {
-            // splitPrefixSupportedBackend() == false in this translation, so
-            // the base merges and a non-empty prefix here means the split
-            // declaration and this capability test drifted apart — fail
-            // loudly instead of transmitting the prefix and silently
-            // dropping the payload.
             return m5::stl::make_unexpected(error::error_t::INVALID_ARGUMENT);
         }
 #endif
-        const auto only = (prefix.size > 0) ? prefix : tx;
-        return finish(::i2c_master_transmit(_dev_handle, only.data, only.size, timeout));
+        const auto only = prefix.size > 0 ? prefix : tx;
+        return runWire([&](int timeout) { return ::i2c_master_transmit(_dev_handle, only.data, only.size, timeout); });
     }
-
     if (!have_tx) {
-        return finish(::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout));
+        return runWire([&](int timeout) { return ::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout); });
     }
-
-    // Write-then-read needs one contiguous tx for the vendor call; merge
-    // locally only when the split declaration delivered both parts (the
-    // register-read sugar arrives as a prefix-only write phase, so this
-    // path stays rare).
-    data::ConstDataSpan tx_all = (prefix.size > 0) ? prefix : tx;
+    data::ConstDataSpan tx_all = prefix.size > 0 ? prefix : tx;
     impl_espidf_gen5::detail::TempWriteBuffer merged;
     if (prefix.size > 0 && tx.size > 0) {
         data::MemorySource payload{tx};
@@ -535,17 +625,19 @@ result_t<void> Bus_espidf::transferContiguousBackend(bus::OperationContext<i2c::
         if (!built.has_value()) {
             return m5::stl::make_unexpected(built.error());
         }
-        tx_all = data::ConstDataSpan{merged.data(), merged.size()};
+        tx_all = {merged.data(), merged.size()};
     }
-
     if (cfg.use_restart) {
-        return finish(::i2c_master_transmit_receive(_dev_handle, tx_all.data, tx_all.size, rx.data, rx.size, timeout));
+        return runWire([&](int timeout) {
+            return ::i2c_master_transmit_receive(_dev_handle, tx_all.data, tx_all.size, rx.data, rx.size, timeout);
+        });
     }
-    auto err = ::i2c_master_transmit(_dev_handle, tx_all.data, tx_all.size, timeout);
-    if (err == ESP_OK) {
-        err = ::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout);
+    auto written =
+        runWire([&](int timeout) { return ::i2c_master_transmit(_dev_handle, tx_all.data, tx_all.size, timeout); });
+    if (!written.has_value()) {
+        return written;
     }
-    return finish(err);
+    return runWire([&](int timeout) { return ::i2c_master_receive(_dev_handle, rx.data, rx.size, timeout); });
 }
 
 }  // namespace m5::hal::v2::i2c

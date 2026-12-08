@@ -76,6 +76,23 @@ TEST(MemoryAllocator, ZeroSizeReturnsNull)
     EXPECT_EQ(alloc.allocate(0), nullptr);
 }
 
+TEST(MemoryAllocator, TempPoolBlocksAreAlignedAndReturned)
+{
+    Allocator alloc;
+    TempBuffer first{alloc, Allocator::tempBlockSize()};
+    TempBuffer second{alloc, Allocator::tempBlockSize()};
+    ASSERT_TRUE(alloc.isTempPoolAllocation(first.data()));
+    ASSERT_TRUE(alloc.isTempPoolAllocation(second.data()));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(first.data()) % 64, 0u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(second.data()) % 64, 0u);
+    ASSERT_TRUE(second.reallocate(Allocator::tempBlockSize() + 1));
+    EXPECT_TRUE(alloc.isTempPoolAllocation(second.data()));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(second.data()) % 64, 0u);
+    first.reset();
+    second.reset();
+    EXPECT_EQ(alloc.usedBlocks(), 0u);
+}
+
 TEST(MemoryAllocator, CopiesFallbackFamilyAtConstruction)
 {
     FallbackCounters::reset();

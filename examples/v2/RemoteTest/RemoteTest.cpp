@@ -39,9 +39,14 @@ namespace posix_remote = m5::variants::frameworks::posix::hal::v2::remote;
 // ---------------------------------------------------------------------------
 namespace {
 
+void printError(const char* label, m5hal::error::error_t error)
+{
+    ::fprintf(stderr, "%s: %s\n", label, m5hal::error::toString(error));
+}
+
 struct MuxHostEndpoint {
     m5hal::uart::Bus_posix bus;
-    m5hal::uart::AccessConfig uart_cfg;
+    m5hal::uart::AccessConfig uart_cfg{};
     m5hal::uart::RxAccessor rx;
     m5hal::uart::TxAccessor tx;
     // TCP transport (used when the port string starts with "tcp:").
@@ -87,11 +92,11 @@ struct MuxHostEndpoint {
 
     static m5hal::uart::AccessConfig makeConfig(uint32_t baud)
     {
-        m5hal::uart::AccessConfig cfg;
-        cfg.baud_rate             = baud;
-        cfg.first_byte_timeout_ms = 2;
-        cfg.inter_byte_timeout_ms = 2;
-        cfg.write_timeout_ms      = 1000;
+        auto cfg = m5hal::uart::AccessConfig{}
+                       .setBaudRate(baud)
+                       .setFirstByteTimeout(m5::hal::v2::bus::WaitFor::ms(2))
+                       .setInterByteTimeout(m5::hal::v2::bus::WaitFor::ms(2))
+                       .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(1000));
         return cfg;
     }
 
@@ -369,13 +374,19 @@ void testI2cScan(MuxHostEndpoint& host, int bus_id)
         uint8_t script_buf[64];
         m5hal::data::MemorySink script_sink(script_buf, sizeof(script_buf));
         m5hal::bytecode::BytecodeEncoder enc{script_sink};
-        m5hal::i2c::MasterAccessConfig cfg;
-        cfg.i2c_addr        = addr;
-        cfg.wire_timeout_ms = 100;
-        (void)enc.configure(static_cast<uint8_t>(bus_id), cfg);
+        auto cfg     = m5hal::i2c::MasterAccessConfig{}.setAddress(addr);
+        auto encoded = enc.configure(static_cast<uint8_t>(bus_id), cfg);
+        if (encoded.has_value()) {
+            encoded = enc.busWait(m5hal::types::bus_kind_t::I2C, static_cast<uint8_t>(bus_id),
+                                  m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+        }
         m5hal::i2c::TransferDesc desc{};
-        (void)enc.transfer(static_cast<uint8_t>(bus_id), desc, {nullptr, 0}, 0, 0);
-        (void)enc.end();
+        if (encoded.has_value()) encoded = enc.transfer(static_cast<uint8_t>(bus_id), desc, {nullptr, 0}, 0, 0);
+        if (encoded.has_value()) encoded = enc.end();
+        if (!encoded.has_value()) {
+            ::printf("  bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+            continue;
+        }
 
         auto r = host.session->request({script_buf, script_sink.written()});
         if (r.has_value()) {
@@ -406,14 +417,20 @@ void testRegWrite(MuxHostEndpoint& host, int i2c_addr, int reg_addr, int value, 
     uint8_t script_buf[64];
     m5hal::data::MemorySink script_sink(script_buf, sizeof(script_buf));
     m5hal::bytecode::BytecodeEncoder enc{script_sink};
-    m5hal::i2c::MasterAccessConfig cfg;
-    cfg.i2c_addr        = static_cast<uint16_t>(i2c_addr);
-    cfg.wire_timeout_ms = 100;
-    (void)enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    auto cfg     = m5hal::i2c::MasterAccessConfig{}.setAddress(static_cast<uint16_t>(i2c_addr));
+    auto encoded = enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    if (encoded.has_value()) {
+        encoded = enc.busWait(m5hal::types::bus_kind_t::I2C, static_cast<uint8_t>(bus_id),
+                              m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+    }
     m5hal::i2c::TransferDesc desc{static_cast<uint8_t>(reg_addr)};
     uint8_t v = static_cast<uint8_t>(value);
-    (void)enc.transfer(static_cast<uint8_t>(bus_id), desc, {&v, 1}, 0, 0);
-    (void)enc.end();
+    if (encoded.has_value()) encoded = enc.transfer(static_cast<uint8_t>(bus_id), desc, {&v, 1}, 0, 0);
+    if (encoded.has_value()) encoded = enc.end();
+    if (!encoded.has_value()) {
+        ::printf("  bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+        return;
+    }
 
     auto r = host.session->request({script_buf, script_sink.written()});
     if (!r.has_value()) {
@@ -440,63 +457,76 @@ void testRegRead(MuxHostEndpoint& host, int i2c_addr, int reg_addr, int len, int
     uint8_t script_buf[64];
     m5hal::data::MemorySink script_sink(script_buf, sizeof(script_buf));
     m5hal::bytecode::BytecodeEncoder enc{script_sink};
-    m5hal::i2c::MasterAccessConfig cfg;
-    cfg.i2c_addr        = static_cast<uint16_t>(i2c_addr);
-    cfg.wire_timeout_ms = 100;
-    (void)enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    auto cfg     = m5hal::i2c::MasterAccessConfig{}.setAddress(static_cast<uint16_t>(i2c_addr));
+    auto encoded = enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    if (encoded.has_value()) {
+        encoded = enc.busWait(m5hal::types::bus_kind_t::I2C, static_cast<uint8_t>(bus_id),
+                              m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+    }
     m5hal::i2c::TransferDesc desc{static_cast<uint8_t>(reg_addr)};
-    (void)enc.transfer(static_cast<uint8_t>(bus_id), desc, {nullptr, 0}, static_cast<size_t>(len), 0);
-    (void)enc.end();
+    const size_t transfer_offset = script_sink.written();
+    if (encoded.has_value())
+        encoded = enc.transfer(static_cast<uint8_t>(bus_id), desc, {nullptr, 0}, static_cast<size_t>(len), 0);
+    if (encoded.has_value()) encoded = enc.end();
+    if (!encoded.has_value()) {
+        ::printf("  bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+        return;
+    }
 
-    int err = 0;
-    auto r  = host.session->request({script_buf, script_sink.written()});
+    const auto started_ms = monotonicMs();
+    auto r                = host.session->request({script_buf, script_sink.written()});
+    const auto elapsed_ms = static_cast<unsigned long long>(monotonicMs() - started_ms);
     if (!r.has_value()) {
-        err = static_cast<int>(r.error());
+        ::printf(" request failed (%d) elapsed_ms=%llu\n", static_cast<int>(r.error()), elapsed_ms);
+        return;
+    }
+
+    auto resp = host.session->lastResponse();
+    m5hal::bytecode::BytecodeRunner runner{m5hal::memory::defaultAllocator()};
+    runner.setReceiveOnly(true);
+    auto run_r = runner.run(resp);
+    // Reserve ERR(...) for a status received from the device.
+    if (resp.size == 0 || !run_r.has_value() || !runner.statusReported()) {
+        ::printf(" invalid response elapsed_ms=%llu\n", elapsed_ms);
+    } else if (runner.reportedStatus() != m5hal::error::error_t::OK) {
+        const bool transfer_started = runner.reportedOffset() == transfer_offset && runner.outcomeReported() &&
+                                      runner.reportedOutcome().ending() != m5hal::bus::EndState::NotRun;
+        ::printf(" ERR(%d)%s elapsed_ms=%llu\n", static_cast<int>(runner.reportedStatus()),
+                 transfer_started ? " transfer" : "", elapsed_ms);
     } else {
-        auto resp = host.session->lastResponse();
-        m5hal::bytecode::BytecodeRunner runner{m5hal::memory::defaultAllocator()};
-        runner.setReceiveOnly(true);
-        auto run_r = runner.run(resp);
-        if (resp.size == 0 || !run_r.has_value() || !runner.statusReported()) {
-            err = static_cast<int>(m5hal::error::error_t::REMOTE_FAULT);
-        } else if (runner.reportedStatus() != m5hal::error::error_t::OK) {
-            err = static_cast<int>(runner.reportedStatus());
-        } else {
-            auto stored = runner.storedData(0);
-            for (size_t i = 0; i < stored.size; ++i) {
-                ::printf(" 0x%02X", stored.data[i]);
-            }
+        auto stored = runner.storedData(0);
+        for (size_t i = 0; i < stored.size; ++i) {
+            ::printf(" 0x%02X", stored.data[i]);
         }
+        ::printf(" elapsed_ms=%llu\n", elapsed_ms);
     }
-    if (err != 0) {
-        ::printf(" ERR(%d)", err);
-    }
-    ::printf("\n");
 }
 
 // RemoteServer statically registers the SPI bus at this id (see RemoteServer.cpp BUS_ID_SPI).
 constexpr uint8_t kSpiBusId = 2;
 
 // ---------------------------------------------------------------------------
-// Test: SPI large data transfer via data channel
-// Simulates 320x240 16bpp framebuffer (153600 bytes).
-// Throughput-only: validates byte count, not payload content.
+// Test: throughput of one full-duplex SPI transfer, measured using actual byte totals.
 // ---------------------------------------------------------------------------
+constexpr size_t kSpiTransferLimit = m5hal::remote::kMaxAtomicSPITx < m5hal::remote::kMaxTransferRx
+                                         ? m5hal::remote::kMaxAtomicSPITx
+                                         : m5hal::remote::kMaxTransferRx;
+
 void testSpiTransfer(MuxHostEndpoint& host, size_t frame_size)
 {
-    ::printf("\n--- SPI Large Transfer (%zu bytes) ---\n", frame_size);
-    static constexpr size_t kMaxFrame = 320 * 240 * 2;  // 153600
-    if (frame_size > kMaxFrame) {
-        frame_size = kMaxFrame;
+    if (frame_size == 0 || frame_size > kSpiTransferLimit) {
+        ::printf("  size must be between 1 and %zu bytes\n", kSpiTransferLimit);
+        return;
     }
-    static uint8_t tx_buf[kMaxFrame];
-    static uint8_t rx_buf[kMaxFrame];
+    ::printf("\n--- SPI Transfer (%zu bytes) ---\n", frame_size);
+    uint8_t tx_buf[kSpiTransferLimit];
+    uint8_t rx_buf[kSpiTransferLimit];
     for (size_t i = 0; i < frame_size; ++i) {
         tx_buf[i] = static_cast<uint8_t>(i);
     }
 
     m5hal::spi::Bus_remote bus{*host.session, kSpiBusId};
-    m5hal::spi::MasterAccessConfig cfg;
+    m5hal::spi::MasterAccessConfig cfg{};
     m5hal::spi::TransferDesc desc;
     m5hal::spi::MasterAccessor accessor{bus, cfg};
     m5hal::data::MemorySource src{tx_buf, frame_size};
@@ -516,11 +546,15 @@ void testSpiTransfer(MuxHostEndpoint& host, size_t frame_size)
         return;
     }
     if (!ended.has_value()) {
-        ::printf("  transfer cleanup failed: %d\n", static_cast<int>(ended.error()));
+        printError("transfer cleanup", ended.error());
         return;
     }
-    double kbps = elapsed > 0 ? (static_cast<double>(frame_size) * 8.0 / elapsed) : 0.0;
-    ::printf("  transferred %zu bytes in %u ms (%.1f kbps)\n", frame_size, elapsed, kbps);
+    if (r->tx != frame_size || r->rx != frame_size) {
+        ::printf("  incomplete transfer: TX %zu, RX %zu, expected %zu bytes each\n", r->tx, r->rx, frame_size);
+        return;
+    }
+    const double kbps = elapsed > 0 ? (static_cast<double>(r->tx) * 8.0 / elapsed) : 0.0;
+    ::printf("  TX %zu, RX %zu bytes in %u ms (%.1f kbps per direction)\n", r->tx, r->rx, elapsed, kbps);
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +568,7 @@ void testI2cCreate(MuxHostEndpoint& host, int scl, int sda, int bus_id)
     pin[1] = static_cast<uint8_t>(scl >> 8);
     pin[2] = static_cast<uint8_t>(sda);
     pin[3] = static_cast<uint8_t>(sda >> 8);
-    uint8_t sb[32];
+    uint8_t sb[64];
     m5hal::data::MemorySink ss(sb, sizeof(sb));
     m5hal::bytecode::BytecodeEncoder enc{ss};
     (void)enc.busCreate(m5hal::types::bus_kind_t::I2C, static_cast<uint8_t>(bus_id), 0xFF, {pin, 4});
@@ -558,13 +592,19 @@ void testI2cCreate(MuxHostEndpoint& host, int scl, int sda, int bus_id)
     // Quick probe 0x34 on the newly created bus
     m5hal::data::MemorySink ps(sb, sizeof(sb));
     m5hal::bytecode::BytecodeEncoder pe{ps};
-    m5hal::i2c::MasterAccessConfig pcfg;
-    pcfg.i2c_addr        = 0x34;
-    pcfg.wire_timeout_ms = 200;
-    (void)pe.configure(static_cast<uint8_t>(bus_id), pcfg);
+    auto pcfg    = m5hal::i2c::MasterAccessConfig{}.setAddress(0x34);
+    auto encoded = pe.configure(static_cast<uint8_t>(bus_id), pcfg);
+    if (encoded.has_value()) {
+        encoded = pe.busWait(m5hal::types::bus_kind_t::I2C, static_cast<uint8_t>(bus_id),
+                             m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+    }
     m5hal::i2c::TransferDesc pdesc{};
-    (void)pe.transfer(static_cast<uint8_t>(bus_id), pdesc, {nullptr, 0}, 0, 0);
-    (void)pe.end();
+    if (encoded.has_value()) encoded = pe.transfer(static_cast<uint8_t>(bus_id), pdesc, {}, 0);
+    if (encoded.has_value()) encoded = pe.end();
+    if (!encoded.has_value()) {
+        ::printf("  probe bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+        return;
+    }
     auto pr = host.session->request({sb, ps.written()});
     if (!pr.has_value()) {
         ::printf("  probe 0x34: no response\n");
@@ -680,14 +720,22 @@ void testUartXfer(MuxHostEndpoint& host, int bus_id, const char* text, size_t rx
     uint8_t script_buf[128];
     m5hal::data::MemorySink script_sink(script_buf, sizeof(script_buf));
     m5hal::bytecode::BytecodeEncoder enc{script_sink};
-    m5hal::uart::AccessConfig cfg;
-    cfg.baud_rate             = 115200;
-    cfg.first_byte_timeout_ms = 500;
-    cfg.inter_byte_timeout_ms = 20;
-    cfg.write_timeout_ms      = 500;
-    (void)enc.configure(static_cast<uint8_t>(bus_id), cfg);
-    (void)enc.uartTransfer(static_cast<uint8_t>(bus_id), {reinterpret_cast<const uint8_t*>(text), tx_len}, rx_len, 0);
-    (void)enc.end();
+    auto cfg = m5hal::uart::AccessConfig{}
+                   .setBaudRate(115200)
+                   .setFirstByteTimeout(m5::hal::v2::bus::WaitFor::ms(500))
+                   .setInterByteTimeout(m5::hal::v2::bus::WaitFor::ms(20))
+                   .setWriteTimeout(m5::hal::v2::bus::WaitFor::ms(500));
+    auto encoded = enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    if (encoded.has_value()) {
+        encoded = enc.busWait(m5hal::types::bus_kind_t::UART, static_cast<uint8_t>(bus_id),
+                              m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+    }
+    if (encoded.has_value()) encoded = enc.uartTransfer(static_cast<uint8_t>(bus_id), {reinterpret_cast<const uint8_t*>(text), tx_len}, rx_len, 0);
+    if (encoded.has_value()) encoded = enc.end();
+    if (!encoded.has_value()) {
+        ::printf("  bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+        return;
+    }
 
     auto r = host.session->request({script_buf, script_sink.written()});
     if (!r.has_value()) {
@@ -721,6 +769,10 @@ void testSpiBytecode(MuxHostEndpoint& host, int bus_id, int mode, int freq, int 
 {
     ::printf("\n--- SPI Bytecode Transfer (bus_id=%d mode=%d freq=%d cs=%d tx=%zu) ---\n", bus_id, mode, freq, cs,
              tx_len);
+    if (mode < 0 || mode > 3) {
+        ::printf("  SPI mode must be between 0 and 3\n");
+        return;
+    }
     if (tx_len > 64) {
         tx_len = 64;  // keep within the script buffer
     }
@@ -728,19 +780,27 @@ void testSpiBytecode(MuxHostEndpoint& host, int bus_id, int mode, int freq, int 
     uint8_t script_buf[128];
     m5hal::data::MemorySink script_sink(script_buf, sizeof(script_buf));
     m5hal::bytecode::BytecodeEncoder enc{script_sink};
-    m5hal::spi::MasterAccessConfig cfg;
-    cfg.pin_cs   = static_cast<m5hal::types::gpio_number_t>(cs);
-    cfg.freq     = static_cast<uint32_t>(freq);
-    cfg.spi_mode = static_cast<uint8_t>(mode) & 0x03;
-    (void)enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    auto cfg = m5hal::spi::MasterAccessConfig{}
+                   .setPinCs(static_cast<m5hal::types::gpio_number_t>(cs))
+                   .setFreq(static_cast<uint32_t>(freq))
+                   .setSpiMode(static_cast<m5hal::spi::Mode>(mode));
+    auto encoded = enc.configure(static_cast<uint8_t>(bus_id), cfg);
+    if (encoded.has_value()) {
+        encoded = enc.busWait(m5hal::types::bus_kind_t::SPI, static_cast<uint8_t>(bus_id),
+                              m5hal::bus::WaitFor::ms(host.session->peerIntervalLimitMs()));
+    }
 
     uint8_t tx_data[64];
     for (size_t i = 0; i < tx_len; ++i) {
         tx_data[i] = static_cast<uint8_t>(i);
     }
     m5hal::spi::TransferDesc desc{};
-    (void)enc.transfer(static_cast<uint8_t>(bus_id), desc, {tx_data, tx_len}, tx_len, 0);
-    (void)enc.end();
+    if (encoded.has_value()) encoded = enc.transfer(static_cast<uint8_t>(bus_id), desc, {tx_data, tx_len}, tx_len, 0);
+    if (encoded.has_value()) encoded = enc.end();
+    if (!encoded.has_value()) {
+        ::printf("  bytecode encode failed: %d\n", static_cast<int>(encoded.error()));
+        return;
+    }
 
     auto r = host.session->request({script_buf, script_sink.written()});
     if (!r.has_value()) {
@@ -839,7 +899,7 @@ void testSpiRepeat(MuxHostEndpoint& host, size_t xfer_size, size_t max_rounds)
     }
 
     m5hal::spi::Bus_remote bus{*host.session, kSpiBusId};
-    m5hal::spi::MasterAccessConfig cfg;
+    m5hal::spi::MasterAccessConfig cfg{};
     m5hal::spi::TransferDesc desc;
     m5hal::spi::MasterAccessor accessor{bus, cfg};
 
@@ -921,7 +981,8 @@ void printUsage(const char* prog)
     ::printf("  uart-xfer <bus_id> <text> [rx_len]  UART send/receive test\n");
     ::printf("  i2s-create <bclk> <ws> <dout> <din> [bus_id] [role] [tx_kB] [rx_kB]  Create a dynamic I2S bus\n");
     ::printf("  spi-bytecode <bus_id> [mode] [freq] [cs] [tx_len]  SPI bytecode transfer test\n");
-    ::printf("  large [size]              SPI large transfer test (default: 153600 bytes)\n");
+    ::printf("  large [size]              Single full-duplex SPI transfer (default and max: %zu bytes)\n",
+             kSpiTransferLimit);
     ::printf("  spi-repeat [bytes] [rounds]  SPI repeat test (default: 64 bytes x 200 rounds)\n");
     ::printf("  help                      Show this help\n");
     ::printf("  quit / exit               Leave REPL mode\n");
@@ -1029,7 +1090,7 @@ bool dispatchCommand(MuxHostEndpoint& host, const char* prog, const char* port_b
     } else if (::strcmp(cmd, "spi-bytecode") == 0) {
         testSpiBytecode(host, argInt(1, 0), argInt(2, 0), argInt(3, 1000000), argInt(4, -1), argSize(5, 8));
     } else if (::strcmp(cmd, "large") == 0) {
-        testSpiTransfer(host, argSize(1, 153600));
+        testSpiTransfer(host, argSize(1, kSpiTransferLimit));
     } else if (::strcmp(cmd, "spi-repeat") == 0) {
         testSpiRepeat(host, argSize(1, 64), argSize(2, 200));
     } else {
@@ -1063,16 +1124,15 @@ int main(int argc, char** argv)
         ++argi;
     }
 
-    if (argi < argc && (::strcmp(argv[argi], "help") == 0 || ::strcmp(argv[argi], "--help") == 0 ||
-                        ::strcmp(argv[argi], "-h") == 0)) {
+    if (argi < argc &&
+        (::strcmp(argv[argi], "help") == 0 || ::strcmp(argv[argi], "--help") == 0 || ::strcmp(argv[argi], "-h") == 0)) {
         printUsage(argv[0]);
         return 0;
     }
 
-    const char* port = argi < argc ? argv[argi] : nullptr;
-    const uint32_t baud =
-        argi + 1 < argc ? static_cast<uint32_t>(::strtoul(argv[argi + 1], nullptr, 10)) : 3000000;
-    char port_buf[128] = {};
+    const char* port    = argi < argc ? argv[argi] : nullptr;
+    const uint32_t baud = argi + 1 < argc ? static_cast<uint32_t>(::strtoul(argv[argi + 1], nullptr, 10)) : 3000000;
+    char port_buf[128]  = {};
 
     MuxHostEndpoint host{baud};
     host.response_timeout_ms = response_timeout_ms;
