@@ -23,8 +23,8 @@ M5HALの物理tree、配置規約、include先の検索台帳を示す。variant
 | `src/m5_hal/hal/` | `hal/v0/`, `hal/v2/` | namespace と対応 |
 | `src/m5_hal/variants/` | 版ディレクトリを持たない | variant 機構は v2 用 |
 | `src/M5HAL_{v0,v2}.{hpp,cpp}` | ファイル名 suffix | entry を版別に分離 |
-| `examples/` | `examples/v2/` | サンプルを版別管理。 単独で完結する教材だけを置く |
-| `test/` | `test/v0/`, `test/v2/` | 検証を版別管理。 `build_check/` は公開 API の compile fixture、`native/` は host test、 `embedded/` は実機で PASS/FAIL を判定する test |
+| `examples/` | `examples/v2/` | サンプルを版別管理。 単独で完結する教材だけを置く。 `Test/build_test/` は公開 API の compile fixture (`BuildTest.cpp`) を持つ Arduino sketch で、 PlatformIO・ESP-IDF の build check も同じ file を compile する |
+| `test/` | `test/v0/`, `test/v2/` | 検証を版別管理。 `build_check/` は native・stub・ESP-IDF build check が共有する API surface check (`build_check.hpp`)、`native/` は host test、 `embedded/` は実機で PASS/FAIL を判定する test |
 | `docs/` | Doxygen 用に予約 (現行未作成) | Markdown 仕様書の置き場には使わない |
 
 ## v2 構造と検索先

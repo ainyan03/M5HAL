@@ -4,13 +4,16 @@
 //
 // CI build verification: exercises public API types and functions so that
 // a successful compile proves the API surface has not broken. This file
-// is NOT a runnable example — see HowToUse/ for working tutorials.
+// is NOT a runnable example — see examples/v2/HowToUse for working tutorials.
 //
 // Build:
+//   Arduino IDE / arduino-cli: this sketch folder (build_test.ino + this file),
+//                              ESP32 chips and the SPRESENSE MainCore
 //   pio run -e BuildTest_esp32
 //   pio run -e BuildTest_esp32s3
 //   pio run -e BuildTest_host       (POSIX native)
-// The same file is included by the official ESP-IDF and SPRESENSE CI wrappers.
+// The official ESP-IDF component build (test/idf_component_build) includes
+// this file as well.
 // =============================================================================
 
 #include <M5HAL_v2_remote.hpp>
@@ -18,6 +21,15 @@
 #include <lhal/v2/hal/data/ring.hpp>
 
 #include <type_traits>
+
+#if defined(ARDUINO_ARCH_SPRESENSE)
+#if defined(SUBCORE)
+#error "build_test requires the SPRESENSE MainCore"
+#endif
+static_assert(M5HAL_FRAMEWORK_HAS_BSD_SOCKET == 0, "SPRESENSE NuttX socket transport must remain disabled");
+static_assert(M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID == M5HAL_V2_VARIANT_ID_NONE,
+              "SPRESENSE has no chip-specific platform variant");
+#endif
 
 namespace m5hal = m5::hal::v2;
 

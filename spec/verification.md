@@ -23,7 +23,7 @@ PlatformIO env の配置と選択方法は [`pio_envs/README.md`](https://github
 | HIL | 実配線した複数endpoint間の転送とlifecycle | 自動CI、一般的な電気特性保証 | [`test/v2/hil/`](https://github.com/m5stack/M5HAL/tree/main/test/v2/hil/) |
 
 公開APIの正準compile fixtureは
-[`test/v2/build_check/BuildTest.cpp`](https://github.com/m5stack/M5HAL/blob/main/test/v2/build_check/BuildTest.cpp) に集約する。全public型・関数・overload・default引数を参照し、Arduino ESP32、official ESP-IDF、POSIX native、SPRESENSEのwrapperから同じfileをcompile/linkする。旧APIの再流入は別のobsolete/negative fenceで拒否する。設計契約そのものは [`design/`](design/) を正本とする。
+[`examples/v2/Test/build_test/BuildTest.cpp`](https://github.com/m5stack/M5HAL/blob/main/examples/v2/Test/build_test/BuildTest.cpp) に集約する。全public型・関数・overload・default引数を参照する。Arduino (ESP32・SPRESENSE) は同じfolderの`build_test.ino`を通常のsketchとしてcompileし、official ESP-IDFとPOSIX nativeはwrapperから同じfileをcompile/linkする。旧APIの再流入は別のobsolete/negative fenceで拒否する。設計契約そのものは [`design/`](design/) を正本とする。
 
 ## ローカル実行
 
