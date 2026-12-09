@@ -15,6 +15,11 @@ on:
   schedule:
     - cron: "23 3 * * 1"
 
+# supersede queued/running builds of the same branch or PR (as M5Unified / M5GFX)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native-fuzz:
     runs-on: ubuntu-latest

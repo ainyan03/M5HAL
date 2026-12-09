@@ -77,6 +77,9 @@ pio run -e HowToUse_I2C_esp32
 [`build-check-pio.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-pio.yml)、公式ESP-IDF component buildは
 [`build-check-idf.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-idf.yml)、SPRESENSEは
 [`build-check-spresense.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-spresense.yml) を正本とする。
+HowToUse / Advanced examplesはpush・pull requestのCIでは組まず、手動実行の
+[`build-check-examples.yml`](https://github.com/m5stack/M5HAL/blob/main/.github/workflows/build-check-examples.yml) で
+pull requestを出す前に全件を組む。
 
 ### embedded self-testとHIL
 

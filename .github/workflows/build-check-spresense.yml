@@ -22,6 +22,11 @@ env:
   ARDUINO_DIRECTORIES_USER: ${{ github.workspace }}/.arduino-cli-spresense/user
   ARDUINO_BUILD_CACHE_PATH: ${{ github.workspace }}/.arduino-cli-spresense/cache
 
+# supersede queued/running builds of the same branch or PR (as M5Unified / M5GFX)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
