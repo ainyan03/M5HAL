@@ -49,12 +49,17 @@ jobs:
         continue-on-error: true
         with:
           path: ~/.platformio
-          key: ${{ runner.os }}-m5uu-v0-${{ hashFiles('M5HAL/test/pio_m5uu_v0_consumer/**') }}
+          key: ${{ runner.os }}-m5uu-v0-py3.14-${{ hashFiles('M5HAL/test/pio_m5uu_v0_consumer/**') }}
 
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.x"
+          # Pinned: PlatformIO's ESP-IDF builds create their Python env with this
+          # interpreter, and "3.x" moved to a release the IDF 6 requirements
+          # could not install yet (a Rust-built wheel had no build for it). The
+          # cache keys below carry the version so an env built by another
+          # interpreter is never restored.
+          python-version: "3.14"
 
       - name: Install PlatformIO
         run: pip3 install platformio==6.1.19
