@@ -210,6 +210,30 @@ TEST(EspLcdDisplayTest, DirectFbModeForRgbDpiPanels)
     EXPECT_EQ(px[1], 0x12u);
 }
 
+TEST(EspLcdDisplayTest, ZeroTempCapNeverBorrowsFromTheAllocator)
+{
+    esp_lcd_panel_t fake_panel;
+    fake_panel.width  = 320u;
+    fake_panel.height = 2u;
+    fake_panel.vram.assign(320u * 2u * 2u, 0u);
+
+    lhal::v2::memory::Allocator alloc;
+    EspLcdDisplayConfig cfg;
+    cfg.panel                = &fake_panel;
+    cfg.width                = 320u;
+    cfg.height               = 2u;
+    cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
+    cfg.allocator            = &alloc;
+    cfg.temp_alloc_max_bytes = 0u;
+
+    EspLcdDisplay disp;
+    ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
+    const size_t before = alloc.tempReleaseCount();
+    ASSERT_EQ(disp.handle().fillRect({0u, 0u, 320u, 2u}, 0x1F00u), LHAL_IF_V2_OK);
+    EXPECT_EQ(alloc.tempReleaseCount(), before);
+    EXPECT_EQ(fake_panel.vram[320u * 2u * 2u - 1u], 0x1Fu);
+}
+
 TEST(EspLcdDisplayTest, AllocatorTempStagingAndHorizontalTileFallback)
 {
     // 1) lhal::v2::memory::Allocator temp borrow & immediate release

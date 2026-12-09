@@ -14,6 +14,22 @@
 
 #include <esp_err.h>
 #include <esp_lcd_panel_ops.h>
+#if defined(__has_include)
+#if __has_include(<esp_idf_version.h>)
+#include <esp_idf_version.h>
+#endif
+#endif
+
+// esp_lcd_panel_disp_sleep() first appears in ESP-IDF 5.2 (absent from 5.1);
+// before 5.2 the sleep extension reports UNSUPPORTED.
+#if defined(ESP_IDF_VERSION) && defined(ESP_IDF_VERSION_VAL)
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 2, 0)
+#define LHAL_V2_ESP_LCD_HAS_DISP_SLEEP 0
+#endif
+#endif
+#ifndef LHAL_V2_ESP_LCD_HAS_DISP_SLEEP
+#define LHAL_V2_ESP_LCD_HAS_DISP_SLEEP 1
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -34,8 +50,10 @@ struct EspLcdDisplayConfig {
     /// Optional lhal memory allocator. When `staging_buf` is NULL, temporary
     /// DMA-capable SRAM is borrowed via `usage_t::Temp` per strided/fill
     /// transfer and immediately deallocated upon completion.
+    /// (`EspLcdSpiDisplay` fills it from the SPI bus's resource domain.)
     lhal::v2::memory::Allocator* allocator = nullptr;
-    size_t temp_alloc_max_bytes            = 4096u;  ///< Cap for temporary staging allocation
+    /// Cap for one temporary staging allocation. 0 never allocates (stack staging only).
+    size_t temp_alloc_max_bytes = 4096u;
 
     /// Optional DMA-capable staging buffer for strided write_rect / fill_rect.
     /// Falls back to `allocator` (usage_t::Temp) or horizontal-tiled 256-byte
@@ -68,7 +86,7 @@ struct EspLcdDisplayConfig {
 /// ESP-IDF `esp_lcd` provider implementing `lhal_if_v2_display_handle_t`.
 class EspLcdDisplay {
 public:
-    constexpr EspLcdDisplay() noexcept = default;
+    constexpr EspLcdDisplay() = default;
 
     lhal_if_v2_status_t begin(const EspLcdDisplayConfig& cfg) noexcept
     {
@@ -328,7 +346,7 @@ private:
         if (self->_cfg.staging_buf != nullptr && self->_cfg.staging_buf_bytes >= bpx) {
             stage       = static_cast<uint8_t*>(self->_cfg.staging_buf);
             stage_bytes = self->_cfg.staging_buf_bytes;
-        } else if (self->_cfg.allocator != nullptr) {
+        } else if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
             const size_t want = static_cast<size_t>(packed_row) * src->height;
             const size_t cap =
                 (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
@@ -478,7 +496,7 @@ private:
         if (self->_cfg.staging_buf != nullptr && self->_cfg.staging_buf_bytes >= bpx) {
             stage       = static_cast<uint8_t*>(self->_cfg.staging_buf);
             stage_bytes = self->_cfg.staging_buf_bytes;
-        } else if (self->_cfg.allocator != nullptr) {
+        } else if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
             const size_t want = static_cast<size_t>(packed_row) * rect->h;
             const size_t cap =
                 (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
@@ -744,7 +762,12 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
+#if LHAL_V2_ESP_LCD_HAS_DISP_SLEEP
         return mapEspErr(esp_lcd_panel_disp_sleep(self->_cfg.panel, sleep != 0u));
+#else
+        (void)sleep;
+        return LHAL_IF_V2_UNSUPPORTED;
+#endif
     }
 
     static lhal_if_v2_status_t extSetBrightness(void* ctx, uint64_t token, uint16_t level) noexcept

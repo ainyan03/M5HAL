@@ -34,7 +34,7 @@ namespace lhal::v2::variants::frameworks::espidf::display {
 /// High-throughput SPI LCD display sharing an `lhal::v2::spi::BusHandle`.
 class EspLcdSpiDisplay {
 public:
-    constexpr EspLcdSpiDisplay() noexcept = default;
+    constexpr EspLcdSpiDisplay() = default;
 
     ~EspLcdSpiDisplay() noexcept
     {
@@ -49,9 +49,14 @@ public:
         if (!bus.valid() || cfg.pin_dc < 0 || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        // RST / BL need the caller's GPIO group (no default-Hal fallback; see
-        // SpiPanelConfig::gpio).
-        if ((cfg.pin_rst >= 0 || cfg.pin_bl >= 0) && cfg.gpio == nullptr) {
+        // Unset GPIO group / allocator come from the bus's resource domain
+        // (see SpiPanelConfig::gpio); never from the default Hal.
+        lhal::v2::display::detail::PanelResources resources;
+        const lhal_if_v2_status_t rst = lhal::v2::display::detail::resolvePanelResources(bus, cfg, resources);
+        if (rst != LHAL_IF_V2_OK) {
+            return rst;
+        }
+        if ((cfg.pin_rst >= 0 || cfg.pin_bl >= 0) && resources.gpio == nullptr) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
 
@@ -86,13 +91,25 @@ public:
         if (!bus::GlobalBusRegistry::instance().retainWireRef(bus.token()).has_value()) {
             return LHAL_IF_V2_CLOSED;
         }
-        _wire_token    = bus.token();
-        _wire_retained = true;
+        _wire_token         = bus.token();
+        _wire_retained      = true;
+        _resources_lifetime = std::move(resources.lifetime);
 
-        // Configure optional backlight pin through lhal's GPIO group.
-        _bl_active_high     = cfg.bl_active_high;
-        _has_bl             = false;
-        gpio::GPIOGroup* gg = cfg.gpio;
+        // RST and BL go through lhal's GPIO group, as on the portable path,
+        // so a pin on another group (an I/O expander) works on both; esp_lcd
+        // gets no reset pin and resets the panel with SWRESET instead.
+        gpio::GPIOGroup* gg = resources.gpio;
+        if (cfg.pin_rst >= 0 && gg != nullptr) {
+            auto pin = gg->tryGetPin(cfg.pin_rst);
+            if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
+                (void)pin->write(false);
+                lhal::v2::runtime::delayMs(10u);
+                (void)pin->write(true);
+                lhal::v2::runtime::delayMs(120u);
+            }
+        }
+        _bl_active_high = cfg.bl_active_high;
+        _has_bl         = false;
         if (cfg.pin_bl >= 0 && gg != nullptr) {
             auto pin = gg->tryGetPin(cfg.pin_bl);
             if (pin.has_value() && pin->setMode(types::gpio_mode_t::Output).has_value()) {
@@ -124,7 +141,7 @@ public:
         }
 
         esp_lcd_panel_dev_config_t panel_cfg{};
-        panel_cfg.reset_gpio_num = cfg.pin_rst;
+        panel_cfg.reset_gpio_num = -1;
         panel_cfg.rgb_ele_order  = cfg.bgr_order ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB;
         panel_cfg.bits_per_pixel = cfg.native_format->bits_per_pixel;
         if (esp_lcd_new_panel_st7789(_io_handle, &panel_cfg, &_panel_handle) != ESP_OK) {
@@ -147,7 +164,7 @@ public:
         ecfg.width                = cfg.width;
         ecfg.height               = cfg.height;
         ecfg.native_format        = cfg.native_format;
-        ecfg.allocator            = cfg.allocator;
+        ecfg.allocator            = resources.allocator;
         ecfg.temp_alloc_max_bytes = cfg.temp_alloc_max_bytes;
         ecfg.wait_done_cb         = &EspLcdSpiDisplay::waitDone;
         ecfg.set_brightness_cb    = _has_bl ? &EspLcdSpiDisplay::setBrightness : nullptr;
@@ -191,6 +208,7 @@ public:
             (void)_bl_pin.write(!_bl_active_high);
         }
         _has_bl = false;
+        _resources_lifetime.reset();
     }
 
     lhal_if::v2::DisplayHandle handle() noexcept
@@ -253,6 +271,7 @@ private:
     bool _bl_active_high = true;
     bus::BusHandleToken _wire_token{};
     bool _wire_retained = false;
+    std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
 };
 
 }  // namespace lhal::v2::variants::frameworks::espidf::display

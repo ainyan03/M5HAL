@@ -20,13 +20,62 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace lhal::v2::display {
+
+namespace detail {
+
+/// GPIO group and allocator a panel on `bus` uses: the ones `SpiPanelConfig`
+/// names, and for each it leaves NULL, the one of the resource domain the bus
+/// belongs to. `lifetime` keeps that domain's resources alive while the panel
+/// holds them.
+struct PanelResources {
+    gpio::GPIOGroup* gpio        = nullptr;
+    memory::Allocator* allocator = nullptr;
+    std::shared_ptr<void> lifetime;
+};
+
+inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPanelConfig& cfg,
+                                                 PanelResources& out) noexcept
+{
+    out           = PanelResources{};
+    out.gpio      = cfg.gpio;
+    out.allocator = cfg.allocator;
+    if (out.gpio != nullptr && out.allocator != nullptr) {
+        return LHAL_IF_V2_OK;
+    }
+    auto& reg    = bus::GlobalBusRegistry::instance();
+    auto entered = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
+    if (!entered.has_value()) {
+        return (entered.error() == error::error_t::INVALID_ARGUMENT) ? LHAL_IF_V2_INVALID_ARGUMENT : LHAL_IF_V2_CLOSED;
+    }
+    bus::IBus* ibus = entered.value();
+    // A bus without bound resources (a remote proxy) would report the
+    // default Hal's, whose pins are not on the bus's device: leave unset
+    // ones unset (RST / BL then need an explicit group, as before).
+    if (ibus->hasBoundLocalResources()) {
+        const bus::LocalResourceContext& res = ibus->localResourceContext();
+        if (out.gpio == nullptr) {
+            out.gpio = res.gpio;
+        }
+        if (out.allocator == nullptr) {
+            out.allocator = res.memory;
+        }
+        out.lifetime = res.lifetime;
+    }
+    (void)reg.leaveAccess(bus.token());
+    return LHAL_IF_V2_OK;
+}
+
+}  // namespace detail
 
 /// Portable SPI command-mode LCD display backed by `lhal::v2::spi::MasterAccessor`.
 class PortableSpiDisplay {
 public:
-    constexpr PortableSpiDisplay() noexcept = default;
+    // Not noexcept: some members' default constructors are not, and older
+    // GCC deletes a defaulted constructor whose exception spec differs.
+    constexpr PortableSpiDisplay() = default;
 
     ~PortableSpiDisplay() noexcept
     {
@@ -42,12 +91,6 @@ public:
             cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
-        // RST / BL go through the caller's GPIO group; there is no fallback to
-        // the default Hal, so a display bound to another resource domain never
-        // drives pins owned by the default one.
-        if ((cfg.pin_rst >= 0 || cfg.pin_bl >= 0) && cfg.gpio == nullptr) {
-            return LHAL_IF_V2_INVALID_ARGUMENT;
-        }
         const uint8_t bpp = cfg.native_format->bits_per_pixel;
         if (!(bpp == 16u || bpp == 24u)) {
             return LHAL_IF_V2_UNSUPPORTED;
@@ -59,13 +102,27 @@ public:
             static_cast<uint32_t>(cfg.offset_y) + cfg.height > 65535u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
+        // Unset GPIO group / allocator come from the bus's resource domain,
+        // never from the default Hal: RST / BL then resolve on the same
+        // device as the SPI pins, also for a bus of another domain.
+        detail::PanelResources resources;
+        const lhal_if_v2_status_t rst = detail::resolvePanelResources(bus, cfg, resources);
+        if (rst != LHAL_IF_V2_OK) {
+            return rst;
+        }
+        if ((cfg.pin_rst >= 0 || cfg.pin_bl >= 0) && resources.gpio == nullptr) {
+            return LHAL_IF_V2_INVALID_ARGUMENT;
+        }
 
         end();
 
-        _bus       = bus;
-        _cfg       = cfg;
-        _transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
-        _gpio      = cfg.gpio;
+        _bus                = bus;
+        _cfg                = cfg;
+        _cfg.gpio           = resources.gpio;
+        _cfg.allocator      = resources.allocator;
+        _resources_lifetime = std::move(resources.lifetime);
+        _transform          = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+        _gpio               = _cfg.gpio;
 
         // Configure optional RST / BL pins through lhal's GPIO group.
         _has_rst = false;
@@ -98,7 +155,7 @@ public:
 
         const lhal_if_v2_status_t ist = initPanel();
         if (ist != LHAL_IF_V2_OK) {
-            _bus = spi::BusHandle{};
+            end();
             return ist;
         }
 
@@ -115,6 +172,8 @@ public:
         _bus     = spi::BusHandle{};
         _has_rst = false;
         _has_bl  = false;
+        _gpio    = nullptr;
+        _resources_lifetime.reset();
     }
 
     lhal_if::v2::DisplayHandle handle() noexcept
@@ -361,7 +420,7 @@ private:
         bool borrowed_temp = false;
         const size_t bpx   = self->_cfg.native_format->bytes_per_pixel;
 
-        if (self->_cfg.allocator != nullptr) {
+        if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
             const size_t want = static_cast<size_t>(packed_row) * src->height;
             const size_t cap =
                 (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
@@ -462,7 +521,7 @@ private:
         size_t stage_bytes = 0u;
         bool borrowed_temp = false;
 
-        if (self->_cfg.allocator != nullptr) {
+        if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
             const size_t want = static_cast<size_t>(packed_row) * rect->h;
             const size_t cap =
                 (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
@@ -663,6 +722,7 @@ private:
     spi::MasterAccessConfig _access_cfg{};
     SpiPanelConfig _cfg{};
     gpio::GPIOGroup* _gpio = nullptr;
+    std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};
     gpio::Pin _bl_pin{};
     bool _has_rst       = false;

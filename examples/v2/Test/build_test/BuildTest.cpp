@@ -19,6 +19,7 @@
 #include <M5HAL_v2_remote.hpp>
 #include <lhal/v2/hal/data/limited.hpp>
 #include <lhal/v2/hal/data/ring.hpp>
+#include <lhal/v2/hal/display/display.hpp>
 
 #include <type_traits>
 
@@ -32,6 +33,27 @@ static_assert(M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID == M5HAL_V2_VARIANT_ID_NONE,
 #endif
 
 namespace m5hal = m5::hal::v2;
+
+// SPI panel: `gpio` / `allocator` left unset come from the bus's resource domain.
+static void checkDisplay()
+{
+    (void)sizeof(lhal::v2::display::SpiPanelConfig);
+    (void)sizeof(lhal::v2::display::SpiDisplay);
+    if (false) {
+        lhal::v2::display::SpiPanelConfig cfg;
+        cfg.pin_dc = 27;
+        cfg.pin_bl = 32;
+        cfg.width  = 320u;
+        cfg.height = 240u;
+        auto bus   = m5hal::getM5_Hal().SPI.acquire(m5hal::spi::BusConfig{}.setPinClk(18).setPinMosi(23));
+        if (bus.has_value()) {
+            lhal::v2::display::SpiDisplay disp;
+            (void)disp.begin(bus.value(), cfg);
+            (void)disp.handle();
+            disp.end();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error and result types
@@ -1388,6 +1410,7 @@ void setup()
     checkMemory();
     checkService();
     checkSlaveTypes();
+    checkDisplay();
 }
 void loop()
 {
@@ -1412,6 +1435,7 @@ extern "C" void app_main()
     checkMemory();
     checkService();
     checkSlaveTypes();
+    checkDisplay();
 }
 #else
 int main()
@@ -1433,6 +1457,7 @@ int main()
     checkMemory();
     checkService();
     checkSlaveTypes();
+    checkDisplay();
     return 0;
 }
 #endif

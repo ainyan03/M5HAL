@@ -642,6 +642,13 @@ public:
     {
         return localResources();
     }
+    //! True when resources were bound to this bus (every initialized local
+    //! bus). A bus with none (a remote proxy, for one) reports the default
+    //! Hal's from localResourceContext(), which are not its device's.
+    bool hasBoundLocalResources(void) const
+    {
+        return _local_resources.valid();
+    }
     types::bus_kind_t getBusKind(void) const;
 
     // IBus initialization is intentionally NOT part of this abstract

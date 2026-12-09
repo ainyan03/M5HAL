@@ -47,13 +47,22 @@ struct SpiPanelConfig {
     /// by param_len == 0xFF. (param_len bit 7 = 0x80 requests a 120 ms delay after).
     const uint8_t* init_cmds = nullptr;
 
-    /// Optional lhal memory allocator for temporary DMA/packing staging (`usage_t::Temp`).
-    /// Falls back to a small stack buffer when NULL.
+    /// Allocator for temporary DMA/packing staging (`usage_t::Temp`).
+    /// NULL selects the allocator of the resource domain the bus passed to
+    /// `begin()` belongs to (none for a remote bus). Staging falls back to a
+    /// small stack buffer when an allocation fails or when
+    /// `temp_alloc_max_bytes` is 0.
     lhal::v2::memory::Allocator* allocator = nullptr;
-    size_t temp_alloc_max_bytes            = 4096u;  ///< Cap for temporary staging allocation
+    /// Cap for one temporary staging allocation. 0 never allocates (stack staging only).
+    size_t temp_alloc_max_bytes = 4096u;
 
-    /// GPIO group that drives RST / BL. Required when `pin_rst` or `pin_bl` is set
-    /// (begin() returns INVALID_ARGUMENT otherwise); there is no default-Hal fallback.
+    /// GPIO group that drives RST / BL. NULL selects the GPIO group of the
+    /// resource domain the bus passed to `begin()` belongs to, so the panel's
+    /// control pins resolve on the same device as its SPI pins (never on the
+    /// default Hal's when the bus belongs to another domain). Set it when
+    /// RST / BL sit on another group (an I/O expander, for example), and for
+    /// a remote bus, which carries no local resources: there `begin()` returns
+    /// INVALID_ARGUMENT for RST / BL without a group.
     lhal::v2::gpio::GPIOGroup* gpio = nullptr;
 
     /// Hint for async-capable backends (e.g. ESP-IDF esp_lcd SPI transaction queue depth).

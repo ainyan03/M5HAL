@@ -11,8 +11,16 @@
 #include "spi_display.hpp"
 #include "spi_panel_config.hpp"
 
-#if defined(ESP_PLATFORM) && !defined(LHAL_V2_DISABLE_ESP_LCD)
+// The esp_lcd backend is used only when the application's build provides the
+// esp_lcd component (an ESP-IDF component that does not REQUIRE it, for one,
+// does not); otherwise SpiDisplay is the portable provider. The choice is
+// made per translation unit: when several components share a type that holds
+// a SpiDisplay, give them all esp_lcd or define LHAL_V2_DISABLE_ESP_LCD for
+// all, so the type has one layout.
+#if defined(ESP_PLATFORM) && !defined(LHAL_V2_DISABLE_ESP_LCD) && defined(__has_include)
+#if __has_include(<esp_lcd_panel_ops.h>)
 #include "../../variants/frameworks/espidf/hal/display/esp_lcd_spi_display.hpp"
+#endif
 #endif
 
 namespace lhal::v2::display {
