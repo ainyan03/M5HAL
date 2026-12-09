@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 struct esp_lcd_panel_t {
@@ -79,6 +80,9 @@ using lhal_if::v2::DisplayHandle;
 using lhal_if::v2::ImageConstView;
 using lhal_if::v2::ImageView;
 
+static_assert(!std::is_default_constructible_v<EspLcdDisplayConfig>,
+              "EspLcdDisplayConfig requires panel, width, height, and native_format");
+
 TEST(EspLcdDisplayTest, CommandModePackedStridedFillAsyncAndExtensions)
 {
     esp_lcd_panel_t fake_panel;
@@ -92,11 +96,7 @@ TEST(EspLcdDisplayTest, CommandModePackedStridedFillAsyncAndExtensions)
     } wctx;
 
     std::array<uint8_t, 64> stage{};
-    EspLcdDisplayConfig cfg;
-    cfg.panel             = &fake_panel;
-    cfg.width             = 8u;
-    cfg.height            = 4u;
-    cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
     cfg.staging_buf       = stage.data();
     cfg.staging_buf_bytes = stage.size();
     cfg.wait_done_cb      = [](void* c, uint32_t) -> lhal_if_v2_status_t {
@@ -177,13 +177,9 @@ TEST(EspLcdDisplayTest, DirectFbModeForRgbDpiPanels)
     std::array<uint8_t, 4 * 4 * 2> rgb_fb{};
     int present_calls = 0;
 
-    EspLcdDisplayConfig cfg;
-    cfg.panel         = &fake_panel;
-    cfg.width         = 4u;
-    cfg.height        = 4u;
-    cfg.native_format = lhal_if_v2_pixel_format_rgb565_le();
-    cfg.direct_fb     = rgb_fb.data();
-    cfg.present_cb    = [](void* c, const lhal_if_v2_image_rect_t*, uint32_t) -> lhal_if_v2_status_t {
+    EspLcdDisplayConfig cfg(&fake_panel, 4u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+    cfg.direct_fb  = rgb_fb.data();
+    cfg.present_cb = [](void* c, const lhal_if_v2_image_rect_t*, uint32_t) -> lhal_if_v2_status_t {
         ++(*static_cast<int*>(c));
         return LHAL_IF_V2_OK;
     };
@@ -218,13 +214,9 @@ TEST(EspLcdDisplayTest, ZeroTempCapNeverBorrowsFromTheAllocator)
     fake_panel.vram.assign(320u * 2u * 2u, 0u);
 
     lhal::v2::memory::Allocator alloc;
-    EspLcdDisplayConfig cfg;
-    cfg.panel                = &fake_panel;
-    cfg.width                = 320u;
-    cfg.height               = 2u;
-    cfg.native_format        = lhal_if_v2_pixel_format_rgb565_be();
-    cfg.allocator            = &alloc;
-    cfg.temp_alloc_max_bytes = 0u;
+    const auto cfg = EspLcdDisplayConfig(&fake_panel, 320u, 2u, lhal_if_v2_pixel_format_rgb565_be())
+                         .withAllocator(&alloc)
+                         .setTempAllocMaxBytes(0u);
 
     EspLcdDisplay disp;
     ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
@@ -244,12 +236,8 @@ TEST(EspLcdDisplayTest, AllocatorTempStagingAndHorizontalTileFallback)
         fake_panel.vram.assign(320u * 4u * 2u, 0u);
 
         lhal::v2::memory::Allocator alloc;
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 320u;
-        cfg.height        = 4u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_be();
-        cfg.allocator     = &alloc;
+        EspLcdDisplayConfig cfg(&fake_panel, 320u, 4u, lhal_if_v2_pixel_format_rgb565_be());
+        cfg.allocator = &alloc;
 
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
@@ -267,11 +255,7 @@ TEST(EspLcdDisplayTest, AllocatorTempStagingAndHorizontalTileFallback)
         fake_panel.height = 2u;
         fake_panel.vram.assign(320u * 2u * 2u, 0u);
 
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 320u;
-        cfg.height        = 2u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_be();
+        EspLcdDisplayConfig cfg(&fake_panel, 320u, 2u, lhal_if_v2_pixel_format_rgb565_be());
 
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
@@ -301,11 +285,7 @@ TEST(EspLcdDisplayTest, AsyncPendingDrainedBeforeSyncOpsAndOnEnd)
         int waits = 0;
     } wctx;
     std::array<uint8_t, 64> stage{};
-    EspLcdDisplayConfig cfg;
-    cfg.panel             = &fake_panel;
-    cfg.width             = 8u;
-    cfg.height            = 4u;
-    cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+    EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
     cfg.staging_buf       = stage.data();
     cfg.staging_buf_bytes = stage.size();
     cfg.wait_done_cb      = [](void* c, uint32_t) -> lhal_if_v2_status_t {
@@ -346,12 +326,8 @@ TEST(EspLcdDisplayTest, ReadRectNullFlushZeroBusyAndAlignAndRebegin)
         fake_panel.width  = 8u;
         fake_panel.height = 4u;
         fake_panel.vram.assign(8u * 4u * 2u, 0u);
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 8u;
-        cfg.height        = 4u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_be();
-        cfg.wait_done_cb  = [](void*, uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_TIMEOUT_ERROR; };
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
+        cfg.wait_done_cb = [](void*, uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_TIMEOUT_ERROR; };
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
         DisplayHandle h = disp.handle();
@@ -368,11 +344,7 @@ TEST(EspLcdDisplayTest, ReadRectNullFlushZeroBusyAndAlignAndRebegin)
         fake_panel.height = 6u;
         fake_panel.vram.assign(4u * 6u * 2u, 0u);
         std::array<uint8_t, 24> stage{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel             = &fake_panel;
-        cfg.width             = 4u;
-        cfg.height            = 6u;
-        cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+        EspLcdDisplayConfig cfg(&fake_panel, 4u, 6u, lhal_if_v2_pixel_format_rgb565_be());
         cfg.align_x           = 2u;
         cfg.align_y           = 2u;
         cfg.staging_buf       = stage.data();
@@ -387,12 +359,8 @@ TEST(EspLcdDisplayTest, ReadRectNullFlushZeroBusyAndAlignAndRebegin)
     {
         esp_lcd_panel_t fake_panel;
         std::array<uint8_t, 4 * 4 * 2> rgb_fb{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 4u;
-        cfg.height        = 4u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_le();
-        cfg.direct_fb     = rgb_fb.data();
+        EspLcdDisplayConfig cfg(&fake_panel, 4u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.direct_fb = rgb_fb.data();
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
         DisplayHandle old    = disp.handle();
@@ -412,11 +380,7 @@ TEST(EspLcdDisplayTest, HorizontalTileAlignYAndOutOfResource)
         fake_panel.height = 4u;
         fake_panel.vram.assign(8u * 4u * 2u, 0u);
         std::array<uint8_t, 12> stage{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel             = &fake_panel;
-        cfg.width             = 8u;
-        cfg.height            = 4u;
-        cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
         cfg.align_x           = 2u;
         cfg.align_y           = 2u;
         cfg.staging_buf       = stage.data();
@@ -444,11 +408,7 @@ TEST(EspLcdDisplayTest, HorizontalTileAlignYAndOutOfResource)
         fake_panel.height = 4u;
         fake_panel.vram.assign(8u * 4u * 2u, 0u);
         std::array<uint8_t, 12> stage{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel             = &fake_panel;
-        cfg.width             = 8u;
-        cfg.height            = 4u;
-        cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
         cfg.align_x           = 2u;
         cfg.align_y           = 2u;
         cfg.staging_buf       = stage.data();
@@ -474,11 +434,7 @@ TEST(EspLcdDisplayTest, HorizontalTileAlignYAndOutOfResource)
         fake_panel.height = 4u;
         fake_panel.vram.assign(8u * 4u * 2u, 0u);
         std::array<uint8_t, 2> stage{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel             = &fake_panel;
-        cfg.width             = 8u;
-        cfg.height            = 4u;
-        cfg.native_format     = lhal_if_v2_pixel_format_rgb565_be();
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
         cfg.align_x           = 2u;
         cfg.align_y           = 2u;
         cfg.staging_buf       = stage.data();
@@ -502,12 +458,8 @@ TEST(EspLcdDisplayTest, SetTransformBusyDuringAsyncAndDirectFbLock)
         fake_panel.width  = 8u;
         fake_panel.height = 4u;
         fake_panel.vram.assign(8u * 4u * 2u, 0u);
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 8u;
-        cfg.height        = 4u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_be();
-        cfg.wait_done_cb  = [](void*, uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
+        EspLcdDisplayConfig cfg(&fake_panel, 8u, 4u, lhal_if_v2_pixel_format_rgb565_be());
+        cfg.wait_done_cb = [](void*, uint32_t) -> lhal_if_v2_status_t { return LHAL_IF_V2_OK; };
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
         DisplayHandle h = disp.handle();
@@ -526,12 +478,8 @@ TEST(EspLcdDisplayTest, SetTransformBusyDuringAsyncAndDirectFbLock)
     {
         esp_lcd_panel_t fake_panel;
         std::array<uint8_t, 4 * 4 * 2> rgb_fb{};
-        EspLcdDisplayConfig cfg;
-        cfg.panel         = &fake_panel;
-        cfg.width         = 4u;
-        cfg.height        = 4u;
-        cfg.native_format = lhal_if_v2_pixel_format_rgb565_le();
-        cfg.direct_fb     = rgb_fb.data();
+        EspLcdDisplayConfig cfg(&fake_panel, 4u, 4u, lhal_if_v2_pixel_format_rgb565_le());
+        cfg.direct_fb = rgb_fb.data();
         EspLcdDisplay disp;
         ASSERT_EQ(disp.begin(cfg), LHAL_IF_V2_OK);
         DisplayHandle h = disp.handle();

@@ -18,6 +18,9 @@
 // esp_ptr_dma_capable lives in esp_memory_utils.h. Older SDKs publish the
 // same inline from soc/soc_memory_types.h. Host builds that substitute the
 // driver headers have neither, and keep the bounce path.
+#if __has_include(<soc/soc_caps.h>)
+#include <soc/soc_caps.h>
+#endif
 #if __has_include(<esp_memory_utils.h>)
 #include <esp_memory_utils.h>
 #define LHAL_SPI_TX_DMA_PTR_CHECK 1
@@ -51,12 +54,26 @@ error::error_t mapEspErr(::esp_err_t err)
     return ::lhal::v2::variants::frameworks::espidf::detail::mapEspErrCommon(err, error::error_t::IO_ERROR);
 }
 
-bool txLeaseIsDmaCapable(const void* ptr)
+bool txLeaseIsDmaCapable(const void* ptr, size_t len)
 {
 #if defined(LHAL_SPI_TX_DMA_PTR_CHECK)
-    return ptr != nullptr && ::esp_ptr_dma_capable(ptr);
+    if (ptr == nullptr || len == 0u || !::esp_ptr_dma_capable(ptr)) {
+        return false;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+#if defined(SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE) && SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+    // Targets whose internal SRAM sits behind L1 cache (e.g. ESP32-P4) require
+    // cache-line (64 B) alignment for both address and length so the SPI driver
+    // does not allocate an internal temporary copy buffer.
+    return (addr & 63u) == 0u && (len & 63u) == 0u;
+#else
+    // Word-align TX buffers so older IDF SPI master drivers do not copy into an
+    // internal DMA buffer for unaligned addresses.
+    return (addr & 3u) == 0u;
+#endif
 #else
     (void)ptr;
+    (void)len;
     return false;
 #endif
 }
@@ -228,10 +245,40 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
 
         const bool want_tx = _transfer_src != nullptr && _tx_remaining > 0;
         const bool want_rx = _transfer_dst != nullptr && _rx_remaining > 0;
+        if (want_tx && !want_rx && polling && _tx_remaining <= 4u) {
+            auto peeked = _transfer_src->peek(_tx_remaining);
+            if (!peeked.has_value()) {
+                return lhal::v2::make_unexpected(peeked.error());
+            }
+            const size_t n = minSize(peeked->size, _tx_remaining);
+            if (n > 0u && n <= 4u) {
+                alignas(4) uint8_t tx_inline[4] = {};
+                for (size_t i = 0; i < n; ++i) {
+                    tx_inline[i] = peeked->data[i];
+                }
+                // Use a local transaction descriptor so the persistent DMA slot
+                // never retains a dangling stack pointer.
+                ::spi_transaction_t trans = {};
+                trans.tx_buffer           = tx_inline;
+                trans.length              = n * 8u;
+                const auto err            = mapEspErr(::spi_device_polling_transmit(_device, &trans));
+                if (error::isError(err)) {
+                    return lhal::v2::make_unexpected(err);
+                }
+                _tx_remaining -= n;
+                _transfer_totals.tx += n;
+                auto adv = _transfer_src->advance(n);
+                if (!adv.has_value()) {
+                    return lhal::v2::make_unexpected(adv.error());
+                }
+                continue;
+            }
+        }
         if (want_tx && !want_rx) {
-            const size_t cap = minSize(_tx_remaining, _max_dma_chunk);
+            const size_t cap = minSize(_tx_remaining, _max_zero_copy_chunk);
             auto lease       = data::detail::SourceZeroCopy::acquireDmaLease(*_transfer_src, cap);
-            if (lease.ptr != nullptr && lease.len > 0 && lease.len <= cap && txLeaseIsDmaCapable(lease.ptr)) {
+            if (lease.ptr != nullptr && lease.len > 0 && lease.len <= cap &&
+                txLeaseIsDmaCapable(lease.ptr, lease.len)) {
                 slot.lease        = lease;
                 slot.lease_source = _transfer_src;
                 slot.bounce_buf   = nullptr;
@@ -260,6 +307,12 @@ result_t<void> Bus_espidf::_fillQueue(bool polling)
             }
             if (lease.len != 0) {
                 data::detail::SourceZeroCopy::releaseDmaLease(*_transfer_src, lease, false);
+            }
+            // Do not fall through to peek()-based bounce staging while an
+            // earlier zero-copy lease is still in flight: peek() reads from the
+            // committed cursor, which does not advance until that lease completes.
+            if (_queued_count != 0 && slots[_queue_head].lease_source != nullptr) {
+                return {};
             }
         }
 
@@ -500,7 +553,11 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     bus_config.data5_io_num       = static_cast<int>(_config.pin_d5);
     bus_config.data6_io_num       = static_cast<int>(_config.pin_d6);
     bus_config.data7_io_num       = static_cast<int>(_config.pin_d7);
-    bus_config.max_transfer_sz    = kMaxDmaChunk;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    bus_config.max_transfer_sz = kMaxZeroCopyChunk;
+#else
+    bus_config.max_transfer_sz = kMaxDmaChunk;
+#endif
 
     const auto status = ::spi_bus_initialize(_host, &bus_config, SPI_DMA_CH_AUTO);
     auto mapped       = impl_espidf::mapEspErr(status);
@@ -512,7 +569,7 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, ::spi_host_devi
     _owns_bus = true;
 
     if (_config.pin_dc >= 0) {
-        auto pin = impl_espidf::setPinOutput(_config.pin_dc, true);
+        auto pin = _setPinOutputCached(_config.pin_dc, true);
         if (!pin.has_value()) {
             (void)resetForInitialization();
             return pin;
@@ -555,6 +612,8 @@ bus::CloseOutcome Bus_espidf::teardownBackend(void)
     if (error::isError(teardown.error)) {
         return bus::CloseOutcome::partialOrUnknown(teardown.error);
     }
+    _configured_out_pins = 0u;
+    _last_acc_dc         = -1;
     if (_queued_count == 0) {
         for (size_t i = 0; i < kDmaSlotCount; ++i) {
             _releaseSlot(i, true);
@@ -659,6 +718,11 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     if (_max_dma_chunk == 0) {
         return lhal::v2::make_unexpected(error::error_t::IO_ERROR);
     }
+    const size_t zc_limit = impl_espidf::minSize(kMaxZeroCopyChunk, max_bytes);
+    _max_zero_copy_chunk  = zc_limit - zc_limit % kDmaChunkAlignment;
+    if (_max_zero_copy_chunk == 0) {
+        _max_zero_copy_chunk = _max_dma_chunk;
+    }
     int freq_khz = 0;
     if (::spi_device_get_actual_freq(_device, &freq_khz) == ESP_OK && freq_khz > 0) {
         effective_freq_hz = static_cast<uint32_t>(freq_khz) * 1000u;
@@ -679,6 +743,21 @@ result_t<bool> Bus_espidf::ensureDevice(const spi::MasterAccessConfig& cfg)
     _device_data_path       = cfg.data_path;
     recordEffectiveFrequency(effective_freq_hz);
     return true;
+}
+
+result_t<void> Bus_espidf::_setPinOutputCached(types::gpio_number_t pin, bool level)
+{
+    if (pin < 0) return {};
+    if (pin >= 64) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
+    const uint64_t bit = 1ULL << static_cast<unsigned>(pin);
+    if ((_configured_out_pins & bit) != 0u) {
+        return impl_espidf::setPinLevel(pin, level);
+    }
+    auto r = impl_espidf::setPinOutput(pin, level);
+    if (r.has_value()) {
+        _configured_out_pins |= bit;
+    }
+    return r;
 }
 
 result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::MasterAccessConfig>& context)
@@ -715,9 +794,9 @@ result_t<void> Bus_espidf::beginOperationBackend(bus::OperationContext<spi::Mast
 
     _transaction_active = true;
     _active_cs_pin      = cfg.pin_cs;
-    auto selected       = impl_espidf::setPinOutput(cfg.pin_cs, false);
+    auto selected       = _setPinOutputCached(cfg.pin_cs, false);
     const auto dc_pin   = spi::detail::resolveDcPin(cfg, _config.pin_dc);
-    if (selected.has_value() && dc_pin >= 0) selected = impl_espidf::setPinOutput(dc_pin, true);
+    if (selected.has_value() && dc_pin >= 0) selected = _setPinOutputCached(dc_pin, true);
     if (!selected.has_value()) {
         auto released = impl_espidf::setPinLevel(cfg.pin_cs, true);
         if (!released.has_value()) {
@@ -813,7 +892,7 @@ result_t<void> Bus_espidf::transferBackend(bus::OperationContext<spi::MasterAcce
     }
 
     if (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0 && cfg.pin_dc != _last_acc_dc) {
-        auto pin_1 = impl_espidf::setPinOutput(cfg.pin_dc, true);
+        auto pin_1 = _setPinOutputCached(cfg.pin_dc, true);
         if (!pin_1.has_value()) return lhal::v2::make_unexpected(pin_1.error());
         _last_acc_dc = cfg.pin_dc;
     }

@@ -10,6 +10,7 @@
 #include "../../../../lhal_if/v2/image/display.hpp"
 #include "../gpio/group.hpp"
 #include "../memory/allocator.hpp"
+#include "../spi/spi.hpp"
 #include "../types.hpp"
 
 #include <cstddef>
@@ -22,17 +23,37 @@ namespace lhal::v2::display {
 ///
 /// The SPI bus itself (SCLK/MOSI/MISO) is configured and acquired separately via
 /// `Hal::SPI.acquire(spi::BusConfig)` and passed to `begin(bus, cfg)`.
+///
+/// Construct with `SpiPanelConfig::withDcPin(pin_dc, width, height)` for a
+/// 4-wire panel (dedicated D/C GPIO), or with
+/// `SpiPanelConfig::withDcBit(width, height)` for a 3-wire panel that carries
+/// D/C in-band as the 9th data bit.
 struct SpiPanelConfig {
-    types::gpio_number_t pin_cs  = -1;  ///< Chip select GPIO (-1 if tied low / external)
-    types::gpio_number_t pin_dc  = -1;  ///< Data/Command GPIO (required)
+    SpiPanelConfig() = delete;
+
+    /// 4-wire SPI panel configuration (dedicated D/C GPIO pin).
+    static SpiPanelConfig withDcPin(types::gpio_number_t pin_dc_, uint16_t width_, uint16_t height_) noexcept
+    {
+        return SpiPanelConfig(pin_dc_, spi::DcMode::Pin, width_, height_);
+    }
+
+    /// 3-wire SPI panel configuration (D/C carried in-band as the 9th bit; no D/C pin).
+    static SpiPanelConfig withDcBit(uint16_t width_, uint16_t height_) noexcept
+    {
+        return SpiPanelConfig(-1, spi::DcMode::Bit, width_, height_);
+    }
+
+    types::gpio_number_t pin_cs = -1;   ///< Chip select GPIO (-1 if tied low / external)
+    types::gpio_number_t pin_dc;        ///< Data/Command GPIO (required when `dc_mode == spi::DcMode::Pin`; -1 for Bit)
+    spi::DcMode dc_mode;                ///< D/C signaling mode (`Pin` for 4-wire, `Bit` for 9-bit 3-wire)
     types::gpio_number_t pin_rst = -1;  ///< Hardware reset GPIO (-1 if unused)
     types::gpio_number_t pin_bl  = -1;  ///< Backlight enable GPIO (-1 if unused)
 
     uint32_t freq_hz = 40000000u;  ///< SPI clock frequency in Hz
     uint8_t spi_mode = 0u;         ///< SPI mode (0..3)
 
-    uint16_t width                          = 0u;                                   ///< Physical panel width in pixels
-    uint16_t height                         = 0u;                                   ///< Physical panel height in pixels
+    uint16_t width;                                                                 ///< Physical panel width in pixels
+    uint16_t height;                                                                ///< Physical panel height in pixels
     uint16_t offset_x                       = 0u;                                   ///< Panel GRAM column offset
     uint16_t offset_y                       = 0u;                                   ///< Panel GRAM row offset
     lhal_if_v2_pixel_format_t native_format = lhal_if_v2_pixel_format_rgb565_be();  ///< Panel native pixel format
@@ -67,6 +88,201 @@ struct SpiPanelConfig {
 
     /// Hint for async-capable backends (e.g. ESP-IDF esp_lcd SPI transaction queue depth).
     uint8_t trans_queue_depth = 10u;
+
+    SpiPanelConfig& setPinCs(types::gpio_number_t v) & noexcept
+    {
+        pin_cs = v;
+        return *this;
+    }
+    SpiPanelConfig setPinCs(types::gpio_number_t v) && noexcept
+    {
+        pin_cs = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setPinRst(types::gpio_number_t v) & noexcept
+    {
+        pin_rst = v;
+        return *this;
+    }
+    SpiPanelConfig setPinRst(types::gpio_number_t v) && noexcept
+    {
+        pin_rst = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setPinBl(types::gpio_number_t v) & noexcept
+    {
+        pin_bl = v;
+        return *this;
+    }
+    SpiPanelConfig setPinBl(types::gpio_number_t v) && noexcept
+    {
+        pin_bl = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setFreqHz(uint32_t v) & noexcept
+    {
+        freq_hz = v;
+        return *this;
+    }
+    SpiPanelConfig setFreqHz(uint32_t v) && noexcept
+    {
+        freq_hz = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setSpiMode(uint8_t v) & noexcept
+    {
+        spi_mode = v;
+        return *this;
+    }
+    SpiPanelConfig setSpiMode(uint8_t v) && noexcept
+    {
+        spi_mode = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setOffset(uint16_t x, uint16_t y) & noexcept
+    {
+        offset_x = x;
+        offset_y = y;
+        return *this;
+    }
+    SpiPanelConfig setOffset(uint16_t x, uint16_t y) && noexcept
+    {
+        offset_x = x;
+        offset_y = y;
+        return *this;
+    }
+
+    SpiPanelConfig& setOffsetX(uint16_t v) & noexcept
+    {
+        offset_x = v;
+        return *this;
+    }
+    SpiPanelConfig setOffsetX(uint16_t v) && noexcept
+    {
+        offset_x = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setOffsetY(uint16_t v) & noexcept
+    {
+        offset_y = v;
+        return *this;
+    }
+    SpiPanelConfig setOffsetY(uint16_t v) && noexcept
+    {
+        offset_y = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setNativeFormat(lhal_if_v2_pixel_format_t v) & noexcept
+    {
+        native_format = v;
+        return *this;
+    }
+    SpiPanelConfig setNativeFormat(lhal_if_v2_pixel_format_t v) && noexcept
+    {
+        native_format = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setBgrOrder(bool v) & noexcept
+    {
+        bgr_order = v;
+        return *this;
+    }
+    SpiPanelConfig setBgrOrder(bool v) && noexcept
+    {
+        bgr_order = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setInvertColor(bool v) & noexcept
+    {
+        invert_color = v;
+        return *this;
+    }
+    SpiPanelConfig setInvertColor(bool v) && noexcept
+    {
+        invert_color = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setBlActiveHigh(bool v) & noexcept
+    {
+        bl_active_high = v;
+        return *this;
+    }
+    SpiPanelConfig setBlActiveHigh(bool v) && noexcept
+    {
+        bl_active_high = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setInitCmds(const uint8_t* v) & noexcept
+    {
+        init_cmds = v;
+        return *this;
+    }
+    SpiPanelConfig setInitCmds(const uint8_t* v) && noexcept
+    {
+        init_cmds = v;
+        return *this;
+    }
+
+    SpiPanelConfig& withAllocator(lhal::v2::memory::Allocator* v) & noexcept
+    {
+        allocator = v;
+        return *this;
+    }
+    SpiPanelConfig withAllocator(lhal::v2::memory::Allocator* v) && noexcept
+    {
+        allocator = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setTempAllocMaxBytes(size_t v) & noexcept
+    {
+        temp_alloc_max_bytes = v;
+        return *this;
+    }
+    SpiPanelConfig setTempAllocMaxBytes(size_t v) && noexcept
+    {
+        temp_alloc_max_bytes = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setGpio(lhal::v2::gpio::GPIOGroup* v) & noexcept
+    {
+        gpio = v;
+        return *this;
+    }
+    SpiPanelConfig setGpio(lhal::v2::gpio::GPIOGroup* v) && noexcept
+    {
+        gpio = v;
+        return *this;
+    }
+
+    SpiPanelConfig& setTransQueueDepth(uint8_t v) & noexcept
+    {
+        trans_queue_depth = v;
+        return *this;
+    }
+    SpiPanelConfig setTransQueueDepth(uint8_t v) && noexcept
+    {
+        trans_queue_depth = v;
+        return *this;
+    }
+
+private:
+    SpiPanelConfig(types::gpio_number_t pin_dc_, spi::DcMode dc_mode_, uint16_t width_, uint16_t height_) noexcept
+        : pin_dc(pin_dc_), dc_mode(dc_mode_), width(width_), height(height_)
+    {
+    }
 };
 
 }  // namespace lhal::v2::display

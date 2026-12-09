@@ -8,14 +8,25 @@
 // reaches the same stub pins, so which domain a panel uses is told apart by
 // its allocator's temp-release count.
 #include <M5HAL_v2.hpp>
-#include <lhal/v2/hal/display/spi_display.hpp>
 #include <gtest/gtest.h>
 #include "support/default_hal.hpp"
 #include "support/gtest_watchdog.hpp"
 
 #include <array>
-#include <memory>
 #include <cstdint>
+#include <memory>
+#include <type_traits>
+
+static_assert(!std::is_default_constructible_v<lhal::v2::display::SpiPanelConfig>,
+              "SpiPanelConfig requires explicit D/C mode and dimensions");
+static_assert(!std::is_constructible_v<lhal::v2::display::SpiPanelConfig, int, int, int>,
+              "SpiPanelConfig must not allow ambiguous 3-arg positional construction");
+static_assert(std::is_same_v<lhal::v2::display::DisplayHandle, lhal_if::v2::DisplayHandle>,
+              "display::DisplayHandle must re-export lhal_if::v2::DisplayHandle");
+static_assert(std::is_same_v<lhal::v2::display::ImageView, lhal_if::v2::ImageView>,
+              "display::ImageView must re-export lhal_if::v2::ImageView");
+static_assert(std::is_same_v<lhal::v2::display::ImageConstView, lhal_if::v2::ImageConstView>,
+              "display::ImageConstView must re-export lhal_if::v2::ImageConstView");
 
 namespace {
 namespace v2 = lhal::v2;
@@ -36,14 +47,7 @@ v2::spi::BusConfig busPins(void)
 
 SpiPanelConfig panel(void)
 {
-    SpiPanelConfig cfg;
-    cfg.pin_cs  = 7;
-    cfg.pin_dc  = 8;
-    cfg.pin_bl  = kBl;
-    cfg.pin_rst = kRst;
-    cfg.width   = 4u;
-    cfg.height  = 4u;
-    return cfg;
+    return SpiPanelConfig::withDcPin(8, 4u, 4u).setPinCs(7).setPinBl(kBl).setPinRst(kRst);
 }
 
 bool level(v2::gpio::GPIOGroup& group, v2::types::gpio_number_t num)
@@ -100,8 +104,8 @@ TEST(SpiPanelResources, ExplicitAllocatorIsKept)
     v2::Hal other_hal{other};
     ASSERT_TRUE(other_hal.begin().has_value());
 
-    SpiPanelConfig cfg = panel();
-    cfg.allocator      = &other.memory();
+    SpiPanelConfig cfg        = panel();
+    cfg.allocator             = &other.memory();
     const size_t bus_before   = domain.memory().tempReleaseCount();
     const size_t other_before = other.memory().tempReleaseCount();
     PortableSpiDisplay disp;
@@ -124,8 +128,8 @@ TEST(SpiPanelResources, ZeroTempCapStagesOnTheStackOnly)
     auto bus = hal.SPI.acquire(busPins());
     ASSERT_TRUE(bus.has_value());
 
-    SpiPanelConfig cfg       = panel();
-    cfg.temp_alloc_max_bytes = 0u;
+    SpiPanelConfig cfg           = panel();
+    cfg.temp_alloc_max_bytes     = 0u;
     const size_t releases_before = domain.memory().tempReleaseCount();
     PortableSpiDisplay disp;
     ASSERT_EQ(disp.begin(bus.value(), cfg), LHAL_IF_V2_OK);
@@ -163,13 +167,13 @@ TEST(SpiPanelResources, ExplicitGpioGroupIsKept)
 // default Hal's: RST / BL without an explicit group stay INVALID_ARGUMENT.
 TEST(SpiPanelResources, BusWithoutBoundResourcesLendsNone)
 {
-    auto& registry  = v2::bus::GlobalBusRegistry::instance();
-    const auto key  = v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::SPI, {40, 41, 42});
-    const auto made = registry.acquireOrFind(
-        v2::getM5_Hal().resourceDomain().ownerDomainId(), v2::types::bus_kind_t::SPI, v2::bus::BusRole::Master, key,
-        []() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
-            return std::unique_ptr<v2::bus::IBus>(new v2::spi::Bus());
-        });
+    auto& registry = v2::bus::GlobalBusRegistry::instance();
+    const auto key = v2::bus::ResourceKey::fromPins(v2::types::bus_kind_t::SPI, {40, 41, 42});
+    const auto made =
+        registry.acquireOrFind(v2::getM5_Hal().resourceDomain().ownerDomainId(), v2::types::bus_kind_t::SPI,
+                               v2::bus::BusRole::Master, key, []() -> v2::result_t<std::unique_ptr<v2::bus::IBus>> {
+                                   return std::unique_ptr<v2::bus::IBus>(new v2::spi::Bus());
+                               });
     ASSERT_TRUE(made.has_value());
     const v2::spi::BusHandle bus{made.value()};
 
@@ -187,6 +191,36 @@ TEST(SpiPanelResources, ClosedBusIsRejected)
 
     PortableSpiDisplay disp;
     EXPECT_EQ(disp.begin(bus.value(), panel()), LHAL_IF_V2_CLOSED);
+}
+
+TEST(SpiPanelResources, DcBitModeAllowsNoDcPinAndInvalidDcModesFail)
+{
+    v2::ResourceDomain domain;
+    v2::Hal hal{domain};
+    ASSERT_TRUE(hal.begin().has_value());
+    auto bus = hal.SPI.acquire(busPins());
+    ASSERT_TRUE(bus.has_value());
+
+    // 3-wire (9th in-band D/C bit): pin_dc is -1 and passes config validation;
+    // the current local software SPI backend reports UNSUPPORTED (not INVALID_ARGUMENT).
+    auto dc_bit_cfg   = SpiPanelConfig::withDcBit(4u, 4u);
+    dc_bit_cfg.pin_cs = 7;
+    EXPECT_EQ(dc_bit_cfg.pin_dc, -1);
+    EXPECT_EQ(dc_bit_cfg.dc_mode, v2::spi::DcMode::Bit);
+    PortableSpiDisplay disp;
+    EXPECT_EQ(disp.begin(bus.value(), dc_bit_cfg), LHAL_IF_V2_UNSUPPORTED);
+
+    // 4-wire (DcMode::Pin) with negative pin_dc is rejected.
+    auto bad_pin = SpiPanelConfig::withDcPin(-1, 4u, 4u);
+    EXPECT_EQ(disp.begin(bus.value(), bad_pin), LHAL_IF_V2_INVALID_ARGUMENT);
+
+    // DcMode::None is rejected for command-mode SPI panels.
+    auto bad_mode    = SpiPanelConfig::withDcPin(8, 4u, 4u);
+    bad_mode.dc_mode = v2::spi::DcMode::None;
+    EXPECT_EQ(disp.begin(bus.value(), bad_mode), LHAL_IF_V2_INVALID_ARGUMENT);
+
+    EXPECT_TRUE(hal.SPI.close(bus.value()).has_value());
+    EXPECT_TRUE(hal.end().has_value());
 }
 
 int main(int argc, char** argv)

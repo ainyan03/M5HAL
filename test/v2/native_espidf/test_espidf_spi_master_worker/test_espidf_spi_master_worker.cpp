@@ -892,7 +892,7 @@ TEST(EspidfSpiMaster, TxChunksRespectAlignedSdkLimitWithByteRemainders)
     constexpr size_t chunk     = 1216;
     Harness harness{accessConfig(), busConfig(), 0, max_bits};
     auto& driver = lhal_hostharness::fakeSpiMaster();
-    EXPECT_EQ(driver.bus_max_transfer, dma_chunk);
+    EXPECT_EQ(driver.bus_max_transfer, 32704);
     ASSERT_TRUE(harness.accessor.endAccess().has_value());
     std::vector<uint8_t> tx;
     std::vector<size_t> expected_lengths;

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 namespace lhal::v2::display {
 
@@ -33,6 +34,7 @@ namespace detail {
 struct PanelResources {
     gpio::GPIOGroup* gpio        = nullptr;
     memory::Allocator* allocator = nullptr;
+    bool is_local_hw             = false;
     std::shared_ptr<void> lifetime;
 };
 
@@ -42,11 +44,8 @@ inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPa
     out           = PanelResources{};
     out.gpio      = cfg.gpio;
     out.allocator = cfg.allocator;
-    if (out.gpio != nullptr && out.allocator != nullptr) {
-        return LHAL_IF_V2_OK;
-    }
-    auto& reg    = bus::GlobalBusRegistry::instance();
-    auto entered = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
+    auto& reg     = bus::GlobalBusRegistry::instance();
+    auto entered  = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
     if (!entered.has_value()) {
         return (entered.error() == error::error_t::INVALID_ARGUMENT) ? LHAL_IF_V2_INVALID_ARGUMENT : LHAL_IF_V2_CLOSED;
     }
@@ -55,6 +54,7 @@ inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPa
     // default Hal's, whose pins are not on the bus's device: leave unset
     // ones unset (RST / BL then need an explicit group, as before).
     if (ibus->hasBoundLocalResources()) {
+        out.is_local_hw                      = (ibus->backendKind() == types::backend_kind_t::Hardware);
         const bus::LocalResourceContext& res = ibus->localResourceContext();
         if (out.gpio == nullptr) {
             out.gpio = res.gpio;
@@ -62,7 +62,9 @@ inline lhal_if_v2_status_t resolvePanelResources(spi::BusHandle bus, const SpiPa
         if (out.allocator == nullptr) {
             out.allocator = res.memory;
         }
-        out.lifetime = res.lifetime;
+        if (cfg.gpio == nullptr || cfg.allocator == nullptr) {
+            out.lifetime = res.lifetime;
+        }
     }
     (void)reg.leaveAccess(bus.token());
     return LHAL_IF_V2_OK;
@@ -87,7 +89,8 @@ public:
 
     lhal_if_v2_status_t begin(spi::BusHandle bus, const SpiPanelConfig& cfg) noexcept
     {
-        if (!bus.valid() || cfg.pin_dc < 0 || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
+        const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
+        if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u ||
             cfg.native_format->pixels_per_unit == 0u || cfg.native_format->bytes_per_unit == 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
@@ -120,6 +123,7 @@ public:
         _cfg                = cfg;
         _cfg.gpio           = resources.gpio;
         _cfg.allocator      = resources.allocator;
+        _use_stream_fill    = resources.is_local_hw;
         _resources_lifetime = std::move(resources.lifetime);
         _transform          = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
         _gpio               = _cfg.gpio;
@@ -147,11 +151,16 @@ public:
             }
         }
 
-        _access_cfg = spi::MasterAccessConfig{}
-                          .setupWithPinDc(_cfg.pin_dc)
-                          .setPinCs(_cfg.pin_cs)
-                          .setFreq(_cfg.freq_hz)
-                          .setSpiMode(static_cast<spi::Mode>(_cfg.spi_mode & 0x03u));
+        _access_cfg = spi::MasterAccessConfig{};
+        if (_cfg.dc_mode == spi::DcMode::Bit) {
+            _access_cfg.setupWithDcBit();
+        } else {
+            _access_cfg.setupWithPinDc(_cfg.pin_dc);
+        }
+        _access_cfg.setPinCs(_cfg.pin_cs)
+            .setFreq(_cfg.freq_hz)
+            .setSpiMode(static_cast<spi::Mode>(_cfg.spi_mode & 0x03u));
+        _dev.emplace(_bus, _access_cfg);
 
         const lhal_if_v2_status_t ist = initPanel();
         if (ist != LHAL_IF_V2_OK) {
@@ -166,13 +175,15 @@ public:
     void end() noexcept
     {
         _token = 0u;
+        _dev.reset();
         if (_has_bl) {
             (void)_bl_pin.write(!_cfg.bl_active_high);
         }
-        _bus     = spi::BusHandle{};
-        _has_rst = false;
-        _has_bl  = false;
-        _gpio    = nullptr;
+        _bus             = spi::BusHandle{};
+        _has_rst         = false;
+        _has_bl          = false;
+        _use_stream_fill = false;
+        _gpio            = nullptr;
         _resources_lifetime.reset();
     }
 
@@ -264,15 +275,107 @@ private:
         return v;
     }
 
+    // Non-owning data::Source allowing zero-copy DMA leases. Caller MUST keep
+    // this object and `ptr` alive until the owning Access finishes (`endAccess()`
+    // or `!dev.transferBusy()`). When `repeat_period > 0`, the `[ptr, ptr + repeat_period)`
+    // pattern repeats up to `total_len` bytes (used by fillRect to feed the SPI
+    // DMA queue back-to-back without per-chunk CPU/command overhead).
+    class BorrowedDmaSource final : public data::Source {
+    public:
+        BorrowedDmaSource(const uint8_t* ptr, size_t total_len, size_t repeat_period = 0u) noexcept
+            : _ptr(ptr), _total_len(total_len), _period((repeat_period > 0u) ? repeat_period : total_len)
+        {
+        }
+
+        result_t<data::ConstDataSpan> peek(size_t max_len) override
+        {
+            const size_t rem = (_cursor < _total_len) ? (_total_len - _cursor) : 0u;
+            if (rem == 0u || _period == 0u) {
+                return data::ConstDataSpan{nullptr, 0u};
+            }
+            const size_t off        = _cursor % _period;
+            const size_t contig_rem = _period - off;
+            size_t n                = (max_len < rem) ? max_len : rem;
+            if (n > contig_rem) {
+                n = contig_rem;
+            }
+            return data::ConstDataSpan{_ptr + off, n};
+        }
+
+        result_t<void> advance(size_t n) override
+        {
+            const size_t rem = (_cursor < _total_len) ? (_total_len - _cursor) : 0u;
+            _cursor += (n < rem) ? n : rem;
+            return {};
+        }
+
+        bool eof() const override
+        {
+            return _cursor >= _total_len;
+        }
+
+        bool closed() const override
+        {
+            return true;
+        }
+
+        data::detail::DmaLease acquireDmaLease(size_t max_len) override
+        {
+            const size_t unlent = (_cursor + _leased < _total_len) ? (_total_len - _cursor - _leased) : 0u;
+            if (unlent == 0u || max_len == 0u || _ptr == nullptr || _period == 0u) {
+                return {};
+            }
+            const size_t pos        = _cursor + _leased;
+            const size_t off        = pos % _period;
+            const size_t contig_rem = _period - off;
+            size_t take             = (unlent < max_len) ? unlent : max_len;
+            if (take > contig_rem) {
+                take = contig_rem;
+            }
+            _leased += take;
+            return data::detail::DmaLease{_ptr + off, take};
+        }
+
+        void releaseDmaLease(data::detail::DmaLease lease, bool committed) override
+        {
+            if (lease.ptr == nullptr || lease.len == 0u) {
+                return;
+            }
+            if (committed) {
+                _cursor += lease.len;
+            }
+            _leased = (_leased >= lease.len) ? (_leased - lease.len) : 0u;
+        }
+
+    private:
+        const uint8_t* _ptr = nullptr;
+        size_t _total_len   = 0u;
+        size_t _period      = 0u;
+        size_t _cursor      = 0u;
+        size_t _leased      = 0u;
+    };
+
     lhal_if_v2_status_t sendCmd(spi::MasterAccessor& dev, uint8_t cmd, const uint8_t* params, size_t len) noexcept
     {
         auto r = dev.writeCommandData(cmd, data::ConstDataSpan{params, len});
-        return r.has_value() ? LHAL_IF_V2_OK : LHAL_IF_V2_IO_ERROR;
+        return r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                             : static_cast<lhal_if_v2_status_t>(r.error());
+    }
+
+    lhal_if_v2_status_t sendData(spi::MasterAccessor& dev, const uint8_t* bytes, size_t len) noexcept
+    {
+        spi::TransferDesc desc{};
+        desc.dc_level_valid = true;
+        desc.dc_level       = true;
+        desc.data_dc_level  = 1;
+        auto r              = dev.transfer(desc, data::ConstDataSpan{bytes, len}, data::DataSpan{});
+        return r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                             : static_cast<lhal_if_v2_status_t>(r.error());
     }
 
     lhal_if_v2_status_t initPanel() noexcept
     {
-        spi::MasterAccessor dev{_bus, _access_cfg};
+        spi::MasterAccessor& dev = *_dev;
         if (_cfg.init_cmds != nullptr) {
             const uint8_t* p = _cfg.init_cmds;
             while (*p != 0xFFu) {
@@ -293,59 +396,104 @@ private:
         }
 
         // Standard MIPI DCS minimal initialization (ST7789 / ILI9342C / ILI9341 compatible).
-        if (sendCmd(dev, kCmdSwReset, nullptr, 0u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        lhal_if_v2_status_t st = sendCmd(dev, kCmdSwReset, nullptr, 0u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
         runtime::delayMs(120u);
 
-        if (sendCmd(dev, kCmdSlpOut, nullptr, 0u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        st = sendCmd(dev, kCmdSlpOut, nullptr, 0u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
         runtime::delayMs(120u);
 
         const uint8_t colmod = (_cfg.native_format->bits_per_pixel == 24u) ? 0x66u : 0x55u;
-        if (sendCmd(dev, kCmdColMod, &colmod, 1u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        st                   = sendCmd(dev, kCmdColMod, &colmod, 1u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
 
         const uint8_t madctl = buildMadCtl(_transform);
-        if (sendCmd(dev, kCmdMadCtl, &madctl, 1u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        st                   = sendCmd(dev, kCmdMadCtl, &madctl, 1u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
 
         const uint8_t inv_cmd = _cfg.invert_color ? kCmdInvOn : kCmdInvOff;
-        if (sendCmd(dev, inv_cmd, nullptr, 0u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        st                    = sendCmd(dev, inv_cmd, nullptr, 0u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
 
-        if (sendCmd(dev, kCmdDispOn, nullptr, 0u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        st = sendCmd(dev, kCmdDispOn, nullptr, 0u);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
         }
         runtime::delayMs(20u);
         return LHAL_IF_V2_OK;
     }
 
-    lhal_if_v2_status_t sendWindowAndPixels(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t* pixels,
-                                            size_t bytes) noexcept
+    lhal_if_v2_status_t beginWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) noexcept
     {
         const uint16_t x0 = static_cast<uint16_t>(x + _cfg.offset_x);
         const uint16_t x1 = static_cast<uint16_t>(x0 + w - 1u);
         const uint16_t y0 = static_cast<uint16_t>(y + _cfg.offset_y);
         const uint16_t y1 = static_cast<uint16_t>(y0 + h - 1u);
 
-        const uint8_t caset[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0 & 0xFFu),
-                                  static_cast<uint8_t>(x1 >> 8), static_cast<uint8_t>(x1 & 0xFFu)};
-        const uint8_t raset[4] = {static_cast<uint8_t>(y0 >> 8), static_cast<uint8_t>(y0 & 0xFFu),
-                                  static_cast<uint8_t>(y1 >> 8), static_cast<uint8_t>(y1 & 0xFFu)};
+        _caset_buf[0] = static_cast<uint8_t>(x0 >> 8);
+        _caset_buf[1] = static_cast<uint8_t>(x0 & 0xFFu);
+        _caset_buf[2] = static_cast<uint8_t>(x1 >> 8);
+        _caset_buf[3] = static_cast<uint8_t>(x1 & 0xFFu);
+        _raset_buf[0] = static_cast<uint8_t>(y0 >> 8);
+        _raset_buf[1] = static_cast<uint8_t>(y0 & 0xFFu);
+        _raset_buf[2] = static_cast<uint8_t>(y1 >> 8);
+        _raset_buf[3] = static_cast<uint8_t>(y1 & 0xFFu);
 
-        spi::MasterAccessor dev{_bus, _access_cfg};
-        if (sendCmd(dev, kCmdCaset, caset, 4u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        spi::MasterAccessor& dev = *_dev;
+        auto begun               = dev.beginAccess();
+        if (!begun.has_value()) {
+            return static_cast<lhal_if_v2_status_t>(begun.error());
         }
-        if (sendCmd(dev, kCmdRaset, raset, 4u) != LHAL_IF_V2_OK) {
-            return LHAL_IF_V2_IO_ERROR;
+        lhal_if_v2_status_t st = sendCmd(dev, kCmdCaset, _caset_buf, 4u);
+        if (st == LHAL_IF_V2_OK) {
+            st = sendCmd(dev, kCmdRaset, _raset_buf, 4u);
         }
-        return sendCmd(dev, kCmdRamWr, pixels, bytes);
+        if (st == LHAL_IF_V2_OK) {
+            while (dev.transferBusy()) {
+            }
+        } else {
+            return endWindow(st);
+        }
+        return st;
+    }
+
+    lhal_if_v2_status_t endWindow(lhal_if_v2_status_t rv, bool* out_end_failed = nullptr) noexcept
+    {
+        auto ended            = _dev->endAccess();
+        const bool end_failed = !ended.has_value();
+        if (out_end_failed != nullptr) {
+            *out_end_failed = end_failed;
+        }
+        if (rv == LHAL_IF_V2_OK && end_failed) {
+            return static_cast<lhal_if_v2_status_t>(ended.error());
+        }
+        return rv;
+    }
+
+    lhal_if_v2_status_t sendWindowAndPixels(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t* pixels,
+                                            size_t bytes) noexcept
+    {
+        lhal_if_v2_status_t st = beginWindow(x, y, w, h);
+        if (st != LHAL_IF_V2_OK) {
+            return st;
+        }
+        // Keep `src` alive until endWindow() calls endAccess() and drains DMA.
+        BorrowedDmaSource src{pixels, bytes};
+        auto r = _dev->writeCommandData(kCmdRamWr, src, bytes);
+        st     = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                               : static_cast<lhal_if_v2_status_t>(r.error());
+        return endWindow(st);
     }
 
     static lhal_if_v2_status_t opGetInfo(void* ctx, uint64_t token, lhal_if_v2_display_info_t* out_info) noexcept
@@ -408,10 +556,14 @@ private:
             (src->x == 0u) && (src->stride_bytes > 0) && (static_cast<uint32_t>(src->stride_bytes) == packed_row);
 
         if (tightly_packed) {
+            const uint64_t total_bytes = static_cast<uint64_t>(packed_row) * static_cast<uint64_t>(src->height);
+            if (total_bytes > SIZE_MAX) {
+                return LHAL_IF_V2_INVALID_ARGUMENT;
+            }
             const uint8_t* ptr = static_cast<const uint8_t*>(src->data) +
                                  static_cast<intptr_t>(src->y) * static_cast<intptr_t>(src->stride_bytes);
             return self->sendWindowAndPixels(dst_x, dst_y, src->width, src->height, ptr,
-                                             static_cast<size_t>(packed_row) * src->height);
+                                             static_cast<size_t>(total_bytes));
         }
 
         uint8_t stack_buf[256];
@@ -438,50 +590,62 @@ private:
         }
 
         const auto* src_base   = static_cast<const uint8_t*>(src->data);
-        lhal_if_v2_status_t rv = LHAL_IF_V2_OK;
-        if (stage_bytes >= packed_row) {
-            const uint16_t max_rows = static_cast<uint16_t>(stage_bytes / packed_row);
-            uint16_t y_off          = 0u;
-            while (y_off < src->height) {
-                const uint16_t remain = static_cast<uint16_t>(src->height - y_off);
-                const uint16_t chunk  = (remain < max_rows) ? remain : max_rows;
-                for (uint16_t r = 0u; r < chunk; ++r) {
-                    const uint8_t* srow =
-                        src_base +
-                        static_cast<intptr_t>(src->y + y_off + r) * static_cast<intptr_t>(src->stride_bytes) +
-                        static_cast<size_t>(src->x) * bpx;
-                    std::memcpy(stage + static_cast<size_t>(r) * packed_row, srow, packed_row);
-                }
-                rv = self->sendWindowAndPixels(dst_x, static_cast<uint16_t>(dst_y + y_off), src->width, chunk, stage,
-                                               static_cast<size_t>(chunk) * packed_row);
-                if (rv != LHAL_IF_V2_OK) {
-                    break;
-                }
-                y_off = static_cast<uint16_t>(y_off + chunk);
-            }
-        } else {
-            const uint16_t max_cols = static_cast<uint16_t>(stage_bytes / bpx);
-            for (uint16_t y_off = 0u; y_off < src->height && rv == LHAL_IF_V2_OK; ++y_off) {
-                const uint8_t* srow_base =
-                    src_base + static_cast<intptr_t>(src->y + y_off) * static_cast<intptr_t>(src->stride_bytes);
-                uint16_t x_off = 0u;
-                while (x_off < src->width) {
-                    const uint16_t remain = static_cast<uint16_t>(src->width - x_off);
-                    const uint16_t cw     = (remain < max_cols) ? remain : max_cols;
-                    std::memcpy(stage, srow_base + static_cast<size_t>(src->x + x_off) * bpx,
-                                static_cast<size_t>(cw) * bpx);
-                    rv = self->sendWindowAndPixels(static_cast<uint16_t>(dst_x + x_off),
-                                                   static_cast<uint16_t>(dst_y + y_off), cw, 1u, stage,
-                                                   static_cast<size_t>(cw) * bpx);
+        bool end_failed        = false;
+        lhal_if_v2_status_t rv = self->beginWindow(dst_x, dst_y, src->width, src->height);
+        if (rv == LHAL_IF_V2_OK) {
+            bool first_chunk = true;
+            if (stage_bytes >= packed_row) {
+                const uint16_t max_rows = static_cast<uint16_t>(stage_bytes / packed_row);
+                uint16_t y_off          = 0u;
+                while (y_off < src->height) {
+                    const uint16_t remain = static_cast<uint16_t>(src->height - y_off);
+                    const uint16_t chunk  = (remain < max_rows) ? remain : max_rows;
+                    for (uint16_t r = 0u; r < chunk; ++r) {
+                        const uint8_t* srow =
+                            src_base +
+                            static_cast<intptr_t>(src->y + y_off + r) * static_cast<intptr_t>(src->stride_bytes) +
+                            static_cast<size_t>(src->x) * bpx;
+                        std::memcpy(stage + static_cast<size_t>(r) * packed_row, srow, packed_row);
+                    }
+                    const size_t nbytes = static_cast<size_t>(chunk) * packed_row;
+                    rv                  = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
+                                                      : self->sendData(*self->_dev, stage, nbytes);
+                    first_chunk         = false;
                     if (rv != LHAL_IF_V2_OK) {
                         break;
                     }
-                    x_off = static_cast<uint16_t>(x_off + cw);
+                    // Wait for TX DMA to finish reading `stage` before the next iteration overwrites it.
+                    while (self->_dev->transferBusy()) {
+                    }
+                    y_off = static_cast<uint16_t>(y_off + chunk);
+                }
+            } else {
+                const uint16_t max_cols = static_cast<uint16_t>(stage_bytes / bpx);
+                for (uint16_t y_off = 0u; y_off < src->height && rv == LHAL_IF_V2_OK; ++y_off) {
+                    const uint8_t* srow_base =
+                        src_base + static_cast<intptr_t>(src->y + y_off) * static_cast<intptr_t>(src->stride_bytes);
+                    uint16_t x_off = 0u;
+                    while (x_off < src->width) {
+                        const uint16_t remain = static_cast<uint16_t>(src->width - x_off);
+                        const uint16_t cw     = (remain < max_cols) ? remain : max_cols;
+                        const size_t nbytes   = static_cast<size_t>(cw) * bpx;
+                        std::memcpy(stage, srow_base + static_cast<size_t>(src->x + x_off) * bpx, nbytes);
+                        rv          = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
+                                                  : self->sendData(*self->_dev, stage, nbytes);
+                        first_chunk = false;
+                        if (rv != LHAL_IF_V2_OK) {
+                            break;
+                        }
+                        while (self->_dev->transferBusy()) {
+                        }
+                        x_off = static_cast<uint16_t>(x_off + cw);
+                    }
                 }
             }
+            rv = self->endWindow(rv, &end_failed);
         }
 
-        if (borrowed_temp) {
+        if (borrowed_temp && !end_failed) {
             self->_cfg.allocator->deallocate(stage);
         }
         return rv;
@@ -521,11 +685,12 @@ private:
         size_t stage_bytes = 0u;
         bool borrowed_temp = false;
 
+        const uint64_t total_px_u64    = static_cast<uint64_t>(rect->w) * static_cast<uint64_t>(rect->h);
+        const uint64_t total_bytes_u64 = total_px_u64 * static_cast<uint64_t>(bpx);
         if (self->_cfg.allocator != nullptr && self->_cfg.temp_alloc_max_bytes != 0u) {
-            const size_t want = static_cast<size_t>(packed_row) * rect->h;
             const size_t cap =
                 (self->_cfg.temp_alloc_max_bytes >= packed_row) ? self->_cfg.temp_alloc_max_bytes : packed_row;
-            const size_t req = (want < cap) ? want : cap;
+            const size_t req = (total_bytes_u64 < cap) ? static_cast<size_t>(total_bytes_u64) : cap;
             void* p          = self->_cfg.allocator->allocate(req, memory::usage_t::Temp);
             if (p != nullptr) {
                 stage         = static_cast<uint8_t*>(p);
@@ -538,12 +703,11 @@ private:
             stage_bytes = sizeof(stack_buf);
         }
 
-        const uint8_t c[4]  = {static_cast<uint8_t>(raw_color & 0xFFu), static_cast<uint8_t>((raw_color >> 8) & 0xFFu),
-                               static_cast<uint8_t>((raw_color >> 16) & 0xFFu),
-                               static_cast<uint8_t>((raw_color >> 24) & 0xFFu)};
-        const size_t max_px = stage_bytes / bpx;
-        const size_t total_px = static_cast<size_t>(rect->w) * rect->h;
-        const size_t fill_px  = (total_px < max_px) ? total_px : max_px;
+        const uint8_t c[4]   = {static_cast<uint8_t>(raw_color & 0xFFu), static_cast<uint8_t>((raw_color >> 8) & 0xFFu),
+                                static_cast<uint8_t>((raw_color >> 16) & 0xFFu),
+                                static_cast<uint8_t>((raw_color >> 24) & 0xFFu)};
+        const size_t max_px  = stage_bytes / bpx;
+        const size_t fill_px = (total_px_u64 < max_px) ? static_cast<size_t>(total_px_u64) : max_px;
         if (bpx == 2u) {
             uint16_t px16 = 0u;
             std::memcpy(&px16, c, 2u);
@@ -566,39 +730,42 @@ private:
             }
         }
 
-        lhal_if_v2_status_t rv = LHAL_IF_V2_OK;
-        if (stage_bytes >= packed_row) {
-            const uint16_t max_rows = static_cast<uint16_t>(stage_bytes / packed_row);
-            uint16_t y_off          = 0u;
-            while (y_off < rect->h) {
-                const uint16_t remain = static_cast<uint16_t>(rect->h - y_off);
-                const uint16_t chunk  = (remain < max_rows) ? remain : max_rows;
-                rv = self->sendWindowAndPixels(rect->x, static_cast<uint16_t>(rect->y + y_off), rect->w, chunk, stage,
-                                               static_cast<size_t>(chunk) * packed_row);
-                if (rv != LHAL_IF_V2_OK) {
-                    break;
-                }
-                y_off = static_cast<uint16_t>(y_off + chunk);
-            }
-        } else {
-            const uint16_t max_cols = static_cast<uint16_t>(max_px);
-            for (uint16_t y_off = 0u; y_off < rect->h && rv == LHAL_IF_V2_OK; ++y_off) {
-                uint16_t x_off = 0u;
-                while (x_off < rect->w) {
-                    const uint16_t remain = static_cast<uint16_t>(rect->w - x_off);
-                    const uint16_t cw     = (remain < max_cols) ? remain : max_cols;
-                    const uint16_t tx     = static_cast<uint16_t>(rect->x + x_off);
-                    const uint16_t ty     = static_cast<uint16_t>(rect->y + y_off);
-                    rv = self->sendWindowAndPixels(tx, ty, cw, 1u, stage, static_cast<size_t>(cw) * bpx);
+        const size_t period_bytes = fill_px * bpx;
+        bool end_failed           = false;
+        lhal_if_v2_status_t rv    = self->beginWindow(rect->x, rect->y, rect->w, rect->h);
+        if (rv == LHAL_IF_V2_OK) {
+            if (self->_use_stream_fill && total_bytes_u64 <= SIZE_MAX) {
+                const size_t total_bytes = static_cast<size_t>(total_bytes_u64);
+                // Keep `src` alive inside this block until endWindow() drains DMA via endAccess().
+                BorrowedDmaSource src{stage, total_bytes, period_bytes};
+                auto r = self->_dev->writeCommandData(kCmdRamWr, src, total_bytes);
+                rv     = r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
+                                       : static_cast<lhal_if_v2_status_t>(r.error());
+                rv     = self->endWindow(rv, &end_failed);
+            } else {
+                // Chunked path for remote/software SPI (avoids exceeding remote
+                // atomic limits on sync peers) and >SIZE_MAX rects on 32-bit targets.
+                uint64_t rem     = total_bytes_u64;
+                bool first_chunk = true;
+                while (rem > 0u) {
+                    const size_t nbytes = (rem < period_bytes) ? static_cast<size_t>(rem) : period_bytes;
+                    rv                  = first_chunk ? self->sendCmd(*self->_dev, kCmdRamWr, stage, nbytes)
+                                                      : self->sendData(*self->_dev, stage, nbytes);
+                    first_chunk         = false;
                     if (rv != LHAL_IF_V2_OK) {
                         break;
                     }
-                    x_off = static_cast<uint16_t>(x_off + cw);
+                    while (self->_dev->transferBusy()) {
+                    }
+                    rem -= nbytes;
                 }
+                rv = self->endWindow(rv, &end_failed);
             }
         }
 
-        if (borrowed_temp) {
+        // If endAccess() failed (driver stuck with queued descriptors), do not
+        // free `stage` while DMA may still reference it.
+        if (borrowed_temp && !end_failed) {
             self->_cfg.allocator->deallocate(stage);
         }
         return rv;
@@ -646,9 +813,8 @@ private:
         if ((self->_cfg.offset_x != 0u || self->_cfg.offset_y != 0u) && transform_flags != 0u) {
             return LHAL_IF_V2_UNSUPPORTED;
         }
-        const uint8_t madctl = self->buildMadCtl(transform_flags);
-        spi::MasterAccessor dev{self->_bus, self->_access_cfg};
-        const lhal_if_v2_status_t st = self->sendCmd(dev, kCmdMadCtl, &madctl, 1u);
+        const uint8_t madctl         = self->buildMadCtl(transform_flags);
+        const lhal_if_v2_status_t st = self->sendCmd(*self->_dev, kCmdMadCtl, &madctl, 1u);
         if (st == LHAL_IF_V2_OK) {
             self->_transform = transform_flags;
         }
@@ -674,8 +840,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        spi::MasterAccessor dev{self->_bus, self->_access_cfg};
-        return self->sendCmd(dev, (on != 0u) ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
+        return self->sendCmd(*self->_dev, (on != 0u) ? kCmdDispOn : kCmdDispOff, nullptr, 0u);
     }
 
     static lhal_if_v2_status_t extSetSleep(void* ctx, uint64_t token, uint8_t sleep) noexcept
@@ -684,8 +849,7 @@ private:
         if (self == nullptr || !self->checkToken(token)) {
             return LHAL_IF_V2_CLOSED;
         }
-        spi::MasterAccessor dev{self->_bus, self->_access_cfg};
-        return self->sendCmd(dev, (sleep != 0u) ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
+        return self->sendCmd(*self->_dev, (sleep != 0u) ? kCmdSlpIn : kCmdSlpOut, nullptr, 0u);
     }
 
     static lhal_if_v2_status_t extSetBrightness(void* ctx, uint64_t token, uint16_t level) noexcept
@@ -720,15 +884,19 @@ private:
 
     spi::BusHandle _bus{};
     spi::MasterAccessConfig _access_cfg{};
-    SpiPanelConfig _cfg{};
+    std::optional<spi::MasterAccessor> _dev{};
+    SpiPanelConfig _cfg = SpiPanelConfig::withDcBit(0u, 0u);
+    uint8_t _caset_buf[4]{};
+    uint8_t _raset_buf[4]{};
     gpio::GPIOGroup* _gpio = nullptr;
     std::shared_ptr<void> _resources_lifetime;  // the bus domain's resources, while held
     gpio::Pin _rst_pin{};
     gpio::Pin _bl_pin{};
-    bool _has_rst       = false;
-    bool _has_bl        = false;
-    uint64_t _token     = 0u;
-    uint32_t _transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
+    bool _has_rst         = false;
+    bool _has_bl          = false;
+    bool _use_stream_fill = false;
+    uint64_t _token       = 0u;
+    uint32_t _transform   = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;
 };
 
 }  // namespace lhal::v2::display

@@ -228,9 +228,15 @@ private:
     // true = the device was (re)created (SCK idle level may need settling).
     result_t<bool> ensureDevice(const spi::MasterAccessConfig& cfg);
     result_t<void> removeDevice(void);
+    result_t<void> _setPinOutputCached(types::gpio_number_t pin, bool level);
 
     ::spi_host_device_t _host     = SPI2_HOST;
     ::spi_device_handle_t _device = nullptr;
+    // Bitmask of GPIO pins already switched to output via gpio_config() on this
+    // bus instance; avoids repeating gpio_config() on every beginOperationBackend().
+    // Contract: CS/DC pins managed by this bus must not be reconfigured to
+    // non-output modes externally while the bus stays open (reset on teardown).
+    uint64_t _configured_out_pins = 0u;
     // Last accessor-level D/C pin switched to output (-1 = none yet);
     // avoids a gpio reconfig per transfer on the override path.
     types::gpio_number_t _last_acc_dc   = -1;
@@ -246,9 +252,12 @@ private:
 
     // Two transactions may be queued. A full-duplex chunk borrows a second
     // slot's bounce for RX and keeps the Sink's single outstanding lend.
-    // TX-only DMA-capable runs pass the source pointer through with no bounce.
-    static constexpr size_t kMaxDmaChunk  = 1280;
-    static constexpr size_t kDmaSlotCount = 2;
+    // TX-only DMA-capable runs pass the source pointer through with no bounce
+    // and can therefore use larger zero-copy DMA chunks up to kMaxZeroCopyChunk
+    // (32767 & ~63 = 32704: strictly below the 18-bit length field boundary).
+    static constexpr size_t kMaxDmaChunk      = 1280;
+    static constexpr size_t kMaxZeroCopyChunk = 32704;
+    static constexpr size_t kDmaSlotCount     = 2;
     struct DmaSlot {
         ::spi_transaction_t transaction{};
         espidf_detail::DataChunk chunk{};
@@ -283,6 +292,7 @@ private:
     // Source, each only while a transaction holds them.
     std::unique_ptr<DmaSlots, DmaSlotsDeleter> _dma_slots;
     size_t _max_dma_chunk          = kMaxDmaChunk;
+    size_t _max_zero_copy_chunk    = kMaxDmaChunk;
     size_t _queue_head             = 0;
     size_t _queued_count           = 0;
     data::Source* _transfer_src    = nullptr;

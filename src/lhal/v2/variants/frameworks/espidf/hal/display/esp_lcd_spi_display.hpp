@@ -13,15 +13,17 @@
 
 #include "../../../../../hal/display/spi_display.hpp"
 #include "../spi/spi.hpp"
-#include "esp_lcd_display.hpp"
 
 #if defined(ESP_PLATFORM) && defined(__has_include)
-#if __has_include(<esp_lcd_io_spi.h>) && __has_include(<esp_lcd_panel_vendor.h>) && __has_include(<esp_lcd_panel_io.h>)
+#if __has_include(<esp_lcd_panel_ops.h>) && __has_include(<esp_lcd_io_spi.h>) && \
+    __has_include(<esp_lcd_panel_vendor.h>) && __has_include(<esp_lcd_panel_io.h>)
 #define LHAL_V2_HAS_ESP_LCD_SPI_PANEL 1
 #endif
 #endif
 
 #if defined(LHAL_V2_HAS_ESP_LCD_SPI_PANEL)
+
+#include "esp_lcd_display.hpp"
 
 #include <esp_lcd_io_spi.h>
 #include <esp_lcd_panel_io.h>
@@ -46,7 +48,8 @@ public:
 
     lhal_if_v2_status_t begin(spi::BusHandle bus, const lhal::v2::display::SpiPanelConfig& cfg) noexcept
     {
-        if (!bus.valid() || cfg.pin_dc < 0 || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u) {
+        const bool valid_dc = (cfg.dc_mode == spi::DcMode::Pin && cfg.pin_dc >= 0) || (cfg.dc_mode == spi::DcMode::Bit);
+        if (!bus.valid() || !valid_dc || cfg.native_format == nullptr || cfg.width == 0u || cfg.height == 0u) {
             return LHAL_IF_V2_INVALID_ARGUMENT;
         }
         // Unset GPIO group / allocator come from the bus's resource domain
@@ -63,10 +66,10 @@ public:
         end();
 
         // Check whether `bus` is a local ESP-IDF hardware SPI host.
-        // Software SPI, remote SPI, or custom init_cmds fall back to PortableSpiDisplay.
+        // Software SPI, remote SPI, 9-bit D/C, or custom init_cmds fall back to PortableSpiDisplay.
         ::spi_host_device_t host = SPI2_HOST;
         bool use_esp_lcd         = false;
-        if (cfg.init_cmds == nullptr &&
+        if (cfg.dc_mode == spi::DcMode::Pin && cfg.init_cmds == nullptr &&
             (cfg.native_format->bits_per_pixel == 16u || cfg.native_format->bits_per_pixel == 24u)) {
             auto& reg    = bus::GlobalBusRegistry::instance();
             auto entered = reg.enterAccess(bus.token(), types::bus_kind_t::SPI, bus::BusRole::Master);
@@ -126,8 +129,8 @@ public:
         }
 
         esp_lcd_panel_io_spi_config_t io_cfg{};
-        io_cfg.cs_gpio_num         = cfg.pin_cs;
-        io_cfg.dc_gpio_num         = cfg.pin_dc;
+        io_cfg.cs_gpio_num         = static_cast<decltype(io_cfg.cs_gpio_num)>(cfg.pin_cs >= 0 ? cfg.pin_cs : -1);
+        io_cfg.dc_gpio_num         = static_cast<decltype(io_cfg.dc_gpio_num)>(cfg.pin_dc);
         io_cfg.spi_mode            = cfg.spi_mode & 0x03u;
         io_cfg.pclk_hz             = cfg.freq_hz;
         io_cfg.trans_queue_depth   = (cfg.trans_queue_depth == 0u) ? 10u : cfg.trans_queue_depth;
@@ -141,7 +144,7 @@ public:
         }
 
         esp_lcd_panel_dev_config_t panel_cfg{};
-        panel_cfg.reset_gpio_num = -1;
+        panel_cfg.reset_gpio_num = static_cast<decltype(panel_cfg.reset_gpio_num)>(-1);
         panel_cfg.rgb_ele_order  = cfg.bgr_order ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB;
         panel_cfg.bits_per_pixel = cfg.native_format->bits_per_pixel;
         if (esp_lcd_new_panel_st7789(_io_handle, &panel_cfg, &_panel_handle) != ESP_OK) {
@@ -159,11 +162,7 @@ public:
         (void)esp_lcd_panel_invert_color(_panel_handle, cfg.invert_color);
         (void)esp_lcd_panel_disp_on_off(_panel_handle, true);
 
-        EspLcdDisplayConfig ecfg{};
-        ecfg.panel                = _panel_handle;
-        ecfg.width                = cfg.width;
-        ecfg.height               = cfg.height;
-        ecfg.native_format        = cfg.native_format;
+        EspLcdDisplayConfig ecfg{_panel_handle, cfg.width, cfg.height, cfg.native_format};
         ecfg.allocator            = resources.allocator;
         ecfg.temp_alloc_max_bytes = cfg.temp_alloc_max_bytes;
         ecfg.wait_done_cb         = &EspLcdSpiDisplay::waitDone;

@@ -40,12 +40,20 @@ namespace lhal::v2::variants::frameworks::espidf::display {
 
 /// Configuration for wrapping an already-created `esp_lcd_panel_handle_t`.
 struct EspLcdDisplayConfig {
-    esp_lcd_panel_handle_t panel            = nullptr;  ///< Required non-owning panel handle
-    uint16_t width                          = 0u;       ///< Initial panel width (before swap_xy)
-    uint16_t height                         = 0u;       ///< Initial panel height (before swap_xy)
-    lhal_if_v2_pixel_format_t native_format = nullptr;  ///< Panel native pixel format descriptor
-    uint16_t align_x                        = 1u;       ///< Required x & w alignment (>= 1)
-    uint16_t align_y                        = 1u;       ///< Required y & h alignment (>= 1)
+    EspLcdDisplayConfig() = delete;
+
+    constexpr EspLcdDisplayConfig(esp_lcd_panel_handle_t panel_, uint16_t width_, uint16_t height_,
+                                  lhal_if_v2_pixel_format_t native_format_) noexcept
+        : panel(panel_), width(width_), height(height_), native_format(native_format_)
+    {
+    }
+
+    esp_lcd_panel_handle_t panel;             ///< Required non-owning panel handle
+    uint16_t width;                           ///< Initial panel width (before swap_xy)
+    uint16_t height;                          ///< Initial panel height (before swap_xy)
+    lhal_if_v2_pixel_format_t native_format;  ///< Panel native pixel format descriptor
+    uint16_t align_x = 1u;                    ///< Required x & w alignment (>= 1)
+    uint16_t align_y = 1u;                    ///< Required y & h alignment (>= 1)
 
     /// Optional lhal memory allocator. When `staging_buf` is NULL, temporary
     /// DMA-capable SRAM is borrowed via `usage_t::Temp` per strided/fill
@@ -81,6 +89,135 @@ struct EspLcdDisplayConfig {
                                       uint32_t timeout_us) = nullptr;
 
     void* user_ctx = nullptr;
+
+    constexpr EspLcdDisplayConfig& setAlign(uint16_t x, uint16_t y) & noexcept
+    {
+        align_x = x;
+        align_y = y;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setAlign(uint16_t x, uint16_t y) && noexcept
+    {
+        align_x = x;
+        align_y = y;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setAlignX(uint16_t v) & noexcept
+    {
+        align_x = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setAlignX(uint16_t v) && noexcept
+    {
+        align_x = v;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setAlignY(uint16_t v) & noexcept
+    {
+        align_y = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setAlignY(uint16_t v) && noexcept
+    {
+        align_y = v;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& withAllocator(lhal::v2::memory::Allocator* v) & noexcept
+    {
+        allocator = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig withAllocator(lhal::v2::memory::Allocator* v) && noexcept
+    {
+        allocator = v;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setTempAllocMaxBytes(size_t v) & noexcept
+    {
+        temp_alloc_max_bytes = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setTempAllocMaxBytes(size_t v) && noexcept
+    {
+        temp_alloc_max_bytes = v;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setStagingBuf(void* buf, size_t bytes) & noexcept
+    {
+        staging_buf       = buf;
+        staging_buf_bytes = bytes;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setStagingBuf(void* buf, size_t bytes) && noexcept
+    {
+        staging_buf       = buf;
+        staging_buf_bytes = bytes;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setDirectFb(void* fb, int32_t stride = 0) & noexcept
+    {
+        direct_fb        = fb;
+        direct_fb_stride = stride;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setDirectFb(void* fb, int32_t stride = 0) && noexcept
+    {
+        direct_fb        = fb;
+        direct_fb_stride = stride;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setWaitDoneCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) & noexcept
+    {
+        wait_done_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setWaitDoneCb(lhal_if_v2_status_t (*cb)(void*, uint32_t)) && noexcept
+    {
+        wait_done_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) & noexcept
+    {
+        set_brightness_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setSetBrightnessCb(lhal_if_v2_status_t (*cb)(void*, uint16_t)) && noexcept
+    {
+        set_brightness_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setPresentCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                          uint32_t)) & noexcept
+    {
+        present_cb = cb;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setPresentCb(lhal_if_v2_status_t (*cb)(void*, const lhal_if_v2_image_rect_t*,
+                                                                         uint32_t)) && noexcept
+    {
+        present_cb = cb;
+        return *this;
+    }
+
+    constexpr EspLcdDisplayConfig& setUserCtx(void* v) & noexcept
+    {
+        user_ctx = v;
+        return *this;
+    }
+    constexpr EspLcdDisplayConfig setUserCtx(void* v) && noexcept
+    {
+        user_ctx = v;
+        return *this;
+    }
 };
 
 /// ESP-IDF `esp_lcd` provider implementing `lhal_if_v2_display_handle_t`.
@@ -803,7 +940,7 @@ private:
         &EspLcdDisplay::extSetBrightness,
     };
 
-    EspLcdDisplayConfig _cfg{};
+    EspLcdDisplayConfig _cfg{nullptr, 0u, 0u, nullptr};
     lhal::v2::display::FramebufferDisplay _fb{};
     uint64_t _token     = 0u;
     uint32_t _transform = LHAL_IF_V2_DISPLAY_TRANSFORM_NONE;

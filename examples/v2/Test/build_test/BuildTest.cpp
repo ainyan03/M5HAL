@@ -19,7 +19,6 @@
 #include <M5HAL_v2_remote.hpp>
 #include <lhal/v2/hal/data/limited.hpp>
 #include <lhal/v2/hal/data/ring.hpp>
-#include <lhal/v2/hal/display/display.hpp>
 
 #include <type_traits>
 
@@ -37,19 +36,21 @@ namespace m5hal = m5::hal::v2;
 // SPI panel: `gpio` / `allocator` left unset come from the bus's resource domain.
 static void checkDisplay()
 {
-    (void)sizeof(lhal::v2::display::SpiPanelConfig);
-    (void)sizeof(lhal::v2::display::SpiDisplay);
+    (void)sizeof(m5hal::display::SpiPanelConfig);
+    (void)sizeof(m5hal::display::SpiDisplay);
+    (void)sizeof(m5hal::display::DisplayHandle);
+    (void)sizeof(m5hal::display::ImageView);
+    (void)sizeof(m5hal::display::ImageConstView);
     if (false) {
-        lhal::v2::display::SpiPanelConfig cfg;
-        cfg.pin_dc = 27;
-        cfg.pin_bl = 32;
-        cfg.width  = 320u;
-        cfg.height = 240u;
-        auto bus   = m5hal::getM5_Hal().SPI.acquire(m5hal::spi::BusConfig{}.setPinClk(18).setPinMosi(23));
+        auto cfg    = m5hal::display::SpiPanelConfig::withDcPin(27, 320u, 240u).setPinBl(32).setBgrOrder(true);
+        auto cfg_3w = m5hal::display::SpiPanelConfig::withDcBit(320u, 240u);
+        (void)cfg_3w;
+        auto bus = m5hal::getM5_Hal().SPI.acquire(m5hal::spi::BusConfig{}.setPinClk(18).setPinMosi(23));
         if (bus.has_value()) {
-            lhal::v2::display::SpiDisplay disp;
+            m5hal::display::SpiDisplay disp;
             (void)disp.begin(bus.value(), cfg);
-            (void)disp.handle();
+            m5hal::display::DisplayHandle h = disp.handle();
+            (void)h;
             disp.end();
         }
     }
