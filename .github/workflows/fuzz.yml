@@ -6,8 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       runs:
+        # Same budget as push / PR. The weekly schedule keeps 100000; a manual
+        # 100000-run pass exceeds the 6 h job limit and is cancelled with no
+        # result. Pass a larger value explicitly for a deeper manual run.
         description: libFuzzer iterations per target
-        default: "100000"
+        default: "2000"
         required: false
   schedule:
     - cron: "23 3 * * 1"
