@@ -39,18 +39,16 @@ v2 は、 バス抽象 / エラーハンドリング / I/O モデル / プラッ
 
 ## 呼称と版数
 
-M5HAL は **API 世代** (spec の系統番号) と **リリース版数** (ライブラリの版数) を
-分けて扱う。 **世代番号は、その世代が既定になるメジャー版数と一致させる**規則を
-採る — v0 ⇔ `0.x`、 v2 ⇔ `2.x`。 `1.x` は両世代を同梱する移行期メジャーで、
-既定は引き続き v0。 `v1` という API 世代は欠番である (世代番号とメジャー版数が
-食い違う組み合わせを作らないよう、 意図的に飛ばしている)。
+M5HAL は **メジャー版数 (`2.x`)・公開ブランチ (`v2`)・API/フォルダ世代 (`v2`)** を揃えて運用する。
+
+- `0.x`: 旧 v0 世代のみのリリース系列。
+- `2.x`: 現行の開発・公開系列（`2.0.0-dev`〜）。`v2` API / `lhal/v2` / `lhal_if/v2` を同梱しつつ、既存利用者保護のため `<M5HAL.hpp>` の既定は当面 `v0` を維持する（`v2` は `<M5HAL_v2.hpp>` で明示選択）。`v1` という API 世代は欠番。
 
 呼称と版管理の仕組みの詳細は [../README.md](../README.md) §API generations and entry headers と [design/v0_v2_coexistence.md](design/v0_v2_coexistence.md) §切替マクロ を参照。
 
-## 成功条件 / 2.0.0 ゲート
+## 成功条件 / 既定 v2 切替ゲート
 
-`2.0.0` は default の inline namespace を v0 から v2 へ反転するリリースである。以下がすべて揃ってから
-候補化を判断する:
+`<M5HAL.hpp>` の既定（default の inline namespace）を v0 から v2 へ反転する切替は、以下がすべて揃ってから候補化を判断する:
 
 1. **上位ライブラリ移行** — M5UnitUnified の Adapter 層が v2 API を採用し、代表 Unit が既存動作を維持している
 2. **実機検証** — M5Stack BASIC (ESP32 1st) と CoreS3 (ESP32-S3) で v2 API 経由の I2C / SPI / UART / GPIO 基本動作が確認済み
@@ -59,22 +57,18 @@ M5HAL は **API 世代** (spec の系統番号) と **リリース版数** (ラ�
 5. **移行ガイド** — v0 から v2 への主要 API 対応と entry header の選び方が文書化されている
 6. **下流互換性** — 主要下流ライブラリが v0 default のまま壊れず、v2 opt-in の代表 build も CI で通る
 
-## 2.x の互換性契約
+## 互換性契約
 
-`2.0.0` 以降はdefaultのinline namespaceをv2とし、v2 APIをsemverの主体とする。
-`2.x`ではv2 APIのbreaking changeを次のmajorまで行わない。`stable`宣言したcontractは、major更新でも
-非互換変更しないという、より強い約束に従う。
-v0 APIは`<M5HAL_v0.hpp>`経由で明示選択できる互換面として扱い、削除はmajor releaseでのみ行う。
-v0の実装・仕様は現行`1.x`から廃止までの間、内容を現状維持とする — 互換性の維持に必要な
-不具合修正を除き、能動的な変更 (リファクタリング・整理・減量を含む) は行わない。
-API安定度の意味と宣言方法は[stability.md](stability.md)を参照する。
+`2.x` の開発期間中（`2.0.0-dev`）は v2 API に非互換変更が入り得る。`stable` 宣言した contract は major 更新でも非互換変更しないという強い約束に従う ([stability.md](stability.md))。
+v0 API は既定切替までの間 `<M5HAL.hpp>` の既定として維持し、切替後も `<M5HAL_v0.hpp>` 経由で明示選択できる互換面として扱う（削除は major release でのみ行う）。
+v0 の実装・仕様は廃止までの間、内容を現状維持とする — 互換性の維持に必要な不具合修正を除き、能動的な変更 (リファクタリング・整理・減量を含む) は行わない。
 
 ## スコープ
 
 | 区分 | 内容 |
 |---|---|
-| **含める (v2)** | I2C / SPI / UART / I2S / PDM / GPIO のバス抽象、 Arduino / ESP-IDF / software / POSIX UART / remote framework variant、 ESP32 family platform variant、 リモートバス機構 ([design/remote.md](design/remote.md)、 UART/TCP transport、 push event / stream搬送)。I2S ([design/i2s.md](design/i2s.md)) はlocal TX (再生) / RX (録音) / full duplex、PDM ([design/pdm.md](design/pdm.md)) は対応SoC上の16-bit mono PCM RXを扱う |
-| **現行スコープ外** | ディスプレイ描画、 音声/画像のドメインロジック (raw PCM の搬送はバス抽象として含む)、 上位ライブラリ機能 |
+| **含める (v2)** | I2C / SPI / UART / I2S / PDM / GPIO のバス抽象、 Arduino / ESP-IDF / software / POSIX UART / remote framework variant、 ESP32 family platform variant、 リモートバス機構 ([design/remote.md](design/remote.md)、 UART/TCP transport、 push event / stream搬送)、 および矩形ピクセル搬送のための薄いディスプレイ C-ABI (`lhal_if/v2/image`) と SPI / `esp_lcd` / SDL3 プロバイダ。I2S ([design/i2s.md](design/i2s.md)) はlocal TX (再生) / RX (録音) / full duplex、PDM ([design/pdm.md](design/pdm.md)) は対応SoC上の16-bit mono PCM RXを扱う |
+| **現行スコープ外** | 図形・フォント・スプライト合成などの高度な描画ロジック、 音声/画像のドメインロジック (raw PCM・矩形ピクセルの搬送は含む)、 上位ライブラリ機能 |
 
 ## 対応プラットフォーム
 

@@ -24,6 +24,11 @@ incompatibly. See the [stability policy](spec/stability.md).
   need newer floors: esp32h21 needs 5.5+, and esp32h4 needs 6.0+ (enforced by
   an explicit compile-time error). Arduino-ESP32 support includes core 2.x,
   whose bundled SDK is ESP-IDF 4.4.
+- **ESP-IDF gen5 I2C stack note:** On ESP-IDF 5.x, the gen5 I2C driver's NACK
+  error path (including IDF error logging) consumes ~4.4 KB of stack, which
+  exceeds the default `app_main` stack (3584 B). Increase
+  `CONFIG_ESP_MAIN_TASK_STACK_SIZE` (e.g. `>= 6144`) or run I2C operations in
+  a dedicated task with at least 6 KB stack.
 - A C++17 compiler.
 - [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 or later. PlatformIO
   and the ESP-IDF component manager resolve it automatically; Arduino IDE
@@ -117,9 +122,10 @@ and slave shutdown have separate settings.
 <!-- pair: generations -->
 ## API generations and entry headers
 
-API generation and release version are separate concepts. v0 is the stable
-legacy generation and stays the default through the migration period; v2 is
-available by explicit opt-in. There is no v1 API generation.
+The package major version (`2.x`), public branch (`v2`), and v2 API/directory
+generation share the same major number. For existing ESP32 users, `<M5HAL.hpp>`
+keeps v0 as the default during the coexistence period, while `<M5HAL_v2.hpp>`
+opts into v2 explicitly. There is no v1 API generation.
 
 | Header | API exposed | Use |
 |---|---|---|

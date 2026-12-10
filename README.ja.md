@@ -24,6 +24,10 @@ M5HAL は M5 製品向けの HAL (ハードウェア抽象化レイヤ) です�
   SoC はより新しい下限が必要です: esp32h21 は 5.5 以降、esp32h4 は 6.0 以降
   (compile 時の明示エラーで強制されます)。Arduino-ESP32 は、内部 SDK が
   ESP-IDF 4.4 の core 2.x も対応範囲です。
+- **ESP-IDF gen5 I2C のスタック注意:** ESP-IDF 5.x の gen5 I2C ドライバは、NACK
+  時のエラー経路 (IDF ログ出力を含む) で約 4.4 KB のスタックを消費し、既定の
+  `app_main` スタック (3584 B) を超えます。`CONFIG_ESP_MAIN_TASK_STACK_SIZE` を
+  6144 以上に増やすか、6 KB 以上の専用タスクから I2C を呼び出してください。
 - C++17 に対応したコンパイラ。
 - [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 以降。PlatformIO と
   ESP-IDF component manager は自動解決します。Arduino IDE では M5HAL と併せて
@@ -112,8 +116,10 @@ handle ではありません。既存 native object を使う場合は caller �
 <!-- pair: generations -->
 ## API 世代とエントリヘッダ
 
-API 世代とリリース番号は別の概念です。v0 は安定した旧世代として移行期間中も
-既定を維持し、v2 は明示的な opt-in で利用できます。v1 API 世代は存在しません。
+パッケージのメジャー版 (`2.x`)・公開ブランチ (`v2`)・v2 API/ディレクトリ世代の
+番号を揃えています。既存 ESP32 コードの互換性を保つため、共存期間中の `<M5HAL.hpp>`
+は引き続き v0 を既定とし、v2 は `<M5HAL_v2.hpp>` で明示選択します。v1 API 世代は
+存在しません。
 
 | ヘッダ | 公開 API | 用途 |
 |---|---|---|
