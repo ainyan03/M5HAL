@@ -24,7 +24,8 @@
 // C++17-syntax errors. Skipping the body keeps it to exactly one message.
 #if !defined(__cplusplus)
 
-#error "M5HAL_v2.hpp requires C++17. From C, include <lhal_if/v2/common.h> and <lhal_if/v2/bus/i2c.h>."
+#error \
+    "M5HAL_v2.hpp requires C++17. From C, include <lhal_if/v2/common.h>, <lhal_if/v2/bus/i2c.h>, or <lhal_if/v2/image/display.h>."
 
 #elif __cplusplus < 201703L
 
