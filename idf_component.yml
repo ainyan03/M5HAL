@@ -56,3 +56,5 @@ files:
     - "platformio.ini"
     - "library.json"
     - "library.properties"
+    - ".clang-format"
+    - ".gitignore"
