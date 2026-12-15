@@ -8,13 +8,13 @@ on:
     branches:
       - '*'
     paths:
-      - 'src/m5_hal/platform_checker.hpp'
-      - 'src/m5_hal/platforms/**'
+      - 'src/m5_hal/hal/v0/platform_checker.hpp'
+      - 'src/m5_hal/hal/v0/platforms/**'
       - '.github/workflows/platform-check.yml'
   pull_request:
     paths:
-      - 'src/m5_hal/platform_checker.hpp'
-      - 'src/m5_hal/platforms/**'
+      - 'src/m5_hal/hal/v0/platform_checker.hpp'
+      - 'src/m5_hal/hal/v0/platforms/**'
       - '.github/workflows/platform-check.yml'
   workflow_dispatch:
 
@@ -50,7 +50,7 @@ jobs:
         run: |
           mkdir -p platform_check
           cat > platform_check/probe.cpp <<'EOF'
-          #include "m5_hal/platform_checker.hpp"
+          #include "m5_hal/hal/v0/platform_checker.hpp"
 
           #define M5HAL_PROBE_STR2(x)     #x
           #define M5HAL_PROBE_STR(x)      M5HAL_PROBE_STR2(x)
