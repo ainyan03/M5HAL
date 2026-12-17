@@ -1,6 +1,6 @@
 {
   "manifest": "M5HAL",
-  "upstream_head_sha": "5cc2da91cccc3d2b0e85d68accc0177476d550be",
+  "upstream_head_sha": "7194120e167b819f4b92dd5346e115c2696fe913",
   "byte_identical_file_count": 274,
   "frozen_abi_sha256": {
     "src/lhal_if/v2/bus/i2c.h": "840a461dbe13da41c1ce1c8668fd9e0bdc0077fcb205c5a19a7829b2bcd166a8",
