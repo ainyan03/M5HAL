@@ -28,7 +28,9 @@ M5HAL は M5 製品向けの HAL (ハードウェア抽象化レイヤ) です�
   時のエラー経路 (IDF ログ出力を含む) で約 4.4 KB のスタックを消費し、既定の
   `app_main` スタック (3584 B) を超えます。`CONFIG_ESP_MAIN_TASK_STACK_SIZE` を
   6144 以上に増やすか、6 KB 以上の専用タスクから I2C を呼び出してください。
-- C++17 に対応したコンパイラ。
+- v2 には C++17 が必要です。v0 (`<M5HAL.hpp>`) だけを使うコードは C++11 でも使えます。
+  ライブラリ本体も C++11 でビルドする環境 (core 2.x の Arduino IDE) では、v2 の実装は
+  空になります。
 - [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 以降。PlatformIO と
   ESP-IDF component manager は自動解決します。Arduino IDE では M5HAL と併せて
   インストールしてください。
@@ -61,7 +63,8 @@ M5HAL は M5 製品向けの HAL (ハードウェア抽象化レイヤ) です�
 M5HAL v2 は C++17 が必須です。Arduino core 2.x を使う PlatformIO
 `espressif32@6.x` の既定は gnu++11 なので、
 `build_flags = -std=gnu++17` と `build_unflags = -std=gnu++11` を追加します。
-Arduino-ESP32 3.x と Arduino IDE は既定で C++17 です。
+Arduino-ESP32 3.x は Arduino IDE でも既定で C++17 以降です。core 2.x の Arduino IDE は
+gnu++11 でビルドするため、v0 だけを使えます。
 
 次の最小 Arduino I2C 例では portable な `BusConfig` に配線を指定し、選択済み
 provider に backend の生成と初期化を任せます:
@@ -123,7 +126,7 @@ handle ではありません。既存 native object を使う場合は caller �
 
 | ヘッダ | 公開 API | 用途 |
 |---|---|---|
-| `<M5HAL.hpp>` | 既定で v0 | 既存 source との互換性 |
+| `<M5HAL.hpp>` | 既定で v0 | 既存 source との互換性 (0.1.x でビルドしたライブラリは再ビルドが必要) |
 | `<M5HAL_v0.hpp>` | `m5::hal::*` (v0) | v0 の明示選択 |
 | `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | 新しいコード |
 
@@ -142,4 +145,5 @@ handle ではありません。既存 native object を使う場合は caller �
 | build-time の挙動を設定する | [`configuration.md`](spec/design/configuration.md) |
 | bus ownership と accessor を理解する | [`bus_accessor.md`](spec/design/bus_accessor.md) |
 | backend を選択・移植する | [`variants.md`](spec/design/variants.md), [`porting guide`](spec/porting_guide/README.md) |
+| C から bus や display を使う | [`lhal_if/v2/bus/i2c.h`](src/lhal_if/v2/bus/i2c.h), [`lhal_if/v2/image/display.h`](src/lhal_if/v2/image/display.h) |
 | remote transport を使う | [`remote.md`](spec/design/remote.md) |

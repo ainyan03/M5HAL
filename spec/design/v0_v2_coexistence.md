@@ -9,7 +9,7 @@
 > **両世代が同名で定義する macro (`M5HAL_FRAMEWORK_HAS_ARDUINO` / `_FREERTOS` / `_SDL`、 `M5HAL_STATIC_MACRO_*`) は token 単位で定義を同一に保つこと。**
 
 v0 API と ESP32 implementation は互換維持のため機能変更しない。例外は配布
-library のビルド成立に必要な target 境界のみ。同一性維持の責任は v2 側の編集に
+library のビルド成立に必要な target 境界と、software bus の不具合修正 (§v0 の既知制限) のみ。同一性維持の責任は v2 側の編集に
 かかる。逸脱すると、v0 対応環境で同一 TU に両エントリを include するビルド
 (`test_coexist_include` / `v0v2_check_*`) で redefinition エラーが発生する。
 
@@ -97,13 +97,13 @@ fence テスト: native = `test_coexist_include` (gtest)、 device = `v0v2_check
 src/
   M5HAL.hpp              後方互換 shim
   M5HAL_v0.{hpp,cpp}     v0 entry
-  M5HAL_v2.{hpp,cpp}     v2 entry
+  M5HAL_v2.hpp           v2 entry
   m5_hal_config.hpp
   m5_hal/
-    hal/
-      v0/                freeze 例外ツリー
-      v2/                v2 配置規約に従う
-    variants/            v2 のみ
+    hal/v0/              freeze 例外ツリー
+    v2/                  v2 の実装 TU
+  lhal/v2/               v2 のコアと variant (v2 配置規約に従う)
+impl/lhal/v2/            v2 の実装本体 (TU 専用 .inl)
 ```
 
 ## v0 の既知制限
@@ -113,8 +113,8 @@ target 境界は追加するが、以下の API 制限は v0 を拡張せず v2 
 
 - **対応 framework**: v0 の Arduino API は arduino-esp32 専用。非 `ESP_PLATFORM` Arduino では
   v0 implementation を生成せず、v0 public entry の include も明示的に拒否する
-- **対応 chip**: v0 の platform checker が知るのは ESP32 (無印) / S2 / S3 / C3 / C6 / H2 / P4 系の当時の一覧まで。 それ以降の新 chip (C5 / C61 等) は generic fallback で動作し、 platform 固有最適化は乗らない。 新 chip の一次対応は v2 のみ。
-- **software I2C / SPI**: 複数インスタンス管理と排他制御が未整備 (単一インスタンス前提)。 v0 の機能拡張は行わず v2 で対応する。
+- **対応 chip**: v0 の platform checker が知るのは ESP32 (無印) / S2 / S3 / C3 / C5 / C6 / C61 / H2 / P4。 それ以外の chip (C2 / H4 / H21 等) は generic fallback で動作し、 platform 固有最適化は乗らない。 新 chip の一次対応は v2 のみ。
+- **software I2C / SPI**: `getBus()` は同じ `Pin` object の組に同じバスを返し、バスは最大 4 本 (超過は `OUT_OF_RESOURCE`)。 0.1.x は pin によらず 1 本を使い回し、初期化の失敗も返さなかった。 排他制御は無い。 v0 の機能拡張は行わず v2 で対応する。
 - **エラーコード**: 細分化されていない (I2C 系 + 汎用のみ)。 詳細な分類は v2 `error_t` を使う。
 
 ## v3/v4 への前方互換レイアウト

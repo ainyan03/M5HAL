@@ -42,9 +42,7 @@ concurrency:
 jobs:
   formatting-check:
     name: Formatting Check
-    # m5stack org uses its self-hosted runners; forks (no self-hosted runner)
-    # fall back to the free GitHub-hosted runner. Same action either way.
-    runs-on: ${{ github.repository_owner == 'm5stack' && fromJSON('["self-hosted", "Linux", "X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         path:
@@ -52,6 +50,7 @@ jobs:
           #  exclude: ''    # path to exclude
           - check: 'src'
           #  exclude: ''
+          - check: 'impl'
           #- check: 'test'
           #- check: 'examples'
           #  exclude: '(Fonts)' # Exclude file paths containing "Fonts"

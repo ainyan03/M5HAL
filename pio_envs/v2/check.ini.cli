@@ -1,10 +1,9 @@
 ; =============================================================================
 ; M5HAL — v2 系統 build check envs
 ;
-; <M5HAL_v2.hpp> 直接 include (= M5HALCore singleton + M5_Hal reference 変数、
-; S9a 採用後の新 API)。 espidf 環境は xtensa toolchain での Magic Static +
+; <M5HAL_v2.hpp> 直接 include (= M5HALCore singleton + M5_Hal reference 変数)。 espidf 環境は xtensa toolchain での Magic Static +
 ; ctor 副作用 + reference 変数 eager init の link / startup 挙動を build
-; check 段階で fence する用途 (実機 startup 確認は S9a 受入条件 11 で別途)。
+; check 段階で fence する用途 (実機での起動は別に確かめる)。
 ;
 ; 対応 stub: test/v2/stub/build_check_{native,arduino,espidf}.cpp
 ; 共通 API surface: test/v2/build_check/build_check.hpp

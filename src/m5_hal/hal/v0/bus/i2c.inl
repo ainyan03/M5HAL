@@ -39,9 +39,13 @@ m5::stl::expected<I2CBus*, m5::hal::error::error_t> getBus(const I2CBusConfig& c
     static bool used[kMaxBuses];
 
     for (size_t i = 0; i < kMaxBuses; ++i) {
-        // I2CBusConfig carries only the pin pair, so a key match means the
-        // already-initialized instance is fully equivalent: no re-init.
+        // Asking again for the same pins returns the same bus and sets the
+        // pins up again, as 0.1.x did on every call.
         if (used[i] && key_scl[i] == config.pin_scl && key_sda[i] == config.pin_sda) {
+            const auto err = buses[i].init(config);
+            if (err != error::error_t::OK) {
+                return m5::stl::make_unexpected(err);
+            }
             return &buses[i];
         }
     }

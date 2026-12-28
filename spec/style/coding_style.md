@@ -18,7 +18,7 @@ M5HAL v2 のコード記述に関する規約をまとめる。 全体構造は 
 
 ## namespace 運用
 
-- すべての公開シンボルは `m5::hal::` 配下に配置する
+- 利用者へは `m5::hal::` 配下の名前で公開する。v2 の実体は `lhal::v2` に定義し、`m5::hal::v2` から見せる
 - ディレクトリ階層と namespace 階層を一致させる (詳細は [../reference/directory-layout.md](../reference/directory-layout.md) を参照)
 - ライブラリ内部のコードでは **フルパス記述を基本** とする
 - 利用者向けに `using namespace m5::hal;` の使用は非推奨とする
@@ -29,10 +29,10 @@ M5HAL v2 のコード記述に関する規約をまとめる。 全体構造は 
 C++17 **nested namespace specifier** で宣言する:
 
 ```cpp
-namespace m5::variants::frameworks::software::hal::v2::i2c {
-using namespace ::m5::hal::v2;  // resolve unqualified types::/bus:: refs
+namespace lhal::v2::variants::frameworks::software::hal::i2c {
+using namespace ::lhal::v2;  // resolve unqualified types::/bus:: refs
 ...
-}  // namespace m5::variants::frameworks::software::hal::v2::i2c
+}  // namespace lhal::v2::variants::frameworks::software::hal::i2c
 ```
 
 - 旧来の `namespace m5 { namespace ... { ... } }` の入れ子は使わない
@@ -153,13 +153,13 @@ RAII 型:
 
 ### .hpp / .inl の分離基準
 
-`.inl` は `src/M5HAL_v2*.cpp` の 4 TU (`M5HAL_v2.cpp` コア / `M5HAL_v2_peripherals.cpp` ローカルペリフェラル・variant / `M5HAL_v2_bytecode.cpp` / `M5HAL_v2_remote.cpp`) のうち担当する 1 TU (variant 側は各 `hal.inl` hub 経由) から**1 回だけコンパイル**される実装ファイルであり、ヘッダに実装を置くことは「全 includer での再コンパイル + inline 展開」を意味する。基準:
+`.inl` は `src/m5_hal/v2/*.cpp` の 4 TU (`core.cpp` コア / `peripherals.cpp` ローカルペリフェラル・variant / `bytecode.cpp` / `remote.cpp`) のうち担当する 1 TU (variant 側は各 `hal.inl` hub 経由) から**1 回だけコンパイル**される実装ファイルであり、ヘッダに実装を置くことは「全 includer での再コンパイル + inline 展開」を意味する。基準:
 
 - **`.hpp` に置いてよい実装**: ①テンプレート本体 (定義可視性が必要) ②おおむね 10 行以下の
   trivial なアクセサ・constexpr ヘルパ ③inline 化に性能上の実利がある明示的なホットパス
   (例: GPIO レジスタ直叩き層)
 - **それ以外の関数本体は `.inl` へ**。`.inl` 側の定義は非 `inline` (担当 TU で 1 回だけコンパイルする前提)
-- **新設 `.inl` は担当する `M5HAL_v2*.cpp` (または該当 variant の `hal.inl`) への include 登録が必須**
+- **新設 `.inl` は担当する `src/m5_hal/v2/*.cpp` (または該当 variant の `hal.inl`) への include 登録が必須**
   (登録漏れはリンクエラーになる)
 - 後方互換の forwarding ヘッダは作らない。ファイル移動時は includer を全書き換えする
 
@@ -217,15 +217,15 @@ variant 機構の実装に関する規則。 全体像は [../design/variants.md
 
 ### variant 名前空間
 
-- variant の**公開provider symbol** (`Bus_<variant>` / `makePortableBackend_<variant>`、gpio の `Port_<variant>` 等) は `m5::hal::v2::<kind>` 直下に variant suffix 付きで定義する。native policy は同じ namespace の `NativeProvider<Policy>` を明示特殊化する。facade bus kindの公開`BusConfig`はsuffix無しのportable型である ([../design/variants.md](../design/variants.md) §offer 要件。ディレクトリ階層1:1規約の明示的例外 — [../architecture.md](../architecture.md) §namespaceと配置)
-- variant の**内部構造** (service 群・レジスタ層・固有ユーティリティ) は `m5::variants::{frameworks,platforms}::<name>[::<chip>]::hal::v2::*` 配下でディレクトリ階層と一致させる (例: `software/hal/i2c/i2c.hpp` の detail 群は `m5::variants::frameworks::software::hal::v2::i2c::detail::*`)
-- **`m5::hal::v2::<kind>` namespace 内** (= variant 公開型の定義場所) では `::m5::hal::v2::` を省略し、 親・sibling namespace を短い相対名で参照する (`result_t<T>` / `bus::IAccessor` / `data::Source` / `types::backend_kind_t` 等)。 ただし **`detail::`** は sibling kind の `detail` namespace が include 経由で見えて曖昧になるため、 `::m5::hal::v2::detail::` のフル修飾を維持する
-- **`m5::variants::...` namespace 内** (= variant 内部構造) では `::m5::hal::v2::` は名前探索の経路にないためフル修飾が必要。 `using namespace ::m5::hal::v2;` を置いて省略することもできる
+- variant の**公開provider symbol** (`Bus_<variant>` / `makePortableBackend_<variant>`、gpio の `Port_<variant>` 等) は `lhal::v2::<kind>` 直下に variant suffix 付きで定義する。native policy は同じ namespace の `NativeProvider<Policy>` を明示特殊化する。facade bus kindの公開`BusConfig`はsuffix無しのportable型である ([../design/variants.md](../design/variants.md) §offer 要件。ディレクトリ階層1:1規約の明示的例外 — [../architecture.md](../architecture.md) §namespaceと配置)
+- variant の**内部構造** (service 群・レジスタ層・固有ユーティリティ) は `lhal::v2::variants::{frameworks,platforms}::<name>[::<chip>]::hal::*` 配下でディレクトリ階層と一致させる (例: `software/hal/i2c/i2c.hpp` の detail 群は `lhal::v2::variants::frameworks::software::hal::i2c::detail::*`)
+- **`lhal::v2::<kind>` namespace 内** (= variant 公開型の定義場所) では `::lhal::v2::` を省略し、 親・sibling namespace を短い相対名で参照する (`result_t<T>` / `bus::IAccessor` / `data::Source` / `types::backend_kind_t` 等)。 ただし **`detail::`** は sibling kind の `detail` namespace が include 経由で見えて曖昧になるため、 `::lhal::v2::detail::` のフル修飾を維持する
+- **`lhal::v2::variants::...` namespace 内** (= variant 内部構造) では、`hal`・kind 名が内側の namespace に当たるため `::lhal::v2::` からフル修飾する。 `using namespace ::lhal::v2;` を置いて省略することもできる
 - 勝者バインドの alias / wrapper 生成は `_macro/offer_kind.inl` (offer_all.inl の per-kind 展開) のみで行う (`using namespace` 注入は runtime kind 限定)
 
 ## アサーション・ロギング
 
-- **contract 違反**は `M5HAL_ASSERT(cond, fmt, ...)` で検出する (`hal/v2/assert.hpp`)。 fmt は printf 形式。 debug (NDEBUG 未定義) は診断出力 + abort、 release (NDEBUG) は cond を評価せず no-op (= UB 流儀、 [../design/gpio.md](../design/gpio.md) §契約ベース)。 recoverable なエラーは `expected` で返し、 assert と使い分ける
+- **contract 違反**は `M5HAL_ASSERT(cond, fmt, ...)` で検出する (`src/lhal/v2/hal/assert.hpp`)。 fmt は printf 形式。 debug (NDEBUG 未定義) は診断出力 + abort、 release (NDEBUG) は cond を評価せず no-op (= UB 流儀、 [../design/gpio.md](../design/gpio.md) §契約ベース)。 recoverable なエラーは `expected` で返し、 assert と使い分ける
 - assert の出力は **log level 非依存** (黙って死なせない)。 format は M5Utility の M5_LIB_LOG を踏襲 (`[A][file:line] func(): msg`、 native の gtest death test は stderr にマッチ)。
 - v2 の運用ログには `M5HAL_LOGE` / `M5HAL_LOGW` / `M5HAL_LOGI` / `M5HAL_LOGD` / `M5HAL_LOGV` を使う。タグには機能名を付ける。利用者向けの表示とログの契約は [console と log](../design/console_log.md) を参照。
 
@@ -332,4 +332,4 @@ Doxyfile は現行未導入 (整備は公式PR前のタスク)。導入する生
 
 - `JAVADOC_AUTOBRIEF = NO` — 明示的に `@brief` を要求
 - `EXTRACT_PRIVATE = NO` / `EXTRACT_STATIC = NO` — 公開 API のみを生成 doc に出す
-- `INPUT` は `src/m5_hal/hal/v2/` および公開 variant 群に限定 (`_macro/` 等のメタは除外)
+- `INPUT` は `src/lhal/v2/hal/` および公開 variant 群に限定 (`_macro/` 等のメタは除外)

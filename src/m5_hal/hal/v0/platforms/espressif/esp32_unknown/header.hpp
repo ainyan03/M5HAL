@@ -3,7 +3,7 @@
 #define M5_HAL_PLATFORMS_ESPRESSIF_ESP32_UNKNOWN_HEADER_HPP
 
 // Generic fallback for any ESP32-family chip the v0 platform_checker does not
-// name explicitly (e.g. esp32s2 / esp32c2 / esp32c5 / esp32c61 and future
+// name explicitly (e.g. esp32c2 / esp32h4 / esp32h21 and future
 // SoCs). v0's per-chip directories are identical boilerplate that all route to
 // the shared esp32 gpio implementation, so an unrecognized chip routes here and
 // compiles the same way. Mirrors the v2 platform variant, which is already

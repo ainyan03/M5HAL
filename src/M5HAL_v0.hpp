@@ -53,9 +53,8 @@
 #if M5HAL_FRAMEWORK_HAS_ARDUINO
 #include "./m5_hal/hal/v0/frameworks/arduino/header.hpp"
 
-// If no specific target platform is identified, inject the
-// Arduino-backed implementation into the v0 namespace.
-#if 1  // M5HAL_TARGET_PLATFORM_NUMBER == 0
+// Whenever Arduino is available, its implementation is the one exposed in
+// the v0 namespace, also on known platforms (same as 0.1.x).
 namespace m5 {
 namespace hal {
 M5HAL_INLINE_V0 namespace v0 {
@@ -63,7 +62,6 @@ using namespace frameworks::arduino;
 }
 }  // namespace hal
 }  // namespace m5
-#endif
 
 #elif M5HAL_TARGET_PLATFORM_NUMBER != 0
 

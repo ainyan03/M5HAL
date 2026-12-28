@@ -25,8 +25,9 @@ struct SPIBusConfig : public BusConfig {
     union {
         // 10 entries: must cover every named member below (clk, dc, mosi,
         // miso, d2..d7); a shorter array silently drops the tail from
-        // pins[]-based iteration.
-        interface::gpio::Pin* pins[10];
+        // pins[]-based iteration. Null by default: getBus() compares all of
+        // them, so an unset pin must not hold a random value.
+        interface::gpio::Pin* pins[10] = {};
         struct {
             interface::gpio::Pin* pin_clk;
             interface::gpio::Pin* pin_dc;

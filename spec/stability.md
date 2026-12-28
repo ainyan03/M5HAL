@@ -34,10 +34,9 @@ M5HAL の各 API がどこまで変わりうるかを宣言する。 **段は sp
 | `experimental` → `unstable` | 同一 kind に**異なる実装機構で 2 実装以上**。 実装機構は HW ペリフェラル / software bit-bang / host OS / remote proxy で数える (arduino と espidf はどちらも同じ ESP32 HW ペリフェラルを使うため 1 系統と数える) |
 | `unstable` → `stable` | 明示的判断。 実機検証と protocol テストが揃い、 かつ契約に現れる最適化に実測の裏付けがあること |
 
-**`1.x` における `stable` 宣言の性質**: `1.x` は移行期メジャーで semver の主体は v0 である
-([goals.md](goals.md) §呼称と版数)。 v2 API を壊しても semver 上は破壊的変更にならない。 したがって
-`1.x` 途中の `stable` 宣言は **semver が強制しないのに自ら課す約束**である。 `stable` からの降格は
-semver イベントではなく信頼の毀損にあたるため、 昇格は慎重に行う。
+**既定が v0 の間の `stable` 宣言**: `<M5HAL.hpp>` の既定が v0 の間、 v2 は明示的に選ぶ API であり、
+`2.x` の開発期間中は非互換変更が入り得る ([goals.md](goals.md) §互換性契約)。 その間の `stable` 宣言は、
+既定の切替を待たずに自ら課す約束である。 `stable` からの降格は信頼の毀損にあたるため、 昇格は慎重に行う。
 
 ## 現在の段
 

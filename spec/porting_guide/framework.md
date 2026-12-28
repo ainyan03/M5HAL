@@ -15,15 +15,24 @@ SPI バックエンドを例に、framework variant を M5HAL に追加する全
 I2C / UART / I2S / PDM も同じパターンに従う。HAL kindとchip capabilityの追加手順は
 §14と§15に示す。
 
+v2 の実体は namespace `lhal::v2` にあり、`m5::hal::v2` はそれを公開する窓口である。variant の定義は必ず
+`lhal::v2` 側へ書く (`m5::hal::v2` 内に書くと別の namespace になり、選択機構から見えない)。検出・申告・
+選択の内部マクロも `LHAL_` で始まる。`M5HAL_V2_SELECTED_VARIANT_<KIND>` 等は利用者向けの別名である。
+
+`src/lhal/`・`impl/lhal/`・`src/lhal_if/` は LovyanHAL から同期する領域なので、この領域の変更は
+LovyanHAL 側で行う。
+
 ## 1. ディレクトリを作る
 
 ```
-src/m5_hal/variants/frameworks/<name>/
+src/lhal/v2/variants/frameworks/<name>/
   _offer.hpp              capability 自己申告 (マクロ宣言のみ)
   hal.hpp                 per-kind hub (kind 別ヘッダを include)
-  hal.inl                 per-kind 実装 hub (kind 別 .inl を include)
   hal/spi/
     spi.hpp               Bus_<name> + portable factory + optional NativeProvider
+impl/lhal/v2/variants/frameworks/<name>/
+  hal.inl                 per-kind 実装 hub (kind 別 .inl を include)
+  hal/spi/
     spi.inl               init / closeBackend / beginOperation / endOperation / transfer の実装
 ```
 
@@ -47,42 +56,42 @@ src/m5_hal/variants/frameworks/<name>/
 ```cpp
 // clang-format off
 
-#define M5HAL_VARIANT_CURRENT_ALIAS_   myfw
-#define M5HAL_VARIANT_CURRENT_BASE_NS_ variants::frameworks::myfw
-#define M5HAL_VARIANT_CURRENT_ID_      M5HAL_V2_VARIANT_ID_FRAMEWORK_MYFW
+#define LHAL_VARIANT_CURRENT_ALIAS_   myfw
+#define LHAL_VARIANT_CURRENT_BASE_NS_ variants::frameworks::myfw
+#define LHAL_VARIANT_CURRENT_ID_      LHAL_V2_VARIANT_ID_FRAMEWORK_MYFW
 
-#define M5HAL_VARIANT_CURRENT_HAS_HAL_SPI_ 1
+#define LHAL_VARIANT_CURRENT_HAS_HAL_SPI_ 1
 
 // clang-format on
 ```
 
 - `ALIAS_` — provider symbolのsuffixに使う短縮名 (`Bus_myfw`, `makePortableBackend_myfw`)
-- `BASE_NS_` — `m5::` からの相対 namespace (層名 `hal` は含めない)
+- `BASE_NS_` — `lhal::v2::` からの相対 namespace (層名 `hal` は含めない)
 - `ID_` — `variants/ids.hpp` に登録する variant ID 定数
 - `HAS_HAL_<KIND>_` — 提供する kind を 1 つずつ申告。未完成の kind は申告しない
 
 ## 3. variant ID を登録する
 
-`src/m5_hal/variants/ids.hpp` を編集:
+`src/lhal/v2/variants/ids.hpp` を編集:
 
 1. `#define` レジストリに追加 (framework レンジ 1〜49、append-only):
    ```cpp
-   #define M5HAL_V2_VARIANT_ID_FRAMEWORK_MYFW 8
+   #define LHAL_V2_VARIANT_ID_FRAMEWORK_MYFW 8
    ```
-2. X-macro リスト `M5HAL_V2_VARIANT_ID_LIST_` に同位置で追加:
+2. X-macro リスト `LHAL_V2_VARIANT_ID_LIST_` に同位置で追加:
    ```cpp
-   X(FRAMEWORK_MYFW, 8)
+   X(FRAMEWORK_MYFW)
    ```
 
 値は既存の末尾 + 1。**一度公開した値は以後変更不可** (改番・再利用禁止)。
 
 ## 4. framework 検出を追加する
 
-`src/m5_hal/variants/frameworks/_checker.hpp` に検出マクロを追加:
+`src/lhal/v2/variants/frameworks/_checker.hpp` に検出マクロを追加:
 
 ```cpp
 #if defined(MYFW_SDK_VERSION)
-#define M5HAL_FRAMEWORK_HAS_MYFW 1
+#define LHAL_FRAMEWORK_HAS_MYFW 1
 #endif
 ```
 
@@ -95,28 +104,28 @@ SDK 固有のプリプロセッサマクロで判定する。
 
 ```cpp
 // -- myfw framework ---
-#if M5HAL_FRAMEWORK_HAS_MYFW
-#include "./m5_hal/variants/frameworks/myfw/hal.hpp"
-#include "./m5_hal/variants/frameworks/myfw/_offer.hpp"
-#include "./m5_hal/_macro/offer_all.inl"
+#if LHAL_FRAMEWORK_HAS_MYFW
+#include "./lhal/v2/variants/frameworks/myfw/hal.hpp"
+#include "./lhal/v2/variants/frameworks/myfw/_offer.hpp"
+#include "./lhal/v2/_macro/offer_all.inl"
 #endif
 ```
 
-実装が `.inl` を持つ場合は `src/M5HAL_v2_peripherals.cpp` にも:
+実装が `.inl` を持つ場合は `src/m5_hal/v2/peripherals.cpp` にも:
 
 ```cpp
-#if M5HAL_FRAMEWORK_HAS_MYFW
-#include "./m5_hal/variants/frameworks/myfw/hal.inl"
+#if LHAL_FRAMEWORK_HAS_MYFW
+#include "../../../impl/lhal/v2/variants/frameworks/myfw/hal.inl"
 #endif
 ```
 
 ## 6. offer_all.inl の #elif チェーンに追加
 
-`src/m5_hal/_macro/offer_all.inl` の各 kind ブロックの `#elif` チェーンに 1 行追加:
+`src/lhal/v2/_macro/offer_all.inl` の各 kind ブロックの `#elif` チェーンに 1 行追加:
 
 ```cpp
-#elif M5HAL_VARIANT_CURRENT_ID_ == M5HAL_V2_VARIANT_ID_FRAMEWORK_MYFW
-#define M5HAL_V2_SELECTED_VARIANT_SPI M5HAL_V2_VARIANT_ID_FRAMEWORK_MYFW
+#elif LHAL_VARIANT_CURRENT_ID_ == LHAL_V2_VARIANT_ID_FRAMEWORK_MYFW
+#define LHAL_V2_SELECTED_VARIANT_SPI LHAL_V2_VARIANT_ID_FRAMEWORK_MYFW
 ```
 
 漏れはチェーン末尾の `#error` で検出される。
@@ -127,19 +136,19 @@ out-of-tree IDとしては使用できない。
 
 ## 7. portable provider と Bus を実装する
 
-variant のヘッダは `namespace m5::hal::v2::spi { ... }` 内に定義する。
+variant のヘッダは `namespace lhal::v2::spi { ... }` 内に定義する。
 C++ の名前探索が enclosing namespace を辿るため、sibling / 親 namespace の型は
 短い相対名で参照できる:
 
 | 完全修飾名 | 省略形 | 解決経路 |
 |---|---|---|
-| `::m5::hal::v2::result_t<T>` | `result_t<T>` | 親 namespace |
-| `::m5::hal::v2::bus::IAccessor` | `bus::IAccessor` | sibling |
-| `::m5::hal::v2::data::Source` | `data::Source` | sibling |
-| `::m5::hal::v2::spi::MasterAccessConfig` | `MasterAccessConfig` | 同 namespace |
-| `::m5::hal::v2::spi::TransferDesc` | `TransferDesc` | 同 namespace |
-| `::m5::hal::v2::bus::TransferTotals` | `bus::TransferTotals` | sibling |
-| `::m5::hal::v2::types::backend_kind_t` | `types::backend_kind_t` | sibling |
+| `::lhal::v2::result_t<T>` | `result_t<T>` | 親 namespace |
+| `::lhal::v2::bus::IAccessor` | `bus::IAccessor` | sibling |
+| `::lhal::v2::data::Source` | `data::Source` | sibling |
+| `::lhal::v2::spi::MasterAccessConfig` | `MasterAccessConfig` | 同 namespace |
+| `::lhal::v2::spi::TransferDesc` | `TransferDesc` | 同 namespace |
+| `::lhal::v2::bus::TransferTotals` | `bus::TransferTotals` | sibling |
+| `::lhal::v2::types::backend_kind_t` | `types::backend_kind_t` | sibling |
 
 以下のコード例はすべてこの省略形で書く。
 
@@ -355,9 +364,9 @@ DMA 転送する場合は、peek/reserve で得た span を DMA バッファに�
 static assertion を追加する:
 
 ```cpp
-#if M5HAL_FRAMEWORK_HAS_MYFW
-static_assert(sizeof(m5::hal::v2::spi::Bus_myfw) > 0, "Bus_myfw reachable");
-static_assert(sizeof(m5::hal::v2::spi::BusConfig) > 0, "portable BusConfig reachable");
+#if LHAL_FRAMEWORK_HAS_MYFW
+static_assert(sizeof(lhal::v2::spi::Bus_myfw) > 0, "Bus_myfw reachable");
+static_assert(sizeof(lhal::v2::spi::BusConfig) > 0, "portable BusConfig reachable");
 #endif
 ```
 
@@ -372,11 +381,11 @@ variant 追加の最低限の検証:
 
 ## 14. HAL kind を追加する
 
-1. `src/m5_hal/hal/v2/<kind>/<kind>.hpp`（必要なら`.inl`）で共通抽象とconfig / accessor / descを定義する
+1. `src/lhal/v2/hal/<kind>/<kind>.hpp`（必要なら`.inl`）で共通抽象とconfig / accessor / descを定義する
 2. bus kindでは`types::BusKind`へkind tagを追加し、`BusConfig` / `AccessConfig`派生のctorでそのtagを設定する
-3. `M5HAL_v2.hpp` / `M5HAL_v2_peripherals.cpp`に共通header / implをincludeする（コア基盤のみ`M5HAL_v2.cpp`）
+3. `M5HAL_v2.hpp` / `src/m5_hal/v2/peripherals.cpp`に共通header / implをincludeする（コア基盤のみ`src/m5_hal/v2/core.cpp`）
 4. `_macro/offer_all.inl`へ新kindのディスパッチブロックを追加する。HASゲート、
-   `M5HAL_OFFER_KIND_NS_`、platform束縛ガード、`M5HAL_V2_SELECTED_VARIANT_<KIND>`チェーン、
+   `LHAL_OFFER_KIND_NS_`、platform束縛ガード、`LHAL_V2_SELECTED_VARIANT_<KIND>`チェーン、
    `offer_kind.inl`のincludeを既存kindと同形にする。`M5HAL_v2.hpp`のscan後NONE補完も追加する
 5. 具象が揃ったvariantだけ`_offer.hpp`で新kindを申告する。stubがfallbackを担う場合はstub具象も同時に用意する
 6. native build_checkと最低1つのAPI-level unit testを追加する
@@ -391,7 +400,7 @@ chip capabilityは、HAL kindの勝者選択とは独立したチップ固有ユ
 HAL kind申告には載せず、platform headerから公開namespaceへのnamed `using`で明示公開する。
 
 1. platform variant内の適切な`hal/<area>/`に型を置く
-2. platform headerが常にincludeされる経路で、`m5::hal::v2::<area>`へnamed `using`を追加する
+2. platform headerが常にincludeされる経路で、`lhal::v2::<area>`へnamed `using`を追加する
 3. `test/v2/build_check/build_check.hpp`で公開名からの到達をcompile fenceに入れる
 4. `spec/design/<area>.md`へ、chip capabilityとする理由、対象chip、no-op条件、検証範囲を書く
 
@@ -399,11 +408,11 @@ HAL kind申告には載せず、platform headerから公開namespaceへのnamed 
 
 framework variant追加の完了判定は本チェックリストを正本とする。
 
-- [ ] `variants/frameworks/<name>/`に`_offer.hpp`、`hal.hpp`、必要なら`hal.inl`とkind実装を配置した (§1)
-- [ ] `_checker.hpp`へ`M5HAL_FRAMEWORK_HAS_<NAME>`を追加し、利用者設定ならconfigurationにも登録した (§4)
+- [ ] `src/lhal/v2/variants/frameworks/<name>/`に`_offer.hpp`と`hal.hpp`、必要なら`impl/`側に`hal.inl`とkind実装を配置した (§1)
+- [ ] `_checker.hpp`へ`LHAL_FRAMEWORK_HAS_<NAME>`を追加し、利用者設定ならconfigurationにも登録した (§4)
 - [ ] `variants/ids.hpp`のframeworkレンジ末尾へ名前付きIDとX-macro entryをappendした (§3)
 - [ ] `_offer.hpp`でalias、base namespace、ID、完成済みkindだけを申告した (§2)
-- [ ] `M5HAL_v2.hpp`の意図したscan位置と、必要なら`M5HAL_v2_peripherals.cpp`へincludeを追加した (§5)
+- [ ] `M5HAL_v2.hpp`の意図したscan位置と、必要なら`src/m5_hal/v2/peripherals.cpp`へincludeを追加した (§5)
 - [ ] `offer_all.inl`の全selected-marker chainへIDを追加した (§6)
 - [ ] portable `IBusConfig`を受ける`makePortableBackend_<name>`を実装した (§7.1, §7.3)
 - [ ] `Bus_<name>`はprotected `*Backend` virtualを実装し、public checked入口をoverrideしていない (§7.2, §8)

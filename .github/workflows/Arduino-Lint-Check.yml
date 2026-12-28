@@ -1,9 +1,9 @@
 name: Arduino Lint Check
 on:
   push:
-    branches: [ master, main ]
+    branches: [ master, main, v2 ]
   pull_request:
-    branches: [ master, main ]
+    branches: [ master, main, v2 ]
   workflow_dispatch:
 
 defaults:
@@ -17,9 +17,7 @@ concurrency:
 jobs:
   lint:
     name: Lint Check
-    # m5stack org uses its self-hosted runners; forks (no self-hosted runner)
-    # fall back to the free GitHub-hosted runner. Same action either way.
-    runs-on: ${{ github.repository_owner == 'm5stack' && fromJSON('["self-hosted", "Linux", "X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/arduino-lint-action@v2

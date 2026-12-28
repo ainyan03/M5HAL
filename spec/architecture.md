@@ -39,7 +39,7 @@ M5HAL v2 API の全体構造と設計原則を示す。 個別の設計は [desi
 hal           外界との入出力資源 (I2C, SPI, UART, GPIO 等) と
               実行環境設備 (time, mutex = runtime kind)                  → m5::hal::*
 core          ハードウェア非依存の基盤 (error, span, chunk, source, sink)  → m5::core::*         (予約層、 現行リリース未実装)
-variants      層を横断するメタ機構                                        → m5::variants::*
+variants      層を横断するメタ機構                                        → lhal::v2::variants::*
 ```
 
 - `core` は他層へ依存しない
@@ -99,7 +99,7 @@ namespace-scope initializer や他ライブラリの global ctor から触る場
 - core (予約層) は `m5::*` 直下の別 namespace に置く
 - cross-cuttingな型もAPI世代に属する間は`m5::hal::vN::*`配下に置く。現行`error_t`は
   `m5::hal::v2::error::*`で、世代非依存の`m5::hal::*`直下へはまだ置かない
-- variant 機構は `m5::variants::*` に置く
+- v2 の実体は `lhal::v2::*` に定義し、`m5::hal::v2::*` から公開する。variant 機構は `lhal::v2::variants::*` に置く
 - ライブラリは global な短縮 namespace alias `m5hal` を定義しない。例や利用コードで使う場合は
   `namespace m5hal = m5::hal::v2;` のように caller 自身のスコープで定義する。取り消しにくい global 名を
   公式 API として予約せず、世代の既定切替は inline namespace の仕組みに委ねる

@@ -114,7 +114,7 @@
 | framework variant | framework variant | arduino / espidf / software 等 |
 | platform variant | platform variant | esp32 / esp32s3 等 |
 | 抽象階層 | abstract layer | `m5::hal::v2::` |
-| 具象階層 | concrete layer | `m5::variants::frameworks::*` |
+| 具象階層 | concrete layer | `lhal::v2::variants::frameworks::*` |
 | 勝者バインド (winner alias) | winner binding via type aliases (runtime kind のみ `using namespace`) | `_macro/offer_all.inl` |
 | capability 申告 | capability declaration | `_offer.hpp` |
 | re-include 前提 | re-includable | `*.inl` の意 |

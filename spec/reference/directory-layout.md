@@ -8,21 +8,22 @@ M5HALの物理tree、配置規約、include先の検索台帳を示す。variant
 
 ## version 階層
 
-`src/m5_hal/hal/` 配下は `v0/` と `v2/` の 2 sub directory を持つ。
+v0 は `src/m5_hal/hal/v0/`、v2 は `src/lhal/v2/` に置く。
 
 - `src/m5_hal/hal/v0/` ⇔ `m5::hal::v0::*`
-- `src/m5_hal/hal/v2/` ⇔ `m5::hal::v2::*`
+- `src/lhal/v2/hal/` ⇔ `lhal::v2::*` (利用者には `m5::hal::v2::*` として見える)
+- `src/lhal/v2/variants/` ⇔ `lhal::v2::variants::*`
 
-`hal/v0/` は freeze 例外とし、 v2 側の配置規約は適用しない。 `variants/` 配下は v2 用のみとする。
+`hal/v0/` は freeze 例外とし、 v2 側の配置規約は適用しない。
 `hal/v0/` 内に残る TODO コメントは、 取り込み元との差分を小さく保つため現行 v2 作業のタスク対象外として扱い、 コメント形式の整備目的だけでは書き換えない。
 
 ### 適用範囲
 
 | 対象 | 版の持ち方 | 備考 |
 |---|---|---|
-| `src/m5_hal/hal/` | `hal/v0/`, `hal/v2/` | namespace と対応 |
-| `src/m5_hal/variants/` | 版ディレクトリを持たない | variant 機構は v2 用 |
-| `src/M5HAL_{v0,v2}.{hpp,cpp}` | ファイル名 suffix | entry を版別に分離 |
+| `src/m5_hal/` | `hal/v0/`, `v2/` | `hal/v0/` は v0 実装、`v2/` は v2 の実装 TU |
+| `src/lhal/`, `impl/lhal/` | `v2/` | v2 コアと variant。LovyanHAL から同期する領域 |
+| `src/M5HAL_v0.{hpp,cpp}`, `src/M5HAL_v2.hpp` | ファイル名 suffix | entry を版別に分離 |
 | `examples/` | `examples/v2/` | サンプルを版別管理。 単独で完結する教材だけを置く。 `Test/build_test/` は公開 API の compile fixture (`BuildTest.cpp`) を持つ Arduino sketch で、 PlatformIO・ESP-IDF の build check も同じ file を compile する |
 | `test/` | `test/v0/`, `test/v2/` | 検証を版別管理。 `build_check/` は native・stub・ESP-IDF build check が共有する API surface check (`build_check.hpp`)、`native/` は host test、 `embedded/` は実機で PASS/FAIL を判定する test |
 | `docs/` | Doxygen 用に予約 (現行未作成) | Markdown 仕様書の置き場には使わない |
@@ -96,9 +97,9 @@ impl/
 
 ## 規約
 
-1. `src/m5_hal/hal/` 配下は `m5::hal::*` と厳密に対応させる
-2. `src/m5_hal/variants/` 配下は、下記のprovider公開symbolを除き`m5::variants::*`と対応させる
-3. ライブラリルート `src/m5_hal/` は `m5` ルートに対応する例外とする
+1. `src/lhal/v2/hal/` 配下は `lhal::v2::*` と対応させる (層名 `hal` は namespace に現れない)
+2. `src/lhal/v2/variants/` 配下は、下記のprovider公開symbolを除き`lhal::v2::variants::*`と対応させる
+3. `src/m5_hal/v2/` は実装 TU だけを置き、namespace と対応しない例外とする
 4. `_macro/`, `_checker.hpp`, `_offer.hpp` などのメタ要素は namespace 非対応の例外とする。
    variant 横断の共有実装 (FreeRTOS OS プリミティブ、 BSD socket TCP) は `variants/frameworks/`
    配下に独立 variant として配置する (`freertos/`, `bsd/`)
@@ -111,14 +112,17 @@ impl/
 
 | マニフェスト | エコシステム | examples | 除外する主なもの |
 |---|---|---|---|
-| `idf_component.yml` (`files.exclude`) | ESP-IDF Component Registry | **除外** | docs / examples / test / pio_envs / scripts / .github / boards / platformio.ini / library.json / library.properties |
-| `library.json` (`export.exclude`) | PlatformIO Registry | **残す** | test / pio_envs / scripts / .github / platformio.ini / idf_component.yml |
+| `idf_component.yml` (`files.exclude`) | ESP-IDF Component Registry | **除外** | docs / examples / test / pio_envs / scripts / .github / boards / platformio.ini / library.json / library.properties / .upstream-sync.json / sdkconfig.defaults |
+| `library.json` (`export.exclude`) | PlatformIO Registry | **残す** | test / pio_envs / scripts / .github / platformio.ini / idf_component.yml / .upstream-sync.json / sdkconfig.defaults |
 
 **spec/ を残す理由**: レジストリ経由の利用者が README から仕様文書へ辿れるようにする (除外するとパッケージ内のリンクが行き止まりになる)。 `spec/` は確定仕様のみを置く公開文書ツリーであり、 開発専用物ではない。
 
 **examples を非対称にする理由**: Arduino / PlatformIO では examples がライブラリ体験の一部 (Arduino IDE の File > Examples、 ライブラリマネージャ) なのでパッケージに残す。 ESP-IDF コンポーネントは純粋なビルド対象ソースで examples をビルド・消費しないため除外して lean に保つ (公式 m5stack/M5HAL の `idf_component.yml` も examples を除外している)。 `idf_component.yml` は公式の除外リストをベースに M5HAL 固有の開発ディレクトリ (`pio_envs` / `platformio.ini`) を足して発展させたもの。
 
 `library.json` は **JSON のためファイル内にコメントを書けない**。 除外方針の根拠は本節を正本とする (`idf_component.yml` 側にも本節を指すコメントを置く)。
+
+`library.properties` の `dot_a_linkage=true` は外さない。 Arduino は既定で library の全 object を直接リンクするため、
+v0 だけを使う sketch にも v2 の実体と静的初期化が入る。 archive 経由なら参照した object だけがリンクされる。
 
 ## `hal/<kind>` のパターン
 
@@ -140,25 +144,27 @@ variant の内部構造 (`_offer.hpp` + `hal.hpp` + `hal.inl` の hub 構成) �
 [../design/variants.md](../design/variants.md) §variant 内部の構造 が正本。
 ここでは配置・namespace 面の規約だけ補足する。
 
-- provider公開symbolは物理的にはvariant配下に置き、`m5::hal::v2::<kind>`へ定義する。対象symbolと
+- provider公開symbolは物理的にはvariant配下に置き、`lhal::v2::<kind>`へ定義する。対象symbolと
   選択規則は[../design/variants.md](../design/variants.md) §offer 要件 (facade bus kind)が正本
-- `m5::hal::v2::<kind>` 内 (公開型の定義場所) では `::m5::hal::v2::` を省略し相対名で書く (`result_t<T>` / `bus::IAccessor` 等)。 ただし `detail::` は sibling kind の同名 namespace と曖昧になるためフル修飾を維持する
-- provider-privateな内部構造は`m5::variants::...`へ置く。このnamespaceでは`::m5::hal::v2::`が
-  探索経路にないためフル修飾が必要。`using namespace ::m5::hal::v2;`で省略も可
+- `lhal::v2::<kind>` 内 (公開型の定義場所) では `::lhal::v2::` を省略し相対名で書く (`result_t<T>` / `bus::IAccessor` 等)。 ただし `detail::` は sibling kind の同名 namespace と曖昧になるためフル修飾を維持する
+- provider-privateな内部構造は`lhal::v2::variants::...`へ置く。ここでは`hal`・kind名が内側のnamespaceに
+  当たるため`::lhal::v2::`からフル修飾する。`using namespace ::lhal::v2;`で省略も可
 
 ## include 形式
 
 - 同一ライブラリ内はダブルクォート + 相対パスを使う
 - search path 前提の絶対パス的記述は避ける
-- 公開エントリからは `./m5_hal/...` の明示パスを許容する
+- 公開エントリからは `./lhal/...`・`./m5_hal/...` の明示パスを許容する
 
 ## 検出機構
 
 詳細は [../design/variants.md](../design/variants.md) §走査順 (`M5HAL_v2.hpp` 内) を参照。
 検索入口は以下の2ファイルとする。
 
-- `src/m5_hal/variants/frameworks/_checker.hpp` — `M5HAL_FRAMEWORK_HAS_<NAME>` 系
-- `src/m5_hal/variants/platforms/_checker.hpp` — `M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID` / `M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH` の検出 (識別番号の正本は `variants/ids.hpp`。 無印は変更不可の v0 が所有)
+- `src/lhal/v2/variants/frameworks/_checker.hpp` — `LHAL_FRAMEWORK_HAS_<NAME>` 系
+- `src/lhal/v2/variants/platforms/_checker.hpp` — `LHAL_V2_DETECTED_PLATFORM_VARIANT_ID` / `LHAL_V2_DETECTED_PLATFORM_VARIANT_PATH` の検出 (識別番号の正本は `variants/ids.hpp`。 無印は変更不可の v0 が所有)
+
+利用者向けの別名 (`M5HAL_FRAMEWORK_HAS_*`・`M5HAL_V2_*`) は `src/m5_hal_config.hpp` が提供する。
 
 ## 関連
 

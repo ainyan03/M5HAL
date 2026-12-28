@@ -471,7 +471,7 @@ if (!transferred.has_value() || !ended.has_value()) { /* inspect both errors */ 
 
 ## API 宣言と kind 固有契約
 
-型・関数の完全な宣言は `src/m5_hal/hal/v2/bus/` と各 kind の公開ヘッダを正本とする。
+型・関数の完全な宣言は `src/lhal/v2/hal/bus/` と各 kind の公開ヘッダを正本とする。
 本書はそれらに共通する所有、Access lifecycle、排他、checked facade の意味論だけを定め、
 宣言一覧は再掲しない。
 

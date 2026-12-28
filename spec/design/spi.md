@@ -222,7 +222,7 @@ SPI slave は address phase や clock stretch を持たず、master がclockを�
 ESP-IDF backend は全二重 `spi_slave` driver を使う。半二重の `spi_slave_hd` は classic ESP32 が
 非対応で、全 chip で同一モデルを成立させるには全二重が唯一の選択である。
 ESP-IDF backend の SPI slave は ESP-IDF 5.5 以降で提供する (停止処理が使う `spi_slave_disable()` が
-5.4 系には無い)。それより古い IDF では `SpiSlaveBus_espidf` を提供しない（`M5HAL_ESPIDF_SPI_HAS_SLAVE=0`）。SPI master は引き続き利用できる。
+5.4 系には無い)。それより古い IDF では `SpiSlaveBus_espidf` を提供しない（`LHAL_ESPIDF_SPI_HAS_SLAVE=0`）。SPI master は引き続き利用できる。
 
 `SlaveAccessConfig::transaction_bytes`はbackendへqueueする一回の最大CS frame長で、TX/RXの
 `QueueMode::Byte` / `QueueMode::Frame`は方向ごとに固定する。TX不足分は`SlaveBusConfig::tx_fill_byte`で埋め、

@@ -8,16 +8,7 @@ dependencies:
   idf: ">=5.0"
   m5stack/M5Utility:
     git: https://github.com/m5stack/M5Utility.git
-    # Pin a released tag instead of `main` so component builds are
-    # reproducible. Resolution is verified consumer-side by
-    # test/idf_consumer_build. 0.1.1 was the first tag without a
-    # `targets:` restriction in M5Utility's manifest. Pin the current
-    # 0.2.0 release, which retains that fix; 0.1.0 and older fail to
-    # resolve for consumers on chips absent from their list (e.g.
-    # esp32c5) even though M5HAL declares them. library.json and
-    # library.properties declare the same >=0.2.0 floor so every
-    # package manager resolves an M5Utility with the fix.
-    version: "0.2.0"
+    version: main
 
 targets:
   - esp32
@@ -54,6 +45,8 @@ files:
     - ".github/**"
     - "boards/**"
     - "platformio.ini"
+    - "sdkconfig.defaults"
+    - ".upstream-sync.json"
     - "library.json"
     - "library.properties"
     - ".clang-format"

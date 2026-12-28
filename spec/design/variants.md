@@ -86,9 +86,9 @@ Framework variant が SDK native object を必要とする場合も、公開 `Bu
 #include "hal/i2c/i2c.hpp"
 ```
 
-kind 別ファイルは自己完結 (include guard、 namespace スキャフォールド、 `ARDUINO` 等のガード) を持つ。 bus kind と gpio の公開型は `m5::hal::v2::<kind>` 直下に定義するため (§offer 要件)、 kind 共通型 (`types::` / `bus::` / `result_t` 等) は enclosing namespace から修飾なしで解決できる。 variant 固有の内部構造 (software I2C の `detail::` service 群、 esp32 の `lowlevel::` レジスタ層、 posix の serial port ユーティリティ等) は従来どおり variant namespace (`m5::variants::...::hal::v2::<kind>`) に置く。
+kind 別ファイルは自己完結 (include guard、 namespace スキャフォールド、 `ARDUINO` 等のガード) を持つ。 bus kind と gpio の公開型は `lhal::v2::<kind>` 直下に定義するため (§offer 要件)、 kind 共通型 (`types::` / `bus::` / `result_t` 等) は enclosing namespace から修飾なしで解決できる。 variant 固有の内部構造 (software I2C の `detail::` service 群、 esp32 の `lowlevel::` レジスタ層、 posix の serial port ユーティリティ等) は従来どおり variant namespace (`lhal::v2::variants::...::hal::<kind>`) に置く。
 
-`stub/` は 1 kind しか持たない場合でも hub `hal.hpp` を置く (`M5HAL_v2.{hpp,cpp}` 側の include 名を variant ごとに統一するため)。
+`stub/` は 1 kind しか持たない場合でも hub `hal.hpp` を置く (`M5HAL_v2.hpp` と `src/m5_hal/v2/*.cpp` 側の include 名を variant ごとに統一するため)。
 
 ## `_offer.hpp` (capability 自己申告) 仕様
 
@@ -96,23 +96,23 @@ kind 別ファイルは自己完結 (include guard、 namespace スキャフォ�
 
 - **include guard / `#pragma once` を持たない** — `offer_all.inl` の繰り返し include を許す
 - マクロ宣言のみで構成 (型 / template / constexpr は使わない)
-- 宣言する内部マクロは全て `M5HAL_VARIANT_CURRENT_*_` 形式 (末尾アンダースコア):
+- 宣言する内部マクロは全て `LHAL_VARIANT_CURRENT_*_` 形式 (末尾アンダースコア):
 
 | マクロ | 用途 | 例 |
 |---|---|---|
-| `M5HAL_VARIANT_CURRENT_ALIAS_` | namespace alias 用の variant 短縮名 | `arduino` |
-| `M5HAL_VARIANT_CURRENT_BASE_NS_` | variant ベース namespace path (`m5::` 直下からの相対、 層名 `hal` 等は含めない) | `variants::frameworks::arduino` |
-| `M5HAL_VARIANT_CURRENT_HAS_HAL_<KIND>_` | HAL kind 単位の capability flag | `M5HAL_VARIANT_CURRENT_HAS_HAL_GPIO_ 1` |
-| `M5HAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_MUTEX_` | runtime sub-kind: Mutex | `1` |
-| `M5HAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_TASK_` | runtime sub-kind: Task | `1` |
-| `M5HAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_EVENT_` | runtime sub-kind: Event | `1` |
+| `LHAL_VARIANT_CURRENT_ALIAS_` | namespace alias 用の variant 短縮名 | `arduino` |
+| `LHAL_VARIANT_CURRENT_BASE_NS_` | variant ベース namespace path (`lhal::v2::` からの相対、 層名 `hal` 等は含めない) | `variants::frameworks::arduino` |
+| `LHAL_VARIANT_CURRENT_HAS_HAL_<KIND>_` | HAL kind 単位の capability flag | `LHAL_VARIANT_CURRENT_HAS_HAL_GPIO_ 1` |
+| `LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_MUTEX_` | runtime sub-kind: Mutex | `1` |
+| `LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_TASK_` | runtime sub-kind: Task | `1` |
+| `LHAL_VARIANT_CURRENT_HAS_HAL_RUNTIME_EVENT_` | runtime sub-kind: Event | `1` |
 
 - これらのマクロは `offer_all.inl` 側で消費後に undef される。 `_offer.hpp` 自身では undef しない
 
 ### offer 要件 (facade bus kind)
 
 facade bus kind (I2C / SPI / UART / I2S / PDM) を申告するvariantは、
-**`m5::hal::v2::<kind>`直下**に次を定義する。
+**`lhal::v2::<kind>`直下**に次を定義する (利用者には`m5::hal::v2::<kind>`として見える)。
 
 - provider実体`Bus_<variant>`
 - portable `IBusConfig`からprovider backendを作る`makePortableBackend_<variant>`
@@ -152,7 +152,7 @@ arduino/espidf が time functions を供給する構成が自然に成立する�
 §Bus 他)。offer scanは`Bus` / `BusConfig` aliasを張らず、勝者のportable factoryを
 `makeSelectedPortableBackend` へ bind する。
 facadeの`init(const IBusConfig&)`はportable factoryを通じて勝者`Bus_<variant>`を選ぶ。
-マクロ機構では各 facade kind 分岐が `M5HAL_OFFER_KIND_FACADE_` を立て、 `offer_kind.inl` がその kind の
+マクロ機構では各 facade kind 分岐が `LHAL_OFFER_KIND_FACADE_` を立て、 `offer_kind.inl` がその kind の
 `using Bus` を抑止する。 **全 bus kind (I2C/SPI/UART/I2S/PDM) が facade 化済**。
 I2C / SPI は intent 駆動 HW 割当を持つ managed policy、UART / I2S / PDM は同じ public surface を持つ
 static-backend policy。
@@ -169,16 +169,16 @@ local direct provider escape hatchではない。利用者のremote取得・終�
 ### `_offer.hpp` の例 (arduino framework)
 
 ```cpp
-// src/m5_hal/variants/frameworks/arduino/_offer.hpp
+// src/lhal/v2/variants/frameworks/arduino/_offer.hpp
 // include guard 無し (re-include 前提)
 
-#define M5HAL_VARIANT_CURRENT_ALIAS_   arduino
-#define M5HAL_VARIANT_CURRENT_BASE_NS_ variants::frameworks::arduino
+#define LHAL_VARIANT_CURRENT_ALIAS_   arduino
+#define LHAL_VARIANT_CURRENT_BASE_NS_ variants::frameworks::arduino
 
-#define M5HAL_VARIANT_CURRENT_HAS_HAL_GPIO_ 1
-#define M5HAL_VARIANT_CURRENT_HAS_HAL_I2C_  1
-#define M5HAL_VARIANT_CURRENT_HAS_HAL_SPI_  1
-#define M5HAL_VARIANT_CURRENT_HAS_HAL_UART_ 1
+#define LHAL_VARIANT_CURRENT_HAS_HAL_GPIO_ 1
+#define LHAL_VARIANT_CURRENT_HAS_HAL_I2C_  1
+#define LHAL_VARIANT_CURRENT_HAS_HAL_SPI_  1
+#define LHAL_VARIANT_CURRENT_HAS_HAL_UART_ 1
 // 具象が揃わない kind は申告しない (offer されず alias も生成されない)
 ```
 
@@ -186,27 +186,27 @@ local direct provider escape hatchではない。利用者のremote取得・終�
 
 各 `_offer.hpp` の直後に再 include され、 以下を実行:
 
-1. `M5HAL_VARIANT_CURRENT_HAS_HAL_<KIND>_` の有無と、kind別selectorが`NONE`または
-   `M5HAL_VARIANT_CURRENT_ID_`に一致することを確認
-2. 条件を満たすその kind の **first hit のみ**、 勝者bindingを `m5::hal::v2::<kind>` に生成:
+1. `LHAL_VARIANT_CURRENT_HAS_HAL_<KIND>_` の有無と、kind別selectorが`NONE`または
+   `LHAL_VARIANT_CURRENT_ID_`に一致することを確認
+2. 条件を満たすその kind の **first hit のみ**、 勝者bindingを `lhal::v2::<kind>` に生成:
    - **facade kind (i2c / spi / i2s / uart / pdm)**: `makeSelectedPortableBackend` を勝者providerへbindする。`Bus` / `BusConfig` aliasは張らない
    - gpio: `using Port = Port_<ALIAS>; using GPIO = GPIO_<ALIAS>;` +
      `getMCUGPIO()` / `getGPIO()` の inline wrapper
-   - runtime (time): `using namespace ::m5::<BASE_NS>::hal::v2::runtime;` (型 alias で
+   - runtime (time): `using namespace ::lhal::v2::<BASE_NS>::hal::runtime;` (型 alias で
      運べない free function 群のため、 この sub-kind のみ namespace 注入)
-   - runtime_mutex: `using Mutex = ::m5::<BASE_NS>::hal::v2::runtime::Mutex;` (型 alias)
-   - runtime_task: `using Task = ::m5::<BASE_NS>::hal::v2::runtime::Task;` (型 alias)
-3. 全 `M5HAL_VARIANT_CURRENT_*_` マクロを undef
+   - runtime_mutex: `using Mutex = ::lhal::v2::<BASE_NS>::hal::runtime::Mutex;` (型 alias)
+   - runtime_task: `using Task = ::lhal::v2::<BASE_NS>::hal::runtime::Task;` (型 alias)
+3. 全 `LHAL_VARIANT_CURRENT_*_` マクロを undef
 
 旧機構の variant alias namespace (`m5::hal::<kind>::variant::<ALIAS>` /
 `::variant::platform`) は**廃止済み**。 variant 修飾参照は suffix 付き実名
 (`i2c::Bus_software`) を使う。 runtime の variant 実装だけは variant namespace の
-フル名 (`m5::variants::frameworks::stub::hal::v2::runtime::Mutex` 等) で参照する。
+フル名 (`lhal::v2::variants::frameworks::stub::hal::runtime::Mutex` 等) で参照する。
 
 alias 生成 (手順 2) は kind 非依存なので `_macro/offer_kind.inl` に一本化されており、
-`offer_all.inl` の各 kind ブロックはパラメータマクロ (`M5HAL_OFFER_KIND_NS_` /
-`M5HAL_OFFER_KIND_EMIT_FLAT_` / 形状フラグ `M5HAL_OFFER_KIND_GPIO_` /
-`M5HAL_OFFER_KIND_RUNTIME_` / `M5HAL_OFFER_KIND_FACADE_`) を立てて再 include するだけ。
+`offer_all.inl` の各 kind ブロックはパラメータマクロ (`LHAL_OFFER_KIND_NS_` /
+`LHAL_OFFER_KIND_EMIT_FLAT_` / 形状フラグ `LHAL_OFFER_KIND_GPIO_` /
+`LHAL_OFFER_KIND_RUNTIME_` / `LHAL_OFFER_KIND_FACADE_`) を立てて再 include するだけ。
 kind ブロック側に残るのはマクロ名が kind 固有でディレクティブを生成できない部分
 (HAS ゲート / selected-variant marker の `#elif` チェーン) のみ。
 
@@ -222,7 +222,7 @@ kind ブロック側に残るのはマクロ名が kind 固有でディレクテ
 RUNTIME_MUTEX / RUNTIME_TASK / RUNTIME_EVENT を勝ち取る)。
 詳細は [runtime.md](runtime.md) §early scan。
 
-`_macro/offer_all.inl` / `_macro/offer_kind.inl` / `_macro/offer_runtime_only.inl` のみマクロ展開の都合で **1 行ネスト形式の namespace 宣言を維持** (`namespace m5 { namespace hal { namespace ... { ... } } }`)。 これは [../style/coding_style.md](../style/coding_style.md) §namespace 宣言形式 の唯一の例外。
+`_macro/offer_all.inl` / `_macro/offer_kind.inl` / `_macro/offer_runtime_only.inl` のみマクロ展開の都合で **1 行ネスト形式の namespace 宣言を維持** (`namespace lhal { namespace v2 { namespace ... { ... } } }`)。 これは [../style/coding_style.md](../style/coding_style.md) §namespace 宣言形式 の唯一の例外。
 
 ### 選択 variant の診断 (selected-variant marker)
 
@@ -238,7 +238,7 @@ RUNTIME_MUTEX / RUNTIME_TASK / RUNTIME_EVENT を勝ち取る)。
 - **名前 hash を ID 正本にしない**: constexpr hash (`mmh3` 等) は preprocessor の `#if` で使えず、
   32bit で u16 と不整合、値からグループが読めない。予約域 250〜65535 は out-of-tree variant が
   名前 hash 由来の値で名乗る分散拡張の将来余地として温存する (u16 固定はこれと整合する)。
-- **変更不可規約**: 1.x 公開済みリリースに含まれた値は以後変更不可 (改番禁止)。 廃止は欠番として残す
+- **変更不可規約**: 公開済みリリースに含まれた値は以後変更不可 (改番禁止)。 廃止は欠番として残す
   (再利用禁止)。 利用者は**定数名で参照する**こと (生数値のハードコードは契約外)。
 - 実装を持たないplatformの識別entry (AVR等) も同じレジストリに置く。実装有無は属性であり、
   番号空間を分けない。
@@ -261,7 +261,7 @@ offerしない、またはfeature gateでofferが無効ならcompile errorとな
 **`M5HAL_V2_SELECTED_VARIANT_<KIND>`** (KIND = GPIO / I2C / SPI / I2S / PDM / UART / RUNTIME / RUNTIME_MUTEX / RUNTIME_TASK / RUNTIME_EVENT) に焼き付ける。
 どの variant も offer しなかった kind は `M5HAL_V2_VARIANT_ID_NONE` になる
 (`M5HAL_v2.hpp` が scan 後に補完)。
-各 `_offer.hpp` は自分の ID を `M5HAL_VARIANT_CURRENT_ID_` で申告する。
+各 `_offer.hpp` は自分の ID を `LHAL_VARIANT_CURRENT_ID_` で申告する。
 
 プリプロセッサ整数定数なので **`#if` と `static_assert` の両方**で使える:
 
@@ -284,7 +284,7 @@ auto bus = M5_Hal.I2C.acquire(cfg);
 facade bus kindの無印`Bus`はruntime facadeであり、`Bus_<variant>`の型aliasではない。勝者の確認には
 selected-variant markerを使う。GPIOの`Port` / `GPIO`とruntimeの`Mutex` / `Task` / `Event`は型aliasである。
 
-実装注: `#define` は置換リストを展開しないため、 first-hit 時の `M5HAL_VARIANT_CURRENT_ID_` の
+実装注: `#define` は置換リストを展開しないため、 first-hit 時の `LHAL_VARIANT_CURRENT_ID_` の
 **値**を別マクロへ転送することはプリプロセッサでは不可能 — `offer_all.inl` の各 kind ブロックに
 variant ID ごとの `#elif` チェーンを書き下しているのはこの制約による。 チェーン末尾の `#else`
 は `#error`: レジストリに居ない ID で offer した variant は静かに次点へ flat 注入を譲らず、
@@ -293,7 +293,7 @@ variant ID ごとの `#elif` チェーンを書き下しているのはこの制
 ### 型付きミラー (`variant_id_t` / `variantIdName`)
 
 `variants/ids.hpp` は `#define` レジストリ (上記、 `#if` で使える正本) に加えて、 同じ並びの
-X-macro リスト `M5HAL_V2_VARIANT_ID_LIST_` と、 そこから導出する型付きミラーを提供する:
+X-macro リスト `LHAL_V2_VARIANT_ID_LIST_` と、 そこから導出する型付きミラーを提供する:
 
 - `m5::hal::v2::variant_id_t` — `enum class : uint16_t` (u16 = ワイヤ幅)。 値は `#define` と同一
 - `m5::hal::v2::variantIdName(id)` — レジストリ名を返す `constexpr` 関数 (`variant_id_t` /
@@ -324,7 +324,7 @@ static_assert(M5HAL_V2_SELECTED_VARIANT_GPIO == M5HAL_V2_DETECTED_PLATFORM_VARIA
 | マクロ | 用途 |
 |---|---|
 | `M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID` | 検出された platform の variant ID (`variants/ids.hpp` のレジストリ値。 `M5HAL_V2_VARIANT_ID_NONE` = 不明 = native ビルド) |
-| `M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH` | variant ヘッダの動的 include パス (例: `m5_hal/variants/platforms/espressif/esp32`) |
+| `M5HAL_V2_DETECTED_PLATFORM_VARIANT_PATH` | variant ヘッダの動的 include パス (例: `lhal/v2/variants/platforms/espressif/esp32`) |
 | `M5HAL_FRAMEWORK_HAS_<NAME>` | framework 検出フラグ (例: `M5HAL_FRAMEWORK_HAS_ARDUINO`)。 v0 と同名共有 (定義は token 同一を維持) |
 
 新規検出マクロ (例: `M5HAL_DETECTED_FRAMEWORK_*`) は必要が見えた時点で追加 (先回り追加なし)。

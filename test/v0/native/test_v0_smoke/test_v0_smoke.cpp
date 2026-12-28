@@ -5,6 +5,8 @@
 // compile/link fences remain green.
 
 #include <M5HAL_v0.hpp>
+#include <cstring>
+#include <new>
 #include <gtest/gtest.h>
 #include "support/gtest_watchdog.hpp"
 
@@ -89,6 +91,62 @@ TEST(V0SoftwareI2C, AccessWindowCanBeReopenedAfterRelease)
     EXPECT_FALSE(bus.beginAccess(access_cfg).has_value());
     ASSERT_EQ(bus.endAccess(first.value()), v0::error::error_t::OK);
     EXPECT_TRUE(bus.beginAccess(access_cfg).has_value());
+}
+
+// The software buses live in a process-wide table, so these pins are static.
+TEST(V0SoftwareI2C, GetBusSetsPinsUpAgainAndKeepsOneBusPerPinPair)
+{
+    static FakePin scl;
+    static FakePin sda;
+    static FakePin other_sda;
+    v0::bus::I2CBusConfig cfg{};
+    cfg.pin_scl = &scl;
+    cfg.pin_sda = &sda;
+
+    auto first = v0::bus::i2c::getBus(cfg);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(scl.mode, v0::types::gpio_mode_t::Output_OpenDrain);
+
+    // The application used the pin for something else in between.
+    scl.mode   = v0::types::gpio_mode_t::Input;
+    auto again = v0::bus::i2c::getBus(cfg);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(again.value(), first.value());
+    EXPECT_EQ(scl.mode, v0::types::gpio_mode_t::Output_OpenDrain);
+
+    cfg.pin_sda = &other_sda;
+    auto other  = v0::bus::i2c::getBus(cfg);
+    ASSERT_TRUE(other.has_value());
+    EXPECT_NE(other.value(), first.value());
+}
+
+TEST(V0SoftwareSPI, UnsetPinsAreNullInADefaultInitializedConfig)
+{
+    alignas(v0::bus::SPIBusConfig) unsigned char storage[sizeof(v0::bus::SPIBusConfig)];
+    std::memset(storage, 0xA5, sizeof(storage));
+    // No parentheses or braces: this is how `SPIBusConfig cfg;` starts out.
+    auto* cfg = new (storage) v0::bus::SPIBusConfig;
+    for (auto* pin : cfg->pins) {
+        EXPECT_EQ(pin, nullptr);
+    }
+    cfg->~SPIBusConfig();
+}
+
+TEST(V0SoftwareSPI, GetBusSetsPinsUpAgain)
+{
+    static FakePin clk;
+    static FakePin mosi;
+    v0::bus::SPIBusConfig cfg{};
+    cfg.pin_clk  = &clk;
+    cfg.pin_mosi = &mosi;
+
+    auto first = v0::bus::spi::getBus(cfg);
+    ASSERT_TRUE(first.has_value());
+    clk.mode   = v0::types::gpio_mode_t::Input;
+    auto again = v0::bus::spi::getBus(cfg);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(again.value(), first.value());
+    EXPECT_EQ(clk.mode, v0::types::gpio_mode_t::Output);
 }
 
 }  // namespace

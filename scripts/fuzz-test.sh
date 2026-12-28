@@ -62,6 +62,8 @@ common_sources=(
 )
 common_flags=(
     -std=c++17 -O1 -g -fno-omit-frame-pointer
+    # UBSan otherwise prints its report and continues, and the run stays green.
+    -fno-sanitize-recover=undefined
     -I"$repo_dir/src" -I"$repo_dir/impl"
 )
 

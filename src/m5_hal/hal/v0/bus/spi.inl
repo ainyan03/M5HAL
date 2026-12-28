@@ -23,8 +23,8 @@ m5::stl::expected<SPIBus*, m5::hal::error::error_t> getBus(const SPIBusConfig& c
         if (!used[i]) {
             continue;
         }
-        // SPIBusConfig carries only the pin set, so a key match means the
-        // already-initialized instance is fully equivalent: no re-init.
+        // Asking again for the same pins returns the same bus and sets the
+        // pins up again, as 0.1.x did on every call.
         bool match = true;
         for (size_t p = 0; p < kPins; ++p) {
             if (key_pins[i][p] != config.pins[p]) {
@@ -33,6 +33,10 @@ m5::stl::expected<SPIBus*, m5::hal::error::error_t> getBus(const SPIBusConfig& c
             }
         }
         if (match) {
+            const auto err = buses[i].init(config);
+            if (err != error::error_t::OK) {
+                return m5::stl::make_unexpected(err);
+            }
             return &buses[i];
         }
     }

@@ -246,11 +246,11 @@ UART の split accessor (`TxAccessor` / `RxAccessor`、 [uart.md](uart.md)) は�
 
 ## 配置と命名 (namespace 1:1)
 
-- 抽象 (`Source`, `Sink`, `ConstDataSpan`, `DataSpan`) は `src/m5_hal/hal/v2/data.hpp` (namespace `m5::hal::v2::data`)
-- 具象 (`MemorySource`, `MemorySink`) は `src/m5_hal/hal/v2/data/memory.hpp` (同 namespace `m5::hal::v2::data`)
-- 装飾派生 (`LimitedSource`, `LimitedSink`) は `src/m5_hal/hal/v2/data/limited.hpp` (同 namespace `m5::hal::v2::data`)
-- Stream アダプタ (`StreamReader`, `StreamWriter`, `StreamSource`, `StreamSink`) は `src/m5_hal/hal/v2/data/stream.hpp` (同 namespace `m5::hal::v2::data`)
-- Stream 装飾 (`TapReader`, `TapWriter`) は `src/m5_hal/hal/v2/data/tap.hpp` (同 namespace `m5::hal::v2::data`)
+- 抽象 (`Source`, `Sink`, `ConstDataSpan`, `DataSpan`) は `src/lhal/v2/hal/data.hpp` (namespace `m5::hal::v2::data`)
+- 具象 (`MemorySource`, `MemorySink`) は `src/lhal/v2/hal/data/memory.hpp` (同 namespace `m5::hal::v2::data`)
+- 装飾派生 (`LimitedSource`, `LimitedSink`) は `src/lhal/v2/hal/data/limited.hpp` (同 namespace `m5::hal::v2::data`)
+- Stream アダプタ (`StreamReader`, `StreamWriter`, `StreamSource`, `StreamSink`) は `src/lhal/v2/hal/data/stream.hpp` (同 namespace `m5::hal::v2::data`)
+- Stream 装飾 (`TapReader`, `TapWriter`) は `src/lhal/v2/hal/data/tap.hpp` (同 namespace `m5::hal::v2::data`)
 - 一時バッファ所有 (`memory::TempBuffer`) は [memory.md](memory.md) (namespace `m5::hal::v2::memory`)。 `MemorySource` / `MemorySink` は非所有 view のままとし、所有権を混ぜない。
 - **ファイル名 (拡張子除く) は namespace 末尾と一致** が原則: `data.hpp` ⇔ `…::data` namespace
 - 別 namespace を与えたい派生は `data/<sub>/` のようにディレクトリで階層化する (`hal/v2/data/io.hpp` のように「`data` フォルダ内に別概念を意味するファイル名」 は避ける)

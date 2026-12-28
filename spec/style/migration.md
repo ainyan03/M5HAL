@@ -9,6 +9,7 @@ v0 API 利用者が v2 API に移行する際の指針を示す。
 ## 基本方針
 
 - v0 対応 target で既存コードをそのまま使い続ける場合は `<M5HAL.hpp>` または `<M5HAL_v0.hpp>` を使う。非 ESP32 Arduino target では v0 entry は利用できないため、`<M5HAL_v2.hpp>` を使う
+- 0.1.x から更新するときは、M5HAL を使うライブラリも含めて再ビルドする。v0 の型と関数は inline namespace `m5::hal::v0` に移り、source はそのまま使えるが、ビルド済み object とはリンクできない。`m5::hal` の型を自分で前方宣言しているコードは、代わりに `<M5HAL.hpp>` を include する
 - v2 API を使う場合は `<M5HAL_v2.hpp>` を使う
 - v0 対応 target では v0 と v2 が同一ライブラリ内で共存し、 **同一 translation unit での両エントリ include も可能** (移行途中のファイル等。 [design/v0_v2_coexistence.md](../design/v0_v2_coexistence.md) §エントリヘッダ)。 ただし可読性のため、 通常は TU ごとに使う世代を明示する
 - v2への移行では、対応表の「再構成」を単純なsymbol置換として扱わない

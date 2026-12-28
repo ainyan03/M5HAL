@@ -29,7 +29,9 @@ incompatibly. See the [stability policy](spec/stability.md).
   exceeds the default `app_main` stack (3584 B). Increase
   `CONFIG_ESP_MAIN_TASK_STACK_SIZE` (e.g. `>= 6144`) or run I2C operations in
   a dedicated task with at least 6 KB stack.
-- A C++17 compiler.
+- v2 requires C++17. Code that only uses v0 (`<M5HAL.hpp>`) also works with
+  C++11. Where the library itself is built as C++11 (Arduino IDE with core
+  2.x), the v2 sources compile to nothing.
 - [M5Utility](https://github.com/m5stack/M5Utility) 0.2.0 or later. PlatformIO
   and the ESP-IDF component manager resolve it automatically; Arduino IDE
   users install it alongside M5HAL.
@@ -62,7 +64,8 @@ incompatibly. See the [stability policy](spec/stability.md).
 M5HAL v2 requires C++17. PlatformIO `espressif32@6.x` with Arduino core 2.x
 defaults to gnu++11, so add
 `build_flags = -std=gnu++17` and `build_unflags = -std=gnu++11`.
-Arduino-ESP32 3.x and Arduino IDE already default to C++17.
+Arduino-ESP32 3.x already defaults to C++17 or later, also in Arduino IDE.
+Arduino IDE with core 2.x builds as gnu++11, so only v0 is available there.
 
 This minimal Arduino I2C shape uses the portable `BusConfig`; the selected
 provider creates and initializes the backend:
@@ -129,7 +132,7 @@ opts into v2 explicitly. There is no v1 API generation.
 
 | Header | API exposed | Use |
 |---|---|---|
-| `<M5HAL.hpp>` | v0 by default | Existing source compatibility |
+| `<M5HAL.hpp>` | v0 by default | Existing source compatibility (rebuild libraries built against 0.1.x) |
 | `<M5HAL_v0.hpp>` | `m5::hal::*` (v0) | Explicit v0 selection |
 | `<M5HAL_v2.hpp>` | `m5::hal::v2::*` | New code |
 
@@ -148,4 +151,5 @@ per file is clearer. The complete switching and namespace contract is in
 | Configure build-time behavior | [`configuration.md`](spec/design/configuration.md) |
 | Understand bus ownership and accessors | [`bus_accessor.md`](spec/design/bus_accessor.md) |
 | Select or port a backend | [`variants.md`](spec/design/variants.md), [`porting guide`](spec/porting_guide/README.md) |
+| Use a bus or display from C | [`lhal_if/v2/bus/i2c.h`](src/lhal_if/v2/bus/i2c.h), [`lhal_if/v2/image/display.h`](src/lhal_if/v2/image/display.h) |
 | Use remote transports | [`remote.md`](spec/design/remote.md) |

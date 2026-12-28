@@ -2,7 +2,7 @@
 // M5HAL v0 translation unit.
 //
 // Aggregates the v0 (published v0.0.x API) `.inl` files. The v2
-// translation unit lives in M5HAL_v2.cpp. v0 and v2 share macros
+// translation units live in m5_hal/v2/. v0 and v2 share macros
 // (`M5HAL_FRAMEWORK_HAS_*` / `M5HAL_TARGET_PLATFORM_*`) whose
 // definitions differ between the two, so each `.inl` set has to be
 // included from its own TU. See spec/design/v0_v2_coexistence.md

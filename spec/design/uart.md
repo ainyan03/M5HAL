@@ -317,7 +317,7 @@ backendごとの待ちの違いを以下に示す。
   ホストのシリアルポート候補を有力順に返す (macOS: `cu.usbserial*`/`cu.usbmodem*` 優先、
   Linux: `/dev/serial/by-id` 優先)。名前ヒューリスティクスは候補出しまでで、確定は呼び出し側の
   プロトコル疎通で行う。remote 接続の公開 API は `remote::connect(hal, "uart:<path>", cfg)`。実装ヘッダは
-  `src/m5_hal/variants/frameworks/posix/hal/remote/uart_connection.hpp`
+  `src/lhal/v2/variants/frameworks/posix/hal/remote/uart_connection.hpp`
   (`PosixUartConnection::create(port, cfg)`)。
 
 複合transferの一時Accessは、参加するTX/RXの設定の `lock_wait` の短い方を外側の確保予算とし、

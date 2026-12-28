@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+// Arduino builds every .cpp of a library, also for sketches that only use
+// <M5HAL.hpp> (v0). Below C++17 this file is therefore empty instead of an
+// error; including <M5HAL_v2.hpp> still reports the missing C++17.
+#if __cplusplus >= 201703L
+
 #include "../../M5HAL_v2.hpp"
 
 #include <limits>
@@ -480,3 +485,5 @@ extern "C" lhal_if_v2_status_t lhal_if_v2_end(void)
     return r.has_value() ? static_cast<lhal_if_v2_status_t>(LHAL_IF_V2_OK)
                          : static_cast<lhal_if_v2_status_t>(r.error());
 }
+
+#endif  // __cplusplus >= 201703L

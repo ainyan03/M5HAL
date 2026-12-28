@@ -2,7 +2,7 @@
 
 > **読者**: 実装者・レビュー向け（設計仕様）。
 
-UART / TCP のような **境界を持たないバイトストリーム**の上に、フレーム境界と整合性検査を与えるコーデック。namespace は `m5::hal::v2::frame` (`src/m5_hal/hal/v2/frame/`)。
+UART / TCP のような **境界を持たないバイトストリーム**の上に、フレーム境界と整合性検査を与えるコーデック。namespace は `m5::hal::v2::frame` (`src/lhal/v2/hal/frame/`)。
 
 純粋 codec (span ベースの stateless encode/decode、I/O なし) と、それを [data_io.md](data_io.md) の Source/Sink モデルに載せる `FrameReader` / `FrameWriter` の 2 層で構成する。
 

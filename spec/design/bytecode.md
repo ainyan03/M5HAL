@@ -2,7 +2,7 @@
 
 > **読者**: 実装者・レビュー向け（設計仕様）。
 
-**bytecode** は v2 HAL の操作 (バス転送・GPIO・遅延) を表す、コンパクトで自己記述的な命令列。namespace は `m5::hal::v2::bytecode` (`src/m5_hal/hal/v2/bytecode/`)。
+**bytecode** は v2 HAL の操作 (バス転送・GPIO・遅延) を表す、コンパクトで自己記述的な命令列。namespace は `m5::hal::v2::bytecode` (`src/lhal/v2/hal/bytecode/`)。
 
 第一級ユースケースは **ローカルの byte 配列からの直接実行** — デバイス初期化シーケンス等を const テーブルとして持ち、`runner.run(ConstDataSpan{table, len})` で再生する。同じテーブルをホストの `RemoteSession::runScript` に渡すと、サイズと遅延予算に応じて命令境界で分割して実行できる。分割条件は [remote.md](remote.md#const-テーブルの分割再生) を参照。
 
@@ -118,7 +118,7 @@ auto chip_id  = runner.storedData(7);               // GpioRead / BusTransfer �
   - `run()` は `DelayMs` / `DelayUs` / `I2cWaitReady` を含む全命令で呼び出しスレッドを同期ブロックする。remote server 側の実行時間の制限規約は [remote.md](remote.md) §server の実行モデルが定める
   - 非ブロッキング実行が必要な場合は、実行状態を分離した `BytecodeExecution` と `runner.start(exec, span)` / `runner.step(exec, now_us)` を使う。`DelayMs` / `DelayUs` / `I2cWaitReady` は呼び出し時点の `now_us` を基準に期限を計算し、`StepState::Pending` と次回呼び出しまでの目安 `wait_us` を返して制御を戻す。プロトコルトランザクション (CS) を開いた状態での `Pending` は `INVALID_STATE` で拒否する (従来の同期 `run()` の挙動は維持)
 - **静的 ROM テーブル構築 (`bytecode_constexpr.hpp`)**:
-  - opt-in ヘッダ `m5_hal/hal/v2/bytecode/bytecode_constexpr.hpp` (`m5::hal::v2::bytecode::cx`) で C++17 `constexpr` による完全ジャストサイズの `cx::Chunk<N>` (`.bytes` で `std::array<uint8_t, N>`、`.span()` で `ConstDataSpan`) を生成できる (`cx::makeScript`, `cx::spiSeq`, `cx::spiSeqEx<CmdBytes, AddrBytes, KeepCs>`, `cx::cmd`, `cx::delayMs<N>()`, `cx::delayUs<N>()`, `cx::i2cBitOn`/`i2cBitOff`/`i2cWaitReady` 等)。`cx::spiSeq` は連続する `cx::cmd(...)` を 1 つの `SpiWriteCmdList` に自動グルーピングし、途中の `delayMs`/`delayUs` 等で分割する
+  - opt-in ヘッダ `lhal/v2/hal/bytecode/bytecode_constexpr.hpp` (`m5::hal::v2::bytecode::cx`) で C++17 `constexpr` による完全ジャストサイズの `cx::Chunk<N>` (`.bytes` で `std::array<uint8_t, N>`、`.span()` で `ConstDataSpan`) を生成できる (`cx::makeScript`, `cx::spiSeq`, `cx::spiSeqEx<CmdBytes, AddrBytes, KeepCs>`, `cx::cmd`, `cx::delayMs<N>()`, `cx::delayUs<N>()`, `cx::i2cBitOn`/`i2cBitOff`/`i2cWaitReady` 等)。`cx::spiSeq` は連続する `cx::cmd(...)` を 1 つの `SpiWriteCmdList` に自動グルーピングし、途中の `delayMs`/`delayUs` 等で分割する
 - **ストリーミング実行の前提**: 命令は Source が 1 回の `peek` で貸せるサイズであること (`StreamSource` なら scratch ≥ 最大命令長)。命令の続きが timeout 期間を丸ごと待っても届かない場合は `BUFFER_UNDERFLOW` で停止する (途中再開は不可。`StreamSource` の peek は不足分を timeout までブロックして待つため、バイト間ギャップ程度では失敗しない)
 
 ## 結果の取得
