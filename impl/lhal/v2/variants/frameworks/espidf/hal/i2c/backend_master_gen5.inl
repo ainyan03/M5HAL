@@ -25,6 +25,7 @@
 #if __has_include(<sdkconfig.h>)
 #include <sdkconfig.h>
 #endif
+#include "backend_master_sda_release.inl"
 
 #include <climits>
 #include <cstdint>
@@ -239,7 +240,6 @@ inline int8_t resolvePortOf(::i2c_master_bus_handle_t handle)
 #endif
     return -1;
 }
-
 }  // namespace impl_espidf_gen5
 }  // namespace
 
@@ -322,7 +322,8 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
             return lhal::v2::make_unexpected(init_allowed.error());
         }
     }
-    if (config.pin_scl < 0 || config.pin_sda < 0) {
+    if (!impl_espidf_gen5::detail::isValidOutputMcuPin(config.pin_scl) ||
+        !impl_espidf_gen5::detail::isValidOutputMcuPin(config.pin_sda)) {
         return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
     }
     if (controller < 0) return lhal::v2::make_unexpected(error::error_t::INVALID_ARGUMENT);
@@ -382,8 +383,26 @@ result_t<void> Bus_espidf::initBackend(const IBusConfig& config, int8_t controll
     // chip confirms LP_I2C works with this flag set as-is.
     bus_config.flags.enable_internal_pullup = 1;
 
+    // Covers a first open of an HP port, a rebuild inside a recovery, and a deferred rebuild.
+    // LP ports stay recovery-only until LP pad handoff / reset residue is measured.
+#if LHAL_ESPIDF_I2C_LP_POOL
+    const bool is_lp = isLowPowerControllerForI2C(controller);
+#else
+    const bool is_lp = false;
+#endif
+    const bool try_release            = (_bus_handle == nullptr) && (recovering || !is_lp);
     ::i2c_master_bus_handle_t created = nullptr;
-    auto err                          = ::i2c_new_master_bus(&bus_config, &created);
+    ::esp_err_t err                   = ESP_OK;
+    {
+        impl_espidf_gen5::detail::ScopedSdaReleaseGuard sda_guard;
+        if (try_release) {
+            sda_guard.release(config.pin_scl, config.pin_sda);
+        }
+        err = ::i2c_new_master_bus(&bus_config, &created);
+        if (err == ESP_OK) {
+            sda_guard.dismiss();
+        }
+    }
     if (err != ESP_OK) {
         if (reuse_port) {
             // The SDK cannot configure two handles for this port. Restore its
@@ -519,6 +538,8 @@ result_t<void> Bus_espidf::removeDevice(void)
 //     races transaction teardown. Rebuilding the bus is the only
 //     application-level way to reset that state, so rebuild owned buses.
 //  3. Idle/settle phases use independent finite recovery limits.
+//     Just before the rebuild, releaseSdaByClock() tries to free a target that still
+//     holds SDA.
 //  4. The clear pulses of i2c_master_bus_reset() may leave a target in the
 //     middle of a byte. A GT911 then ignores the next address, whatever the
 //     delay, and since ESP-IDF 5.x cannot tell a NACK from a bus error, that
