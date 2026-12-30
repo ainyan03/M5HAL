@@ -31,6 +31,15 @@ static_assert(M5HAL_V2_DETECTED_PLATFORM_VARIANT_ID == M5HAL_V2_VARIANT_ID_NONE,
               "SPRESENSE has no chip-specific platform variant");
 #endif
 
+// arduino-pico (RP2040 / RP2350): two cores share the buses, so the locks must
+// not be the single-task fake.
+#if M5HAL_FRAMEWORK_HAS_PICOSDK
+static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_MUTEX != M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+              "RP2040 / RP2350 must use a real Mutex");
+static_assert(M5HAL_V2_SELECTED_VARIANT_RUNTIME_EVENT != M5HAL_V2_VARIANT_ID_FRAMEWORK_STUB,
+              "RP2040 / RP2350 must use a real Event");
+#endif
+
 namespace m5hal = m5::hal::v2;
 
 // SPI panel: `gpio` / `allocator` left unset come from the bus's resource domain.
