@@ -215,7 +215,13 @@ STOP
   master 異常を推測しない (任意長の mid-transaction 静止は合法であり、推測はヒューリス
   ティクスにしかならない)。ESP-IDF gen5 driver は自身の回復を次の取引開始まで遅延させるため、
   backend は `TIMEOUT_ERROR` / `I2C_BUS_ERROR` を返す直前に `i2c_master_bus_reset()` と
-  所有バスの再構築・線アイドル確認を行い、それ以外のエラーでもピンが既知なら SDA/SCL の
+  所有バスの再構築・線アイドル確認を行う。リセットのクリアパルスは相手をバイトの途中に残すことがあるため、
+  所有バスではさらに予約アドレス 0x7F へ空の probe を 1 回送って同期を取り直す (応答の有無は問わない。
+  時間切れなど、それ以外で終われば回復の失敗として次の入口で回復し直す)。借用バスは再構築しないので、
+  途中で終わった読み取りの状態が driver に残り、続く probe の割り込みが不正な番地へ書きうる。そのため
+  ESP-IDF 5.4 以降では probe の代わりに、同じアドレスへ長さ 0 の書き込みを送って状態を戻す。5.4 未満の
+  借用バスには何も送らず、相手によっては回復後の最初の転送に応答しない。読み取りを含む転送が失敗した
+  後は、この回復が成功するまで SDK の probe を呼ばない。それ以外のエラーでもピンが既知なら SDA/SCL の
   解放を確認して Low のままなら強制回復を走らせる。legacy (gen4) driver もエラー直後に
   SDA/SCL の解放を確認し、戻らなければ FIFO リセット・ドライバ再構築を試みる。Arduino
   backend は ESP32 でピンが既知なら SDA/SCL の解放を確認して所有 Wire を再初期化する
@@ -229,9 +235,9 @@ STOP
 
 ### 通常転送の NACK
 
-NACK は `I2C_NO_ACK` とする。ただし ESP-IDF 5.x の gen5 driver は、通常の転送の NACK・SCL timeout・
-アービトレーション喪失を同じ `ESP_ERR_INVALID_STATE` で返すため、`I2C_BUS_ERROR` とし、バスの回復
-(所有バスは再構築) も行う。ESP-IDF 6.0 以降は NACK を区別でき、`I2C_NO_ACK` になる。
+NACK は `I2C_NO_ACK` とする。ただし ESP-IDF の gen5 driver は、通常の転送の NACK・SCL timeout・
+アービトレーション喪失を同じ値 (5.x は `ESP_ERR_INVALID_STATE`、6.x は `ESP_ERR_INVALID_RESPONSE`) で
+返すため、`I2C_BUS_ERROR` とし、バスの回復 (所有バスは再構築) も行う。
 デバイスの有無を確かめるときは、どの版でも `I2C_NO_ACK` を返す `probe()` を使う。
 
 ### probe path

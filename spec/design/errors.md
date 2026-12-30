@@ -53,7 +53,7 @@ error.hpp の doc コメントが正本で、ここは現場の確認手順を�
 | `NOT_IMPLEMENTED` | 選択した build / variant に、その API を実行する実装経路自体が存在しない。選択 variant の確認は `M5HAL_V2_SELECTED_VARIANT_<KIND>` ([variants.md](variants.md) §診断) |
 | `UNSUPPORTED` | API と要求は有効だが、現在の instance / config / peer がその操作・mode・capability・limit を提供しない。`capabilities()` と構成を確認する |
 | `I2C_NO_ACK` | アドレス違い (7bit 表記か確認)・プルアップ欠落・配線・デバイス未給電。`bus.probe(addr, bus::WaitFor::ms(50))` でのスキャンが切り分けの最短 |
-| `I2C_BUS_ERROR` | **ESP-IDF 5.x の新ドライバ (gen5) では、通常の転送への NACK もこの値になる** (SDK が区別しない。`probe()` は `I2C_NO_ACK` を返す)。ほかはアービトレーション喪失 (マルチマスタ)・SDA/SCL の張り付き (デバイスのリセットで解消することがある)・ノイズ |
+| `I2C_BUS_ERROR` | **ESP-IDF の新ドライバ (gen5。5.x・6.x とも) では、通常の転送への NACK もこの値になる** (SDK が区別しない。`probe()` は `I2C_NO_ACK` を返す)。ほかはアービトレーション喪失 (マルチマスタ)・SDA/SCL の張り付き (デバイスのリセットで解消することがある)・ノイズ |
 | `BUSY` | slave の `startListening()` では、他のタスクが確保しているロックを即時に取得できなかった。BusView の明示 close では Access の実行・ロック待ち、wire ID の登録、または終了処理が進行中。休眠中の Accessor やハンドルのコピーは close を妨げない |
 | `WOULD_BLOCK` | 非ブロッキングなキュー／ストリーム操作が今は進めない（満杯 queue への write、入力が揃っていない atomic 転送の初回など）。キューの空きや入力の到着など、状態が変わってから再試行する |
 | `IO_ERROR` | OS/ドライバ層の失敗: デバイスパス・権限 (posix)、ドライバの未初期化、USB シリアルの切断。I2C の固定幅レジスタ読み出しで値のバイト数が不足した場合も該当 |

@@ -177,12 +177,15 @@ private:
     bool linesIdle() const;
     result_t<void> waitLinesIdle();
     result_t<void> confirmBusIdle();
+    result_t<void> settleAfterReset();
 
     ::i2c_master_bus_handle_t _bus_handle = nullptr;
     ::i2c_master_dev_handle_t _dev_handle = nullptr;
     bool _owns_bus                        = false;
     // This instance holds _controller_port in the shared master/slave port ledger.
     bool _port_claimed = false;
+    // A read did not finish, and the driver may still hold its position.
+    bool _read_unfinished = false;
     // Wire-fault recovery released the bus but could not rebuild it (e.g.
     // transient NO_MEM). The next Access retries the rebuild before I/O.
     int8_t _rebuild_port       = -1;
