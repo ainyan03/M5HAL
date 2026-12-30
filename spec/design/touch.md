@@ -159,17 +159,17 @@ IC リセットをまたいだときは復帰後の最初の正常な `read` が
 
 両プロバイダは `begin(bus, cfg)` で `lhal_if::v2::I2cHandle` を借用する。
 バスと GPIO コールバックのコンテキストは使用中有効に保つ。引数不正なら既存のハンドルを保ち、
-ハードウェアの再初期化に入ると旧ハンドルを閉じる。既定は 400 kHz、設定可能な点数は 1～5。
+ハードウェアの再初期化に入ると旧ハンドルを閉じる。既定は 400 kHz、設定可能な点数は、`Ft6336uTouch` が 1～2、`Cst3530Touch` が 1～5。
 
-| ヘッダ (`lhal/v2/hal/input/` 配下) | クラス / 設定 | 既定アドレス | 既定点数 |
+| ヘッダ (`lhal/v2/drivers/touch/` 配下) | クラス / 設定 | 既定アドレス | 既定点数 |
 |---|---|---|---|
-| `touch_ft5x06.hpp` | `Ft5x06Touch` / `Ft5x06Config` | `0x38` | 2 |
-| `touch_cst3530.hpp` | `Cst3530Touch` / `Cst3530Config` | `0x58` | 5 |
+| `ft6336u.hpp` | `Ft6336uTouch` / `Ft6336uConfig` | `0x38` | 2 |
+| `cst3530.hpp` | `Cst3530Touch` / `Cst3530Config` | `0x58` | 5 |
 
 どちらも面積と圧力を測らない。`max_size = 1`、`max_pressure = 1` を申告し、
 接触点は `size = 1, pressure = 1`、離上点は両方 0 で返す。
 
-**FT5x06 / FT6336** は Event Flag の PutDown と Contact を接触、PutUp を
+**FT6336U** は Event Flag の PutDown と Contact を接触、PutUp を
 `size = 0, pressure = 0` の離上点として ID 付きで返し、NoEvent を除く。`stable_read_retries` は
 連続一致を得るまでの再読上限で、既定は 2。0 は単発、不一致のまま上限に達すると `BUSY`。
 `EXT_POWER` のうち `set_sleep` を提供する。

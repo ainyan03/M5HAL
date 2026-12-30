@@ -13,6 +13,8 @@ v0 は `src/m5_hal/hal/v0/`、v2 は `src/lhal/v2/` に置く。
 - `src/m5_hal/hal/v0/` ⇔ `m5::hal::v0::*`
 - `src/lhal/v2/hal/` ⇔ `lhal::v2::*` (利用者には `m5::hal::v2::*` として見える)
 - `src/lhal/v2/variants/` ⇔ `lhal::v2::variants::*`
+- `src/lhal/v2/drivers/` ⇔ `lhal::v2::drivers::*`
+- `src/lhal/v2/boards/` ⇔ `lhal::v2::boards::*`
 
 `hal/v0/` は現状維持の例外とし、 v2 側の配置規約は適用しない。
 `hal/v0/` 内に残る TODO コメントは、 取り込み元との差分を小さく保つため現行 v2 作業のタスク対象外として扱い、 コメント形式の整備目的だけでは書き換えない。
@@ -57,6 +59,10 @@ src/
         resource_domain.hpp         local資源domain
         {types,error,expected}.hpp  API世代に属する共通型
         hal_core.hpp                HAL object層
+      drivers/                      外付け IC のドライバ (機能別)
+        display/<型番>.hpp
+        touch/<型番>.hpp
+      boards/<メーカー>/            機種定義 (配線・機種専用の初期化の表・画面の判別)
       variants/
         ids.hpp                     variant ID台帳
         frameworks/
@@ -93,6 +99,7 @@ impl/
 | capability申告 | 各variantの`_offer.hpp` |
 | 勝者binding | `src/lhal/v2/_macro/offer_all.inl`と`offer_kind.inl` |
 | kind共通契約 | `src/lhal/v2/hal/<kind>/` |
+| 画面・タッチの IC のドライバ | `src/lhal/v2/drivers/{display,touch}/<型番>.hpp` |
 | provider実装 | `src/lhal/v2/variants/{frameworks,platforms}/.../hal/<kind>/`・`impl/lhal/v2/` |
 
 ## 規約
@@ -103,7 +110,14 @@ impl/
 4. `_macro/`, `_checker.hpp`, `_offer.hpp` などのメタ要素は namespace 非対応の例外とする。
    variant 横断の共有実装 (FreeRTOS OS プリミティブ、 BSD socket TCP) は `variants/frameworks/`
    配下に独立 variant として配置する (`freertos/`, `bsd/`)
-5. HAL の範疇外要素は `hal/` の外に置く
+5. HAL の範疇外要素は `hal/` の外に置く。外付け IC の型番に固有の処理は `drivers/<機能>/`、製品の配線と
+   画面の部品 (LCD モジュール) に固有の初期化の表は `boards/` に置く。型番に依らない描画・送信・タッチの
+   共通部は `hal/display/`・`hal/input/` に残す。依存は `boards` → `drivers` → `hal` の向きだけとする
+   - ドライバのファイル名と型名は、作るときに対象にした IC の型番 1 つにする。系列名と総称 (`st712x` 等) は使わない。
+     どの型番が系列を代表するかはその時点で分からず、番号の近い IC が別の設計のこともある (FT6336U は FT5x06 系列ではない)
+   - 対応する型番と確かめ方は、ヘッダ冒頭の `Supported:` に書く。同じ処理で動く型番が増えたらそこへ足し、名前は変えない。
+     処理が違えば、その型番で別のドライバを作る
+   - 画面とタッチを 1 つに収めた IC は、機能ごとに別のドライバとする。共通のリセット等の順序は機種定義が持つ
 6. cross-cuttingな型の配置規則は [../architecture.md](../architecture.md) §namespace 帰属 を参照
 
 ## 公開パッケージの除外 (idf_component.yml / library.json)
