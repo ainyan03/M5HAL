@@ -1,6 +1,6 @@
 {
   "manifest": "M5HAL",
-  "upstream_head_sha": "fa40a8509ce00d6b5839b75920b1059386198733",
+  "upstream_head_sha": "138a9883919c6fc5cb122285ad9b930ad8a0d8d6",
   "byte_identical_file_count": 342,
   "fixed_abi_sha256": {
     "src/lhal_if/v2/bus/i2c.h": "f2d3eaa0d4d533d69bbce8008ec869694e9ef3598c3602cd7a3e8f616b4b7e07",
@@ -8,15 +8,15 @@
     "src/lhal_if/v2/common.h": "3dff5c587f16bb530cb096e8535d248a96f4a2c36b3a4578a0df9e0529ace7ec",
     "src/lhal_if/v2/image/blitter.h": "1ed2c6cc7f625102d0b208e7ed85a1b9df948b2828f47d2bd04258752f870f85",
     "src/lhal_if/v2/image/blitter.hpp": "22166928ed9d894bc00981442d125828cc9a9891a6f287bc6308cd565c7c1eb7",
-    "src/lhal_if/v2/image/display.h": "13c9b4dca0bb646f10ccb36522c6c509f838be60155a22c393d68b8943efef1a",
+    "src/lhal_if/v2/image/display.h": "eeab2f2c3c7e603f0924e732784ebcadf311d544bfcb076ee1d229a619d0462d",
     "src/lhal_if/v2/image/display.hpp": "d9ec1c60d33072dd3ed6011ba330762af3d3edfab0d7bf1e623d9ecc47d7d879",
     "src/lhal_if/v2/image/display_source.h": "e34221cce03a90fc5fea555fa0f73b9a64144cb031841972e93899df12420665",
     "src/lhal_if/v2/image/pixel_format.h": "b0762023ef3b55bf0188a14009e336d3a70b8864816c016ede2a24a3e88bb688",
     "src/lhal_if/v2/image/pixel_format_ids.h": "bf35ce569d8d75237cc2ac364c085016f6135c34afc73cf4baa03da9b2ec4c3d",
     "src/lhal_if/v2/image/view.h": "dd9ece61b0bbec23dbf40715cb0bdeef62250ffc71ee7d84c0cdbb22a5d41c39",
-    "src/lhal_if/v2/input/touch.h": "bcd6a591b81e1f37227cb4539dc2aacd43e4fb4a29ca8cc7c4342838aab052ff",
-    "src/lhal_if/v2/input/touch.hpp": "3f9a108c8e3c4db80df22f61d3c2000e51c7dbd36ecef18eb05b2c499bb826ea",
-    "src/lhal_if/v2/input/touch_transform.h": "ef870d2a8669aca1c41a2fc615a277b9bd64ff6f31450093fb1a6f5a8a9bde7a"
+    "src/lhal_if/v2/input/touch.h": "10de85b14d64af71315c15b3396afa3ad4fc2e03ce187b07ef9c560fa6583b62",
+    "src/lhal_if/v2/input/touch.hpp": "862c97e6239c3e203ffa5acd1cd97923d895a76f66dfb73b9baa93ae9edafb94",
+    "src/lhal_if/v2/input/touch_transform.h": "d92398513f65e55e0a2fa88292931edd51e21c365833c7797aa4496f5e747ac0"
   },
   "has_v0_preserved": true,
   "forbidden_pattern_hits": 0

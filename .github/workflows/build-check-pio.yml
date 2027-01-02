@@ -178,6 +178,7 @@ jobs:
           -e test_native_espidf_fake_uart
           -e test_native_espidf_fake_uart_idf6
           -e test_native_espidf_fake_usb_uart
+          -e test_native_espidf_fake_lcd_spi_display
           -e test_native_espidf_fake_registry_gate
           -e test_native_registry_gate
           -e test_native_freertos_1khz

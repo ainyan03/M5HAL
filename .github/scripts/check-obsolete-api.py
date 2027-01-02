@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -10,9 +11,9 @@ from pathlib import Path
 from typing import Optional
 
 
-ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 SCAN_PREFIXES = ("src/", "impl/", "spec/", "examples/", "test/", "pio_envs/")
-ROOT_DOCS = {"README.md", "README.ja.md", "platformio.ini"}
+ROOT_DOCS = {"README.md", "README.ja.md", "AGENTS.md", "platformio.ini"}
 # .ini/.cli cover build configuration (pio_envs, platformio.ini): a stale
 # retired-API mention in an env comment misleads exactly like one in a doc.
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".ino", ".md", ".ini", ".cli"}
@@ -40,6 +41,12 @@ RULES = {
     "retired_slave_wire_surface": re.compile(
         r"\b(?:SlaveStreamAccessor|ScopedWireFrame|openWireFrame|closeWireFrame|tryOpenWireFrame"
         r"|wireFrameComplete|legacy_wire_frame_window)\b"
+    ),
+    "retired_touch_device_surface": re.compile(
+        r"\b(?:TouchHandle|touchForDisplay|touchCount|touchState|touchHandle"
+        r"|lhal_if_v2_touch_(?:handle|ops|info|ext_power)_t"
+        r"|LHAL_IF_V2_TOUCH_CAP_[A-Z0-9_]+"
+        r"|LHAL_IF_V2_TOUCH_EXT_POWER)\b"
     ),
 }
 
@@ -143,9 +150,9 @@ ALLOWLIST_TOKEN_COUNTS = {
 }
 
 
-def tracked_and_untracked_files() -> list[str]:
+def tracked_and_untracked_files(root: Path) -> list[str]:
     output = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=root
     )
     result: list[str] = []
     for encoded in output.split(b"\0"):
@@ -197,6 +204,27 @@ def self_test() -> list[str]:
         ("SlaveStreamAccessor", "retired_slave_wire_surface"),
         ("acc.openWireFrame(0)", "retired_slave_wire_surface"),
         ("legacy_wire_frame_window", "retired_slave_wire_surface"),
+        ("TouchHandle", "retired_touch_device_surface"),
+        ("touchForDisplay(0)", "retired_touch_device_surface"),
+        ("touchCount()", "retired_touch_device_surface"),
+        ("touchState(0)", "retired_touch_device_surface"),
+        ("touchHandle()", "retired_touch_device_surface"),
+        ("lhal_if_v2_touch_handle_t", "retired_touch_device_surface"),
+        ("lhal_if_v2_touch_ops_t", "retired_touch_device_surface"),
+        ("lhal_if_v2_touch_info_t", "retired_touch_device_surface"),
+        ("lhal_if_v2_touch_ext_power_t", "retired_touch_device_surface"),
+        ("LHAL_IF_V2_TOUCH_CAP_MULTITOUCH", "retired_touch_device_surface"),
+        ("LHAL_IF_V2_TOUCH_EXT_POWER", "retired_touch_device_surface"),
+        ("TouchPanelHandle", None),
+        ("touchPanelForDisplay(0)", None),
+        ("touchPanelCount()", None),
+        ("touchPanelState(0)", None),
+        ("touchPanelHandle()", None),
+        ("lhal_if_v2_touch_panel_handle_t", None),
+        ("lhal_if_v2_touch_point_t", None),
+        ("lhal_if_v2_touch_frame_t", None),
+        ("LHAL_IF_V2_TOUCH_PANEL_CAP_HOVER", None),
+        ("LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY", None),
         ("makeHardwareBackendForI2C", None),
         ("BusBeginTransaction", None),
     )
@@ -238,10 +266,17 @@ def self_test() -> list[str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Reject removed v2 API spellings.")
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root to scan (default: M5HAL)")
+    args = parser.parse_args()
+    root = args.root.resolve()
+    is_default_root = root == DEFAULT_ROOT.resolve()
+
     failures = self_test()
     allowed_hits: dict[tuple[str, str], int] = {}
-    for relative in tracked_and_untracked_files():
-        text = (ROOT / relative).read_text(encoding="utf-8", errors="replace")
+    scanned_files = tracked_and_untracked_files(root)
+    for relative in scanned_files:
+        text = (root / relative).read_text(encoding="utf-8", errors="replace")
         for line_number, line in enumerate(text.splitlines(), start=1):
             for rule_name, pattern in RULES.items():
                 if pattern.search(line) is None:
@@ -253,19 +288,21 @@ def main() -> int:
                     continue
                 failures.append(f"{relative}:{line_number}: {rule_name}: {line.strip()}")
 
-    for key, expected_count in ALLOWLIST_COUNTS.items():
-        actual_count = allowed_hits.get(key, 0)
-        if actual_count != expected_count:
-            failures.append(
-                f"allowlist count mismatch: {key[0]} ({key[1]}): expected {expected_count}, got {actual_count}"
-            )
+    if is_default_root:
+        for key, expected_count in ALLOWLIST_COUNTS.items():
+            actual_count = allowed_hits.get(key, 0)
+            if actual_count != expected_count:
+                failures.append(
+                    f"allowlist count mismatch: {key[0]} ({key[1]}): expected {expected_count}, got {actual_count}"
+                )
 
     if failures:
         for failure in failures:
             print(f"FAILED: {failure}", file=sys.stderr)
         return 1
     print(
-        f"OK: obsolete v2 API fence ({len(RULES)} rules, "
+        f"OK: obsolete v2 API fence [{root.name}] ({len(RULES)} rules, "
+        f"{len(scanned_files)} files, "
         f"{sum(allowed_hits.values())} intentional lines in {len(allowed_hits)} sites)"
     )
     return 0

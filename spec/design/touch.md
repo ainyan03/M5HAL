@@ -2,7 +2,7 @@
 
 > **読者**: タッチパネルの利用者と入力ドライバの実装者。
 
-**1 パネルにつき 1 個の借用ハンドル** `TouchHandle` を使う。HAL は IC の通信手順と
+**1 パネルにつき 1 個の借用ハンドル** `TouchPanelHandle` を使う。HAL は IC の通信手順と
 取り付け向きの違いを吸収し、パネル座標で観測を返す。個体ごとの較正、画面回転、
 複数パネルの統合、ジェスチャ判定は上位層が担う。
 
@@ -12,13 +12,13 @@
 ## 観測の読み方
 
 `<lhal_if/v2/input/touch.h>` は C11 / C++17 共通の定義を、
-`<lhal_if/v2/input/touch.hpp>` は C++17 の `lhal_if::v2::TouchHandle` を提供する。
+`<lhal_if/v2/input/touch.hpp>` は C++17 の `lhal_if::v2::TouchPanelHandle` を提供する。
 次の例は最大 5 点のパネルで、新しい観測だけを上位へ渡す。空の観測も渡す。
 
 ```cpp
 #include <lhal_if/v2/input/touch.hpp>
 
-lhal_if_v2_status_t pollTouch(lhal_if::v2::TouchHandle panel, uint32_t& last_seq,
+lhal_if_v2_status_t pollTouch(lhal_if::v2::TouchPanelHandle panel, uint32_t& last_seq,
                              void (*consume)(const lhal_if_v2_touch_point_t*, uint16_t))
 {
     lhal_if_v2_touch_point_t points[5];
@@ -45,11 +45,11 @@ lhal_if_v2_status_t pollTouch(lhal_if::v2::TouchHandle panel, uint32_t& last_seq
 
 | 型 | フィールドと型 |
 |---|---|
-| `info_t` (28 B) | `int32_t min_x, max_x, min_y, max_y`、`uint32_t caps`、`uint16_t max_points, max_size, max_pressure, reserved` |
+| `panel_info_t` (28 B) | `int32_t min_x, max_x, min_y, max_y`、`uint32_t caps`、`uint16_t max_points, max_size, max_pressure, reserved` |
 | `point_t` (16 B) | `int32_t x, y`、`uint16_t id, size, pressure, flags` |
 | `frame_t` (8 B) | `uint32_t seq`、`uint16_t count, reserved` |
-| `ops_t` | 関数ポインタ `get_info`、`read` (必須)、`query_ext` (任意) |
-| `handle_t` | `void* ctx`、`const lhal_if_v2_touch_ops_t* ops`、`uint64_t token` |
+| `panel_ops_t` | 関数ポインタ `get_info`、`read` (必須)、`query_ext` (任意) |
+| `panel_handle_t` | `void* ctx`、`const lhal_if_v2_touch_panel_ops_t* ops`、`uint64_t token` |
 
 座標範囲は軸変換後の閉区間。表示領域外の点も保持する。`max_points` は 1 以上。
 `max_size` と `max_pressure` は `size` と `pressure` の換算基準で、常に 1 以上。
@@ -60,7 +60,7 @@ lhal_if_v2_status_t pollTouch(lhal_if::v2::TouchHandle panel, uint32_t& last_seq
 
 ### 能力と点の意味
 
-`caps` の各ビットは `LHAL_IF_V2_TOUCH_CAP_` に次の名前を付ける。
+`caps` の各ビットは `LHAL_IF_V2_TOUCH_PANEL_CAP_` に次の名前を付ける。
 
 | ビット | 名前 | 意味 |
 |---|---|---|
@@ -117,7 +117,7 @@ lhal_if_v2_status_t pollTouch(lhal_if::v2::TouchHandle panel, uint32_t& last_seq
 
 ### 電源拡張
 
-`LHAL_IF_V2_TOUCH_EXT_POWER` (`0x54434801u`) は `lhal_if_v2_touch_ext_power_t` を返す。
+`LHAL_IF_V2_TOUCH_PANEL_EXT_POWER` (`0x54434801u`) は `lhal_if_v2_touch_panel_ext_power_t` を返す。
 C++ では `extPower()` を使う。`set_power` と `set_sleep` は個別に NULL または
 `UNSUPPORTED` を許す。呼び出しには `raw()` の `ctx` と `token` を使う。
 
@@ -138,6 +138,15 @@ IC リセットをまたいだときは復帰後の最初の正常な `read` が
 `floor(239 - 239.5) = -1` になる。先に床丸めすると `239 - 239 = 0` になる。
 90 度では `(x,y)` が `(height - 1 - y,x)` になる。逆変換は寸法を
 `(height,width)` に入れ替えて 270 度を指定する。
+
+表示の `EXT_TRANSFORM` と同じビット表現（`LHAL_IF_V2_TOUCH_TRANSFORM_SWAP_XY` /
+`MIRROR_X` / `MIRROR_Y`）で変換する場合は `lhal_if_v2_touch_apply_transform` を使う。
+`SWAP_XY`（座標と寸法の入れ替え）を先に適用し、続けて論理寸法に対して `MIRROR_X` /
+`MIRROR_Y` を適用する。0 / 90 / 180 / 270 度はそれぞれ `NONE`、
+`SWAP_XY | MIRROR_X`、`MIRROR_X | MIRROR_Y`、`SWAP_XY | MIRROR_Y` として
+`lhal_if_v2_touch_rotate` と一致する。`SWAP_XY` と片側の `MIRROR` を組み合わせ、
+表示ドライバのハードウェア鏡像が自然軸基準で動作する場合は、呼び出し側で
+`MIRROR_X` / `MIRROR_Y` の対応付けを調整する。
 
 ## HAL 共通処理と I2C プロバイダ
 
