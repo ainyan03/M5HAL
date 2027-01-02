@@ -258,6 +258,15 @@ if (!closed.has_value()) { /* Report closed.error(). */ return; }
   隔離後も同じ handle で close を再試行できる。
 - **容量**。`M5HAL_CONFIG_BUS_REGISTRY_CAPACITY` は全 domain・全 kind 合計の枠数であり、
   満杯のとき新しいバスの取得は `OUT_OF_RESOURCE` を返す。
+- **新規作成の追跡と所有スロット**。外部ボード定義やドライバが「自分が新規作成したバスだけ閉じる」用途向けに、
+  `hal.<KIND>.acquireTracked(cfg)` / `acquireTracked(cfg, policy)` および `acquireOpen(cfg)` は
+  `result_t<bus::AcquiredBus<BusHandle>>`（`{ handle, created }`）を返す。
+  `acquireOpen(cfg)` はローカルで同一配線に既に開いている互換なバス（`native::borrowed` 等を含む）があれば
+  `created = false` で再利用し、非互換設定なら `INVALID_STATE` を返す（リモートでは `acquireTracked(cfg)` と同義）。
+  さらに `bus::OwnedBus<BusHandle>` は `Hal*` を保持せずドメイン ID と世代トークンで自前作成バスを追跡し、
+  `close()` は `result_t<bool>`（今回閉じたか）を返す。使用中 (`BUSY`) や teardown 失敗でその世代が
+  レジストリに残存する間は所有を維持して後続の `close()` / `acquire()` / 破棄で再試行でき、
+  所有保持中は同一ドメインの同一バスの互換再取得のみ許可する。
 - **直接構築も可**: `<kind>::Bus bus; bus.init(cfg);` も引き続き可能 (acquire はインターン共有が要るときの
   導線)。無印 `<kind>::Bus` はbuildで選ばれたproviderへのfacadeで、portable `BusConfig`を受ける。
   特定providerの固有初期化が必要な場合だけ`Bus_<variant>::init(...)`をadvanced escape hatchとして使う

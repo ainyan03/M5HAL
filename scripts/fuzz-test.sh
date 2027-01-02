@@ -7,6 +7,7 @@ repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 build_dir="$repo_dir/.generated/fuzz"
 runs="${FUZZ_RUNS:-2000}"
 max_len="${FUZZ_MAX_LEN:-4096}"
+seed="${FUZZ_SEED:-1}"
 require_libfuzzer="${FUZZ_REQUIRE_LIBFUZZER:-0}"
 
 # Honor an explicit CXX as a hard toolchain selection. Otherwise pick the
@@ -91,12 +92,12 @@ run_target() {
             echo "fuzz-test: REPLAY failed to enumerate corpus for $name: $corpus" >&2
             return 1
         fi
-        while IFS= read -r -d '' seed; do
-            if [[ ! -r "$seed" ]]; then
-                echo "fuzz-test: REPLAY corpus seed is not readable for $name: $seed" >&2
+        while IFS= read -r -d '' seed_file; do
+            if [[ ! -r "$seed_file" ]]; then
+                echo "fuzz-test: REPLAY corpus seed is not readable for $name: $seed_file" >&2
                 return 1
             fi
-            seeds+=("$seed")
+            seeds+=("$seed_file")
         done < "$seed_list"
         if [[ "${#seeds[@]}" -eq 0 ]]; then
             echo "fuzz-test: REPLAY requires at least one corpus seed for $name: $corpus" >&2
@@ -112,12 +113,13 @@ run_target() {
     # libFuzzer writes new inputs into the FIRST corpus dir; keep the tracked
     # corpus read-only (second position) so a gate run never dirties the tree.
     local work_corpus="$build_dir/corpus/$name"
+    local run_artifacts="$artifacts/$(date -u +%Y%m%dT%H%M%SZ)-$$"
     rm -rf "$work_corpus"
-    mkdir -p "$work_corpus"
-    if ! "$binary" "$work_corpus" "$corpus" -runs="$runs" -max_len="$max_len" -timeout=5 -rss_limit_mb=2048 \
-        -artifact_prefix="$artifacts/"; then
+    mkdir -p "$work_corpus" "$run_artifacts"
+    if ! "$binary" "$work_corpus" "$corpus" -seed="$seed" -runs="$runs" -max_len="$max_len" -timeout=5 -rss_limit_mb=2048 \
+        -artifact_prefix="$run_artifacts/"; then
         local crash
-        crash="$(find "$artifacts" -type f ! -name '*.minimized' -print | sort | tail -1)"
+        crash="$(find "$run_artifacts" -type f ! -name '*.minimized' -print | sort | tail -1)"
         if [[ -n "$crash" ]]; then
             # Keep the per-input limits here too: without them a timeout
             # reproducer is replayed at full length until the job is killed.
@@ -131,6 +133,7 @@ run_target() {
         fi
         return 1
     fi
+    rmdir "$run_artifacts" 2>/dev/null || true
 }
 
 run_target frame_codec "$repo_dir/test/v2/fuzz/fuzz_frame_codec.cpp"

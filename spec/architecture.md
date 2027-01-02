@@ -88,9 +88,16 @@ backend/session generationの固定長snapshotを返す。local/remoteのgeneric
 非自明な状態を複製・移送しないためである。関数へは `Hal&` で渡し、所有が必要なら
 `std::unique_ptr<Hal>` を使う。
 
-M5HAL は board ID や board preset catalog を持たない。board 固有の pin / bus preset は M5Unified や
-BSP 等の上位層がデータとして保持し、既存の `BusConfig` へ供給する。`variant_id_t` は backend 実装を
-識別する型であり、board 識別子を同じ番号空間へ混在させない。
+`hal/` コア層は board ID や board preset catalog を持たない。`Hal::begin()` は引数なしのマイコン資源・接続専用とし、ボード検出や表示・タッチ・バックライト等の外部周辺デバイス設定を持たない。`variant_id_t` は backend 実装を識別する型であり、board 識別子を同じ番号空間へ混在させない。
+
+外付け IC ドライバ (`drivers/`) と製品配線・機種自動識別 (`boards/`) は、将来別ライブラリへ切り出し可能な opt-in の上位層として `hal/` の外に置く（配置の正本 = [reference/directory-layout.md](reference/directory-layout.md)）。依存方向は `boards/` → `drivers/` → `hal/`・`lhal_if/` の単方向とし、`hal/` コア層からの逆依存は設けない。
+
+`boards/` の入口と寿命契約:
+
+- **型による選択**: 自動識別の有無は実行時フラグではなく型で選ぶ。ボード不要なら `boards/` を include せず `Hal::begin()` のみ（ボードコード 0 B）、機種固定なら具象ボード型（例: `CoreS3`）、自動識別なら `AutoBoard<Candidates>` を使う。`AutoBoard` は型未選択時には単一候補でも必ず `probe()` を実行する。一度選択された型は同一ローカル `Hal` 個体での再 `begin()` 時に再 `probe()` せず再利用し（同一 `Hal` の `end()` → ローカル再 `begin()` は許容）、別 `Hal` 個体や外部接続は `UnsupportedBinding` で拒否する（詳細理由は `lastError()` で返す）。別の `Hal` へ付け替える場合は新しい `AutoBoard` を作る。
+- **1 発入口と借用入口の分離**: 引数なし `board.begin()` は既定 `Hal`（`getDefaultHal()`）が未接続ならローカル接続を開始してそのまま進み、ローカル接続済みなら再利用、外部接続や終了途中 (`Ending`) なら拒否する。引数あり `board.begin(Hal&)` および候補ボードの `probe(Hal&)` は接続済みローカル `Hal` の借用専用であり、接続を作らず未接続・終了途中・外部接続を I/O 前に拒否する。束縛条件や `Hal` 不一致で拒否された `begin()` / `begin(Hal&)` は、稼働中ボードを終了せずそのまま維持する。
+- **寿命と所有**: `board.end()` は自デバイスと自身が新規作成したバスのみ閉じ、`Hal` 自体は閉じない（`Hal::end()` は同一ドメインのアイドルバスをすべて閉じる — 共有ローカルドメインでは最後の `Hal` が離脱するときに閉じる — ため、`Hal` の寿命はアプリ側が持つ）。具象ボードで `end()` 時に他者使用中などで閉じられなかった所有バスは後続の `end()`・`begin()`・破棄時に再試行して閉じる（破棄時点でも閉じられないバスや、`end()` で具象ボードを破棄する `AutoBoard` の残存バスは `Hal::end()` または保持ハンドルの `close()` による回収が必要）。1 つの `Hal` で同時に生きている（`begin()` 済み・未 `end()`）ボードは 1 つまでとする（`end()` 後に別ボードを使うことは可）。ボードが作成したバスを利用者が借りた場合、借り手は `board.end()` 前に利用を終える。長く使うバスはアプリが先に開いて貸す。
+- **probe の性質**: `probe(Hal&)` は原則として受動的な識別（存在確認と ID 読み取り）にとどめる。ハードウェア制約によりリセットや共有バス準備などの能動操作を伴う候補は、該当ボードヘッダにその前提を明記する。
 
 `m5::hal::v2::<kind>::*` 配下の勝者バインドされた関数 (例: `gpio::getGPIO()`) はlocal connectionの
 bootstrap seamとして内部利用するため、callerが直接呼ぶ必要はない (詳細は

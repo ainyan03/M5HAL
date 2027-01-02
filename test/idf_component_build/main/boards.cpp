@@ -8,5 +8,6 @@
 void m5halBoardsCheck()
 {
     static lhal::v2::boards::m5stack::AutoBoard board;
+    (void)board.begin();
     (void)board.begin(m5::hal::v2::getDefaultHal());
 }
